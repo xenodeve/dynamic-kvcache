@@ -6,6 +6,16 @@
 
 ---
 
+## RFC v2.3 → v2.5 from the developer's update briefs (2026-12-02), PRs #18, #20, branch `docs/21-rfc-v2.5`
+
+**Goal:** apply three developer update briefs to `docs/rfc-v2.2.md` and the docs that follow it (glossary, CONTEXT, PRODUCT, README, ledger, ADR 0001, vault).
+
+**Shipped:** v2.3 (#17/#18): Foveated Summary, Signal A/B/C, Proxy Query. v2.4 (#19/#20): CPU Partial Attention, Online Softmax Merge, Foveated Double-Count Guard, Hit-Rate-Gated Promotion, empirical CPU-vs-PCIe cutoff. v2.5 (#21): Foveated Variance Correction, Adaptive Mass-Threshold Selection with CPU Burst, summary ablations, all as Phase -1 ablation candidates. No cutoff, threshold or clamp is given a value.
+
+**Validation:** `sh scripts/check-docs.sh` → ok for each; `code-review` (brief fidelity + standards) on each staged diff; `scrutinize` on v2.5 before merge. On v2.4 the `scrutinize=ran` trailer was false at merge and the skill was run on 923e3e6 afterwards (correction on PR #20). Open design questions from review are ledger Track 3 rows, not decisions. This entry was missed for v2.3 and v2.4 and is written with v2.5.
+
+---
+
 ## Research rules adopted from mip-research (2026-12-02), branch `docs/11-research-rules`
 
 **Goal:** the developer asked for every development and research rule from mip-research that DKV needs or can use.
