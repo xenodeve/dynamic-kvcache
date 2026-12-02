@@ -4,10 +4,11 @@
 - **Area:** Research plan (Phase -1)
 - **Who decided:** the maintainer agent with its advisor model, under the developer's standing delegation of
   decisions, which reached it through the maintainer session. The external agent on #41 relayed a developer approval
-  of the same two points
+  of the two points
   ([#41 comment 7358836896](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7358836896), "Relay of
-  Developer Go-Ahead for Steps 0–3"). Both reached the maintainer by relay; neither is the
-  developer's own words on the tracker.
+  Developer Go-Ahead for Steps 0–3"), which also kept the NVFP4 confirmation slice as a planned step and the deferral as
+  ERRATA rows; this ADR departs from both (Decision 1, Alternatives). Both reached the maintainer by relay; neither is
+  the developer's own words on the tracker.
 - **Related:** ADR 0001 (its open item, `0001-engine-strata-xeno-qwen35-4b.md:68`, is resolved here); #41 (Turns 1-5);
   `docs/OPEN-WORK-LEDGER.md` Tracks 3 and 3b; `docs/agents/research.md` §2, §7
 
@@ -25,8 +26,8 @@
   deployment with SGLang `--quantization modelopt_fp4`. **Not reconciled:** "MLP-only" against an exclude list that
   does not exclude the attention projections. **Not checked:** whether `transformers` loads this checkpoint, and
   whether `transformers` has any q8_1-activation path (none is known to the maintainer).
-- `docs/agents/research.md` §7 names "4B bf16 · HF transformers · 5060 Ti (Phase -1 traces)" as a build label. The vault
-  note `nvfp4-w4a8-primary` says "a DKV result that decides something is measured on the NVFP4 W4A8 build".
+- `docs/agents/research.md` §7 (`:129`) names "4B bf16 · HF transformers · 5060 Ti (Phase -1 traces)" as a build label. The vault
+  note `Obsidian-dynamic-kvcache/nvfp4-w4a8-primary.md` says "a DKV result that decides something is measured on the NVFP4 W4A8 build".
 
 ## Decision
 
@@ -39,23 +40,32 @@
    - **What a fail licenses:** stopping the design as specified. A premise that fails on the cleaner bf16 oracle is not
      expected to pass on a quantised build.
    - **An earlier check on W4A8 is optional, not a condition:** a Phase -1A slice on Strata's NVFP4 W4A8 build, once
-     P2/P3 merge and if Strata can dump Q/K/V (unchecked). It has its own ledger row (Track 3b).
+     P2/P3 merge and if Strata can dump Q/K/V (unchecked). It has its own ledger row (Track 3b). This departs from
+     #41 Turn 3 §7 step 2, which planned the slice: it depends on engine work nobody has checked, and Phase 0 tests
+     the transfer anyway.
 2. **The order of evidence.** Phase -1A contains only this list (agreed on #41, Turn 3 Amendment C, with the Turn 5
    additions); every other item in RFC §6 Phase -1 is a **Phase -1B** arm that runs only where Phase -1A measures the
    gap it targets (`research.md` §2):
    - the Oracle Top-M control, and Axis 1 alone at the full `M` (no Axis 2, no 75/25 split);
-   - a buffer of `B = M` holding the previous step's selection, no promotion policy; miss and reuse are then one
-     quantity, gated once, at an `M` the PRD sources;
-   - the miss gate as a formula with every input named (`misses/step/layer ≤ BW · T_budget / (np · L_full · page_bytes)`);
+   - a buffer of `B = M` holding the previous step's selection, no promotion policy (the promotion policy is a
+     Phase -1B arm); miss and reuse are then one quantity, gated once, at an `M` the PRD sources;
+   - the miss gate as a formula with every input named and labelled "assumed" until Phase 1 measures it
+     (`misses/step/layer ≤ BW · T_budget / (np · L_full · page_bytes)`), evaluated at one target configuration the
+     PRD fixes; Phase -1A itself reports misses per sequence as a curve over `M`;
    - fidelity as logit KL against dense bf16, gated against dense Q4-class KV in the same run, with dense `q8_0`-KV
-     reported as the target line;
-   - the sparsity guard `W_recent + M·P ≤ 0.20·L` and the share of steps that exercise it;
-   - the question split fixed before reading; S1a and S2 logged as signals; `P` = 64; extraction after QK-Norm and
-     before RoPE, with the 64 rotary / 192 unrotated split;
+     reported as the target line, as mean and p99 per question;
+   - the sparsity guard `W_recent + M·P ≤ 0.20·L` (source: the 80-95% KV-VRAM reduction target, `README.md:3`,
+     `PRODUCT.md`) and the share of steps that exercise it;
+   - the question split fixed before reading; S1a and S2 logged as signals; `P` = 64 (the RFC default, still
+     unsourced: #45); extraction after QK-Norm and before RoPE, with the 64 rotary / 192 unrotated split
+     (`partial_rotary_factor` 0.25 in `Qwen/Qwen3.5-4B` `config.json`);
    - the ids of missed Oracle pages persisted per step and layer;
    - the KV precision of DKV's arm (sparse bf16 against sparse `q8_0`) and `W_recent`, decided in the PRD.
 
-   This orders the work; it removes nothing. The RFC keeps its text, and no ERRATA row is written (see Alternatives).
+   Proposals made on #41 after convergence (a per-page bound-tightness log, selection at `P` ∈ {16, 32} from the same
+   dump) are PRD input, not part of this list. Items outside RFC §6 Phase -1 that the deferral list on #41 named (the
+   softcap and YaRN adapters) wait for a model in hand that needs them (`research.md` §2). This orders the work; it
+   removes nothing. The RFC keeps its text, and no ERRATA row is written (see Alternatives).
    The PRD, not this ADR, turns RFC §6 into the -1A and -1B experiments.
 
 ## Alternatives considered
