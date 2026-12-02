@@ -14,6 +14,9 @@
 
 **Validation:** `sh scripts/check-docs.sh` → ok; `engine_lock.py status --gpu 1` and `tools/igc/answer_check.py` exist as cited (run / listed).
 
+**Decided in the same PR:** the merge rule left open here was decided by the developer (2026-12-02): merge once the
+`t4-dev-workflow` is complete; `.claude/t4.json` `"autoMerge": true`, and its ledger row was closed (`docs/agents/research.md` §11).
+
 ---
 
 ## ADR 0001: engine and model (2026-12-02), branch `docs/9-adr-0001-engine`
