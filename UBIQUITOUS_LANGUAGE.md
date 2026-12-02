@@ -1,0 +1,119 @@
+<!-- lang:en -->
+# Ubiquitous Language
+
+Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Source of every
+definition: `docs/rfc-v2.2.md` (RFC v2.2). These describe the **proposed** design; nothing is built.
+
+## Memory
+
+| Term | Definition | Aliases to avoid |
+|------|-----------|-----------------|
+| **Page** | A fixed block of `P = 64` tokens of KV. The unit that is scored, moved and recalled. The original KV is never deleted. | block, chunk (a **Prefill Chunk** is something else) |
+| **All-KV-Head Layer Page** | The default storage and transfer granularity: one **Page** × every KV head of one layer. | head page |
+| **Tier 0 (VRAM, Hot)** | Holds the **Sink + Recent Window**, the **Key Summary** of every page, and the **Delta-Page Ring Buffer**. | GPU cache |
+| **Tier 1 (Host RAM, Warm)** | Full-precision pages of active sessions plus the **N-gram Inverted Index**; feeds **Delta Pages** to VRAM over PCIe during decode. | CPU cache, swap |
+| **Tier 2 (NVMe, Cold)** | Cold pages, high-concurrency slots and paused-session snapshots, under the `max_kv_ssd_gb` ceiling. Never read on every decode step. | disk cache |
+| **Sink + Recent Window** | The system-sink tokens plus the most recent 2K–4K tokens, always resident in VRAM. | context window |
+| **Key Summary** | Per page, per layer: `K_min` / `K_max` (INT8), the bounding box used by **Axis 1**. | page summary, centroid |
+| **Delta Page** | A page selected this step that is not already in the **Ring Buffer**. | miss page |
+| **Delta-Page Ring Buffer** | VRAM slots for recalled pages (e.g. 32–64 per layer). | page cache |
+
+## Selection
+
+| Term | Definition | Aliases to avoid |
+|------|-----------|-----------------|
+| **Dual-Axis Page Selection** | Choosing pages by **Axis 1** (≈75% of quota `M`) plus **Axis 2** (≤25% of `M`). | hybrid retrieval |
+| **Axis 1 (Key Bounding-Box Scoring)** | GPU scoring of the current query against each page's **Key Summary**, per layer, Top-`M_sem`. After Quest. | semantic axis |
+| **Axis 2 (N-gram Inverted Index)** | CPU index of rare/high-IDF n-grams that pins pages via a **Query Pin** and a **Window Pin**, ranked by `IDF × Score_page`. | keyword search, RAG |
+| **Query Pin** | Turn-persistent: pages matching rare n-grams of the latest user query, pinned for the whole turn. | prompt pin |
+| **Window Pin** | Sliding: pages matching entities/numbers from the last 64–128 tokens of `<think>` and the output. | recency pin |
+| **GQA Group Score** | `max` over the query heads in one GQA group; groups are then combined by `sum` (default) or `max` (ablation arm). | head score |
+| **Zero-RoPE-Shift Exactness** | A recalled page is the original KV from the same trajectory, so RoPE positions and causal context are unchanged; no recompute. | lossless (DKV is **lossy** overall) |
+
+## Transfer
+
+| Term | Definition | Aliases to avoid |
+|------|-----------|-----------------|
+| **Speculative Prefetch** | Path 1: non-blocking transfer of pages known or predicted before layer `ℓ` runs (Axis 2 pins, previous-step or proxy-query predictions). | prefetch (alone) |
+| **Demand Fetch** | Path 2: blocking DMA of pages found only after `Q_t^(ℓ)` is computed, under a hard cap of ≤ 8 pages / step / layer. | sync fetch, page fault |
+| **Chunked Dense Prefill** | Prefill in 2K–4K-token chunks with dense attention over all earlier pages, streaming finished pages out to Tier 1/2. | streaming prefill |
+
+## Validation
+
+| Term | Definition | Aliases to avoid |
+|------|-----------|-----------------|
+| **Phase -1** | Offline Q/K trace replay (Hugging Face `transformers`, MATH-500 / DeepMind trajectories with thinking > 8K tokens), before any CUDA kernel. | prototype, PoC |
+| **Full Dense KV** | The control arm: every page in VRAM, no selection. | baseline (the RFC's baseline is **Uniform INT4 KV**) |
+| **Temporal Page Reuse** | Share of pages selected at step `t` that were also selected at `t-1`. Phase -1 gate: ≥ 85%. | hit rate (that is the **Ring Buffer** hit rate) |
+| **right→wrong** | Answers correct under **Full Dense KV** and wrong under DKV, on MATH-500 / DeepMind. | regression count |
+
+## Relationships
+
+- A **Page** has one **Key Summary** per layer and lives in exactly one of **Tier 0/1/2** at a time (its summary always stays in **Tier 0**).
+- **Axis 2** pins feed **Speculative Prefetch**; **Axis 1** misses become **Delta Pages** fetched by **Demand Fetch**.
+
+## Flagged ambiguities
+
+- **"lossless" vs "near-lossless"**: DKV claims near-lossless on fact/needle recall, multi-hop QA and long reasoning only. It is lossy on dense global synthesis. Only **Zero-RoPE-Shift Exactness** is exact.
+- **"measured" figures in the RFC**: "~21.5 KB/token measured" has no record yet (`README.md`). Say "RFC figure", not "measured".
+<!-- lang:end -->
+
+<!-- lang:th -->
+# Ubiquitous Language — คำศัพท์มาตรฐาน
+
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.2) ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+
+## หน่วยความจำ
+
+| คำ | นิยาม | คำที่ไม่ควรใช้ |
+|------|-----------|-----------------|
+| **Page** | บล็อก KV ขนาดคงที่ `P = 64` tokens เป็นหน่วยที่ถูกให้คะแนน ย้าย และดึงกลับ KV ต้นฉบับไม่ถูกลบทิ้ง | block, chunk (**Prefill Chunk** เป็นคนละอย่าง) |
+| **All-KV-Head Layer Page** | หน่วยเก็บและโอนข้อมูลค่าเริ่มต้น: หนึ่ง **Page** × ทุก KV head ของหนึ่งชั้น | head page |
+| **Tier 0 (VRAM, Hot)** | เก็บ **Sink + Recent Window**, **Key Summary** ของทุกหน้า และ **Delta-Page Ring Buffer** | GPU cache |
+| **Tier 1 (Host RAM, Warm)** | หน้าความละเอียดเต็มของ session ที่ใช้งานอยู่ และ **N-gram Inverted Index** ส่ง **Delta Pages** เข้า VRAM ผ่าน PCIe ระหว่าง decode | CPU cache, swap |
+| **Tier 2 (NVMe, Cold)** | หน้าเย็น, slot ของงาน concurrency สูง และ snapshot ของ session ที่หยุดไว้ ภายใต้เพดาน `max_kv_ssd_gb` ไม่ถูกอ่านทุก step ของ decode | disk cache |
+| **Sink + Recent Window** | token sink ของระบบ กับ 2K–4K tokens ล่าสุด อยู่ใน VRAM ตลอด | context window |
+| **Key Summary** | ต่อหน้า ต่อชั้น: `K_min` / `K_max` (INT8) คือ bounding box ที่ **Axis 1** ใช้ | page summary, centroid |
+| **Delta Page** | หน้าที่ถูกเลือกใน step นี้ แต่ยังไม่อยู่ใน **Ring Buffer** | miss page |
+| **Delta-Page Ring Buffer** | ช่องใน VRAM สำหรับหน้าที่ดึงกลับมา (เช่น 32–64 หน้าต่อชั้น) | page cache |
+
+## การเลือกหน้า
+
+| คำ | นิยาม | คำที่ไม่ควรใช้ |
+|------|-----------|-----------------|
+| **Dual-Axis Page Selection** | เลือกหน้าด้วย **Axis 1** (ราว 75% ของโควตา `M`) บวก **Axis 2** (ไม่เกิน 25% ของ `M`) | hybrid retrieval |
+| **Axis 1 (Key Bounding-Box Scoring)** | ให้คะแนนบน GPU ระหว่าง query ปัจจุบันกับ **Key Summary** ของแต่ละหน้า ต่อชั้น เอา Top-`M_sem` ต่อยอดจาก Quest | semantic axis |
+| **Axis 2 (N-gram Inverted Index)** | index บน CPU ของ n-gram ที่หายาก/IDF สูง ใช้ pin หน้าผ่าน **Query Pin** และ **Window Pin** จัดอันดับด้วย `IDF × Score_page` | keyword search, RAG |
+| **Query Pin** | ค้างตลอดเทิร์น: หน้าที่ match n-gram หายากของคำถามล่าสุดของผู้ใช้ pin ไว้ทั้งเทิร์น | prompt pin |
+| **Window Pin** | เลื่อนตาม: หน้าที่ match เอนทิตีหรือตัวเลขจาก 64–128 tokens ล่าสุดของ `<think>` และคำตอบ | recency pin |
+| **GQA Group Score** | `max` ข้าม query heads ในกลุ่ม GQA เดียวกัน แล้วรวมข้ามกลุ่มด้วย `sum` (ค่าเริ่มต้น) หรือ `max` (แขนทดลองเทียบ) | head score |
+| **Zero-RoPE-Shift Exactness** | หน้าที่ดึงกลับคือ KV ต้นฉบับจาก trajectory เดิม ตำแหน่ง RoPE และ causal context จึงไม่เปลี่ยน ไม่ต้องคำนวณใหม่ | lossless (โดยรวม DKV เป็นแบบ **lossy**) |
+
+## การโอนข้อมูล
+
+| คำ | นิยาม | คำที่ไม่ควรใช้ |
+|------|-----------|-----------------|
+| **Speculative Prefetch** | เส้นทาง 1: โอนแบบไม่ block สำหรับหน้าที่รู้หรือคาดได้ก่อนชั้น `ℓ` ทำงาน (pin จาก Axis 2, การคาดจาก step ก่อนหรือจาก proxy query) | prefetch (คำเดียว) |
+| **Demand Fetch** | เส้นทาง 2: DMA แบบ block สำหรับหน้าที่เพิ่งรู้หลังคำนวณ `Q_t^(ℓ)` เสร็จ ภายใต้เพดาน ≤ 8 หน้า / step / ชั้น | sync fetch, page fault |
+| **Chunked Dense Prefill** | prefill ทีละ chunk 2K–4K tokens ด้วย dense attention ข้ามทุกหน้าก่อนหน้า แล้วทยอยส่งหน้าที่เสร็จลง Tier 1/2 | streaming prefill |
+
+## การตรวจสอบ
+
+| คำ | นิยาม | คำที่ไม่ควรใช้ |
+|------|-----------|-----------------|
+| **Phase -1** | replay trace ของ Q/K แบบ offline (Hugging Face `transformers`, trajectory ของ MATH-500 / DeepMind ที่ thinking ยาวเกิน 8K tokens) ก่อนเขียน CUDA kernel ใด ๆ | prototype, PoC |
+| **Full Dense KV** | แขนควบคุม: ทุกหน้าอยู่ใน VRAM ไม่มีการเลือก | baseline (baseline ของ RFC คือ **Uniform INT4 KV**) |
+| **Temporal Page Reuse** | สัดส่วนหน้าที่ถูกเลือกใน step `t` ที่ถูกเลือกใน `t-1` ด้วย เกณฑ์ผ่าน Phase -1: ≥ 85% | hit rate (นั่นคือ hit rate ของ **Ring Buffer**) |
+| **right→wrong** | คำตอบที่ถูกภายใต้ **Full Dense KV** แต่ผิดภายใต้ DKV บน MATH-500 / DeepMind | regression count |
+
+## ความสัมพันธ์
+
+- **Page** หนึ่งมี **Key Summary** หนึ่งชุดต่อชั้น และอยู่ใน **Tier 0/1/2** เพียงที่เดียวในแต่ละขณะ (ส่วน summary อยู่ใน **Tier 0** ตลอด)
+- pin จาก **Axis 2** ป้อนให้ **Speculative Prefetch** ส่วนหน้าที่ **Axis 1** คาดพลาดกลายเป็น **Delta Pages** ที่ดึงด้วย **Demand Fetch**
+
+## จุดที่กำกวม
+
+- **"lossless" กับ "near-lossless"**: DKV อ้างว่าแทบไม่เสียความแม่นยำเฉพาะงานดึงข้อเท็จจริง/needle, multi-hop QA และการคิดยาว ส่วนงานสรุปทั้งเอกสารแบบ dense ยังเสียอยู่ มีแค่ **Zero-RoPE-Shift Exactness** ที่ตรงเป๊ะ
+- **ตัวเลข "วัดได้จริง" ใน RFC**: "~21.5 KB/token ที่วัดได้" ยังไม่มี record (`README.md`) ให้เรียกว่า "ตัวเลขใน RFC" ไม่ใช่ "วัดแล้ว"
+<!-- lang:end -->

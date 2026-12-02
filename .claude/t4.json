@@ -1,0 +1,7 @@
+{
+  "t4": true,
+  "verify": "sh scripts/check-docs.sh",
+  "autoMerge": false,
+  "requireGreenCI": false,
+  "note": "Marker that flags this as a T4 repo — the hooks fire only when this file is present. \"verify\" is the FAST local ship gate that t4-gate runs before `gh pr merge`; it is the same command as the `docs` job in .github/workflows/t4-verify.yml. The repo has no code yet (RFC stage), so the gate checks docs only; extend both together when Phase -1 code lands. \"requireGreenCI\" stays false because the CI checks are enforced by the GitHub ruleset instead."
+}

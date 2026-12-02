@@ -1,0 +1,17 @@
+# Version updates only. No package manifest exists yet (RFC stage), so only the
+# github-actions ecosystem is configured; add npm/pip blocks when code lands.
+# Actions pin drift is a real supply-chain path: a compromised action runs with
+# the workflow's token.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+    commit-message:
+      prefix: chore
+    labels: [dependencies]
