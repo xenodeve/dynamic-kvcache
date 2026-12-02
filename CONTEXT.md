@@ -52,10 +52,10 @@ decode   ─► per step, per Full-Attention layer ℓ (MTP verify n_q > 1: Over
                   or Demand Fetch (≤ 8 pages); un-prestaged Tier 2 NVMe miss → Split Cold-Miss Policy
               Online Softmax Merge of GPU and CPU parts (Strict Partition Invariant: Foveated Summary masked for ALL exact Pages)
               KV-ECC Inline Check (v2.9, ~0 ns): S1 ρ_coarse > τ_coarse OR S2 Δ_logit < δ ─► Fixed +M CPU Burst (≤ 2 hops) BEFORE emitting token
-                sustained ρ_coarse > τ_coarse (S_dense steps) ─► Auto I-Frame Async Background Sweep on CPU DDR5 (Full KV or LOD 3 Mipmap; 0 ms GPU stall; round-robin in Multi-Slot)
+                sustained ρ_coarse > τ_coarse (S_dense steps) ─► Auto I-Frame Async Background Sweep on CPU DDR5 → Dynamic Superblock Probes (K_sb, V_sb, b_sb) scored live with Q_t (Query-Drift Guard cos < τ_drift; disjoint untouched superblocks; 0 ms GPU stall; round-robin in Multi-Slot)
               Hit-Rate-Gated Promotion: Page above θ_promote (or Signal B / MTP verify / KV-ECC hit) → async copy into its layer's slots
-              exact attention over Sink+Recent + selected Pages; coarse attention over Foveated Summary (+ ln P) or latest Global I-Frame
-turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh (v2.8–v2.9): batched Chunked Dense Prefill over generated tokens only → overwrite Tier 1/2 with exact Dense KV
+              exact attention over Sink+Recent + selected Pages; coarse attention over Foveated Summary (+ ln P) or Dynamic Superblock (K_sb, V_sb, b_sb)
+turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh (v2.8–v2.9): discard decode hidden states/KV for pos >= turn_gen_start → Layer-0-to-L Chunked Dense Prefill from raw token_ids → overwrite Tier 1/2 with bit-exact Dense-Prefill KV
 rollback ─► Epoch-Stamped Rollback (O(1), v2.7): set n_valid_pages, bump page_gen[p] on fork overwrite (lazy trim), trim Recent Window
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► reload Tier 0 summaries + Tier 1 index ─► pre-warm hot Pages into Delta-Page Ring Buffer
               (optional opt-in: export Attention Hot-Page Map for external clients; never MIP's token channel)
@@ -124,10 +124,10 @@ decode   ─► ทุก step, ทุกชั้น Full Attention ℓ (MTP ve
                   หรือ Demand Fetch (≤ 8 หน้า); miss ถึง Tier 2 NVMe ที่ไม่ได้ pre-stage → Split Cold-Miss Policy
               Online Softmax Merge ส่วน GPU กับ CPU (Strict Partition Invariant: mask Foveated Summary ของทุกหน้าแบบ Exact)
               KV-ECC Inline Check (v2.9, ~0 ns): S1 ρ_coarse > τ_coarse หรือ S2 Δ_logit < δ ─► Fixed +M CPU Burst (≤ 2 hops) ก่อนปล่อย token
-                หาก ρ_coarse > τ_coarse ต่อเนื่อง (S_dense steps) ─► Auto I-Frame Async Background Sweep บน CPU DDR5 (Full KV หรือ LOD 3 Mipmap; 0 ms GPU stall; round-robin ใน Multi-Slot)
+                หาก ρ_coarse > τ_coarse ต่อเนื่อง (S_dense steps) ─► Auto I-Frame Async Background Sweep บน CPU DDR5 → Dynamic Superblock Probes (K_sb, V_sb, b_sb) คำนวณ Softmax จริงด้วย live Q_t (Query-Drift Guard cos < τ_drift; partition ขาดบน untouched superblocks; 0 ms GPU stall; round-robin ใน Multi-Slot)
               Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal B / MTP verify / KV-ECC hit) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
-              attention แบบ exact บน Sink+Recent + Pages ที่เลือก; attention แบบหยาบบน Foveated Summary (+ ln P) หรือ Global I-Frame ล่าสุด
-turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh (v2.8–v2.9): รัน Chunked Dense Prefill ทับเฉพาะ tokens ที่เพิ่งเจน → เขียนทับ Tier 1/2 ด้วย Exact Dense KV
+              attention แบบ exact บน Sink+Recent + Pages ที่เลือก; attention แบบหยาบบน Foveated Summary (+ ln P) หรือ Dynamic Superblock (K_sb, V_sb, b_sb)
+turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh (v2.8–v2.9): ทิ้ง decode hidden states/KV ของ pos >= turn_gen_start → รัน Layer-0-to-L Chunked Dense Prefill ใหม่จาก raw token_ids → เขียนทับ Tier 1/2 ด้วย Exact Dense-Prefill KV
 rollback ─► Epoch-Stamped Rollback (O(1), v2.7): ตั้ง n_valid_pages, เพิ่ม page_gen[p] เมื่อ fork เขียนทับ (lazy trim), ตัดความยาว Recent Window
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► โหลด summary กลับ Tier 0 + index กลับ Tier 1 ─► pre-warm หน้า hot เข้า Delta-Page Ring Buffer
               (ตัวเลือก opt-in: export Attention Hot-Page Map ให้ client ภายนอก ไม่ผ่าน token channel ของ MIP)

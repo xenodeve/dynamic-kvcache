@@ -6,6 +6,17 @@
 
 ---
 
+## RFC v2.9 math fixes: query-exact Dynamic Superblock I-Frame & Layer-0 Patrol Scrubbing (2026-12-02), branch `docs/35-v2.9-math-fixes`
+
+**Goal:** close the two mathematical precision gaps surfaced by external review of RFC v2.9 without adding scope or changing the v2.9 lock (#35).
+
+**Shipped:**
+- `docs/master-plan.md`, `UBIQUITOUS_LANGUAGE.md`, `CONTEXT.md`, `docs/OPEN-WORK-LEDGER.md`: replaced frozen `(O_bg, m_bg, l_bg)` with query-exact **Dynamic Superblock Probes `(K_sb, V_sb, b_sb)`** (`b_sb = ln Σ e^{Q_{t0}·K_i} - Q_{t0}·K_sb`, scored live on GPU with `Q_t` + Query-Drift Guard `cos < τ_drift` + exact untouched-superblock disjoint partition closing the I-Frame Overlap Invariant in spec); clarified **Turn-Boundary Patrol Scrubbing** discards decode-time hidden states/KV for `pos >= turn_gen_start` and runs fresh Layer-0-to-Layer-L Chunked Dense Prefill from raw `token_ids` against the exact Dense prefix. No thresholds (`N_sb`, `τ_drift`) locked before Phase -1.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; full diff checked for math consistency and EN/TH parity.
+
+---
+
 ## Rename `docs/rfc-v2.2.md` → `docs/master-plan.md` (2026-12-02), branch `chore/33-rename-master-plan`
 
 **Goal:** remove the confusing `v2.2` filename on the active RFC (now v2.9) and update every active reference and relative link across the repository (#33).
