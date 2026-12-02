@@ -15,7 +15,7 @@
 - ADR 0002: the stale "P2/P3 merge" sentences now point to the pin. ERRATA DKV-10 (DC-centering rank-invariance on unrotated dims only), with a pointer at RFC `:114`.
 - Ledger: the Fixed `+M` row carries the per-step recurrent-state dependency and the layer-local candidate; four idea rows from #41 Turn 10.
 
-**Validation:** `sh scripts/check-docs.sh`; review on the final diff (see the PR).
+**Validation:** `sh scripts/check-docs.sh`; code-review and scrutinize on the pushed head, whose SHA the PR names.
 
 ---
 

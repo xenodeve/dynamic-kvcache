@@ -191,8 +191,7 @@ selection metrics in F cover the other `M`.
   invariant to a constant per-head shift (#41 Turn 12, checked in Turn 13). It is never a selector.
 - **Granularity at an equal budget (diagnostic):** 8,192 exact (token, KV head) slots per layer. All-KV-Head pages
   (32 × 64 × 4), per-KV-head pages (each KV head picks 32 pages of 64; Oracle and Axis 1), and `P` = 1 (each KV head picks
-  2,048 tokens; Oracle only, since at `P` = 1 Axis 1 equals the Oracle). This headroom ignores the cost of selecting at
-  that granularity.
+  2,048 tokens; Oracle only). This headroom ignores the cost of selecting at that granularity.
 - **Selection only, at `P` ∈ {16, 32, 64} with equal `M·P`:** Mass Recall and misses. These are diagnostics with no gate;
   they answer the `[Dev]` note on `P` = 64 looseness.
 - **Census column:** the distinct 8-gram ratio over the window.
@@ -229,16 +228,17 @@ selection metrics in F cover the other `M`.
 **Reading the outcome (routing to Phase -1B; no new gate):**
 
 An outcome is **pass**, **stop**, **inconclusive** (re-read once, C5) or **not passed** (a second inconclusive, or an
-unread re-read). In the table, "fails" means stop or not passed.
+unread re-read). In the table, "fails" means stop or not passed. When E6 passes, E6 carries the route (`sum`, the RFC
+default) whatever E7 shows; E7 is read only when E6 fails.
 
 | E4 premise | E6 fidelity | G1 | Meaning | Next |
 |---|---|---|---|---|
 | pass | pass | pass | the premise holds at `M` = 32 | the Phase 0 PRD (ADR 0002) |
-| pass | E6 does not pass, E7 passes | read on E7 | `max` selects better than `sum` | the Phase 0 PRD names `max` (if G1 on E7 passes; else the promotion row below) |
+| pass | E6 fails, E7 passes | read on E7 | `max` selects better than `sum` | the Phase 0 PRD names `max` (if G1 on E7 passes; else the promotion row below) |
 | pass | both fail | any | selection is the gap | Phase -1B selection arms (#41 Turn 6 §2.4): `P` = 32 if F's `P` diagnostic closes the gap; Axis 2 with the 75/25 split and **Boundary Halo**, and the Page Map idea, if the missed-page log shows reach |
 | pass | pass | fails | selection works but misses too often | Phase -1B promotion policy (`B = 2M`) |
 | fails | — | — | the premise fails at `M` = 32 | the design stops as specified (ADR 0002) |
-| inconclusive, or E6 / E7 inconclusive with neither passing | — | — | not yet read | the re-read (C5); then this table again |
+| inconclusive, or E6 inconclusive, or E6 fails and E7 is inconclusive | — | — | not yet read | the re-read (C5); then this table again |
 
 S1/S2 ROC curves that separate top-1 flips feed **KV-ECC** calibration in Phase -1B. The first Phase -1B arm, once
 Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,048.
@@ -354,4 +354,9 @@ It is posted on #48 and #41, and the ledger is updated. **Blocked by:** slice 6.
   recurrent state is left as computed.
 - **The re-read pool:** its held-out half only; below 40 exercised, it is "unread" and counts as not passed.
 - **G1** reads E6's own selection, not Pass 1's (E7's when E7 carries the route).
+
+Added in the amendment PR, not yet put to the external agent (open to objection on #41):
+
+- **Precedence:** when E6 passes, E6 carries the route whatever E7 shows, and E6 inconclusive goes to the re-read even if
+  E7 passes. This keeps the RFC default unless it fails, and fills two table cases Turn 12 did not name.
 - **Seed `20261203`**, and the `L` bins.
