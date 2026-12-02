@@ -313,7 +313,7 @@ Smoke run first. **Blocked by:** slice 2.
 **Blocked by:** slice 3, and #45 (the census is the first reading of trace data).
 
 **Slice 5 — every arm end to end on development questions.**
-- **What runs:** Pass 1 with every log in F, E2-E6, the selection curves over `M` and `P`, and the 10-question `M` curve, all on the exercised development questions.
+- **What runs:** Pass 1 with every log in F, E2-E6, and the selection curves over `M` and `P`, all on the exercised development questions.
 - **What it is for:** finding and fixing harness bugs here, where reading is allowed. No gate is read on development.
 - **The slice ends** by recording the harness commit that slice 6 must use.
 
