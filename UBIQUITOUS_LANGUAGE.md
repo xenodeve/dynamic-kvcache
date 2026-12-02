@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.3) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.4) for
 every definition, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -37,7 +37,10 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | Term | Definition | Aliases to avoid |
 |------|-----------|-----------------|
 | **Speculative Prefetch** | Path 1: non-blocking transfer of pages known or predicted before layer `ℓ` runs (Axis 2 pins, previous-step or proxy-query predictions). | prefetch (alone) |
-| **Demand Fetch** | Path 2: blocking DMA of pages found only after `Q_t^(ℓ)` is computed, under a hard cap of ≤ 8 pages / step / layer. | sync fetch, page fault |
+| **Demand Fetch** | Path 2 option: blocking DMA of pages found only after `Q_t^(ℓ)` is computed, under a hard cap of ≤ 8 pages / step / layer. Since RFC v2.4 the alternative to **CPU Partial Attention** for a miss, chosen by a measured cutoff, not the only path. | sync fetch, page fault |
+| **CPU Partial Attention** | Exact attention over the missed Pages, computed by the CPU in Host RAM in parallel with the GPU's resident Pages; returns `(O, m, l)`. Only `Q` and `(O, m, l)` cross PCIe (RFC v2.4). | CPU fallback, CPU offload |
+| **Online Softmax Merge** | The exact log-sum-exp combine of partial attention results `(O, m, l)` from the GPU and the CPU. A Page computed on the CPU has its **Foveated Summary** masked on the GPU first, so it is not counted twice (RFC v2.4). | softmax merge, LSE merge |
+| **Hit-Rate-Gated Promotion** | Async copy of a Page into its layer's **Delta-Page Ring Buffer** slots only when its windowed hit rate passes `θ_promote` (or the prefetch signals predict continued use); one-off misses stay on **CPU Partial Attention**. Per-layer slot budgets, after Strata-xeno's `ExpertCache` (RFC v2.4). | page promotion, caching |
 | **Proxy Query** | Signal A of **Speculative Prefetch**: a query for attention layer `ℓ` predicted from the residual after the first DeltaNet layer before it, used to scan the **Key Summary** early. Engine-internal; never sent to MIP (RFC v2.3). | early query, predicted Q |
 | **Chunked Dense Prefill** | Prefill in 2K–4K-token chunks with dense attention over all earlier pages, streaming finished pages out to Tier 1/2. | streaming prefill |
 
@@ -64,7 +67,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.3) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.4) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
@@ -98,7 +101,10 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | คำ | นิยาม | คำที่ไม่ควรใช้ |
 |------|-----------|-----------------|
 | **Speculative Prefetch** | เส้นทาง 1: โอนแบบไม่ block สำหรับหน้าที่รู้หรือคาดได้ก่อนชั้น `ℓ` ทำงาน (pin จาก Axis 2, การคาดจาก step ก่อนหรือจาก proxy query) | prefetch (คำเดียว) |
-| **Demand Fetch** | เส้นทาง 2: DMA แบบ block สำหรับหน้าที่เพิ่งรู้หลังคำนวณ `Q_t^(ℓ)` เสร็จ ภายใต้เพดาน ≤ 8 หน้า / step / ชั้น | sync fetch, page fault |
+| **Demand Fetch** | ทางเลือกในเส้นทาง 2: DMA แบบ block สำหรับหน้าที่เพิ่งรู้หลังคำนวณ `Q_t^(ℓ)` เสร็จ ภายใต้เพดาน ≤ 8 หน้า / step / ชั้น ตั้งแต่ RFC v2.4 เป็นทางเลือกเทียบกับ **CPU Partial Attention** เมื่อเกิด miss โดยเลือกตามจุดตัดที่วัดได้ ไม่ใช่ทางเดียว | sync fetch, page fault |
+| **CPU Partial Attention** | attention แบบ exact บน Pages ที่ miss คำนวณโดย CPU ใน Host RAM ขนานกับที่ GPU คำนวณ Pages ที่อยู่ใน VRAM ได้ผลเป็น `(O, m, l)` ข้าม PCIe แค่ `Q` และ `(O, m, l)` (RFC v2.4) | CPU fallback, CPU offload |
+| **Online Softmax Merge** | การรวมผล partial attention `(O, m, l)` ของ GPU กับ CPU แบบ log-sum-exp ที่ได้ค่าตรงเป๊ะ หน้าที่ CPU คำนวณต้อง mask **Foveated Summary** ของมันฝั่ง GPU ก่อน เพื่อไม่ให้นับซ้ำ (RFC v2.4) | softmax merge, LSE merge |
+| **Hit-Rate-Gated Promotion** | การคัดลอก Page แบบ async เข้า slot ของ **Delta-Page Ring Buffer** ของชั้นนั้น เฉพาะเมื่อ hit rate ตามช่วงเวลาเกิน `θ_promote` (หรือสัญญาณ prefetch คาดว่าจะใช้ต่อ) ส่วนหน้าที่ miss ครั้งคราวคงอยู่กับ **CPU Partial Attention** มีโควตา slot ต่อชั้น ตามแนว `ExpertCache` ของ Strata-xeno (RFC v2.4) | page promotion, caching |
 | **Proxy Query** | Signal A ของ **Speculative Prefetch**: query ของชั้น attention `ℓ` ที่ทำนายจาก residual หลัง DeltaNet ชั้นแรกก่อนหน้านั้น ใช้สแกน **Key Summary** ล่วงหน้า ใช้ภายใน engine เท่านั้น ไม่ส่งไปยัง MIP (RFC v2.3) | early query, predicted Q |
 | **Chunked Dense Prefill** | prefill ทีละ chunk 2K–4K tokens ด้วย dense attention ข้ามทุกหน้าก่อนหน้า แล้วทยอยส่งหน้าที่เสร็จลง Tier 1/2 | streaming prefill |
 
