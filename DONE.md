@@ -6,6 +6,19 @@
 
 ---
 
+## Phase -1A plan amendment, DKV-10, ledger idea rows (2026-12-03), branch `docs/48-phase-1a-amend`
+
+**Goal:** land #41 Turns 10-13 (both sides [CONVERGED]; one new precedence rule for E6 / E7 is listed in plan section I as not yet accepted): a second pre-registered selector, two selection diagnostics, the selected-ids log, one erratum, and idea rows; and clear the stale engine sentences after #57.
+
+**Shipped:**
+- Plan: E7 (Axis 1 with `max`, `q8_0`) and its routing row; G1 on E7 when E7 carries the route; diagnostics (aggregations; granularity at 8,192 slots); selected-ids log; `L` bins aligned; Spec and section I updated; engine baseline pinned.
+- ADR 0002: the stale "P2/P3 merge" sentences now point to the pin. ERRATA DKV-10 (DC-centering rank-invariance on unrotated dims only); RFC `:114` corrected in one clause with a pointer.
+- Ledger: the Fixed `+M` row carries the per-step recurrent-state dependency and the layer-local candidate; four idea rows from #41 Turn 10 (Turn 12's "5 idea rows" counts the layer-local finisher, which went to the Fixed `+M` row).
+
+**Validation:** `sh scripts/check-docs.sh`; code-review (Standards, Spec) and scrutinize on `023c8d2`, their findings fixed in the following commit (named in the PR).
+
+---
+
 ## Phase -1A plan (2026-12-03), branch `docs/48-phase-1a-plan`
 
 **Goal:** write down the Phase -1A plan that #41 converged on (Turns 6-9, the developer having asked for it there without `/grill-me`), and close #45 with its constants table.
