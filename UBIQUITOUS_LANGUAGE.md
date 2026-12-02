@@ -2,21 +2,21 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Source of every
-definition: `docs/rfc-v2.2.md` (RFC v2.2). These describe the **proposed** design; nothing is built.
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.2) for
+every definition, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
 
 | Term | Definition | Aliases to avoid |
 |------|-----------|-----------------|
-| **Page** | A fixed block of `P = 64` tokens of KV. The unit that is scored, moved and recalled. The original KV is never deleted. | block, chunk (a **Prefill Chunk** is something else) |
+| **Page** | A fixed block of `P = 64` tokens of KV. The unit that is scored, moved and recalled. The original KV is never deleted. | block, chunk (a prefill chunk of **Chunked Dense Prefill** is something else) |
 | **All-KV-Head Layer Page** | The default storage and transfer granularity: one **Page** × every KV head of one layer. | head page |
 | **Tier 0 (VRAM, Hot)** | Holds the **Sink + Recent Window**, the **Key Summary** of every page, and the **Delta-Page Ring Buffer**. | GPU cache |
 | **Tier 1 (Host RAM, Warm)** | Full-precision pages of active sessions plus the **N-gram Inverted Index**; feeds **Delta Pages** to VRAM over PCIe during decode. | CPU cache, swap |
 | **Tier 2 (NVMe, Cold)** | Cold pages, high-concurrency slots and paused-session snapshots, under the `max_kv_ssd_gb` ceiling. Never read on every decode step. | disk cache |
 | **Sink + Recent Window** | The system-sink tokens plus the most recent 2K–4K tokens, always resident in VRAM. | context window |
 | **Key Summary** | Per page, per layer: `K_min` / `K_max` (INT8), the bounding box used by **Axis 1**. | page summary, centroid |
-| **Delta Page** | A page selected this step that is not already in the **Ring Buffer**. | miss page |
+| **Delta Page** | A page selected this step that is not already in the **Delta-Page Ring Buffer**. | miss page |
 | **Delta-Page Ring Buffer** | VRAM slots for recalled pages (e.g. 32–64 per layer). | page cache |
 
 ## Selection
@@ -44,13 +44,13 @@ definition: `docs/rfc-v2.2.md` (RFC v2.2). These describe the **proposed** desig
 | Term | Definition | Aliases to avoid |
 |------|-----------|-----------------|
 | **Phase -1** | Offline Q/K trace replay (Hugging Face `transformers`, MATH-500 / DeepMind trajectories with thinking > 8K tokens), before any CUDA kernel. | prototype, PoC |
-| **Full Dense KV** | The control arm: every page in VRAM, no selection. | baseline (the RFC's baseline is **Uniform INT4 KV**) |
-| **Temporal Page Reuse** | Share of pages selected at step `t` that were also selected at `t-1`. Phase -1 gate: ≥ 85%. | hit rate (that is the **Ring Buffer** hit rate) |
+| **Full Dense KV** | The control arm: every page in VRAM, no selection. | baseline (the RFC's baseline arm is Uniform INT4 KV) |
+| **Temporal Page Reuse** | Share of pages selected at step `t` that were also selected at `t-1`. Phase -1 gate: ≥ 85%. | hit rate (that is the **Delta-Page Ring Buffer** hit rate) |
 | **right→wrong** | Answers correct under **Full Dense KV** and wrong under DKV, on MATH-500 / DeepMind. | regression count |
 
 ## Relationships
 
-- A **Page** has one **Key Summary** per layer and lives in exactly one of **Tier 0/1/2** at a time (its summary always stays in **Tier 0**).
+- A **Page** has one **Key Summary** per layer, held in **Tier 0**. Its full KV is never deleted: it is held in **Tier 1** or **Tier 2**, and a recalled copy sits in the **Delta-Page Ring Buffer**.
 - **Axis 2** pins feed **Speculative Prefetch**; **Axis 1** misses become **Delta Pages** fetched by **Demand Fetch**.
 
 ## Flagged ambiguities
@@ -62,20 +62,20 @@ definition: `docs/rfc-v2.2.md` (RFC v2.2). These describe the **proposed** desig
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.2) ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.2) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
 | คำ | นิยาม | คำที่ไม่ควรใช้ |
 |------|-----------|-----------------|
-| **Page** | บล็อก KV ขนาดคงที่ `P = 64` tokens เป็นหน่วยที่ถูกให้คะแนน ย้าย และดึงกลับ KV ต้นฉบับไม่ถูกลบทิ้ง | block, chunk (**Prefill Chunk** เป็นคนละอย่าง) |
+| **Page** | บล็อก KV ขนาดคงที่ `P = 64` tokens เป็นหน่วยที่ถูกให้คะแนน ย้าย และดึงกลับ KV ต้นฉบับไม่ถูกลบทิ้ง | block, chunk (prefill chunk ของ **Chunked Dense Prefill** เป็นคนละอย่าง) |
 | **All-KV-Head Layer Page** | หน่วยเก็บและโอนข้อมูลค่าเริ่มต้น: หนึ่ง **Page** × ทุก KV head ของหนึ่งชั้น | head page |
 | **Tier 0 (VRAM, Hot)** | เก็บ **Sink + Recent Window**, **Key Summary** ของทุกหน้า และ **Delta-Page Ring Buffer** | GPU cache |
 | **Tier 1 (Host RAM, Warm)** | หน้าความละเอียดเต็มของ session ที่ใช้งานอยู่ และ **N-gram Inverted Index** ส่ง **Delta Pages** เข้า VRAM ผ่าน PCIe ระหว่าง decode | CPU cache, swap |
 | **Tier 2 (NVMe, Cold)** | หน้าเย็น, slot ของงาน concurrency สูง และ snapshot ของ session ที่หยุดไว้ ภายใต้เพดาน `max_kv_ssd_gb` ไม่ถูกอ่านทุก step ของ decode | disk cache |
 | **Sink + Recent Window** | token sink ของระบบ กับ 2K–4K tokens ล่าสุด อยู่ใน VRAM ตลอด | context window |
 | **Key Summary** | ต่อหน้า ต่อชั้น: `K_min` / `K_max` (INT8) คือ bounding box ที่ **Axis 1** ใช้ | page summary, centroid |
-| **Delta Page** | หน้าที่ถูกเลือกใน step นี้ แต่ยังไม่อยู่ใน **Ring Buffer** | miss page |
+| **Delta Page** | หน้าที่ถูกเลือกใน step นี้ แต่ยังไม่อยู่ใน **Delta-Page Ring Buffer** | miss page |
 | **Delta-Page Ring Buffer** | ช่องใน VRAM สำหรับหน้าที่ดึงกลับมา (เช่น 32–64 หน้าต่อชั้น) | page cache |
 
 ## การเลือกหน้า
@@ -103,13 +103,13 @@ definition: `docs/rfc-v2.2.md` (RFC v2.2). These describe the **proposed** desig
 | คำ | นิยาม | คำที่ไม่ควรใช้ |
 |------|-----------|-----------------|
 | **Phase -1** | replay trace ของ Q/K แบบ offline (Hugging Face `transformers`, trajectory ของ MATH-500 / DeepMind ที่ thinking ยาวเกิน 8K tokens) ก่อนเขียน CUDA kernel ใด ๆ | prototype, PoC |
-| **Full Dense KV** | แขนควบคุม: ทุกหน้าอยู่ใน VRAM ไม่มีการเลือก | baseline (baseline ของ RFC คือ **Uniform INT4 KV**) |
-| **Temporal Page Reuse** | สัดส่วนหน้าที่ถูกเลือกใน step `t` ที่ถูกเลือกใน `t-1` ด้วย เกณฑ์ผ่าน Phase -1: ≥ 85% | hit rate (นั่นคือ hit rate ของ **Ring Buffer**) |
+| **Full Dense KV** | แขนควบคุม: ทุกหน้าอยู่ใน VRAM ไม่มีการเลือก | baseline (แขน baseline ของ RFC คือ Uniform INT4 KV) |
+| **Temporal Page Reuse** | สัดส่วนหน้าที่ถูกเลือกใน step `t` ที่ถูกเลือกใน `t-1` ด้วย เกณฑ์ผ่าน Phase -1: ≥ 85% | hit rate (นั่นคือ hit rate ของ **Delta-Page Ring Buffer**) |
 | **right→wrong** | คำตอบที่ถูกภายใต้ **Full Dense KV** แต่ผิดภายใต้ DKV บน MATH-500 / DeepMind | regression count |
 
 ## ความสัมพันธ์
 
-- **Page** หนึ่งมี **Key Summary** หนึ่งชุดต่อชั้น และอยู่ใน **Tier 0/1/2** เพียงที่เดียวในแต่ละขณะ (ส่วน summary อยู่ใน **Tier 0** ตลอด)
+- **Page** หนึ่งมี **Key Summary** หนึ่งชุดต่อชั้น เก็บอยู่ใน **Tier 0** ส่วน KV เต็มของมันไม่ถูกลบ เก็บอยู่ใน **Tier 1** หรือ **Tier 2** และสำเนาที่ถูกดึงกลับอยู่ใน **Delta-Page Ring Buffer**
 - pin จาก **Axis 2** ป้อนให้ **Speculative Prefetch** ส่วนหน้าที่ **Axis 1** คาดพลาดกลายเป็น **Delta Pages** ที่ดึงด้วย **Demand Fetch**
 
 ## จุดที่กำกวม

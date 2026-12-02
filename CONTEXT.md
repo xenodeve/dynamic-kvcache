@@ -7,8 +7,8 @@
 > quick-reference for this document; if they ever disagree, `UBIQUITOUS_LANGUAGE.md` wins.
 
 **Page**:
-64 tokens of KV for one layer across all KV heads. The unit DKV scores, moves between tiers, and
-recalls. Not authoritative for anything about MIP's own state.
+A fixed block of 64 tokens of KV, stored and moved per layer across all KV heads (an
+**All-KV-Head Layer Page**). The unit DKV scores, moves between tiers, and recalls. Not authoritative for anything about MIP's own state.
 _Avoid_: block, chunk
 
 **Demand Fetch**:
@@ -44,7 +44,7 @@ prefill  ─► Chunked Dense Prefill ─► per finished Page:
 decode   ─► per step, per Full-Attention layer ℓ:
               Axis 2 pins ─► Speculative Prefetch (hidden in DeltaNet layers)
               Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M
-              selected ∉ Ring Buffer ─► Demand Fetch (≤ 8 pages)
+              selected ∉ Delta-Page Ring Buffer ─► Demand Fetch (≤ 8 pages)
               exact attention over Sink+Recent + selected Pages
 ```
 
@@ -53,7 +53,7 @@ decode   ─► per step, per Full-Attention layer ℓ:
 ```
 Tier 2  NVMe        — durable full KV per session, under max_kv_ssd_gb
 Tier 1  Host RAM    — full KV of active sessions; the source Delta Pages are copied from
-Tier 0  VRAM        — Sink+Recent, Key Summaries, Ring Buffer copies of recalled Pages
+Tier 0  VRAM        — Sink+Recent, Key Summaries, Delta-Page Ring Buffer copies of recalled Pages
 ```
 
 ### Constraints carried from mip-research (`README.md`)
@@ -72,7 +72,7 @@ constant needs a source fixed before data. Tracked in `docs/OPEN-WORK-LEDGER.md`
 > ถ้าขัดกันเมื่อไร ให้ยึด `UBIQUITOUS_LANGUAGE.md`
 
 **Page**:
-KV 64 tokens ของหนึ่งชั้น ครบทุก KV head เป็นหน่วยที่ DKV ให้คะแนน ย้ายระหว่างชั้นหน่วยความจำ และดึงกลับ ไม่ใช่แหล่งความจริงของสถานะใด ๆ ฝั่ง MIP
+บล็อก KV ขนาดคงที่ 64 tokens เก็บและย้ายทีละชั้นครบทุก KV head (**All-KV-Head Layer Page**) เป็นหน่วยที่ DKV ให้คะแนน ย้ายระหว่างชั้นหน่วยความจำ และดึงกลับ ไม่ใช่แหล่งความจริงของสถานะใด ๆ ฝั่ง MIP
 _ไม่ควรใช้_: block, chunk
 
 **Demand Fetch**:
@@ -104,7 +104,7 @@ prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร�
 decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
               pin จาก Axis 2 ─► Speculative Prefetch (ซ่อนในชั้น DeltaNet)
               Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M
-              หน้าที่เลือกแต่ไม่อยู่ใน Ring Buffer ─► Demand Fetch (≤ 8 หน้า)
+              หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer ─► Demand Fetch (≤ 8 หน้า)
               attention แบบ exact บน Sink+Recent + Pages ที่เลือก
 ```
 
@@ -113,7 +113,7 @@ decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
 ```
 Tier 2  NVMe        — KV เต็มแบบถาวรต่อ session ภายใต้ max_kv_ssd_gb
 Tier 1  Host RAM    — KV เต็มของ session ที่ใช้งานอยู่ เป็นต้นทางที่ Delta Pages ถูกคัดลอกไป
-Tier 0  VRAM        — Sink+Recent, Key Summary, สำเนาของ Pages ที่ดึงกลับมาใน Ring Buffer
+Tier 0  VRAM        — Sink+Recent, Key Summary, สำเนาของ Pages ที่ดึงกลับมาใน Delta-Page Ring Buffer
 ```
 
 ### ข้อจำกัดที่มาจาก mip-research (`README.md`)

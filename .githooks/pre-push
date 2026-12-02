@@ -17,13 +17,16 @@ status=0
 sh "$dir/check-tree-budget" || status=1
 sh "$dir/check-issue-ref"   || status=1
 sh "$dir/check-gate-ledger" || status=1
+# Local deviation from upstream: GitHub Actions cannot run on this account (billing
+# lock, 2026-12-02), so the docs suite runs here too. Revert when CI is restored.
+sh "$(git rev-parse --show-toplevel)/scripts/check-docs.sh" || status=1
 
 if [ "$status" -ne 0 ]; then
   echo "" >&2
   echo "pre-push blocked by a T4 guard (above)." >&2
   echo "  Fix the cause, or push from a wip/ branch for a deliberate freeze." >&2
-  echo "  Bypassing with --no-verify is possible and discouraged: the same" >&2
-  echo "  checks run in CI, where they cannot be bypassed." >&2
+  echo "  Do not bypass with --no-verify: CI cannot run on this repo right now," >&2
+  echo "  so this hook and the merge gate are the only checks left." >&2
 fi
 
 exit "$status"

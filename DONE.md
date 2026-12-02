@@ -24,7 +24,9 @@ first Phase -1 work starts with memory, tracker rules and gates in place.
 **Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; each of its three checks shown red on
 a dirty probe (broken link, an unfilled org/repo placeholder, a removed hook) and green after. `t4-gate` fed through
 `run-hook.cmd`: `gh pr create` with no issue → deny; with `Closes #1` → no output; `git reset --hard`
-→ deny; `git status` → no output. CI not yet run at the time of writing.
+→ deny; `git status` → no output. **CI did not run:** GitHub Actions is blocked by an account
+billing lock ("the job was not started because your account is locked due to a billing issue"), so
+the ruleset requires no checks and restoring them is #3.
 
 **Next:** developer runs `/setup-matt-pocock-skills` for `docs/agents/{issue-tracker,triage-labels}.md` (ledger Track 4).
 

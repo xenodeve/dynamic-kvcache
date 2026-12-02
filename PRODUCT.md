@@ -6,8 +6,7 @@
 
 ## Users
 
-**Primary:** an inference engine serving long-context, multi-slot workloads on a single consumer GPU
-(16 GB class), and the people running it. **Secondary:** MIP (`xenodeve/mip-research`), which uses
+**Primary:** an inference engine serving long-context, multi-slot workloads on a single 16 GB-class GPU, and the people running it. **Secondary:** MIP (`xenodeve/mip-research`), which uses
 the engine and needs more slots and longer context per card — and which has stated requirements of
 its own (`README.md`).
 
@@ -40,7 +39,7 @@ hidden state and never passes through MIP's token channel.
 
 ## ผู้ใช้
 
-**หลัก:** inference engine ที่ให้บริการงาน context ยาวหลาย slot บนการ์ดจอผู้ใช้ทั่วไปใบเดียว (ระดับ 16 GB) และคนที่รัน engine นั้น **รอง:** MIP (`xenodeve/mip-research`) ซึ่งใช้ engine และต้องการ slot มากขึ้นกับ context ยาวขึ้นต่อการ์ด และมีข้อกำหนดของตัวเองที่ระบุไว้แล้ว (`README.md`)
+**หลัก:** inference engine ที่ให้บริการงาน context ยาวหลาย slot บนการ์ดจอระดับ 16 GB ใบเดียว และคนที่รัน engine นั้น **รอง:** MIP (`xenodeve/mip-research`) ซึ่งใช้ engine และต้องการ slot มากขึ้นกับ context ยาวขึ้นต่อการ์ด และมีข้อกำหนดของตัวเองที่ระบุไว้แล้ว (`README.md`)
 
 ## เป้าหมายของผลิตภัณฑ์
 

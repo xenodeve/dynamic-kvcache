@@ -96,7 +96,14 @@ work is delegated to Codex / Gemini through `clink-subagents` by default. Two ru
   `branch -D`), and runs `"verify"` before `gh pr merge`.
 - **Pre-push guards** (`.githooks/`): issue reference, tree budget, `T4-Gates:` trailer.
   Opt-in per clone; the same scripts run in CI.
-- **CI + ruleset** on `main`: required checks `docs` and `guards`, PR-only, no force-push or deletion.
+- **CI + ruleset** on `main`: PR-only, no force-push or deletion. The `docs` and `guards` workflow
+  exists but **cannot run**: GitHub Actions is blocked by a billing lock on the account (found
+  2026-12-02). So the ruleset does **not** require checks (a check that never reports would block
+  every merge), and **a merged PR here means "the author ran `verify`", not "CI passed"**.
+  Compensations: `pre-push` also runs `scripts/check-docs.sh` (a local deviation from the upstream
+  guard); verify once from a clean `git worktree` checkout before merge; `code-review` and
+  `scrutinize` on the final diff are mandatory. None of this binds a human merging on the web.
+  Restoring required checks: #3 (ledger Track 4).
 
 Every push needs a `T4-Gates:` trailer stating each judgment gate as `ran` / `not-run` / `n-a`.
 A `not-run` still needs a checkable reason written where the work is reported.

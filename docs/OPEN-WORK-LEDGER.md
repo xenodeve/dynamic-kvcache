@@ -17,7 +17,7 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 |---|---|---|---|
 | KV rollback to an earlier position (MIP steps back before a guessed name and forks) — absent from the RFC | 🔴 | design decision | `README.md:12` → file an issue; decide whether it belongs in RFC v2.3 |
 | Parity gate against Full Dense KV, or a separate build label for results on DKV (DKV is lossy) | 🔴 | — | `README.md:13` → file an issue |
-| Gates by paired sign test (lead ≥ 2, one-sided p < 0.05) with a stop rule, not `right->wrong = 0` alone | 🔴 | — | `README.md:14`; RFC §6 Phase 0 gate still says `right→wrong = 0` → file an issue |
+| Gates by paired sign test (lead ≥ 2, one-sided p < 0.05) with a stop rule, not `right->wrong = 0` alone | 🔴 | — | `README.md:14`; RFC §6 Phase 0 gate (line 126) still says `right→wrong = 0` "or a non-regression threshold", with no test named → file an issue |
 | A source for every constant (P = 64, 75/25 split, ≤ 8 pages, ≥ 85% reuse, ΔPPL 0.05), fixed before data | 🔴 | before Phase -1 data | `README.md:15` → file an issue |
 
 ## Track 2 — Premises to check before they are repeated
@@ -40,6 +40,7 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 |---|---|---|---|
 | `docs/agents/issue-tracker.md` + `triage-labels.md` from `/setup-matt-pocock-skills` | 🟡 | developer must run it (user-invocation-only) | developer runs `/setup-matt-pocock-skills`; agent then appends the T4 label delta |
 | Enable pre-push guards in each clone | 🟡 | per clone | `git config core.hooksPath .githooks` |
+| Restore CI: Actions blocked by an account billing lock; ruleset requires no checks meanwhile | 🟡 | developer fixes billing | #3 → re-run `T4 verify`, add `docs` + `guards` as required checks, drop the `pre-push` check-docs line, set CLAUDE.md back |
 
 ---
 
