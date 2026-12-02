@@ -113,8 +113,8 @@ The failure modes most likely to make a result wrong without any test failing, a
    - the **gate set** is the exercised questions;
    - **capped** traces (`length`, still inside `<think>`, not a loop) are replayed and reported as a second stratum,
      with window `[L−512, L)`, never gated;
-   - every result is also reported by the position of the window's end, in bins 16-20K, 20-24K, 24-28K, 28-32K and
-     > 32K (capped traces include the prompt).
+   - every result is also reported by the position of the window's end, in bins `< 16K` (the `W_recent` = 512
+     fallback only), 16-20K, 20-24K, 24-28K, 28-32K and > 32K (capped traces include the prompt).
 4. **How many are generated: one ordered rule.** It depends on length, finish kind and loops only, never on a metric.
    1. Generate the first 100 development rows in hash order. After #45 closes, census them.
    2. Let `r` be the development exercised rate at `W_recent` = 1,024. If `r × 332 ≥ 40`, keep 1,024.
@@ -187,9 +187,10 @@ selection metrics in F cover the other `M`.
 - **Per page, query head and layer:** bound tightness (`bound − max_{i∈p} q·k_i`), split rotary / unrotated, stored as
   histograms.
 - **Selection-only aggregations (diagnostic):** Mass Recall for `sum`, `max`, and the per-head self-normalised score
-  `logsumexp_h(U_{h,p}/√d − logsumexp_{p'}(U_{h,p'}/√d))`, where `U` is the bound and `p'` runs over eligible pages. It is
-  invariant to a constant per-head shift (#41 Turn 12, checked in Turn 13). It is never a selector.
-- **Granularity at an equal budget (diagnostic):** 8,192 exact (token, KV head) slots per layer. All-KV-Head pages
+  `logsumexp_h(U_{h,p}/√d − logsumexp_{p'}(U_{h,p'}/√d))`. `U_{h,p}` is query head `h`'s box bound on `q·k` for page
+  `p`, before the max over a group's heads; `p'` runs over eligible pages. The score is invariant to a constant
+  per-head shift (#41 Turn 12, checked in Turn 13). It is never a selector.
+- **Granularity at an equal budget (diagnostic):** 8,192 exact (token, KV head) slots per layer. All-KV-Head Layer Pages
   (32 × 64 × 4), per-KV-head pages (each KV head picks 32 pages of 64; Oracle and Axis 1), and `P` = 1 (each KV head picks
   2,048 tokens; Oracle only). This headroom ignores the cost of selecting at that granularity.
 - **Selection only, at `P` ∈ {16, 32, 64} with equal `M·P`:** Mass Recall and misses. These are diagnostics with no gate;
@@ -229,12 +230,13 @@ selection metrics in F cover the other `M`.
 
 An outcome is **pass**, **stop**, **inconclusive** (re-read once, C5) or **not passed** (a second inconclusive, or an
 unread re-read). In the table, "fails" means stop or not passed. When E6 passes, E6 carries the route (`sum`, the RFC
-default) whatever E7 shows; E7 is read only when E6 fails.
+default) whatever E7 shows; E7 is read only when E6 fails. A re-read replays every arm, and this table is read again on
+the re-read alone, E6 and E7 included.
 
-| E4 premise | E6 fidelity | G1 | Meaning | Next |
+| E4 premise | E6 / E7 fidelity | G1 | Meaning | Next |
 |---|---|---|---|---|
 | pass | pass | pass | the premise holds at `M` = 32 | the Phase 0 PRD (ADR 0002) |
-| pass | E6 fails, E7 passes | read on E7 | `max` selects better than `sum` | the Phase 0 PRD names `max` (if G1 on E7 passes; else the promotion row below) |
+| pass | E6 fails, E7 passes | read on E7 | `max` passes where `sum` does not (no direct E6-E7 test) | the Phase 0 PRD names `max` if G1 on E7 passes; else Phase -1B promotion policy (`B = 2M`) with `max` |
 | pass | both fail | any | selection is the gap | Phase -1B selection arms (#41 Turn 6 §2.4): `P` = 32 if F's `P` diagnostic closes the gap; Axis 2 with the 75/25 split and **Boundary Halo**, and the Page Map idea, if the missed-page log shows reach |
 | pass | pass | fails | selection works but misses too often | Phase -1B promotion policy (`B = 2M`) |
 | fails | — | — | the premise fails at `M` = 32 | the design stops as specified (ADR 0002) |
@@ -354,9 +356,9 @@ It is posted on #48 and #41, and the ledger is updated. **Blocked by:** slice 6.
   recurrent state is left as computed.
 - **The re-read pool:** its held-out half only; below 40 exercised, it is "unread" and counts as not passed.
 - **G1** reads E6's own selection, not Pass 1's (E7's when E7 carries the route).
+- **Seed `20261203`**, and the `L` bins.
 
 Added in the amendment PR, not yet put to the external agent (open to objection on #41):
 
 - **Precedence:** when E6 passes, E6 carries the route whatever E7 shows, and E6 inconclusive goes to the re-read even if
   E7 passes. This keeps the RFC default unless it fails, and fills two table cases Turn 12 did not name.
-- **Seed `20261203`**, and the `L` bins.
