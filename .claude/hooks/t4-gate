@@ -13,6 +13,7 @@
 #   - CI gate (opt-in "requireGreenCI"): every server-side check must be green
 #   - before-merge: `gh pr merge` asks to confirm review ran — skipped when
 #     .claude/t4.json sets "autoMerge"/"afk": true (AFK / standing authorization)
+#     (enforcement paths still ask, unless "autoMergeEnforcementPaths": true - local, dynamic-kvcache#15)
 set -uo pipefail
 
 input="$(cat)"
@@ -276,11 +277,15 @@ check_ci() {
 # exactly what the review ask exists for.
 #
 # Ordinary work still skips, which is the property that made the skip worth having.
+# LOCAL DEVIATION (dynamic-kvcache#15): "autoMergeEnforcementPaths": true lifts this ask too; see review_ask_required.
 ENFORCEMENT_PATHS='^(hooks/|\.claude/|\.githooks/|\.github/workflows/|skills/t4/|docs/adr/)'
 
 # Returns 0 when the review ask must be kept despite standing authorization.
 review_ask_required() {
   grep -Eq '"(autoMerge|afk)"[[:space:]]*:[[:space:]]*true' .claude/t4.json 2>/dev/null || return 0
+  # LOCAL DEVIATION (xenodeve/dynamic-kvcache#15, developer 2026-12-02): "autoMergeEnforcementPaths": true drops the
+  # ask for enforcement paths too. verify still runs before the merge and still denies on failure (run_verify).
+  grep -Eq '"autoMergeEnforcementPaths"[[:space:]]*:[[:space:]]*true' .claude/t4.json 2>/dev/null && return 1
   local files rc
   if command -v timeout >/dev/null 2>&1; then
     files="$(timeout 60 gh pr diff $1 --name-only 2>/dev/null)"; rc=$?
