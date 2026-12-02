@@ -6,6 +6,16 @@
 
 ---
 
+## RFC v2.7: Scrutinize Structural Fixes vs Full Dense KV (2026-12-02), branch `docs/25-rfc-v2.7`
+
+**Goal:** address all seven `/scrutinize` findings against Full Dense KV (including NVMe Pre-staging and `O(1)` KV Rollback for MIP) with research-backed, empirically gated mechanisms before freezing the RFC for Phase -1 (#25).
+
+**Shipped:** `docs/rfc-v2.2.md` (v2.7: **Overlap-Aware Union Selection** for MTP `n_q > 1`, **Hybrid RoPE-Invariant Bound** + channel DC-centering, **Retrieval-Head Calibration** + Per-KV-Head Page ablation, **Uncertainty-Gated Burst**, **`O(1)` Epoch-Stamped Rollback**, **NVMe Pre-staging & Split Cold-Miss Policy**, **Token-ID Direct N-gram Index**, updated §5–§7), `UBIQUITOUS_LANGUAGE.md` (7 new canonical terms, EN/TH), `CONTEXT.md` (prefill, decode/MTP, rollback, resume, EN/TH), `docs/OPEN-WORK-LEDGER.md` (Track 1 rollback status, Track 2 prior art, Track 3 v2.7 empirical sweeps), `README.md`, `CLAUDE.md`, `Obsidian-dynamic-kvcache/dkv-is-a-proposal.md`. Zero new thresholds are fixed before measurement.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; full diff reviewed for bilingual mirror parity, canonical glossary terms, and no unsourced constants.
+
+---
+
 ## RFC v2.6: Session Map Snapshot, Pre-warm & Optional Attention Hot-Page Map Export (2026-12-02), branch `docs/23-rfc-v2.6`
 
 **Goal:** add Phase 2 **Session Map Snapshot** & **Delta-Page Ring Buffer** pre-warm on resume (cutting cold-start misses without rebuilding summaries/indexes) and opt-in **Attention Hot-Page Map** telemetry for external clients/agents, synced across all governance docs (#23).
