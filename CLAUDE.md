@@ -125,7 +125,8 @@ A `not-run` still needs a checkable reason written where the work is reported.
   CodeQL (no code to scan), npm/pip Dependabot (no manifest), a dev-notification script.
 - **Merging** (developer, 2026-12-02): the agent merges a PR itself once the `t4-dev-workflow` is complete;
   `.claude/t4.json` `"autoMerge": true`. A PR touching `.claude/`, `.githooks/`, `.github/workflows/` or `docs/adr/`
-  still asks for the review confirmation; `verify` always runs. `docs/agents/research.md` §11.
+  asks too unless `"autoMergeEnforcementPaths": true`, which is set (developer, 2026-12-02, #15: no confirmation
+  prompt); `verify` always runs before a merge. `docs/agents/research.md` §11.
 - **Package manager:** none yet. Bun is the T4 default for JS; Phase -1 is likely Python
   (Hugging Face `transformers`), so decide when that code is scaffolded.
 
