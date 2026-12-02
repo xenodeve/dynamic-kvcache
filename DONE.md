@@ -6,6 +6,16 @@
 
 ---
 
+## Tracker and triage-label conventions (2026-12-02, /setup-matt-pocock-skills + /code-review), branch `chore/7-tracker-conventions`
+
+**Goal:** close the bootstrap follow-up: the engineering skills read `docs/agents/issue-tracker.md` and `triage-labels.md`, which `CLAUDE.md` already pointed at.
+
+**Shipped:** `docs/agents/issue-tracker.md` (GitHub seed + pointer to the bilingual rule + close-with-reason), `docs/agents/triage-labels.md` (five roles + T4 groups), `CLAUDE.md` `## Agent skills` block; ledger row removed.
+
+**Validation:** `sh scripts/check-docs.sh` → ok; every label in `triage-labels.md` found in `gh label list`. code-review (Standards + Spec) ran; findings fixed or skipped with reasons in the PR.
+
+---
+
 ## T4 operating layer bootstrapped, Active tier (2026-12-02, /using-t4 + t4-project-bootstrap)
 
 **Goal:** give this RFC-stage repo the T4 agent-primary operating layer before any code, so the

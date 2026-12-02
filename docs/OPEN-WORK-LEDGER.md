@@ -38,7 +38,6 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
-| `docs/agents/issue-tracker.md` + `triage-labels.md` from `/setup-matt-pocock-skills` | 🟡 | developer must run it (user-invocation-only) | developer runs `/setup-matt-pocock-skills`; agent then appends the T4 label delta |
 | Enable pre-push guards in each clone | 🟡 | per clone | `git config core.hooksPath .githooks` |
 | Restore CI: Actions blocked by an account billing lock; ruleset requires no checks meanwhile | 🟡 | developer fixes billing | #3 → re-run `T4 verify`, add `docs` + `guards` as required checks, drop the `pre-push` check-docs line, set CLAUDE.md back |
 
