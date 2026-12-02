@@ -6,6 +6,17 @@
 
 ---
 
+## RFC v2.9 precision refinements, training-free Dense-model hardening & Model-Agnostic Adapter Contract (2026-12-03), branch `docs/39-v2.9-refinements-adapters`
+
+**Goal:** integrate the final 5 precision refinements, 6 training-free Dense-model hardening mechanisms, and the **Model-Agnostic Adapter Contract** into the RFC v2.9 working plan while keeping all new thresholds unfixed before Phase -1 / Phase 0 measurement (#39).
+
+**Shipped:**
+- `docs/master-plan.md`, `UBIQUITOUS_LANGUAGE.md` (EN/TH 56/56 rows), `CONTEXT.md` (EN/TH), `README.md` (EN/TH), `docs/OPEN-WORK-LEDGER.md`: added **Hybrid Recurrent-State Checkpoint (`S_t`)** for rollback & Patrol Scrubbing (No-op on Pure Transformers), **Floor-Clamped Value-Norm-Aware Scoring** (`+ γ ln max(v_max/v̄, v_floor)`) + **Mid-Context Massive-Key Sink Pinning** (`κ`) preventing Softmax denominator collapse on Dense-trained models, **Pyramid Per-Layer Budget + Dense-Layer Floor / Layer-0 Exemption**, **Protected System Prompt Pin + Decaying Multi-Turn Goal Pin**, **Unified Page-Size Sweep (`P ∈ {16, 32, 64}`) + Per-Channel INT8 Scale**, **Norm-Preserving / Calibrated `K_mean` (`ln P + c_ℓ`)**, **Scale-Invariant KV-ECC S2 (`p_1` / `p_1 - p_2` paired with `Δ_logit`)**, **Periodic Intra-Turn Scrubbing (`W_scrub`)**, **15-Second Zero-Training Auto-Profile**, and the **Model-Agnostic Adapter Contract** (§4: Universal Core + 4 Thin Adapters including Post-QK-Norm hook order, Logit Softcap `+ ln(P)`/`+ b_sb` outside `tanh`, YaRN `mscale`, and Native Sparse `QSA`).
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; full diff scrutinized for math consistency, zero premature parameter locking, and EN/TH mirror parity.
+
+---
+
 ## RFC v2.9 math fixes: query-exact Dynamic Superblock I-Frame & Layer-0 Patrol Scrubbing (2026-12-02), branch `docs/35-v2.9-math-fixes`
 
 **Goal:** close the two mathematical precision gaps surfaced by external review of RFC v2.9 without adding scope or changing the v2.9 lock (#35).
