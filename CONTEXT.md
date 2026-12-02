@@ -24,39 +24,40 @@ _Avoid_: page fault, sync fetch
 
 ---
 
-## Architecture as proposed — 2026-12-02
+## Architecture as proposed — 2026-12-03
 
 **Status: proposal only.** Source: `docs/master-plan.md`. Nothing below is built or measured.
 
 ### Scope
 
-An inference-engine feature, to be built on `Strata-xeno` with Qwen3.5-4B NVFP4 on one GPU (ADR 0001), in the same layer as KV
+An inference-engine feature built around a **Model-Agnostic Adapter Contract** (Universal Core + 4 thin adapters auto-configured from GGUF/`config.json` + Zero-Setup uniform default; initial build target: `Strata-xeno` with Qwen3.5-4B NVFP4 on one GPU, ADR 0001), in the same layer as KV
 quantization, the attention kernel and the PCIe DMA ring. It does not read or write model hidden
-state and does not pass through MIP's token channel. MIP is a beneficiary: more concurrent slots and
+state and does not pass through MIP's token channel (on Hybrid models it invokes only the optional **Recurrent-State Checkpoint** hook at turn boundaries and rollback/fork points; No-op on Pure Transformers). MIP is a beneficiary: more concurrent slots and
 longer context per card.
 
 ### Data flow
 
 ```
-prefill  ─► Chunked Dense Prefill ─► per finished Page:
-              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (v2.8) → Tier 0 Key Summary
-              pre-RoPE mean, rotated at mid-page → Tier 0 Foveated Summary (K_mean, V_mean)
-              Token-ID Direct N-gram Index (async CPU thread) → Tier 1 N-gram Inverted Index (+ Query Pin + Boundary Halo)
-              page beyond Sink+Recent → async flush to Tier 1 / Tier 2
+prefill  ─► Chunked Dense Prefill ─► per finished Page (P = 64 default; Phase -1 sweeps P ∈ {16, 32, 64}):
+              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (Post-QK-Norm / Pre-RoPE, Per-Channel INT8 Scale) + scalar v_max → Tier 0 Key Summary
+              post-QK-Norm / pre-RoPE mean, rotated at mid-page (+ ln P outside softcap; Phase -1 Norm-Preserving / c_ℓ ablation) → Tier 0 Foveated Summary (K_mean, V_mean)
+              detect Mid-Context Massive-Key Sinks (||K_i|| > κ · median) → pin in Tier 0 alongside System Sink
+              Token-ID Direct N-gram Index (async CPU thread) → Tier 1 N-gram Inverted Index (+ Protected System Prompt Pin + Decaying Multi-Turn Goal Pin + Boundary Halo)
+              page beyond Protected System Prompt + Sink + Mid-Context Sinks + Recent → async flush to Tier 1 / Tier 2; Hybrid models save Recurrent-State Checkpoint S_{turn_gen_start}
 decode   ─► per step, per Full-Attention layer ℓ (MTP verify n_q > 1: Overlap-Aware Union Selection; CUDA-Graph-safe):
               Speculative Prefetch (hidden in DeltaNet layers) from Signal B (Token-ID N-gram Pin) + Hit-Rate-Gated Promotion
                 (Signal A Proxy Query deferred to optional Phase 1.5; Signal C used for Phase 2 NVMe → RAM Pre-staging — see ERRATA DKV-03)
-              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 vs Key Summary ─► Fixed Top-M (or Retrieval-Head Per-KV-Head Budget)
+              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 vs Key Summary + Floor-Clamped Value-Norm-Aware (+ γ ln max(v_max/v̄, v_floor)) ─► Fixed Top-M (Zero-Setup uniform default, or Auto-Profile Pyramid Per-Layer Budget + Dense-Layer Floor / Retrieval-Head Per-KV-Head Budget)
               selected ∉ Delta-Page Ring Buffer (Tier 1 miss), by a measured cutoff:
-                CPU Partial Attention on missed Pages (batched across n_q for MTP), in parallel with GPU ─► (O, m, l)
+                CPU Partial Attention (matching GPU softcap / YaRN mscale) on missed Pages (batched across n_q for MTP), in parallel with GPU ─► (O, m, l)
                   or Demand Fetch (≤ 8 pages); un-prestaged Tier 2 NVMe miss → Split Cold-Miss Policy
               Online Softmax Merge of GPU and CPU parts (Strict Partition Invariant: Foveated Summary masked for ALL exact Pages)
-              KV-ECC Inline Check (v2.9, ~0 ns): S1 ρ_coarse > τ_coarse OR S2 Δ_logit < δ ─► Fixed +M CPU Burst (≤ 2 hops) BEFORE emitting token
+              KV-ECC Inline Check (v2.9, ~0 ns): S1 ρ_coarse > τ_coarse OR S2 (Δ_logit < δ OR p_1 < τ_p1) ─► Fixed +M CPU Burst (≤ 2 hops) BEFORE emitting token
                 sustained ρ_coarse > τ_coarse (S_dense steps) ─► Auto I-Frame Async Background Sweep on CPU DDR5 → Dynamic Superblock Probes (K_sb, V_sb, b_sb) scored live with Q_t (Query-Drift Guard cos < τ_drift; disjoint untouched superblocks; 0 ms GPU stall; round-robin in Multi-Slot)
               Hit-Rate-Gated Promotion: Page above θ_promote (or Signal B / MTP verify / KV-ECC hit) → async copy into its layer's slots
-              exact attention over Sink+Recent + selected Pages; coarse attention over Foveated Summary (+ ln P) or Dynamic Superblock (K_sb, V_sb, b_sb)
-turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh (v2.8–v2.9): discard decode hidden states/KV for pos >= turn_gen_start → Layer-0-to-L Chunked Dense Prefill from raw token_ids → overwrite Tier 1/2 with bit-exact Dense-Prefill KV
-rollback ─► Epoch-Stamped Rollback (O(1), v2.7): set n_valid_pages, bump page_gen[p] on fork overwrite (lazy trim), trim Recent Window
+              exact attention over Protected System Prompt + Sink + Mid-Context Sinks + Recent + selected Pages; coarse attention over Foveated Summary (+ ln P / c_ℓ outside softcap) or Dynamic Superblock (K_sb, V_sb, b_sb)
+turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh & Periodic Intra-Turn Scrubbing (every W_scrub tokens in long <think>, v2.8–v2.9): discard decode hidden states/KV for pos >= turn_gen_start (or last_scrub) → restore Hybrid Recurrent-State Checkpoint S (No-op on Pure Transformer) → Layer-0-to-L Chunked Dense Prefill from raw token_ids → overwrite Tier 1/2 with bit-exact Dense-Prefill KV
+rollback ─► Epoch-Stamped Rollback (O(1), v2.7/v2.9): set n_valid_pages, bump page_gen[p] on fork overwrite (lazy trim), trim Recent Window, restore Hybrid Recurrent-State Checkpoint S_{T'} (No-op on Pure Transformer)
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► reload Tier 0 summaries + Tier 1 index ─► pre-warm hot Pages into Delta-Page Ring Buffer
               (optional opt-in: export Attention Hot-Page Map for external clients; never MIP's token channel)
 ```
@@ -99,36 +100,37 @@ _ไม่ควรใช้_: page fault, sync fetch
 
 ---
 
-## สถาปัตยกรรมตามข้อเสนอ — 2026-12-02
+## สถาปัตยกรรมตามข้อเสนอ — 2026-12-03
 
 **สถานะ: เป็นข้อเสนอเท่านั้น** ที่มา: `docs/master-plan.md` ทุกอย่างด้านล่างยังไม่ได้สร้างหรือวัด
 
 ### ขอบเขต
 
-เป็นฟีเจอร์ของ inference engine ที่จะสร้างบน `Strata-xeno` ด้วย Qwen3.5-4B NVFP4 บนการ์ดใบเดียว (ADR 0001) อยู่ชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP ฝั่ง MIP ได้ประโยชน์คือ slot พร้อมกันมากขึ้นและ context ยาวขึ้นต่อการ์ด
+เป็นฟีเจอร์ของ inference engine ที่ออกแบบด้วย **Model-Agnostic Adapter Contract** (Universal Core + 4 Thin Adapters อ่านค่าอัตโนมัติจาก GGUF/`config.json` + Zero-Setup uniform default; เป้าหมายการสร้างแรกคือ `Strata-xeno` ด้วย Qwen3.5-4B NVFP4 บนการ์ดใบเดียวตาม ADR 0001) อยู่ชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP (บนโมเดล Hybrid เรียกใช้เฉพาะ optional hook **Recurrent-State Checkpoint** ณ ขอบเทิร์นและจุด rollback/fork; No-op บน Pure Transformer) ฝั่ง MIP ได้ประโยชน์คือ slot พร้อมกันมากขึ้นและ context ยาวขึ้นต่อการ์ด
 
 ### การไหลของข้อมูล
 
 ```
-prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ:
-              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (v2.8) → Key Summary ใน Tier 0
-              ค่าเฉลี่ยก่อน RoPE หมุนที่กลางหน้า → Foveated Summary ใน Tier 0 (K_mean, V_mean)
-              Token-ID Direct N-gram Index (async CPU thread) → N-gram Inverted Index ใน Tier 1 (+ Query Pin + Boundary Halo)
-              หน้าที่พ้น Sink+Recent → flush แบบ async ลง Tier 1 / Tier 2
+prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ (P = 64 ค่าเริ่มต้น; Phase -1 sweep P ∈ {16, 32, 64}):
+              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (หลัง QK-Norm / ก่อน RoPE, Per-Channel INT8 Scale) + สเกลาร์ v_max → Key Summary ใน Tier 0
+              ค่าเฉลี่ยหลัง QK-Norm / ก่อน RoPE หมุนที่กลางหน้า (+ ln P นอก softcap; แขน Phase -1 Norm-Preserving / c_ℓ) → Foveated Summary ใน Tier 0 (K_mean, V_mean)
+              ตรวจจับ Mid-Context Massive-Key Sinks (||K_i|| > κ · median) → pin ลง Tier 0 คู่กับ System Sink
+              Token-ID Direct N-gram Index (async CPU thread) → N-gram Inverted Index ใน Tier 1 (+ Protected System Prompt Pin + Decaying Multi-Turn Goal Pin + Boundary Halo)
+              หน้าที่พ้น Protected System Prompt + Sink + Mid-Context Sinks + Recent → flush แบบ async ลง Tier 1 / Tier 2; โมเดล Hybrid บันทึก Recurrent-State Checkpoint S_{turn_gen_start}
 decode   ─► ทุก step, ทุกชั้น Full Attention ℓ (MTP verify n_q > 1: Overlap-Aware Union Selection; รองรับ CUDA Graph):
               Speculative Prefetch (ซ่อนในชั้น DeltaNet) จาก Signal B (Token-ID N-gram Pin) + Hit-Rate-Gated Promotion
                 (Signal A Proxy Query เลื่อนเป็น optional Phase 1.5; Signal C ใช้เฉพาะ Phase 2 NVMe → RAM Pre-staging — ดู ERRATA DKV-03)
-              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 เทียบ Key Summary ─► Fixed Top-M (หรือ Retrieval-Head Per-KV-Head Budget)
+              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 เทียบ Key Summary + Floor-Clamped Value-Norm-Aware (+ γ ln max(v_max/v̄, v_floor)) ─► Fixed Top-M (Zero-Setup uniform default หรือ Auto-Profile Pyramid Per-Layer Budget + Dense-Layer Floor / Retrieval-Head Per-KV-Head Budget)
               หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer (miss ใน Tier 1) ตามจุดตัดที่วัดได้:
-                CPU Partial Attention บนหน้าที่ miss (batched ข้าม n_q สำหรับ MTP) ขนานกับ GPU ─► (O, m, l)
+                CPU Partial Attention (สูตร softcap / YaRN mscale ตรง GPU) บนหน้าที่ miss (batched ข้าม n_q สำหรับ MTP) ขนานกับ GPU ─► (O, m, l)
                   หรือ Demand Fetch (≤ 8 หน้า); miss ถึง Tier 2 NVMe ที่ไม่ได้ pre-stage → Split Cold-Miss Policy
               Online Softmax Merge ส่วน GPU กับ CPU (Strict Partition Invariant: mask Foveated Summary ของทุกหน้าแบบ Exact)
-              KV-ECC Inline Check (v2.9, ~0 ns): S1 ρ_coarse > τ_coarse หรือ S2 Δ_logit < δ ─► Fixed +M CPU Burst (≤ 2 hops) ก่อนปล่อย token
+              KV-ECC Inline Check (v2.9, ~0 ns): S1 ρ_coarse > τ_coarse หรือ S2 (Δ_logit < δ หรือ p_1 < τ_p1) ─► Fixed +M CPU Burst (≤ 2 hops) ก่อนปล่อย token
                 หาก ρ_coarse > τ_coarse ต่อเนื่อง (S_dense steps) ─► Auto I-Frame Async Background Sweep บน CPU DDR5 → Dynamic Superblock Probes (K_sb, V_sb, b_sb) คำนวณ Softmax จริงด้วย live Q_t (Query-Drift Guard cos < τ_drift; partition ขาดบน untouched superblocks; 0 ms GPU stall; round-robin ใน Multi-Slot)
               Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal B / MTP verify / KV-ECC hit) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
-              attention แบบ exact บน Sink+Recent + Pages ที่เลือก; attention แบบหยาบบน Foveated Summary (+ ln P) หรือ Dynamic Superblock (K_sb, V_sb, b_sb)
-turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh (v2.8–v2.9): ทิ้ง decode hidden states/KV ของ pos >= turn_gen_start → รัน Layer-0-to-L Chunked Dense Prefill ใหม่จาก raw token_ids → เขียนทับ Tier 1/2 ด้วย Exact Dense-Prefill KV
-rollback ─► Epoch-Stamped Rollback (O(1), v2.7): ตั้ง n_valid_pages, เพิ่ม page_gen[p] เมื่อ fork เขียนทับ (lazy trim), ตัดความยาว Recent Window
+              attention แบบ exact บน Protected System Prompt + Sink + Mid-Context Sinks + Recent + Pages ที่เลือก; attention แบบหยาบบน Foveated Summary (+ ln P / c_ℓ นอก softcap) หรือ Dynamic Superblock (K_sb, V_sb, b_sb)
+turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh & Periodic Intra-Turn Scrubbing (ทุก W_scrub tokens ใน <think> ยาว, v2.8–v2.9): ทิ้ง decode hidden states/KV ของ pos >= turn_gen_start (หรือ last_scrub) → กู้คืน Hybrid Recurrent-State Checkpoint S (No-op บน Pure Transformer) → รัน Layer-0-to-L Chunked Dense Prefill ใหม่จาก raw token_ids → เขียนทับ Tier 1/2 ด้วย Exact Dense-Prefill KV
+rollback ─► Epoch-Stamped Rollback (O(1), v2.7/v2.9): ตั้ง n_valid_pages, เพิ่ม page_gen[p] เมื่อ fork เขียนทับ (lazy trim), ตัดความยาว Recent Window, กู้คืน Hybrid Recurrent-State Checkpoint S_{T'} (No-op บน Pure Transformer)
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► โหลด summary กลับ Tier 0 + index กลับ Tier 1 ─► pre-warm หน้า hot เข้า Delta-Page Ring Buffer
               (ตัวเลือก opt-in: export Attention Hot-Page Map ให้ client ภายนอก ไม่ผ่าน token channel ของ MIP)
 ```
