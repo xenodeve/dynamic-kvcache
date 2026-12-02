@@ -46,7 +46,8 @@
 2. **The order of evidence.** Phase -1A contains only this list (agreed on #41, Turn 3 Amendment C, with the Turn 5
    additions); every other item in RFC §6 Phase -1 is a **Phase -1B** arm that runs only where Phase -1A measures the
    gap it targets (`research.md` §2):
-   - the Oracle Top-M control, and Axis 1 alone at the full `M` (no Axis 2, no 75/25 split);
+   - the Oracle Top-M control, and Axis 1 alone at the full `M` (no Axis 2, no 75/25 split), each measured as Mass
+     Recall (per-head min and p10) and Temporal Page Reuse, as curves over `M`;
    - a buffer of `B = M` holding the previous step's selection, no promotion policy (the promotion policy is a
      Phase -1B arm); miss and reuse are then one quantity, gated once, at an `M` the PRD sources;
    - the miss gate as a formula with every input named and labelled "assumed" until Phase 1 measures it
@@ -56,7 +57,7 @@
      reported as the target line, as mean and p99 per question;
    - the sparsity guard `W_recent + M·P ≤ 0.20·L` (source: the 80-95% KV-VRAM reduction target, `README.md:3`,
      `PRODUCT.md`) and the share of steps that exercise it;
-   - the question split fixed before reading; S1a and S2 logged as signals; `P` = 64 (the RFC default, still
+   - the question split fixed before reading; **KV-ECC** S1 (`ρ_coarse`) and S2 logged as signals; `P` = 64 (the RFC default, still
      unsourced: #45); extraction after QK-Norm and before RoPE, with the 64 rotary / 192 unrotated split
      (`partial_rotary_factor` 0.25 in `Qwen/Qwen3.5-4B` `config.json`);
    - the ids of missed Oracle pages persisted per step and layer;
