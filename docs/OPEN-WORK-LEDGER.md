@@ -45,9 +45,10 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
-| P1: `qwen35dense` dense parity with HF at > 8K tokens (long-prompt drift, KL mean 0.103-0.125 at 2,048) | 🟡 | xenodeve/Strata-xeno#297 localisation | blocks DKV Phase 0/1 on Strata; track in #297 |
-| P2: Qwen3.5-4B NVFP4 **W4A8** build on Strata-xeno, parity with llama.cpp sm_89 (developer, 2026-12-02) | 🟡 | after P1 | xenodeve/Strata-xeno#347 |
-| P3: KV streaming wired for `qwen35dense` full-attention layers (#297: "Not wired yet") | 🟡 | after P1 | xenodeve/Strata-xeno#346 |
+| P1: `qwen35dense` dense parity with HF at > 8K tokens (long-prompt drift, KL mean 0.103-0.125 at 2,048) | 🟡 | Strata-xeno#297 | 2026-12-02 on branch `dkv/p1-long-drift`: the 4,096-token numeric HF oracle showed no drift (batched = ref q8, windows = ref q8-actq8); the 34K cap test found no effect. Not merged (developer's call). Remaining: > 8K localisation, see #297 |
+| P2: Qwen3.5-4B NVFP4 **W4A8** build on Strata-xeno, parity with llama.cpp sm_89 (developer, 2026-12-02) | 🟡 | Strata-xeno#347 | 2026-12-03 on branch `dkv/p2-nvfp4-dense`: gate items 1, 2 and 4 posted (llama.cpp floor read); item 5 shown at kernel level (byte dumps) and end to end on Flash-Next on two Colab L4s, token level (Strata-xeno#347 comment 7353054263). Open: item 3 (> 8K oracle, scripts Windows-only; Colab L4 now allowed) and the engine margin replay at the 2 failing greedy steps. Not merged |
+| P3: KV streaming wired for `qwen35dense` full-attention layers (#297: "Not wired yet") | 🟡 | Strata-xeno#346 | 2026-12-03 on branch `dkv/p3-kv-stream`, joined with P2 on `dkv/p23-integration`: segmented dense attention bitwise equal to the resident path (synthetic and 4B gates); the integration gate passed on NVFP4; Flash-Next old = new at 23,999 tokens with streaming on, on two Colab L4s, token level (KV miss count unmeasured; Strata-xeno#346 comment 7353053799). Not merged |
+| Strata-xeno#348: `--gpu-only-experts` test mode (every routed expert of a verify window on the GPU) so Flash-Next decode repeats itself, needed by the P2/P3 Flash-Next gates | 🟡 | Strata-xeno#348 | 2026-12-03 on branch `dkv/gpu-only-experts`: repeatability passed at token level on two Colab L4s (8/8 pairs, identical across machines; mode-off was 1 of 49); a 256-slot cache gives the same tokens as auto; teacher-forced logits not compared (the CLI `--spec` path writes none). Comment 7353049592, corrections 7353108996. Not merged |
 | Phase -1 trace weights: HF bf16 vs the NVFP4 checkpoint | 🔴 | decision | decide in the Phase -1 PRD |
 
 ## Track 4 — Bootstrap follow-ups
