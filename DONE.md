@@ -6,6 +6,16 @@
 
 ---
 
+## Framing update: consumer-PC VRAM conservation & Q4-to-Q8/BF16 KV target (2026-12-02), branch `docs/29-vram-motivation`
+
+**Goal:** state DKV's core motivation directly in `README.md`, `PRODUCT.md`, and `docs/rfc-v2.2.md` §1 — reserving costly consumer-PC VRAM for weights/hot experts (especially Dense models where weight offload is impractical), tiering KV onto underutilized Host RAM + NVMe, and targeting `q8_0`/FP16/BF16 near-lossless KV at less VRAM than Q4 KV (#29).
+
+**Shipped:** EN/TH updates in `README.md` and `PRODUCT.md`, motivation block in `docs/rfc-v2.2.md` §1. RFC v2.8 technical spec and constants unchanged; all goals explicitly labelled as targets.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`.
+
+---
+
 ## RFC v2.8: Lean Production Core (Locked for Phase -1) + Errata DKV-01..DKV-04 (2026-12-02), branch `docs/27-rfc-v2.8`
 
 **Goal:** lock a lean, CUDA-Graph-safe spec for Phase -1, apply the three review precision fixes, close multi-turn KV pollution and page-boundary phase sensitivity, and log all pruned/corrected items in `docs/ERRATA.md` with `has-errata` banners on superseded issues (#27).
