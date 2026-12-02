@@ -1,0 +1,16 @@
+# dynamic-kvcache — Team Memory (Map of Content)
+
+> Read this index first each session; open only the linked notes the current task touches.
+> One note = one memory. Unresolved `[[links]]` = memories worth writing.
+
+## feedback — how agents should work here
+
+## project — ongoing goals / constraints not derivable from the code
+- [[dkv-is-a-proposal]] — nothing is built or measured; RFC figures are targets or premises, never results
+
+## reference — pointers to external resources
+- [[mip-research]] — the downstream user of the engine; its requirements on DKV live in README.md
+
+## user — who the developer is
+
+## concept — topic hubs

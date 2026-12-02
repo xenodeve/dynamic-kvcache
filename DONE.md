@@ -1,0 +1,33 @@
+# DONE — Agent Session Log
+
+> Newest entry on top. One dated `##` heading per shipped unit so an agent can jump to one.
+> When this crosses ~a few hundred lines or a phase closes, move older entries to
+> `DONE-archive-<period>.md` and leave a redirect line here.
+
+---
+
+## T4 operating layer bootstrapped, Active tier (2026-12-02, /using-t4 + t4-project-bootstrap)
+
+**Goal:** give this RFC-stage repo the T4 agent-primary operating layer before any code, so the
+first Phase -1 work starts with memory, tracker rules and gates in place.
+
+**Shipped:**
+- `CLAUDE.md` — operating manual; `using-t4` as standing default; bootstrap decisions recorded.
+- `.claude/` — `t4.json` marker (`verify` = `sh scripts/check-docs.sh`), `settings.json` hook wiring, `hooks/` (all upstream scripts + `using-t4.snapshot.md`).
+- `.githooks/` — pre-push guards; `.gitattributes` pins LF for them (`core.autocrlf=true` here).
+- `.github/workflows/t4-verify.yml` (`docs`, `guards` jobs), `.github/dependabot.yml` (actions only).
+- `scripts/check-docs.sh` — relative-link, placeholder and hook-wiring check.
+- `CONTEXT.md`, `UBIQUITOUS_LANGUAGE.md`, `PRODUCT.md` — bilingual, drawn from the RFC + README only.
+- `docs/OPEN-WORK-LEDGER.md` (seeded from `README.md` lines 7, 12-15, 17), `Obsidian-dynamic-kvcache/` vault, `docs/agents/{workflow,domain}.md`, `docs/adr/README.md`, `docs/reports/*`, `docs/research/README.md`, `docs/superpowers/{plans,specs}/README.md`.
+- Default branch renamed `master` → `main` on GitHub.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; each of its three checks shown red on
+a dirty probe (broken link, an unfilled org/repo placeholder, a removed hook) and green after. `t4-gate` fed through
+`run-hook.cmd`: `gh pr create` with no issue → deny; with `Closes #1` → no output; `git reset --hard`
+→ deny; `git status` → no output. **CI did not run:** GitHub Actions is blocked by an account
+billing lock ("the job was not started because your account is locked due to a billing issue"), so
+the ruleset requires no checks and restoring them is #3.
+
+**Next:** developer runs `/setup-matt-pocock-skills` for `docs/agents/{issue-tracker,triage-labels}.md` (ledger Track 4).
+
+---

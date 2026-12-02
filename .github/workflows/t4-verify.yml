@@ -1,0 +1,52 @@
+# T4 verify — the server-side ship gate. Local hooks only catch agent-run
+# commands; this also covers a human merging on the web.
+#
+# The repo is at RFC stage (no code), so the template's lint/typecheck/test/build
+# jobs have nothing to run and are deliberately absent: a job that runs a script
+# that does not exist is a red check that teaches everyone to ignore red checks.
+# Add them here (and to .claude/t4.json "verify" and the ruleset) when Phase -1
+# code lands.
+#
+# Required check names (ruleset "T4 main gate"): `docs`, `guards`.
+# No job sets `name:`, so each job KEY is its check context.
+name: T4 verify
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: t4-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/check-docs.sh      # same command as .claude/t4.json "verify"
+
+  guards:
+    runs-on: ubuntu-latest
+    env:
+      BASE_REF: origin/${{ github.base_ref }}   # read only by the PR-only steps below
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0                   # the guards compare against the base branch
+      - run: sh .githooks/check-tree-budget
+      # base_ref is empty on push, so the branch-scoped guards run on PRs only.
+      # Step-level `if:` keeps the job (and its required check) reporting either way.
+      - if: github.event_name == 'pull_request'
+        run: sh .githooks/check-gate-ledger
+      # gh pr view (not the event payload) so a re-run sees a PR body edited after the event.
+      - if: github.event_name == 'pull_request'
+        run: PR_BODY="$(gh pr view "${{ github.event.number }}" --json body -q .body)" sh .githooks/check-issue-ref
+        env:
+          GH_TOKEN: ${{ github.token }}

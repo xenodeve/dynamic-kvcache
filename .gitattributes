@@ -1,0 +1,5 @@
+# Hook and guard scripts run under sh/bash; a CRLF checkout (core.autocrlf=true on
+# Windows) breaks them silently. Pinned by glob so a newly added hook is covered too.
+.claude/hooks/** text eol=lf
+.githooks/** text eol=lf
+scripts/*.sh text eol=lf

@@ -1,0 +1,127 @@
+# CLAUDE.md — Dynamic KVCache (DKV)
+
+Operating manual for the coding agent, which is this repo's primary developer.
+
+## North star
+
+DKV is a **proposed** KV cache architecture (RFC v2.2, `docs/rfc-v2.2.md`): full KV for every page,
+moved across three tiers, with pages for attention chosen by two axes. **Nothing is built or
+measured yet.** The first stage is **Phase -1**, an offline Q/K trace replay, before any CUDA kernel.
+
+Every number in the RFC is a target or a premise until a record measures it. Never repeat an RFC
+figure as a measured fact; `README.md` names two premises that are already in doubt.
+
+DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
+
+## Repo layout
+
+```
+README.md                 bilingual summary + the notes carried from mip-research
+docs/rfc-v2.2.md          the architecture RFC (Thai, source of the design)
+CONTEXT.md                system context (bilingual)
+UBIQUITOUS_LANGUAGE.md    canonical glossary (bilingual)
+PRODUCT.md                product brief: who it is for, what success means (bilingual)
+docs/OPEN-WORK-LEDGER.md  everything still open, tracked and untracked
+DONE.md                   ship log, newest on top
+Obsidian-dynamic-kvcache/ team memory vault; Home.md is the index
+docs/agents/              workflow, tracker, label and domain-doc conventions
+docs/adr/                 architecture decision records
+docs/reports/             post-mortems, impact register, bug catalog, survey manifest
+docs/superpowers/         design specs and implementation plans
+scripts/check-docs.sh     the docs gate (local verify + CI `docs` job)
+.claude/                  T4 hooks (t4.json marker, settings.json, hooks/)
+.githooks/                pre-push guards (enable per clone, below)
+```
+
+## Commands
+
+| What | Command |
+|---|---|
+| Fast verify (same as CI `docs`) | `sh scripts/check-docs.sh` |
+| Enable the pre-push guards in this clone | `git config core.hooksPath .githooks` |
+| Read an issue | `gh issue view <n> --comments` |
+
+There is no build, lint or test command yet. When Phase -1 code lands, add them to
+`.github/workflows/t4-verify.yml`, `.claude/t4.json` `"verify"` and the ruleset together.
+
+## Session start — read in this order, stop when you have enough
+
+1. `Obsidian-dynamic-kvcache/Home.md` — skim; open only the notes the task touches.
+2. `docs/OPEN-WORK-LEDGER.md` — open work. 🔴 rows are MD-only and do not show in `gh issue list`.
+3. The GitHub issue you are picking up (`gh issue view <n> --comments`).
+4. `DONE.md`, `docs/reports/survey-manifest/` — only when the task needs history or prior scans.
+
+## Routing — `using-t4` is the standing default
+
+**Invoke `using-t4` and route through it before acting, and re-route at every phase boundary.**
+A check at task start does not discharge a later trigger:
+
+- after writing code → `simplify`
+- before merge → `code-review` + `scrutinize`
+- touched auth / secrets / a trust boundary → `security-review`
+- done → `verify`
+- writing anything the developer reads → `t4-bro`
+- a bug, error or failing check → `debug-mantra` before any fix
+
+`karpathy-guidelines` is loaded once per session. A parent skill (`t4-dev-workflow`) does not
+discharge its leaves (`tdd`, `verify`, …).
+
+## Delegation — `clink-subagents` is the default
+
+The orchestrator's context window is the scarce resource, so mechanical, self-contained, verifiable
+work is delegated to Codex / Gemini through `clink-subagents` by default. Two rules never relax:
+
+1. **Verify everything a subagent returns.** A report is a hypothesis until checked.
+2. **Never delegate the final verification**, a security-boundary change, an architecture/seam
+   decision, or bilingual issue/PR authoring.
+
+**`clink-masteragent`: not wired** — asked at bootstrap (2026-12-02) and declined by the developer.
+
+## Tracker and language
+
+- **PRD → issues → PR.** Never a PR without a referenced issue (the `t4-gate` hook denies it).
+- **Issue / PRD / PR bodies are bilingual**: English, then a full Thai mirror of the same depth.
+  Identifiers stay English. Titles are English, conventional-commit style.
+- **Governance docs** (`CONTEXT.md`, `UBIQUITOUS_LANGUAGE.md`, `PRODUCT.md`) use
+  `<!-- lang:en -->` / `<!-- lang:th -->` blocks, full mirror.
+- **Chat and reports to the developer are Thai.** Code, commit messages and comments are English.
+- Glossary terms in `UBIQUITOUS_LANGUAGE.md` are used exactly; an "alias to avoid" is a defect.
+- Conventions: `docs/agents/workflow.md`, `docs/agents/issue-tracker.md`,
+  `docs/agents/triage-labels.md`, `docs/agents/domain.md`.
+
+## What is enforced, and where
+
+- **Claude hooks** (`.claude/`): session-start injects `using-t4`; a per-turn reminder; `t4-gate`
+  denies `gh pr create` with no issue, dangerous git (`reset --hard`, force-push, `clean -f`,
+  `branch -D`), and runs `"verify"` before `gh pr merge`.
+- **Pre-push guards** (`.githooks/`): issue reference, tree budget, `T4-Gates:` trailer.
+  Opt-in per clone; the same scripts run in CI.
+- **CI + ruleset** on `main`: PR-only, no force-push or deletion. The `docs` and `guards` workflow
+  exists but **cannot run**: GitHub Actions is blocked by a billing lock on the account (found
+  2026-12-02). So the ruleset does **not** require checks (a check that never reports would block
+  every merge), and **a merged PR here means "the author ran `verify`", not "CI passed"**.
+  Compensations: `pre-push` also runs `scripts/check-docs.sh` (a local deviation from the upstream
+  guard); verify once from a clean `git worktree` checkout before merge; `code-review` and
+  `scrutinize` on the final diff are mandatory. None of this binds a human merging on the web.
+  Restoring required checks: #3 (ledger Track 4).
+
+Every push needs a `T4-Gates:` trailer stating each judgment gate as `ran` / `not-run` / `n-a`.
+A `not-run` still needs a checkable reason written where the work is reported.
+
+## Decided at bootstrap (2026-12-02) — so an absence is not mistaken for an omission
+
+- **Tier:** Active.
+- **Default branch** renamed `master` → `main` so the guards' `origin/main` base is correct.
+- **Companion ecosystems** (superpowers, matt pocock, 9arm): all present on the developer's machine.
+- **CI:** docs-only (`docs`, `guards`). No lint/typecheck/test/build jobs — there is no code.
+- **Not installed, no source for them yet:** `DESIGN.md` (no UI), Component labels (no code areas),
+  CodeQL (no code to scan), npm/pip Dependabot (no manifest), a dev-notification script.
+- **Package manager:** none yet. Bun is the T4 default for JS; Phase -1 is likely Python
+  (Hugging Face `transformers`), so decide when that code is scaffolded.
+
+## Session end
+
+Report each skill rule that did not hold this session as a `skill-feedback` issue on
+`xenodeve/xeno-skills` (search `--state all`, comment on an existing issue rather than opening a
+second, always pass `--repo xenodeve/xeno-skills`). Rules: `t4-agent-memory`.
+Reaching `/handoff` does not discharge this.

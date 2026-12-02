@@ -1,0 +1,122 @@
+<!-- lang:en -->
+# Dynamic KVCache (DKV) System Context
+
+## Language
+
+> **Canonical glossary = `UBIQUITOUS_LANGUAGE.md`** (root). The terms below are a local
+> quick-reference for this document; if they ever disagree, `UBIQUITOUS_LANGUAGE.md` wins.
+
+**Page**:
+A fixed block of 64 tokens of KV, stored and moved per layer across all KV heads (an
+**All-KV-Head Layer Page**). The unit DKV scores, moves between tiers, and recalls. Not authoritative for anything about MIP's own state.
+_Avoid_: block, chunk
+
+**Demand Fetch**:
+The blocking transfer of a page that **Axis 1** selected only after the layer's query existed, capped
+at ≤ 8 pages / step / layer. It is the latency DKV cannot hide; **Speculative Prefetch** is the part it can.
+_Avoid_: page fault, sync fetch
+
+### Example dialogue
+
+> **Dev A:** "We prefetch every page attention needs during the DeltaNet layers, right?"
+> **Dev B:** "Only the ones known before layer ℓ — Axis 2 pins and predictions. Pages Axis 1 finds from `Q_t^(ℓ)` itself are a Demand Fetch, blocking, under the cap."
+
+---
+
+## Architecture as proposed — 2026-12-02
+
+**Status: proposal only.** Source: `docs/rfc-v2.2.md`. Nothing below is built or measured.
+
+### Scope
+
+An inference-engine feature (a `llama.cpp` patch or `Strata-xeno`), in the same layer as KV
+quantization, the attention kernel and the PCIe DMA ring. It does not read or write model hidden
+state and does not pass through MIP's token channel. MIP is a beneficiary: more concurrent slots and
+longer context per card.
+
+### Data flow
+
+```
+prefill  ─► Chunked Dense Prefill ─► per finished Page:
+              K_min/K_max → Tier 0 Key Summary
+              rare n-grams → Tier 1 N-gram Inverted Index (+ Query Pin)
+              page beyond Sink+Recent → async flush to Tier 1 / Tier 2
+decode   ─► per step, per Full-Attention layer ℓ:
+              Axis 2 pins ─► Speculative Prefetch (hidden in DeltaNet layers)
+              Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M
+              selected ∉ Delta-Page Ring Buffer ─► Demand Fetch (≤ 8 pages)
+              exact attention over Sink+Recent + selected Pages
+```
+
+### Truth hierarchy
+
+```
+Tier 2  NVMe        — durable full KV per session, under max_kv_ssd_gb
+Tier 1  Host RAM    — full KV of active sessions; the source Delta Pages are copied from
+Tier 0  VRAM        — Sink+Recent, Key Summaries, Delta-Page Ring Buffer copies of recalled Pages
+```
+
+### Constraints carried from mip-research (`README.md`)
+
+KV rollback to an earlier position is required by MIP and absent from the RFC; results on DKV need a
+parity gate or their own build label; gates use a paired sign test with a stop rule; every RFC
+constant needs a source fixed before data. Tracked in `docs/OPEN-WORK-LEDGER.md`.
+<!-- lang:end -->
+
+<!-- lang:th -->
+# Dynamic KVCache (DKV) System Context — ภาษาไทย
+
+## ภาษา
+
+> **คลังคำศัพท์หลัก = `UBIQUITOUS_LANGUAGE.md`** (ที่ root) คำด้านล่างเป็นตัวอ้างอิงเร็วสำหรับเอกสารนี้
+> ถ้าขัดกันเมื่อไร ให้ยึด `UBIQUITOUS_LANGUAGE.md`
+
+**Page**:
+บล็อก KV ขนาดคงที่ 64 tokens เก็บและย้ายทีละชั้นครบทุก KV head (**All-KV-Head Layer Page**) เป็นหน่วยที่ DKV ให้คะแนน ย้ายระหว่างชั้นหน่วยความจำ และดึงกลับ ไม่ใช่แหล่งความจริงของสถานะใด ๆ ฝั่ง MIP
+_ไม่ควรใช้_: block, chunk
+
+**Demand Fetch**:
+การโอนแบบ block ของหน้าที่ **Axis 1** เพิ่งเลือกได้หลังจาก query ของชั้นนั้นเกิดขึ้นแล้ว จำกัดไม่เกิน 8 หน้า / step / ชั้น เป็น latency ส่วนที่ DKV ซ่อนไม่ได้ ส่วนที่ซ่อนได้คือ **Speculative Prefetch**
+_ไม่ควรใช้_: page fault, sync fetch
+
+### ตัวอย่างบทสนทนา
+
+> **Dev A:** "เรา prefetch ทุกหน้าที่ attention ต้องใช้ระหว่างชั้น DeltaNet ใช่ไหม"
+> **Dev B:** "เฉพาะหน้าที่รู้ก่อนถึงชั้น ℓ คือ pin จาก Axis 2 กับหน้าที่คาดไว้ ส่วนหน้าที่ Axis 1 เจอจาก `Q_t^(ℓ)` เองเป็น Demand Fetch แบบ block ภายใต้เพดาน"
+
+---
+
+## สถาปัตยกรรมตามข้อเสนอ — 2026-12-02
+
+**สถานะ: เป็นข้อเสนอเท่านั้น** ที่มา: `docs/rfc-v2.2.md` ทุกอย่างด้านล่างยังไม่ได้สร้างหรือวัด
+
+### ขอบเขต
+
+เป็นฟีเจอร์ของ inference engine (patch ของ `llama.cpp` หรือ `Strata-xeno`) อยู่ชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP ฝั่ง MIP ได้ประโยชน์คือ slot พร้อมกันมากขึ้นและ context ยาวขึ้นต่อการ์ด
+
+### การไหลของข้อมูล
+
+```
+prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ:
+              K_min/K_max → Key Summary ใน Tier 0
+              n-gram หายาก → N-gram Inverted Index ใน Tier 1 (+ Query Pin)
+              หน้าที่พ้น Sink+Recent → flush แบบ async ลง Tier 1 / Tier 2
+decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
+              pin จาก Axis 2 ─► Speculative Prefetch (ซ่อนในชั้น DeltaNet)
+              Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M
+              หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer ─► Demand Fetch (≤ 8 หน้า)
+              attention แบบ exact บน Sink+Recent + Pages ที่เลือก
+```
+
+### ลำดับความจริงของข้อมูล
+
+```
+Tier 2  NVMe        — KV เต็มแบบถาวรต่อ session ภายใต้ max_kv_ssd_gb
+Tier 1  Host RAM    — KV เต็มของ session ที่ใช้งานอยู่ เป็นต้นทางที่ Delta Pages ถูกคัดลอกไป
+Tier 0  VRAM        — Sink+Recent, Key Summary, สำเนาของ Pages ที่ดึงกลับมาใน Delta-Page Ring Buffer
+```
+
+### ข้อจำกัดที่มาจาก mip-research (`README.md`)
+
+MIP ต้องย้อน KV กลับไปตำแหน่งก่อนหน้าได้ แต่ RFC ยังไม่มี ผลที่รันบน DKV ต้องผ่าน gate parity หรือติด label build ของตัวเอง gate ต้องใช้ sign test แบบจับคู่พร้อมกฎหยุด และค่าคงที่ทุกตัวใน RFC ต้องมีที่มาที่ตั้งไว้ก่อนเห็นข้อมูล ติดตามอยู่ใน `docs/OPEN-WORK-LEDGER.md`
+<!-- lang:end -->
