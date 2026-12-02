@@ -6,6 +6,16 @@
 
 ---
 
+## RFC v2.9: KV-ECC Single-Mode Auto Error Correction + Auto I-Frame Async Background Sweep (2026-12-02), branch `docs/31-rfc-v2.9-kv-ecc-iframe`
+
+**Goal:** unify in-turn and cross-turn error control into a single-mode **KV-ECC** loop (catching confidently-wrong omissions via S1 `ρ_coarse` + S2 `Δ_logit` and correcting inline *before* token emission) and add **Auto I-Frame Async Background Sweep** (+ optional `LOD 3` Mipmap in Tier 1 RAM) to address Dense Global Synthesis with 0 ms GPU stall and 0 extra VRAM (#31).
+
+**Shipped:** `docs/rfc-v2.2.md` (v2.9: **KV-ECC**, **Auto I-Frame Async Background Sweep**, **KV-Mipmap `LOD 3`**, Short-Context Bypass, updated Explicit Limitations, §5 #4/#6, §6 Phase -1/0/1 gates), `UBIQUITOUS_LANGUAGE.md` (4 new canonical terms, EN/TH), `CONTEXT.md` (EN/TH), `PRODUCT.md` (EN/TH), `README.md` (EN/TH), `docs/OPEN-WORK-LEDGER.md` (v2.9 empirical sweeps + **I-Frame Overlap Invariant**), `CLAUDE.md`, `Obsidian-dynamic-kvcache/dkv-is-a-proposal.md`. No thresholds locked before measurement.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; diff scrutinized for I-Frame double-count overlap invariant, bilingual parity, and zero unsourced constants.
+
+---
+
 ## Framing update: consumer-PC VRAM conservation & Q4-to-Q8/BF16 KV target (2026-12-02), branch `docs/29-vram-motivation`
 
 **Goal:** state DKV's core motivation directly in `README.md`, `PRODUCT.md`, and `docs/rfc-v2.2.md` §1 — reserving costly consumer-PC VRAM for weights/hot experts (especially Dense models where weight offload is impractical), tiering KV onto underutilized Host RAM + NVMe, and targeting `q8_0`/FP16/BF16 near-lossless KV at less VRAM than Q4 KV (#29).
