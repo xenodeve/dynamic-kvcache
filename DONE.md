@@ -12,7 +12,7 @@
 
 **Shipped:**
 - `docs/ERRATA.md`: rows DKV-05 (Dynamic Superblock key frame, probe VRAM), DKV-06 (Gemma 3 softcap, `+ b_sb` outside `tanh`), DKV-07 (21.5 → 17.4 KB/token and derived figures), DKV-08 (KV-ECC "SECDED" / "0% pollution" / "0 ms GPU stall"), DKV-09 ("Zero-Stall" CPU-First on Miss).
-- `docs/master-plan.md`, `README.md`, `CONTEXT.md`, `UBIQUITOUS_LANGUAGE.md`, `PRODUCT.md`: each corrected sentence and its copies, EN and TH; `docs/OPEN-WORK-LEDGER.md` Track 2 rows "np 13 = 73 GB" and "21.5 KB/token" closed by derivation.
+- `docs/master-plan.md`, `README.md`, `CONTEXT.md`, `UBIQUITOUS_LANGUAGE.md`, `PRODUCT.md`: each corrected sentence and its copies, EN and TH; `docs/OPEN-WORK-LEDGER.md` Track 2 rows "np 13 = 73 GB" and "21.5 KB/token" closed by derivation; the Track 3 Fixed `+M` row now carries the open S2 scheduling, and the Track 2 row carries the Tier 0 totals still to recompute.
 - Out by design: S1b, per-layer S1, drift guards, adapter text, deferral markers (Step 2), the sign-test text (Step 1).
 
 **Validation:** `sh scripts/check-docs.sh`; `code-review` + `scrutinize` on the final diff (see the PR).
