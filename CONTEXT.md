@@ -39,25 +39,22 @@ longer context per card.
 
 ```
 prefill  ─► Chunked Dense Prefill ─► per finished Page:
-              K_min/K_max (v2.7 candidate: Hybrid RoPE-Invariant Bound) → Tier 0 Key Summary
+              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (v2.8) → Tier 0 Key Summary
               pre-RoPE mean, rotated at mid-page → Tier 0 Foveated Summary (K_mean, V_mean)
-              Token-ID Direct N-gram Index (v2.7, async CPU thread) → Tier 1 N-gram Inverted Index (+ Query Pin)
+              Token-ID Direct N-gram Index (async CPU thread) → Tier 1 N-gram Inverted Index (+ Query Pin + Boundary Halo)
               page beyond Sink+Recent → async flush to Tier 1 / Tier 2
-decode   ─► per step, per Full-Attention layer ℓ (for MTP verify n_q > 1: Overlap-Aware Union Selection, v2.7):
-              Speculative Prefetch (hidden in DeltaNet layers) from Axis 2 pins (Query / Window), and:
-                A Proxy Query after the first DeltaNet layer · B token_t's n-gram pin
-                C pages whose Q·K_mean rose in layer ℓ-1 (+ Tier 2 NVMe → Tier 1 RAM Pre-staging, v2.7)
-              Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M (or Retrieval-Head Per-KV-Head Budget, v2.7)
-                (v2.5 candidate: Adaptive Mass-Threshold Selection, add Pages until the residual cold mass < ε, at most M_max)
-              selected ∉ Delta-Page Ring Buffer (a miss, still in Tier 1), by a measured cutoff:
-                CPU Partial Attention on the missed Pages (batched across n_q for MTP), in parallel with the GPU ─► (O, m, l)
-                  or Demand Fetch (≤ 8 pages); un-prestaged Tier 2 NVMe miss → Split Cold-Miss Policy (v2.7)
-                Pages beyond the Ring Buffer quota in a hard/uncertain step → CPU Burst (v2.5/v2.7 Uncertainty-Gated Burst)
-              Online Softmax Merge of GPU and CPU parts (a CPU-computed Page's K_mean/V_mean masked)
-              Hit-Rate-Gated Promotion: a Page above θ_promote (or predicted by Signal A/B/C) → async copy into its layer's slots
-              exact attention over Sink+Recent + selected Pages,
-              coarse attention over every other page's Foveated Summary (+ ln P;
-                v2.5 candidate: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
+decode   ─► per step, per Full-Attention layer ℓ (MTP verify n_q > 1: Overlap-Aware Union Selection; CUDA-Graph-safe):
+              Speculative Prefetch (hidden in DeltaNet layers) from Signal B (Token-ID N-gram Pin) + Hit-Rate-Gated Promotion
+                (Signal A Proxy Query deferred to optional Phase 1.5; Signal C used for Phase 2 NVMe → RAM Pre-staging — see ERRATA DKV-03)
+              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 vs Key Summary ─► Fixed Top-M (or Retrieval-Head Per-KV-Head Budget)
+              selected ∉ Delta-Page Ring Buffer (Tier 1 miss), by a measured cutoff:
+                CPU Partial Attention on missed Pages (batched across n_q for MTP), in parallel with GPU ─► (O, m, l)
+                  or Demand Fetch (≤ 8 pages); un-prestaged Tier 2 NVMe miss → Split Cold-Miss Policy
+                Uncertainty-Gated Burst (logit_1 - logit_2 < δ): Fixed +M Pages (2M total) → CPU Burst (Fixed 2-Level Budget, v2.8)
+              Online Softmax Merge of GPU and CPU parts (Strict Partition Invariant: Foveated Summary masked for ALL exact Pages)
+              Hit-Rate-Gated Promotion: Page above θ_promote (or Signal B / MTP verify) → async copy into its layer's slots
+              exact attention over Sink+Recent + selected Pages; coarse attention over every other page's Foveated Summary (+ ln P)
+turn-end ─► Turn-Boundary Clean KV Refresh (v2.8): batched Chunked Dense Prefill over that turn's generated tokens only → overwrite Tier 1/2 with exact Dense KV (zero multi-turn pollution)
 rollback ─► Epoch-Stamped Rollback (O(1), v2.7): set n_valid_pages, bump page_gen[p] on fork overwrite (lazy trim), trim Recent Window
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► reload Tier 0 summaries + Tier 1 index ─► pre-warm hot Pages into Delta-Page Ring Buffer
               (optional opt-in: export Attention Hot-Page Map for external clients; never MIP's token channel)
@@ -113,25 +110,22 @@ _ไม่ควรใช้_: page fault, sync fetch
 
 ```
 prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ:
-              K_min/K_max (ตัวเลือกของ v2.7: Hybrid RoPE-Invariant Bound) → Key Summary ใน Tier 0
+              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (v2.8) → Key Summary ใน Tier 0
               ค่าเฉลี่ยก่อน RoPE หมุนที่กลางหน้า → Foveated Summary ใน Tier 0 (K_mean, V_mean)
-              Token-ID Direct N-gram Index (v2.7, async CPU thread) → N-gram Inverted Index ใน Tier 1 (+ Query Pin)
+              Token-ID Direct N-gram Index (async CPU thread) → N-gram Inverted Index ใน Tier 1 (+ Query Pin + Boundary Halo)
               หน้าที่พ้น Sink+Recent → flush แบบ async ลง Tier 1 / Tier 2
-decode   ─► ทุก step, ทุกชั้น Full Attention ℓ (สำหรับ MTP verify n_q > 1: Overlap-Aware Union Selection, v2.7):
-              Speculative Prefetch (ซ่อนในชั้น DeltaNet) จาก pin ของ Axis 2 (Query / Window) และ:
-                A Proxy Query หลัง DeltaNet ชั้นแรก · B n-gram pin ของ token_t
-                C หน้าที่ Q·K_mean พุ่งขึ้นในชั้น ℓ-1 (+ Tier 2 NVMe → Tier 1 RAM Pre-staging, v2.7)
-              Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M (หรือ Retrieval-Head Per-KV-Head Budget, v2.7)
-                (ตัวเลือกของ v2.5: Adaptive Mass-Threshold Selection เพิ่ม Pages จนมวลหน้าเย็นที่เหลือ < ε ไม่เกิน M_max)
-              หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer (miss ซึ่งยังอยู่ใน Tier 1) ตามจุดตัดที่วัดได้:
+decode   ─► ทุก step, ทุกชั้น Full Attention ℓ (MTP verify n_q > 1: Overlap-Aware Union Selection; รองรับ CUDA Graph):
+              Speculative Prefetch (ซ่อนในชั้น DeltaNet) จาก Signal B (Token-ID N-gram Pin) + Hit-Rate-Gated Promotion
+                (Signal A Proxy Query เลื่อนเป็น optional Phase 1.5; Signal C ใช้เฉพาะ Phase 2 NVMe → RAM Pre-staging — ดู ERRATA DKV-03)
+              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 เทียบ Key Summary ─► Fixed Top-M (หรือ Retrieval-Head Per-KV-Head Budget)
+              หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer (miss ใน Tier 1) ตามจุดตัดที่วัดได้:
                 CPU Partial Attention บนหน้าที่ miss (batched ข้าม n_q สำหรับ MTP) ขนานกับ GPU ─► (O, m, l)
-                  หรือ Demand Fetch (≤ 8 หน้า); miss ถึง Tier 2 NVMe ที่ไม่ได้ pre-stage → Split Cold-Miss Policy (v2.7)
-                Pages ที่เกินโควตา Ring Buffer ใน step ยาก/ลังเล → CPU Burst (v2.5/v2.7 Uncertainty-Gated Burst)
-              Online Softmax Merge ส่วนของ GPU กับ CPU (mask K_mean/V_mean ของหน้าที่ CPU คำนวณ)
-              Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal A/B/C คาดว่าใช้ต่อ) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
-              attention แบบ exact บน Sink+Recent + Pages ที่เลือก
-              attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P;
-                ตัวเลือกของ v2.5: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
+                  หรือ Demand Fetch (≤ 8 หน้า); miss ถึง Tier 2 NVMe ที่ไม่ได้ pre-stage → Split Cold-Miss Policy
+                Uncertainty-Gated Burst (logit_1 - logit_2 < δ): Fixed +M หน้า (รวม 2M) → CPU Burst (Fixed 2-Level Budget, v2.8)
+              Online Softmax Merge ส่วน GPU กับ CPU (Strict Partition Invariant: mask Foveated Summary ของทุกหน้าแบบ Exact)
+              Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal B / MTP verify) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
+              attention แบบ exact บน Sink+Recent + Pages ที่เลือก; attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P)
+turn-end ─► Turn-Boundary Clean KV Refresh (v2.8): รัน Chunked Dense Prefill ทับเฉพาะ tokens ที่เพิ่งเจนในเทิร์นนั้น → เขียนทับ Tier 1/2 ด้วย Exact Dense KV (ตัด multi-turn pollution เป็น 0%)
 rollback ─► Epoch-Stamped Rollback (O(1), v2.7): ตั้ง n_valid_pages, เพิ่ม page_gen[p] เมื่อ fork เขียนทับ (lazy trim), ตัดความยาว Recent Window
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► โหลด summary กลับ Tier 0 + index กลับ Tier 1 ─► pre-warm หน้า hot เข้า Delta-Page Ring Buffer
               (ตัวเลือก opt-in: export Attention Hot-Page Map ให้ client ภายนอก ไม่ผ่าน token channel ของ MIP)

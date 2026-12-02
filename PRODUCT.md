@@ -24,8 +24,7 @@ is a stated weakness of all sparse KV. Since RFC v2.3 every page still contribut
 (`K_mean`, `V_mean`), which narrows the gap for whole-document overview, but sentence-level detail across
 the whole document still calls for map-reduce. **Exact full-KV streaming from Host RAM** — not attempted
 (RFC v2.5). **Recurrent / linear state** — on hybrid
-models DKV touches only the full-attention layers. **A MIP module** — DKV never sends hidden state to
-MIP and never passes through MIP's token channel (Signal A's Proxy Query reads a residual inside the engine only).
+models DKV touches only the full-attention layers. **A MIP module** — DKV never reads or writes model hidden state in v2.8 Lean Core (Signal A deferred to optional Phase 1.5; see `docs/ERRATA.md` `DKV-03`) and never passes through MIP's token channel.
 
 ## Principles
 
@@ -51,7 +50,7 @@ MIP and never passes through MIP's token channel (Signal A's Proxy Query reads a
 
 ## สิ่งที่ไม่ทำ
 
-**สรุปทั้งเอกสารแบบ dense โดยไม่เสียเลย** งานที่ต้องให้น้ำหนักทุกบรรทัดของเอกสาร 200K tokens เท่า ๆ กัน เป็นจุดอ่อนที่ระบุไว้ของ sparse KV ทุกแบบ ตั้งแต่ RFC v2.3 ทุกหน้ายังมีสรุปแบบหยาบ (`K_mean`, `V_mean`) ทำให้ช่องว่างเรื่องภาพรวมทั้งเอกสารแคบลง แต่รายละเอียดระดับประโยคทั่วทั้งเอกสารยังต้องใช้ map-reduce **การ stream KV เต็มแบบ exact จาก Host RAM** ไม่ทำ (RFC v2.5) **state แบบ recurrent / linear** บนโมเดล hybrid DKV ยุ่งเฉพาะชั้น full attention **module ของ MIP** DKV ไม่ส่ง hidden state ไปยัง MIP และไม่ผ่าน token channel ของ MIP (Proxy Query ของ Signal A ใช้ residual ภายใน engine เท่านั้น)
+**สรุปทั้งเอกสารแบบ dense โดยไม่เสียเลย** งานที่ต้องให้น้ำหนักทุกบรรทัดของเอกสาร 200K tokens เท่า ๆ กัน เป็นจุดอ่อนที่ระบุไว้ของ sparse KV ทุกแบบ ตั้งแต่ RFC v2.3 ทุกหน้ายังมีสรุปแบบหยาบ (`K_mean`, `V_mean`) ทำให้ช่องว่างเรื่องภาพรวมทั้งเอกสารแคบลง แต่รายละเอียดระดับประโยคทั่วทั้งเอกสารยังต้องใช้ map-reduce **การ stream KV เต็มแบบ exact จาก Host RAM** ไม่ทำ (RFC v2.5) **state แบบ recurrent / linear** บนโมเดล hybrid DKV ยุ่งเฉพาะชั้น full attention **module ของ MIP** DKV ไม่อ่านหรือเขียน hidden state ของโมเดลใน v2.8 Lean Core (Signal A ถูกเลื่อนเป็น optional Phase 1.5; ดู `docs/ERRATA.md` `DKV-03`) และไม่ผ่าน token channel ของ MIP
 
 ## หลักการ
 

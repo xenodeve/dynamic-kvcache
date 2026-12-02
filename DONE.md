@@ -6,6 +6,18 @@
 
 ---
 
+## RFC v2.8: Lean Production Core (Locked for Phase -1) + Errata DKV-01..DKV-04 (2026-12-02), branch `docs/27-rfc-v2.8`
+
+**Goal:** lock a lean, CUDA-Graph-safe spec for Phase -1, apply the three review precision fixes, close multi-turn KV pollution and page-boundary phase sensitivity, and log all pruned/corrected items in `docs/ERRATA.md` with `has-errata` banners on superseded issues (#27).
+
+**Shipped:**
+- `docs/ERRATA.md`: `DKV-01` (`K_var` superseded), `DKV-02` (dynamic `Top-p`/`P_summary=32`/importance-weighted `V_mean` superseded by Fixed 2-Level Budget), `DKV-03` (`Signal A` deferred to optional Phase 1.5, `Signal C` Phase 2 NVMe pre-staging only), `DKV-04` (Phase -1 trace contract corrected from `Q/K` to `Q/K/V + outputs/logits`). Banners + `has-errata` label applied to `#17`, `#21`, `#25`.
+- `docs/rfc-v2.2.md` (v2.8 Lean Production Core), `UBIQUITOUS_LANGUAGE.md`, `CONTEXT.md`, `docs/OPEN-WORK-LEDGER.md`, `README.md`, `PRODUCT.md`, `CLAUDE.md`, `Obsidian-dynamic-kvcache/dkv-is-a-proposal.md`: added **Turn-Boundary Clean KV Refresh**, **Boundary Halo**, **Fixed 2-Level Budget**, **Exact Rotation Slack**, **Strict Partition Invariant**, and corrected Phase -1 `Q/K/V + logits` contract. Zero constants fixed before data.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; full diff reviewed for bilingual parity, canonical glossary terms, errata banner compliance (`docs/agents/research.md` §9), and zero stale v2.7/superseded refs.
+
+---
+
 ## RFC v2.7: Scrutinize Structural Fixes vs Full Dense KV (2026-12-02), branch `docs/25-rfc-v2.7`
 
 **Goal:** address all seven `/scrutinize` findings against Full Dense KV (including NVMe Pre-staging and `O(1)` KV Rollback for MIP) with research-backed, empirically gated mechanisms before freezing the RFC for Phase -1 (#25).
