@@ -11,11 +11,13 @@ set -u
 cd "$(git rev-parse --show-toplevel)" || exit 1
 status=0
 
-files="$(git ls-files -co --exclude-standard -- '*.md' ':!.claude/hooks/')"
+# The one file set both checks scan. A pathspec, never a word-split list: a path
+# containing a space must be checked, not silently skipped.
+set -- '*.md' ':!.claude/hooks/'
 
 # 1. relative links: [text](target) where target is not a URL or an anchor
-broken="$(for f in $files; do
-  grep -o '\]([^)#][^)]*)' "$f" 2>/dev/null | sed 's/^](//; s/)$//; s/#.*$//; s/ .*$//' |
+broken="$(git -c core.quotePath=false ls-files -co --exclude-standard -- "$@" | while IFS= read -r f; do
+  grep -o '\]([^)#][^)]*)' "$f" | sed 's/^](//; s/)$//; s/#.*$//; s/ .*$//' |
   while IFS= read -r t; do
     case "$t" in http://*|https://*|mailto:*|'') continue ;; esac
     [ -e "$(dirname "$f")/$t" ] || echo "broken link: $f -> $t"
@@ -26,8 +28,8 @@ if [ -n "$broken" ]; then
   status=1
 fi
 
-# 2. unfilled placeholders (same file set as check 1)
-if grep -nE '<PLACEHOLDER>|<ORG>/<REPO>' $files >&2; then
+# 2. unfilled placeholders
+if git grep --untracked --exclude-standard -nE '<PLACEHOLDER>|<ORG>/<REPO>' -- "$@" >&2; then
   echo "unfilled bootstrap placeholder (above)" >&2
   status=1
 fi
