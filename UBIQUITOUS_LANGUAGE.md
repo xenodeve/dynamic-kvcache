@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.4) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.5) for
 every definition, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -41,6 +41,9 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | **CPU Partial Attention** | Exact attention over the missed Pages, computed by the CPU in Host RAM in parallel with the GPU's resident Pages; returns `(O, m, l)`. Only `Q` and `(O, m, l)` cross PCIe (RFC v2.4). | CPU fallback, CPU offload |
 | **Online Softmax Merge** | The exact log-sum-exp combine of partial attention results `(O, m, l)` from the GPU and the CPU. A Page computed on the CPU has its **Foveated Summary** masked on the GPU first, so it is not counted twice (RFC v2.4). | softmax merge, LSE merge |
 | **Hit-Rate-Gated Promotion** | Async copy of a Page into its layer's **Delta-Page Ring Buffer** slots only when its windowed hit rate passes `θ_promote` (or the prefetch signals predict continued use); one-off misses stay on **CPU Partial Attention**. Per-layer slot budgets, after Strata-xeno's `ExpertCache` (RFC v2.4). | page promotion, caching |
+| **Foveated Variance Correction** | `K_var`: the per-page diagonal variance of the pre-RoPE keys, kept in **Tier 0**, adding `½ Σ_d q_d² σ²_{p,d}` to a cold page's logit (a second-order, log-normal correction of the Jensen gap in the **Foveated Summary**). A Phase -1 ablation candidate; its clamp is not fixed (RFC v2.5). | variance term, second-order summary |
+| **Adaptive Mass-Threshold Selection** | `Top-p Pages`: pages are added in score order until the residual cold mass is below `ε` of the softmax denominator, at most `M_max`, instead of a fixed `Top-M`. A Phase -1 ablation candidate; `ε` and `M_max` are measured, not fixed (RFC v2.5). | dynamic top-k, adaptive top-k |
+| **CPU Burst** | **CPU Partial Attention** for the pages an **Adaptive Mass-Threshold Selection** step selects beyond the **Delta-Page Ring Buffer** quota, for that step only, merged by **Online Softmax Merge**; the Ring Buffer does not grow. Its p95/p99 latency sets `M_max` (RFC v2.5). | overflow pages, spill |
 | **Proxy Query** | Signal A of **Speculative Prefetch**: a query for attention layer `ℓ` predicted from the residual after the first DeltaNet layer before it, used to scan the **Key Summary** early. Engine-internal; never sent to MIP (RFC v2.3). | early query, predicted Q |
 | **Chunked Dense Prefill** | Prefill in 2K–4K-token chunks with dense attention over all earlier pages, streaming finished pages out to Tier 1/2. | streaming prefill |
 
@@ -67,7 +70,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.4) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.5) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
@@ -105,6 +108,9 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | **CPU Partial Attention** | attention แบบ exact บน Pages ที่ miss คำนวณโดย CPU ใน Host RAM ขนานกับที่ GPU คำนวณ Pages ที่อยู่ใน VRAM ได้ผลเป็น `(O, m, l)` ข้าม PCIe แค่ `Q` และ `(O, m, l)` (RFC v2.4) | CPU fallback, CPU offload |
 | **Online Softmax Merge** | การรวมผล partial attention `(O, m, l)` ของ GPU กับ CPU แบบ log-sum-exp ที่ได้ค่าตรงเป๊ะ หน้าที่ CPU คำนวณต้อง mask **Foveated Summary** ของมันฝั่ง GPU ก่อน เพื่อไม่ให้นับซ้ำ (RFC v2.4) | softmax merge, LSE merge |
 | **Hit-Rate-Gated Promotion** | การคัดลอก Page แบบ async เข้า slot ของ **Delta-Page Ring Buffer** ของชั้นนั้น เฉพาะเมื่อ hit rate ตามช่วงเวลาเกิน `θ_promote` (หรือสัญญาณ prefetch คาดว่าจะใช้ต่อ) ส่วนหน้าที่ miss ครั้งคราวคงอยู่กับ **CPU Partial Attention** มีโควตา slot ต่อชั้น ตามแนว `ExpertCache` ของ Strata-xeno (RFC v2.4) | page promotion, caching |
+| **Foveated Variance Correction** | `K_var`: variance แบบ diagonal ของ key ก่อน RoPE ต่อหน้า เก็บใน **Tier 0** และบวก `½ Σ_d q_d² σ²_{p,d}` เข้า logit ของหน้าเย็น (การแก้อันดับสองแบบ log-normal สำหรับช่องว่างของอสมการ Jensen ใน **Foveated Summary**) เป็นตัวเลือกของ ablation ใน Phase -1 ยังไม่กำหนดค่า clamp (RFC v2.5) | variance term, second-order summary |
+| **Adaptive Mass-Threshold Selection** | `Top-p Pages`: เพิ่มหน้าตามลำดับคะแนนจนมวลที่เหลือของหน้าเย็นต่ำกว่า `ε` ของตัวหารของ softmax ไม่เกิน `M_max` แทน `Top-M` แบบตายตัว เป็นตัวเลือกของ ablation ใน Phase -1 ค่า `ε` และ `M_max` ได้จากการวัด ไม่ได้กำหนดไว้ก่อน (RFC v2.5) | dynamic top-k, adaptive top-k |
+| **CPU Burst** | **CPU Partial Attention** สำหรับหน้าที่ **Adaptive Mass-Threshold Selection** เลือกเกินโควตาของ **Delta-Page Ring Buffer** เฉพาะ step นั้น แล้วรวมด้วย **Online Softmax Merge** โดยไม่ขยาย Ring Buffer ค่า latency p95/p99 ของมันเป็นตัวตั้ง `M_max` (RFC v2.5) | overflow pages, spill |
 | **Proxy Query** | Signal A ของ **Speculative Prefetch**: query ของชั้น attention `ℓ` ที่ทำนายจาก residual หลัง DeltaNet ชั้นแรกก่อนหน้านั้น ใช้สแกน **Key Summary** ล่วงหน้า ใช้ภายใน engine เท่านั้น ไม่ส่งไปยัง MIP (RFC v2.3) | early query, predicted Q |
 | **Chunked Dense Prefill** | prefill ทีละ chunk 2K–4K tokens ด้วย dense attention ข้ามทุกหน้าก่อนหน้า แล้วทยอยส่งหน้าที่เสร็จลง Tier 1/2 | streaming prefill |
 
