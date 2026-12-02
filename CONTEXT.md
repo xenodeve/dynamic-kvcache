@@ -48,13 +48,16 @@ decode   ─► per step, per Full-Attention layer ℓ:
                 A Proxy Query after the first DeltaNet layer · B token_t's n-gram pin
                 C pages whose Q·K_mean rose in layer ℓ-1
               Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M
+                (v2.5 candidate: Adaptive Mass-Threshold Selection, add Pages until the residual cold mass < ε, at most M_max)
               selected ∉ Delta-Page Ring Buffer (a miss, still in Tier 1), by a measured cutoff:
                 CPU Partial Attention on the missed Pages, in parallel with the GPU ─► (O, m, l)
                   or Demand Fetch (≤ 8 pages)
+                Pages beyond the Ring Buffer quota in a hard step → CPU Burst (v2.5 candidate)
               Online Softmax Merge of GPU and CPU parts (a CPU-computed Page's K_mean/V_mean masked)
               Hit-Rate-Gated Promotion: a Page above θ_promote (or predicted by Signal A/B/C) → async copy into its layer's slots
               exact attention over Sink+Recent + selected Pages,
-              coarse attention over every other page's Foveated Summary (+ ln P)
+              coarse attention over every other page's Foveated Summary (+ ln P;
+                v2.5 candidate: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
 ```
 
 ### Truth hierarchy
@@ -116,13 +119,16 @@ decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
                 A Proxy Query หลัง DeltaNet ชั้นแรก · B n-gram pin ของ token_t
                 C หน้าที่ Q·K_mean พุ่งขึ้นในชั้น ℓ-1
               Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M
+                (ตัวเลือกของ v2.5: Adaptive Mass-Threshold Selection เพิ่ม Pages จนมวลหน้าเย็นที่เหลือ < ε ไม่เกิน M_max)
               หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer (miss ซึ่งยังอยู่ใน Tier 1) ตามจุดตัดที่วัดได้:
                 CPU Partial Attention บนหน้าที่ miss ขนานกับ GPU ─► (O, m, l)
                   หรือ Demand Fetch (≤ 8 หน้า)
+                Pages ที่เกินโควตา Ring Buffer ใน step ยาก → CPU Burst (ตัวเลือกของ v2.5)
               Online Softmax Merge ส่วนของ GPU กับ CPU (mask K_mean/V_mean ของหน้าที่ CPU คำนวณ)
               Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal A/B/C คาดว่าใช้ต่อ) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
               attention แบบ exact บน Sink+Recent + Pages ที่เลือก
-              attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P)
+              attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P;
+                ตัวเลือกของ v2.5: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
 ```
 
 ### ลำดับความจริงของข้อมูล
