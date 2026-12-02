@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.8 — Lean Production Core) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.9 — Lean Production Core + KV-ECC & Auto I-Frame Sweep) for
 every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -59,6 +59,10 @@ every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the fla
 | **Epoch-Stamped Rollback** | `O(1)` KV rollback from `T → T'` via valid-page horizon (`n_valid_pages`), Recent-Window boundary trimming, per-page generation counter `page_gen[page_id]` (incremented on fork overwrite) with `(page_id, gen)` append-only N-gram postings filtered on lookup (`page_id < n_valid_pages && gen == page_gen[page_id]`) + lazy trim, and a Recent-Window scratch buffer for uncommitted drafts (RFC v2.7). | cache rewind, metadata delete |
 | **NVMe Pre-staging & Split Cold-Miss Policy** | Async read of rising cold **Pages** from **Tier 2** NVMe into **Tier 1** Host RAM (`k_prestage`); for an un-prestaged NVMe miss, Axis 1 semantic misses use a 1-step **Foveated Summary** fallback + async load while Axis 2 N-gram Pin or high-spike misses use a sync NVMe read (RFC v2.7). | SSD prefetch, cold fallback |
 | **Token-ID Direct N-gram Index** | Computing 2-gram/3-gram hashes directly on `uint32_t token_id` (no detokenization) with precomputed subword-rarity IDF on a lock-free async CPU thread during **Chunked Dense Prefill** (RFC v2.7). | text n-gram, sync indexing |
+| **KV-ECC** | Unified single-mode auto error-correcting KV loop modeled after ECC RAM (SECDED + Patrol Scrubbing): checks **Coarse-Mass Leak Ratio** (`S1: ρ_coarse`) and logit margin (`S2: Δ_logit`) every step → triggers inline **Fixed `+M` CPU Burst** (up to 2 hops) *before* token emission when either fires → runs **Turn-Boundary Clean KV Refresh** as background patrol scrubbing (RFC v2.9). | error recovery mode, fallback mode |
+| **Coarse-Mass Leak Ratio** | `ρ_coarse = max_ℓ Z_coarse^(ℓ) / (Z_exact^(ℓ) + Z_coarse^(ℓ))`, computed at ~0 ns from **Online Softmax Merge** denominators; **KV-ECC** Syndrome S1 detecting *confidently-wrong* omissions where attention weight leaks into blurry **Foveated Summary** pages even at high logit margin (`τ_coarse` swept in Phase -1, not fixed beforehand) (RFC v2.9). | coarse ratio, foveated weight |
+| **Auto I-Frame Async Background Sweep** | Dense Global Synthesis mitigation inspired by H.264 I-Frame/P-Frame temporal reprojection: when **KV-ECC** detects sustained `ρ_coarse > τ_coarse` (`S_dense` steps), CPU asynchronously sweeps all cold pages in **Tier 1** Host RAM (full precision or **KV-Mipmap `LOD 3`**) to update `(O_bg, m_bg, l_bg)` with 0 ms GPU stall and an explicit overlap invariant; round-robin 1 slot at a time under Multi-Slot (RFC v2.9). | background full KV, dense mode |
+| **KV-Mipmap (`LOD 3`)** | Optional `P = 8` token summary pyramid in **Tier 1** Host RAM (+12.5% RAM, 0 VRAM), 8× smaller than full KV, enabling faster **Auto I-Frame Async Background Sweep** on 32B+ models or Multi-Slot workloads (RFC v2.9). | RAM summary, low-res KV |
 
 ## Validation
 
@@ -83,7 +87,7 @@ every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the fla
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.8 — Lean Production Core) รายการที่ถูก superseded อยู่ใน `docs/ERRATA.md` ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.9 — Lean Production Core + KV-ECC & Auto I-Frame Sweep) รายการที่ถูก superseded อยู่ใน `docs/ERRATA.md` ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
@@ -139,6 +143,10 @@ every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the fla
 | **Epoch-Stamped Rollback** | การย้อน KV แบบ `O(1)` จาก `T → T'` ด้วย valid-page horizon (`n_valid_pages`), การตัดหน้าขอบใน Recent Window, ตัวนับ generation ต่อหน้า `page_gen[page_id]` (เพิ่มเมื่อ fork เขียนทับ) คู่กับ posting list แบบ `(page_id, gen)` ที่กรองตอน lookup (`page_id < n_valid_pages && gen == page_gen[page_id]`) + lazy trim และ scratch buffer ใน Recent Window สำหรับ draft ที่ยังไม่ถูก accept (RFC v2.7) | cache rewind, metadata delete |
 | **NVMe Pre-staging & Split Cold-Miss Policy** | การสั่งอ่าน **Pages** หน้าเย็นที่คะแนนเริ่มไต่ขึ้นแบบ async จาก **Tier 2** NVMe มารอใน **Tier 1** Host RAM (`k_prestage`) และเมื่อเกิด miss ถึง NVMe โดยไม่ได้ pre-stage ไว้ Axis 1 semantic miss ใช้ **Foveated Summary** แทน 1 step + async read ส่วน Axis 2 N-gram Pin หรือ high-spike miss ใช้ sync NVMe read (RFC v2.7) | SSD prefetch, cold fallback |
 | **Token-ID Direct N-gram Index** | การคำนวณ 2-gram/3-gram hash บน `uint32_t token_id` ตรงๆ (ไม่ detokenize) ร่วมกับ static subword-rarity IDF บน background CPU thread แบบ lock-free async ระหว่าง **Chunked Dense Prefill** (RFC v2.7) | text n-gram, sync indexing |
+| **KV-ECC** | กรอบตรวจและแก้ error แบบอัตโนมัติในโหมดเดียวตามแนวคิด ECC RAM (SECDED + Patrol Scrubbing): ตรวจ **Coarse-Mass Leak Ratio** (`S1: ρ_coarse`) และ logit margin (`S2: Δ_logit`) ทุก step → ยิง **Fixed `+M` CPU Burst** แบบ inline (สูงสุด 2 hops) *ก่อน* ปล่อย token เมื่อสัญญาณใดติด → ทำ **Turn-Boundary Clean KV Refresh** เป็น patrol scrubbing พื้นหลัง (RFC v2.9) | error recovery mode, fallback mode |
+| **Coarse-Mass Leak Ratio** | `ρ_coarse = max_ℓ Z_coarse^(ℓ) / (Z_exact^(ℓ) + Z_coarse^(ℓ))` คำนวณฟรี (~0 ns) จากตัวหารของ **Online Softmax Merge** เป็น Syndrome S1 ของ **KV-ECC** เพื่อจับกรณี *มั่นใจในคำตอบที่ผิด* เมื่อน้ำหนัก attention รั่วไปกองที่หน้า **Foveated Summary** แม้ logit margin สูง (`τ_coarse` sweep ใน Phase -1 ไม่ล็อกล่วงหน้า) (RFC v2.9) | coarse ratio, foveated weight |
+| **Auto I-Frame Async Background Sweep** | กลไกแก้ทาง Dense Global Synthesis ตามแนวคิด H.264 I-Frame/P-Frame temporal reprojection: เมื่อ **KV-ECC** พบ `ρ_coarse > τ_coarse` ต่อเนื่อง (`S_dense` steps) CPU จะกวาดหน้าเย็นทั้งหมดใน **Tier 1** Host RAM แบบ async (ความละเอียดเต็มหรือ **KV-Mipmap `LOD 3`**) เพื่ออัปเดต `(O_bg, m_bg, l_bg)` โดย 0 ms GPU stall พร้อม overlap invariant และคิว round-robin ทีละ 1 slot ในโหมด Multi-Slot (RFC v2.9) | background full KV, dense mode |
+| **KV-Mipmap (`LOD 3`)** | ทางเลือกเก็บ summary ระดับ `P = 8` tokens ใน **Tier 1** Host RAM (+12.5% RAM, 0 VRAM) ที่เล็กกว่า KV เต็ม 8× เพื่อเร่งความเร็ว **Auto I-Frame Async Background Sweep** บนโมเดล 32B+ หรือ Multi-Slot (RFC v2.9) | RAM summary, low-res KV |
 
 ## การตรวจสอบ
 
