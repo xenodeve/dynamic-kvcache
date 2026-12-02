@@ -5,4 +5,4 @@ Each plan has a tracking issue; record its number here so the index resolves bot
 
 | File | Status | Tracking issue | What it planned |
 |------|--------|----------------|-----------------|
-| [2026-12-03-phase-1a-trace-replay.md](2026-12-03-phase-1a-trace-replay.md) | LIVING | #48 | Phase -1A offline trace replay: OlympiadBench on bf16, five arms, the miss and fidelity gates, routing to Phase -1B; closes #45 |
+| [2026-12-03-phase-1a-trace-replay.md](2026-12-03-phase-1a-trace-replay.md) | LIVING | #48 | Phase -1A offline trace replay: OlympiadBench on bf16, six arms (E1 plus five), the miss and fidelity gates, routing to Phase -1B; closes #45 |

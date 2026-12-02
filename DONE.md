@@ -11,10 +11,10 @@
 **Goal:** write down the Phase -1A plan that #41 converged on (Turns 6-9, the developer having asked for it there without `/grill-me`), and close #45 with its constants table.
 
 **Shipped:**
-- `docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md`: data (OlympiadBench, AIME re-read pool, salted split), generation, the replay, six arms, online logs, gates G1-G3, routing to Phase -1B, the constants table, slices 1-7 (sub-issues of #48).
-- ADR 0002 amendment note; `PRODUCT.md`, the glossary (**Phase -1**, **Temporal Page Reuse**), RFC §6's pointer line and the ledger's trace-replay row now point to the plan; the plans index lists it.
+- `docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md`: data (OlympiadBench, AIME re-read pool, salted split), generation, the replay, six arms (E1 plus five), online logs, gates G1-G3, routing to Phase -1B, the constants table, slices 1-7 (sub-issues of #48).
+- ADR 0002 amendment note; `PRODUCT.md`, the glossary (**Phase -1**, **Temporal Page Reuse**, EN and TH), RFC §6's pointer line and the ledger's trace-replay row now point to the plan; the plans index lists it.
 
-**Validation:** `sh scripts/check-docs.sh`; review on the final diff (see the PR).
+**Validation:** `sh scripts/check-docs.sh`; `code-review` (Standards and Spec, in parallel) on `1dbbcf0`; the commits after it are its fixes (see the PR).
 
 ---
 

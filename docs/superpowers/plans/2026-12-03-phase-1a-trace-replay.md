@@ -37,19 +37,22 @@ reference.
 ## Global constraints
 
 - **Build label:** `4B bf16 · HF transformers · 5060 Ti`. Never pooled with any other build (`docs/agents/research.md` §7).
-- **No GPU work** without the shared lock: `engine_lock.py acquire --gpu N`, plus `nvidia-smi` and `tasklist` first
-  (`research.md` §6). Torch sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+- **No GPU work** without the shared lock: `engine_lock.py acquire --owner dkv-<tag> --gpu N --pid <pid>
+  --need-bytes-of <model file>`, then `release --owner dkv-<tag> --gpu N` on exit, with `nvidia-smi` and `tasklist` checked
+  first (`research.md` §6). Torch sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 - **Smoke run first:** 1-2 questions, about 5 minutes; read the log. The nine-item test report goes to the advisor and
   #48 before every full run (`research.md` §4, §5).
 - **No trace data is read before #45 closes:** not the census, not a log. Generation may run earlier.
 - **Every number in a report** carries its build label, its denominator (distinct questions), and its stratum (C3).
 - **Phase -1A runs no code that the model under test writes.** mip-research's AppContainer rule
-  (`AGENTS.md:201-202`) therefore has nothing to act on.
+  (`mip-research@acc343f:AGENTS.md:201-202`) therefore has nothing to act on.
 - **A frozen run:** every arm runs end to end on development questions first (slice 5). The held-out half is then
   replayed once, with the harness commit recorded at slice 5's end (`research.md` §3: a frozen set is read once).
-- **Cost (an estimate, not measured):** up to 432 answers (100 development + up to 332 held-out) at the 32,768 cap and
-  ~30 ms per token (#41 Turn 6's unmeasured figure) is a ceiling of about 118 hours of one shared card. The levers are
-  batched generation and Colab by the cost rule (`research.md` §4). The smoke run measures the real rate.
+- **Cost (an estimate, not measured):** up to 432 answers (100 development + up to 332 held-out), plus up to 185 if the
+  re-read runs, at the 32,768 cap and ~30 ms per token (#41 Turn 6's unmeasured figure): a ceiling of about 118 hours
+  of one shared card, 169 with the re-read. The levers are batched generation, and generation on Colab by the cost rule
+  (`research.md` §4); a generation card other than the 5060 Ti is recorded in the text's own label. The replay stays on
+  the 5060 Ti. The smoke run measures the real rate.
 - **Engine state, for the optional W4A8 check only:** the DKV engine baseline is **pending** at Strata-xeno
   `dkv/p23-integration` `7a6400b01`, subject to a short check on card 1. Phase -1A does not use the engine.
 
@@ -73,11 +76,11 @@ The failure modes most likely to make a result wrong without any test failing, a
 | Item | Value | Source |
 |---|---|---|
 | Primary pool | `math-ai/olympiadbench`, `test`, commit `4faaf1e6ec17d11a4218a9bf4c049ecaf954dd84`; 674 rows, all Text-only / English / Math / Open-ended, no images; id field `id` (int, unique) | #41 Turn 8, re-checked Turn 9 |
-| Re-read pool (A3's single re-read only) | `di-zhang-fdu/AIME_1983_2024`, commit `3e2cc86390666c5c756622afc0eeb9e6194496bc`; rows with `Problem Number ≥ 10` (374), minus ids `1995-9`, `2001-II-3`, `2010-I-6`, `2015-II-6`, `2017-II-7` (overlap with MATH-500; none of them is ≥ 10); id field `ID` | Turn 9 |
+| Re-read pool (A3's single re-read only) | `di-zhang-fdu/AIME_1983_2024`, commit `3e2cc86390666c5c756622afc0eeb9e6194496bc`; rows with `Problem Number ≥ 10` (374); id field `ID`. The 5 AIME rows that overlap MATH-500 (`1995-9`, `2001-II-3`, `2010-I-6`, `2015-II-6`, `2017-II-7`) are all below 10, so none is in this pool | Turn 9 |
 | Split | `sha256("dkv-p1a/" + str(id)).hexdigest()[0]`: `0-7` development, `8-f` held-out. Primary: 342 / 332. Re-read: 189 / 185 | Turn 7 A2, Turn 9 |
 | Order within a half | ascending `sha256("dkv-p1a/order/" + str(id)).hexdigest()` | Turn 9 ruling 2 |
 | Overlap | OlympiadBench ∩ MATH-500 = 0, AIME ∩ OlympiadBench = 0 (normalised 100-character prefix) | Turn 9 |
-| Departure | RFC §6 names "MATH-500 / DeepMind"; Phase -1A uses OlympiadBench, which is four times larger than MATH-500 Level 5 and does not overlap MATH-500 | Turn 9 ruling 1 |
+| Departure | RFC §6 names "MATH-500 / DeepMind"; Phase -1A uses OlympiadBench, which is five times larger than MATH-500 Level 5 (674 against 134) and does not overlap MATH-500 | Turn 9 ruling 1 |
 
 ## B. Generation
 
@@ -107,21 +110,25 @@ The failure modes most likely to make a result wrong without any test failing, a
    - the **gate set** is the exercised questions;
    - **capped** traces (`length`, still inside `<think>`, not a loop) are replayed and reported as a second stratum,
      with window `[L−512, L)`, never gated;
-   - every result is also reported by `L` bin (16-20K, 20-24K, 24-28K, 28-32K).
+   - every result is also reported by the position of the window's end, in bins 16-20K, 20-24K, 24-28K, 28-32K and
+     > 32K (capped traces include the prompt).
 4. **How many are generated: one ordered rule.** It depends on length, finish kind and loops only, never on a metric.
    1. Generate the first 100 development rows in hash order. After #45 closes, census them.
    2. Let `r` be the development exercised rate at `W_recent` = 1,024. If `r × 332 ≥ 40`, keep 1,024.
    3. Otherwise compute `r'` at `W_recent` = 512 (bound 13,632) from the same census. If `r' × 332 ≥ 40`, use 512 for
-      the rest of Phase -1A. This is the only fallback.
+      the rest of Phase -1A. This is the only fallback (#41 Turn 7 A1, accepted in Turn 8; Turn 9 withdrew only the
+      Level 4 extension).
    4. Otherwise stop before generating held-out and report the census.
    5. Generate held-out rows in hash order until 40 are exercised at the chosen `W_recent`, or the half ends. If it
       ends below 40, stop and report. `M` never moves.
 5. **The re-read pool** (G, inconclusive only) uses its held-out half (185 rows) at the `W_recent` chosen above,
-   generated in hash order until 40 are exercised. C1-C3 apply. If it ends below 40, the re-read is reported as unread.
+   generated in hash order until 40 are exercised. C1-C3 apply. If it ends below 40, the re-read is unread, and an
+   unread re-read counts as **not passed** (G). Both details are plan calls (section I).
 
 ## D. The replay
 
-- **The window:** 512 consecutive steps whose last step is the token before `</think>`. Before the window, a dense
+- **The window:** for the gate set, 512 consecutive steps whose last step is the token before `</think>`; for the capped
+  stratum, the last 512 tokens of the trace. Before the window, a dense
   prefill (`logits_to_keep=1`, chunked if needed) builds exact KV and recurrent state. Within it, single-token
   teacher-forced decode runs over the stored text.
 - **Always exact:** the first 64 tokens (the system sink) and the last `W_recent` = 1,024 tokens. This departs from the
@@ -143,9 +150,10 @@ The failure modes most likely to make a result wrong without any test failing, a
 - **Quantised KV:** llama.cpp `q8_0` and `q4_0`, in 32-value blocks along `head_dim` with one fp16 scale per block. K is
   quantised after RoPE, as the engine caches it, and V as stored. In a quantised arm the prefix KV from the bf16
   prefill is quantised and dequantised in place at the window start, and each new token's K and V the same way as it
-  is appended. Recurrent state stays as computed.
-- **KL:** `KL(p_E1 ‖ p_arm)` per token over the vocabulary, with the reference distribution first. The reference is `gguf-py`'s quantise functions; if
-  they lack a type, the block arithmetic from llama.cpp's `ggml-quants.c`. Slice 2 checks which.
+  is appended. Recurrent state stays as computed (a plan call, section I). The quantisation's reference implementation
+  is `gguf-py`'s quantise functions; if they lack a type, the block arithmetic from llama.cpp's `ggml-quants.c`.
+  Slice 2 checks which.
+- **KL:** `KL(p_E1 ‖ p_arm)` per token over the vocabulary, with E1's distribution first.
 
 ## E. Arms
 
@@ -158,8 +166,8 @@ The failure modes most likely to make a result wrong without any test failing, a
 | E5 | Axis 1, `M` = 32 | Foveated | bf16 | isolates sparsity and selector error from quantisation |
 | E6 | Axis 1, `M` = 32 | Foveated | `q8_0` | **fidelity gate**: the KV that DKV ships |
 
-That is 6 forwards per question over the window. Fidelity at `M` ∈ {16, 48, 64} runs on 10 development questions only,
-for the curve.
+That is 6 forwards per question over the window (E1, plus five arms beside it). Fidelity runs at `M` = 32 only; the
+selection metrics in F cover the other `M`.
 
 ## F. Online logs (Pass 1 and the Axis 1 arms); no raw tensors except `(Q, K)` on 2 development questions
 
@@ -176,7 +184,7 @@ for the curve.
   they answer the `[Dev]` note on `P` = 64 looseness.
 - **Census column:** the distinct 8-gram ratio over the window.
 
-## G. Gates (held-out gate set only; fixed 2026-12-03 on #41)
+## G. Gates (held-out gate set only; fixed 2026-12-03 on #41, except the plan calls listed in section I)
 
 **G1 — misses.**
 - **Measure:** E6's own selection (Axis 1, `M` = 32, `B = M`, with E6's queries), not Pass 1's dense-query selection.
@@ -184,9 +192,10 @@ for the curve.
   per step per layer over the window.
 - **Pass:** the median across the gate set ≤ **5.05**. The p90 is reported.
 - **Source:** the formula `BW · T_budget / (np · L_full · page_bytes)` with:
-  - BW = 60 GB/s (assumed, RFC `:143`);
-  - `T_budget` = 10% × 12.2 ms (assumed: the Phase 1 ≥ 90% throughput floor, `:266`; a Q8_0 single-slot step time,
-    ADR 0001 `:16`);
+  - BW = 60 GB/s (assumed, RFC `:143`). DDR5 and not PCIe, because **CPU-First on Miss** serves a miss from Host RAM
+    on the CPU and only `Q` and `(O, m, l)` cross PCIe (RFC v2.4). With PCIe's ~24 GB/s the bound would be about 2.0;
+  - `T_budget` = 10% × 12.2 ms (assumed: the Phase 1 ≥ 90% throughput floor, `:266`; 81.4-81.6 tok/s, a Q8_0
+    single-slot decode on Strata, ADR 0001 `:16`, rounded down);
   - np = 13;
   - `L_full` = 8;
   - page = 139,264 B (`q8_0`).
@@ -204,12 +213,16 @@ for the curve.
 
 **Reading the outcome (routing to Phase -1B; no new gate):**
 
+An outcome is **pass**, **stop**, **inconclusive** (re-read once, C5) or **not passed** (a second inconclusive, or an
+unread re-read). In the table, "fails" means stop or not passed.
+
 | E4 premise | E6 fidelity | G1 | Meaning | Next |
 |---|---|---|---|---|
 | pass | pass | pass | the premise holds at `M` = 32 | the Phase 0 PRD (ADR 0002) |
-| pass | fail | any | selection is the gap | Phase -1B selection arms: Axis 2 and the 75/25 split, value-norm, `P` = 32 if F's `P` diagnostic closes the gap, per-KV-head pages, the Page Map idea if the missed-page log shows reach |
-| pass | pass | fail | selection works but misses too often | Phase -1B promotion policy (`B = 2M`) |
-| stop | — | — | the premise fails at `M` = 32 | the design stops as specified (ADR 0002) |
+| pass | fails | any | selection is the gap | Phase -1B selection arms (#41 Turn 6 §2.4): `P` = 32 if F's `P` diagnostic closes the gap; Axis 2 with the 75/25 split and **Boundary Halo**, and the Page Map idea, if the missed-page log shows reach |
+| pass | pass | fails | selection works but misses too often | Phase -1B promotion policy (`B = 2M`) |
+| fails | — | — | the premise fails at `M` = 32 | the design stops as specified (ADR 0002) |
+| inconclusive, or E6 inconclusive | — | — | not yet read | the re-read (C5); then this table again |
 
 S1/S2 ROC curves that separate top-1 flips feed **KV-ECC** calibration in Phase -1B. The first Phase -1B arm, once
 Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,048.
@@ -240,13 +253,16 @@ Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,
 | Generation cap, seed, sampling | fixed | 32,768; `20261203`; the preset in B |
 | Loop rule | fixed | `repeat_cycle`: an exact cycle, 20 rounds, 8 past 512 tokens |
 | Sample minimum | fixed | 40 gate-set questions |
+| Sign-test rule | fixed | lead ≥ 2, one-sided p < 0.05, ties dropped, stop when the comparator leads (`README.md:16`, `research.md` §7) |
+| DDR5 bandwidth (G1 input) | assumed | 60 GB/s (RFC `:143`, an Update Brief figure) until the Phase 1 crossover microbenchmark |
+| Decode step time (G1 input) | assumed | 12.2 ms: 81.4-81.6 tok/s, Q8_0, single slot, on Strata (ADR 0001 `:16`) |
 | Salt and order | fixed | `dkv-p1a/`, `dkv-p1a/order/` |
-| Sparsity guard | derived | `W_recent + M·P ≤ 0.20·L` from the 80-95% KV-VRAM target (`README.md:3`, `PRODUCT.md`) |
+| Sparsity guard | derived | `64 + W_recent + M·P ≤ 0.20·L` (the sink included), from the 80-95% KV-VRAM target (`README.md:3`, `PRODUCT.md`); the factor 5 in C1 is `1/0.20` |
 | Miss gate | derived formula, assumed inputs | 5.05 (G1) |
 | Fidelity gate | derived | against dense `q4_0` in the same run (`README.md:3`, `PRODUCT.md`) |
 | `Q` / `(O, m, l)` over PCIe | derived | 8,192 B / 8,320 B per layer (16 heads × 256 × 2 B; plus fp32 `m`, `l`) |
 | Key Summary bytes | derived under assumptions | 560 B per KV head per page, assuming per-channel INT8 boxes, group-32 FP16 scales and a `π/3` rotary/radial cut; re-derived when Phase -1B fixes the format. Phase -1A uses exact fp32 boxes |
-| Tier 0 per slot at 262K | derived under assumptions | 216.0 MB (`W_recent` 2K, `M` 32) or 287.3 MB (4K, `M` 64), using the 560 B above; 2.81 / 3.74 GB at `-np 13` per slot |
+| Tier 0 per slot at 262K | derived under assumptions | 216.0 MB (`W_recent` 2K, `M` 32) or 287.3 MB (4K, `M` 64), using the 560 B above; 2.81 / 3.74 GB in total across 13 slots |
 
 **Phase 1 hardware figures, and gates for later phases:**
 
@@ -308,6 +324,17 @@ Smoke run first. **Blocked by:** slice 2.
 **Slice 7 — the report.**
 - G1-G3 and the routing table;
 - every result by stratum and `L` bin, with its build label and denominators;
-- the re-read (C5) if G2 or G3 is inconclusive.
+- if G2 or G3 is inconclusive: generate the re-read pool (C5) and replay it at slice 5's harness commit, then report it alone.
 
 It is posted on #48 and #41, and the ledger is updated. **Blocked by:** slice 6.
+
+## I. Calls made while writing the plan (not agreed on #41; open to objection there)
+
+- **Slices 5 and 6:** every arm runs end to end on development questions before held-out is replayed once, at a recorded
+  harness commit. #41 Turn 7 listed "Pass 1" and "the fidelity arms" as slices; this order exists so no bug is fixed
+  after held-out is read (`research.md` §3).
+- **Quantised arms:** the bf16 prefill's KV is quantised and dequantised at the window start, new tokens as appended, and
+  recurrent state is left as computed.
+- **The re-read pool:** its held-out half only; below 40 exercised, it is "unread" and counts as not passed.
+- **G1** reads E6's own selection, not Pass 1's.
+- **Seed `20261203`**, and the `L` bins.
