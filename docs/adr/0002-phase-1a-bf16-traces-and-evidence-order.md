@@ -44,8 +44,9 @@
      tested there by construction.
    - **What a fail licenses:** stopping the design as specified. A premise that fails on the cleaner bf16 oracle is not
      expected to pass on a quantised build.
-   - **An earlier check on W4A8 is optional, not a condition:** a Phase -1A slice on Strata's NVFP4 W4A8 build, once
-     P2/P3 merge and if Strata can dump Q/K/V (unchecked). It has its own ledger row (Track 3b). This departs from
+   - **An earlier check on W4A8 is optional, not a condition:** a Phase -1A slice on Strata's NVFP4 W4A8 build, on the
+     pinned engine build (`dkv/p23-integration` `7a6400b01`, Strata-xeno#347 c7361464639; updated 2026-12-03) and if
+     Strata can dump Q/K/V (unchecked). It has its own ledger row (Track 3b). This departs from
      #41 Turn 3 §7 step 2, which planned the slice: it depends on engine work nobody has checked, and Phase 0 tests
      the transfer anyway.
 2. **The order of evidence.** Phase -1A contains only this list (agreed on #41, Turn 3 Amendment C, with the Turn 5
@@ -78,8 +79,9 @@
 
 - **Trace the NVFP4 checkpoint in HF.** Rejected: its recipe (NVFP4 weights and activations, unquantised KV) is
   neither the primary W4A8 build nor bf16, so it would be a third build, and no `transformers` path is documented.
-- **Trace on Strata's NVFP4 W4A8 build now.** Not possible: P2 and P3 are unmerged (ledger Track 3b), and no Q/K/V dump
-  from Strata exists.
+- **Trace on Strata's NVFP4 W4A8 build now.** Not possible: no Q/K/V dump from Strata exists. (When this ADR was
+  written, P2 and P3 were also unmerged; since 2026-12-03 they are carried in the pinned build `7a6400b01`, ledger
+  Track 3b.)
 - **Record the deferral as ERRATA rows, as DKV-01..03 did** (the form #41 Turn 3 §7 named). Rejected: DKV-01..03 pruned
   the RFC text in the same change. A `superseded` row beside RFC text that still specifies the mechanism would make the
   two documents disagree. If Phase -1B shows a mechanism has no reach, its text is pruned and its row written then.

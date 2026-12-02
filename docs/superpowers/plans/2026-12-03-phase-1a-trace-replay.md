@@ -25,8 +25,10 @@ reference.
   [CONVERGED] at Turn 8.
 - [Turn 9](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7360998837) is the maintainer's rulings on
   Turn 8's refinements. It reverses two of them (capped traces in the gate, the 0.8 projection) and adds the prompt, the
-  seed and the 100-row rule. These are maintainer rulings, open to objection on #41; none had been raised when this
-  plan was written.
+  seed and the 100-row rule. The external agent accepted them in [Turn 10](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7361426788).
+- Amendment round, [Turn 11](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7361823229) to [Turn 13](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7361916702), both sides [CONVERGED]: a
+  second gate selector (E7, groups by `max`), two selection diagnostics, the selected-ids log, the `L` bins aligned, and
+  section I accepted item by item (Turn 12).
 - The developer's instruction to brainstorm the plan on #41 without `/grill-me`
   ([comment](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7360209400)).
 - `docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`.
@@ -53,8 +55,9 @@ reference.
   of one shared card, 169 with the re-read. The levers are batched generation, and generation on Colab by the cost rule
   (`research.md` §4); a generation card other than the 5060 Ti is recorded in the text's own label. The replay stays on
   the 5060 Ti. The smoke run measures the real rate.
-- **Engine state, for the optional W4A8 check only:** the DKV engine baseline is **pending** at Strata-xeno
-  `dkv/p23-integration` `7a6400b01`, subject to a short check on card 1. Phase -1A does not use the engine.
+- **Engine state, for the optional W4A8 check only:** the DKV engine baseline is **pinned** at Strata-xeno
+  `dkv/p23-integration` `7a6400b01` (Strata-xeno#347 c7361464639; the check ran on card 0). P1 is still open there (HF
+  above 8K not run; ledger Track 3b). Phase -1A does not use the engine.
 
 ## Review focus
 
@@ -137,7 +140,7 @@ The failure modes most likely to make a result wrong without any test failing, a
 - **Axis 1 as run:**
   - per GQA group, the max over its heads of an exact fp32 box bound on keys after QK-Norm and before RoPE;
   - the 192 unrotated dims use a plain `[K_min, K_max]` box, and the 64 rotary dims add the RFC's exact rotation slack;
-  - groups are summed;
+  - groups are summed (E5, E6: the RFC default, `master-plan.md:77`) or maxed (E7: the RFC's named ablation, `:78`);
   - no value-norm term and no INT8;
   - top `M` = 32 eligible pages per layer per step.
 - **The Oracle:** the top `M` eligible pages by true attention mass summed over the 16 query heads.
@@ -164,9 +167,10 @@ The failure modes most likely to make a result wrong without any test failing, a
 | E3 | dense | — | `q4_0` | the comparator DKV must beat |
 | E4 | Oracle, `M` = 32 | Foveated | bf16 | **premise gate**: the best selection, no quantisation |
 | E5 | Axis 1, `M` = 32 | Foveated | bf16 | isolates sparsity and selector error from quantisation |
-| E6 | Axis 1, `M` = 32 | Foveated | `q8_0` | **fidelity gate**: the KV that DKV ships |
+| E6 | Axis 1 (`sum`), `M` = 32 | Foveated | `q8_0` | **fidelity gate**: the KV that DKV ships |
+| E7 | Axis 1 (`max`), `M` = 32 | Foveated | `q8_0` | **fidelity gate, second pre-registered selector** |
 
-That is 6 forwards per question over the window (E1, plus five arms beside it). Fidelity runs at `M` = 32 only; the
+That is 7 forwards per question over the window (E1, plus six arms beside it). Fidelity runs at `M` = 32 only; the
 selection metrics in F cover the other `M`.
 
 ## F. Online logs (Pass 1 and the Axis 1 arms); no raw tensors except `(Q, K)` on 2 development questions
@@ -175,11 +179,20 @@ selection metrics in F cover the other `M`.
   - Oracle and Axis 1 Mass Recall, per-head minimum and p10;
   - with buffer `B = M` holding the previous step's selection: misses and Temporal Page Reuse, for `M` ∈ {16, 32, 48, 64};
   - **KV-ECC** S1 (`ρ_coarse`);
-  - the ids of Oracle pages Axis 1 missed, with the window's `token_ids`.
-- **Per step (E5, E6):** S2 (`Δ_logit`, `p_1`, `p_1 − p_2`) beside the actual KL and a top-1 flip flag, for offline
+  - the ids of Oracle pages Axis 1 missed, with the window's `token_ids`;
+  - the ids of the **selected** pages, for Pass 1's selection, E6's and E7's (for offline promotion and admission
+    simulation).
+- **Per step (E5, E6, E7):** S2 (`Δ_logit`, `p_1`, `p_1 − p_2`) beside the actual KL and a top-1 flip flag, for offline
   ROC curves. No threshold is set.
 - **Per page, query head and layer:** bound tightness (`bound − max_{i∈p} q·k_i`), split rotary / unrotated, stored as
   histograms.
+- **Selection-only aggregations (diagnostic):** Mass Recall for `sum`, `max`, and the per-head self-normalised score
+  `logsumexp_h(U_{h,p}/√d − logsumexp_{p'}(U_{h,p'}/√d))`, where `U` is the bound and `p'` runs over eligible pages. It is
+  invariant to a constant per-head shift (#41 Turn 12, checked in Turn 13). It is never a selector.
+- **Granularity at an equal budget (diagnostic):** 8,192 exact (token, KV head) slots per layer. All-KV-Head pages
+  (32 × 64 × 4), per-KV-head pages (each KV head picks 32 pages of 64; Oracle and Axis 1), and `P` = 1 (each KV head picks
+  2,048 tokens; Oracle only, since at `P` = 1 Axis 1 equals the Oracle). This headroom ignores the cost of selecting at
+  that granularity.
 - **Selection only, at `P` ∈ {16, 32, 64} with equal `M·P`:** Mass Recall and misses. These are diagnostics with no gate;
   they answer the `[Dev]` note on `P` = 64 looseness.
 - **Census column:** the distinct 8-gram ratio over the window.
@@ -187,9 +200,9 @@ selection metrics in F cover the other `M`.
 ## G. Gates (held-out gate set only; fixed 2026-12-03 on #41, except the plan calls listed in section I)
 
 **G1 — misses.**
-- **Measure:** E6's own selection (Axis 1, `M` = 32, `B = M`, with E6's queries), not Pass 1's dense-query selection.
-  This is the plan's call: it measures the selection DKV would make in the arm it ships. Per question, the mean misses
-  per step per layer over the window.
+- **Measure:** E6's own selection (Axis 1 `sum`, `M` = 32, `B = M`, with E6's queries), not Pass 1's dense-query
+  selection; or E7's own selection when E7 carries the route (the table below). It measures the selection DKV would
+  ship. Per question, the mean misses per step per layer over the window.
 - **Pass:** the median across the gate set ≤ **5.05**. The p90 is reported.
 - **Source:** the formula `BW · T_budget / (np · L_full · page_bytes)` with:
   - BW = 60 GB/s (assumed, RFC `:143`). DDR5 and not PCIe, because **CPU-First on Miss** serves a miss from Host RAM
@@ -201,7 +214,7 @@ selection metrics in F cover the other `M`.
   - page = 139,264 B (`q8_0`).
 - At `M` = 32 this is reuse ≥ 84.2%. The gate is re-read when Phase 1 measures BW and the step time.
 
-**G2 — premise (E4) and G3 — fidelity (E6), each against E3.**
+**G2 — premise (E4) and G3 — fidelity (E6, and E7), each against E3.**
 - **Per question:** the mean per-token logit KL against E1 over the window. The p99 is reported.
 - **The paired sign test** across the gate set drops ties (`n_eff` = wins + losses):
   - **pass:** the arm is lower on at least 2 more questions than E3 is, one-sided p < 0.05;
@@ -210,6 +223,8 @@ selection metrics in F cover the other `M`.
 - **Inconclusive** is read once more, on the re-read pool (A, C5), alone and never pooled. A second inconclusive counts
   as **not passed**: no Phase 0 PRD follows, and the result goes back to #41. There is no third reading.
 - **Minimum sample:** 40 questions in the gate set (26 of 40 gives p = 0.040).
+- **Two pre-registered fidelity tests** (E6 and E7) each use p < 0.05, so G3 has two chances to pass. This is stated,
+  not corrected for.
 
 **Reading the outcome (routing to Phase -1B; no new gate):**
 
@@ -219,10 +234,11 @@ unread re-read). In the table, "fails" means stop or not passed.
 | E4 premise | E6 fidelity | G1 | Meaning | Next |
 |---|---|---|---|---|
 | pass | pass | pass | the premise holds at `M` = 32 | the Phase 0 PRD (ADR 0002) |
-| pass | fails | any | selection is the gap | Phase -1B selection arms (#41 Turn 6 §2.4): `P` = 32 if F's `P` diagnostic closes the gap; Axis 2 with the 75/25 split and **Boundary Halo**, and the Page Map idea, if the missed-page log shows reach |
+| pass | E6 does not pass, E7 passes | read on E7 | `max` selects better than `sum` | the Phase 0 PRD names `max` (if G1 on E7 passes; else the promotion row below) |
+| pass | both fail | any | selection is the gap | Phase -1B selection arms (#41 Turn 6 §2.4): `P` = 32 if F's `P` diagnostic closes the gap; Axis 2 with the 75/25 split and **Boundary Halo**, and the Page Map idea, if the missed-page log shows reach |
 | pass | pass | fails | selection works but misses too often | Phase -1B promotion policy (`B = 2M`) |
 | fails | — | — | the premise fails at `M` = 32 | the design stops as specified (ADR 0002) |
-| inconclusive, or E6 inconclusive | — | — | not yet read | the re-read (C5); then this table again |
+| inconclusive, or E6 / E7 inconclusive with neither passing | — | — | not yet read | the re-read (C5); then this table again |
 
 S1/S2 ROC curves that separate top-1 flips feed **KV-ECC** calibration in Phase -1B. The first Phase -1B arm, once
 Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,048.
@@ -231,9 +247,8 @@ Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,
 
 **Status words:**
 - **derived:** follows from mathematics, the config or the hardware;
-- **fixed:** fixed before data, 2026-12-03, on #41. Values from Turns 6-8 are accepted by both agents. The Turn 9
-  rulings (prompt, seed, 100 development rows, the ordered rule in C4, the capped stratum) are the maintainer's, open to
-  objection;
+- **fixed:** fixed before data, 2026-12-03, on #41, accepted by both agents (Turns 6-8; the Turn 9 rulings in Turn 10;
+  the amendment round in Turns 11-13);
 - **assumed:** a hardware-sheet or engine figure, labelled until measured;
 - **open:** not needed before Phase -1A data.
 
@@ -247,7 +262,8 @@ Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,
 | RFC §6 Phase -1 gates 1-2 (reuse ≥ 85%, miss ≤ 5) | superseded for Phase -1A | replaced by G1 (5.05 misses; reuse ≥ 84.2% at `M` = 32) |
 | `np` | fixed | 13: the RFC's multi-slot configuration (`master-plan.md:194`) and the slot count behind the README's "np 13" premise (`README.md`, "Notes carried from mip-research") |
 | Development census size | fixed | the first 100 development rows in hash order |
-| `L` bins | fixed | 16-20K, 20-24K, 24-28K, 28-32K tokens |
+| `L` bins | fixed | `< 16K` (fallback only), 16-20K, 20-24K, 24-28K, 28-32K, `> 32K` (capped) |
+| Group aggregation | fixed | `sum` for E5 / E6 and `max` for E7: the RFC's default and its named ablation (`master-plan.md:77-78`) |
 | `W_recent`, sink | fixed | 1,024 (fallback 512, once) and 64; a stated departure from `:53` |
 | Window, exercised bound | fixed | 512 steps; `</think>` ≥ 16,192 (13,632 at the fallback) |
 | Generation cap, seed, sampling | fixed | 32,768; `20261203`; the preset in B |
@@ -313,22 +329,23 @@ Smoke run first. **Blocked by:** slice 2.
 **Blocked by:** slice 3, and #45 (the census is the first reading of trace data).
 
 **Slice 5 — every arm end to end on development questions.**
-- **What runs:** Pass 1 with every log in F, E2-E6, and the selection curves over `M` and `P`, all on the exercised development questions.
+- **What runs:** Pass 1 with every log in F, E2-E7, and the selection curves over `M` and `P`, all on the exercised development questions.
 - **What it is for:** finding and fixing harness bugs here, where reading is allowed. No gate is read on development.
 - **The slice ends** by recording the harness commit that slice 6 must use.
 
 **Blocked by:** slice 4.
 
-**Slice 6 — the held-out replay, once.** Pass 1 and E2-E6 over the held-out gate set and the capped stratum, at slice 5's recorded harness commit. A bug found after this run is reported, not fixed and re-read (`research.md` §3). **Blocked by:** slice 5.
+**Slice 6 — the held-out replay, once.** Pass 1 and E2-E7 over the held-out gate set and the capped stratum, at slice 5's recorded harness commit. A bug found after this run is reported, not fixed and re-read (`research.md` §3). **Blocked by:** slice 5.
 
 **Slice 7 — the report.**
 - G1-G3 and the routing table;
+- a note that the Gated DeltaNet state enters each window as exact bf16, unlike a fully quantised run in Phase 0;
 - every result by stratum and `L` bin, with its build label and denominators;
 - if G2 or G3 is inconclusive: generate the re-read pool (C5) and replay it at slice 5's harness commit, then report it alone.
 
 It is posted on #48 and #41, and the ledger is updated. **Blocked by:** slice 6.
 
-## I. Calls made while writing the plan (not agreed on #41; open to objection there)
+## I. Calls made while writing the plan (put to the external agent in #41 Turn 11; each accepted in Turn 12)
 
 - **Slices 5 and 6:** every arm runs end to end on development questions before held-out is replayed once, at a recorded
   harness commit. #41 Turn 7 listed "Pass 1" and "the fidelity arms" as slices; this order exists so no bug is fixed
@@ -336,5 +353,5 @@ It is posted on #48 and #41, and the ledger is updated. **Blocked by:** slice 6.
 - **Quantised arms:** the bf16 prefill's KV is quantised and dequantised at the window start, new tokens as appended, and
   recurrent state is left as computed.
 - **The re-read pool:** its held-out half only; below 40 exercised, it is "unread" and counts as not passed.
-- **G1** reads E6's own selection, not Pass 1's.
+- **G1** reads E6's own selection, not Pass 1's (E7's when E7 carries the route).
 - **Seed `20261203`**, and the `L` bins.
