@@ -6,6 +6,16 @@
 
 ---
 
+## DKV-10 scope corrected to one query head (2026-12-03), branch `docs/41-dkv10-per-head`
+
+**Goal:** DKV-10 as merged in #58 said centering keeps the page order on unrotated dims. That holds per query head only; the RFC's `Score_group` takes a max over a group's heads, whose shifts `q_h·μ` differ, so the order can change there too.
+
+**Shipped:** the DKV-10 row and the RFC `:114` clause name the per-head scope.
+
+**Validation:** CPU check, 4 groups × 4 query heads × 192 unrotated dims × 8 pages, top-4 order changed in 657 of 4,000 trials, 0 of 4,000 with `q_h·μ` added back per head ([#41 Turn 14](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7362392097)); `sh scripts/check-docs.sh`.
+
+---
+
 ## Phase -1A plan amendment, DKV-10, ledger idea rows (2026-12-03), branch `docs/48-phase-1a-amend`
 
 **Goal:** land #41 Turns 10-13 (both sides [CONVERGED]; one new precedence rule for E6 / E7 is listed in plan section I as not yet accepted): a second pre-registered selector, two selection diagnostics, the selected-ids log, one erratum, and idea rows; and clear the stale engine sentences after #57.
