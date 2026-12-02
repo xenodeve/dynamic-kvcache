@@ -1,7 +1,7 @@
 {
   "t4": true,
   "verify": "sh scripts/check-docs.sh",
-  "autoMerge": false,
+  "autoMerge": true,
   "requireGreenCI": false,
-  "note": "Marker that flags this as a T4 repo — the hooks fire only when this file is present. \"verify\" is the FAST local ship gate that t4-gate runs before `gh pr merge`; it is the same command as the `docs` job in .github/workflows/t4-verify.yml. The repo has no code yet (RFC stage), so the gate checks docs only; extend both together when Phase -1 code lands. \"requireGreenCI\" stays false because the CI checks are enforced by the GitHub ruleset instead."
+  "note": "Marker that flags this as a T4 repo — the hooks fire only when this file is present. \"verify\" is the FAST local ship gate that t4-gate runs before `gh pr merge`; it is the same command as the `docs` job in .github/workflows/t4-verify.yml. The repo has no code yet (RFC stage), so the gate checks docs only; extend both together when Phase -1 code lands. \"requireGreenCI\" stays false because the CI checks are enforced by the GitHub ruleset instead. \"autoMerge\" is true by the developer's ruling of 2026-12-02 (merge once the t4-dev-workflow is complete): it skips only the review-confirmation ask before `gh pr merge`; verify still runs, and a PR touching an enforcement path (.claude/, .githooks/, .github/workflows/, docs/adr/) still asks."
 }

@@ -6,6 +6,19 @@
 
 ---
 
+## Research rules adopted from mip-research (2026-12-02), branch `docs/11-research-rules`
+
+**Goal:** the developer asked for every development and research rule from mip-research that DKV needs or can use.
+
+**Shipped:** `docs/agents/research.md` (11 sections, source `93a5170`), `docs/ERRATA.md`, a `CLAUDE.md` pointer, a survey-manifest entry, a ledger row for the parked merge-rule decision.
+
+**Validation:** `sh scripts/check-docs.sh` → ok; `engine_lock.py status --gpu 1` and `tools/igc/answer_check.py` exist as cited (run / listed).
+
+**Decided in the same PR:** the merge rule left open here was decided by the developer (2026-12-02): merge once the
+`t4-dev-workflow` is complete; `.claude/t4.json` `"autoMerge": true`, and its ledger row was closed (`docs/agents/research.md` §11).
+
+---
+
 ## ADR 0001: engine and model (2026-12-02), branch `docs/9-adr-0001-engine`
 
 **Goal:** record the developer's choice of Strata-xeno + Qwen3.5-4B NVFP4 (single GPU), which RFC §1 left open.
