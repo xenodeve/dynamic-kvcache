@@ -22,7 +22,8 @@ All exist on GitHub (checked 2026-12-02); `bug` is GitHub's default label, the r
   `tech-debt`, `security`, `Optimization`, `Cleanup`, `Feature`, `Test`.
 - **Severity** — one per bug / security issue: `critical`, `Major`, `Minor`.
 - **Lifecycle** — `Latent` (exists, not yet manifested), `Dormant` (real but deprioritised).
-- **Other** — `dependencies` (Dependabot PRs).
+- **Other** — `dependencies` (Dependabot PRs); `has-errata` (an issue holding a claim listed in `docs/ERRATA.md`, with a
+  banner at the top of its body; `docs/agents/research.md` §9).
 - **Component** — none yet; add one per code area when Phase -1 code exists.
 
 ## Conventions

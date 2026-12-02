@@ -47,6 +47,7 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
+| Merge rule while Actions are locked: mip-research needs the developer's word per merge into `main`; DKV has the same lock (#3) | 🟡 | developer decision | #11; `docs/agents/research.md` §11 |
 | Enable pre-push guards in each clone | 🟡 | per clone | `git config core.hooksPath .githooks` |
 | Restore CI: Actions blocked by an account billing lock; ruleset requires no checks meanwhile | 🟡 | developer fixes billing | #3 → re-run `T4 verify`, add `docs` + `guards` as required checks, drop the `pre-push` check-docs line, set CLAUDE.md back |
 

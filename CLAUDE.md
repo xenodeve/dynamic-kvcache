@@ -22,9 +22,10 @@ CONTEXT.md                system context (bilingual)
 UBIQUITOUS_LANGUAGE.md    canonical glossary (bilingual)
 PRODUCT.md                product brief: who it is for, what success means (bilingual)
 docs/OPEN-WORK-LEDGER.md  everything still open, tracked and untracked
+docs/ERRATA.md            claims withdrawn, corrected, unconfirmed or superseded
 DONE.md                   ship log, newest on top
 Obsidian-dynamic-kvcache/ team memory vault; Home.md is the index
-docs/agents/              workflow, tracker, label and domain-doc conventions
+docs/agents/              workflow, tracker, label, domain-doc and research rules
 docs/adr/                 architecture decision records
 docs/reports/             post-mortems, impact register, bug catalog, survey manifest
 docs/superpowers/         design specs and implementation plans
@@ -50,6 +51,12 @@ There is no build, lint or test command yet. When Phase -1 code lands, add them 
 2. `docs/OPEN-WORK-LEDGER.md` — open work. 🔴 rows are MD-only and do not show in `gh issue list`.
 3. The GitHub issue you are picking up (`gh issue view <n> --comments`).
 4. `DONE.md`, `docs/reports/survey-manifest/` — only when the task needs history or prior scans.
+
+## Research rules
+
+**How DKV is researched, measured and reported, and how this PC's GPUs are shared with MIP:**
+`docs/agents/research.md` (adapted from mip-research). Before any GPU use: the shared `engine.lock`, `nvidia-smi`
+and `tasklist` (§6). Before any live run: the nine-item test report (§5). Every result carries its build label (§7).
 
 ## Routing — `using-t4` is the standing default
 
@@ -87,7 +94,7 @@ work is delegated to Codex / Gemini through `clink-subagents` by default. Two ru
 - **Chat and reports to the developer are Thai.** Code, commit messages and comments are English.
 - Glossary terms in `UBIQUITOUS_LANGUAGE.md` are used exactly; an "alias to avoid" is a defect.
 - Conventions: `docs/agents/workflow.md`, `docs/agents/issue-tracker.md`,
-  `docs/agents/triage-labels.md`, `docs/agents/domain.md`.
+  `docs/agents/triage-labels.md`, `docs/agents/domain.md`, `docs/agents/research.md`.
 
 ## What is enforced, and where
 
