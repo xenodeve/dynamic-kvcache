@@ -1,8 +1,9 @@
-# Dynamic KVCache (DKV): Dual-Axis Tiered Paging Architecture (v2.2)
+# Dynamic KVCache (DKV): Dual-Axis Tiered Paging Architecture (v2.3)
 
 > เดิมชื่อ: Hybrid Dual-Axis Tiered KV Cache: Near-Lossless Memory Compression & Long-Context Recall Architecture (v2.2)
 
-> **สถานะเอกสาร:** Architecture RFC v2.2 (Locked for Phase -1 — ปิดครบทุกช่องว่างระดับสเปก: เพิ่ม Chunked Prefill & Offload Pipeline, ล็อกสูตรรวมคะแนนข้าม GQA Groups, และระบุแหล่ง Q/K Trace + เงื่อนไขความยาว > 8K tokens สำหรับ Phase -1)  
+> **สถานะเอกสาร:** Architecture RFC v2.3 (2026-12-02 ตาม Update Brief ของผู้พัฒนา ซึ่งเขียนไว้เป็น "v2.1 → v2.2" และนำมาลงบน v2.2 ของ repo นี้: เพิ่ม **Foveated Coarse-to-Fine Global Overview (`K_mean / V_mean`)**, **Engine-Internal Advance Prefetch Signals (Signal A / B / C)** และเกณฑ์วัดใหม่ใน Phase -1 และ Phase 1)  
+> **v2.2:** Architecture RFC v2.2 (Locked for Phase -1 — ปิดครบทุกช่องว่างระดับสเปก: เพิ่ม Chunked Prefill & Offload Pipeline, ล็อกสูตรรวมคะแนนข้าม GQA Groups, และระบุแหล่ง Q/K Trace + เงื่อนไขความยาว > 8K tokens สำหรับ Phase -1)  
 > **เป้าหมายหลัก:** ลดการใช้ VRAM ของ KV Cache ลง 80–95% โดยรักษาความแม่นยำใกล้เคียง Full KV (Near-Lossless) ผ่านการจัดเก็บแบบ **3-Tier Hierarchy (VRAM Hot Ring – Host RAM Warm Pool – NVMe SSD Cold Store)** ผสานระบบเลือกหน้า KV แบบ **Dual-Axis (GPU Key Bounding Box + CPU N-gram Inverted Index)** สำหรับงาน **High-Concurrency / Multi-Slot Serving**, **Extended Context (262K–1M+)** และ **Pure Transformers ขนาดกลาง–ใหญ่ (14B–32B+)**
 
 ---
@@ -11,7 +12,7 @@
 
 ### ขอบเขตความรับผิดชอบ (Engine Feature vs MIP Protocol)
 - **เป็นฟีเจอร์ระดับ Inference Engine (`llama.cpp` patch หรือ `Strata-xeno`):** ทำงานในชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring manager
-- **ไม่ใช่ MIP module และไม่ขัด `AGENTS.md`:** ไม่ได้อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP — ตัว **MIP เป็นผู้รับผลประโยชน์ (Beneficiary)** ในแง่ที่ได้จำนวน concurrent slots มากขึ้นและบริบทยาวขึ้นต่อการ์ดจอ 1 ใบ
+- **ไม่ใช่ MIP module และไม่ขัด `AGENTS.md`:** ไม่ส่ง hidden state ของโมเดลออกไปยัง MIP Protocol และไม่ผ่าน token channel ของ MIP (ภายใน engine มีเพียง **Signal A** ที่อ่าน residual hidden state ชั่วคราว $h_{\text{mid}}$ เพื่อทำ KV Prefetch & Attention Scheduling ของ engine เอง เป็นกลไก Engine-Internal เท่านั้น) — ตัว **MIP เป็นผู้รับผลประโยชน์ (Beneficiary)** ในแง่ที่ได้จำนวน concurrent slots มากขึ้นและบริบทยาวขึ้นต่อการ์ดจอ 1 ใบ
 
 ### คอขวดจริงของ KV Cache และจุดที่ระบบนี้โชว์พลังชัดที่สุด
 1. **บนโมเดล Hybrid ขนาดเล็กอย่าง [Qwen3.5-4B](https://github.com/codespaceDrifter/qwen3.5_interp/blob/main/qwen_architecture.md)** (8 ชั้น Full Attention): จากการวัดจริง KV Cache กินเพียง **~21.5 KB/token ที่ `q8_0`** (หรือ **~32–40 KB/token ที่ FP16** → 262K tokens = ~5.6–10.5 GB) ซึ่ง 1 session เดี่ยวยังพอใส่ในการ์ดจอ 16 GB ได้ **จุดคุ้มทุนหลักบน 4B จึงอยู่ที่ High-Concurrency / Multi-Slot (`-np 13`, หลาย session พร้อมกันกิน 70–130+ GB)** และ **บริบทขยาย 512K–1M+**
@@ -24,7 +25,8 @@
 3. **Hybrid-Aware Prefetch Window:** ใช้ช่วงเวลาคำนวณของ 3 ชั้น Gated DeltaNet ที่คั่นระหว่าง Full Attention ใน Qwen3.5-4B เป็นหน้าต่างสำหรับ **Speculative Prefetch**
 
 ### สิ่งที่ระบบนี้ "ไม่" เคลม (Explicit Limitations)
-- **ไม่เป็น Lossless 100% บนงาน Dense Global Synthesis:** งานที่ต้องอ่านและเฉลี่ยความสำคัญเท่าๆ กันทุกบรรทัดทั้ง 200K tokens ไม่ใช่จุดแข็งของ Sparse Page Recall ระบบนี้เน้น Near-Lossless บนงาน **Fact/Needle Recall, Multi-Hop QA, Long Reasoning และ Codebase Tracking**
+- **ไม่เป็น Lossless 100% บนงาน Dense Global Synthesis:** งานที่ต้องอ่านและเฉลี่ยความสำคัญเท่าๆ กันทุกบรรทัดทั้ง 200K tokens ไม่ใช่จุดแข็งของ Sparse Page Recall ระบบนี้เน้น Near-Lossless บนงาน **Fact/Needle Recall, Multi-Hop QA, Long Reasoning และ Codebase Tracking** ตั้งแต่ v2.3 หน้าเย็นไม่ถูกตัดเป็นน้ำหนัก `0` อีกต่อไป แต่ยังเห็นเป็นภาพรวมหยาบผ่าน **Foveated `(K_mean, V_mean)`** (ชั้นที่ 2) จึงลดข้อจำกัดด้านภาพรวมเอกสาร แต่ยังไม่ครอบคลุมงานสรุปรายละเอียดระดับทุกประโยค
+- **ไม่ใช้ Streaming Online-Softmax Full-KV Fallback จาก Host RAM ใน v2.3 (Explicit Non-Goal):** ช้าเกินไปสำหรับ real-time decode (~200–300 ms/step)
 - **ไม่ยุ่งกับชั้น Recurrent / Linear State:** บนโมเดล Hybrid จัดการเฉพาะชั้น Full Attention ที่มี KV Cache เท่านั้น
 
 ---
@@ -36,7 +38,7 @@
 
 | ระดับชั้น | สิ่งที่เก็บอยู่จริง | ความละเอียด | หน้าที่เชิงระบบ |
 | :--- | :--- | :--- | :--- |
-| **Tier 0: VRAM (Hot)** | 1. `System Sink + Recent Window` (2K–4K tokens)<br>2. **Page Key-Summary (`K_min`, `K_max`)** ของทุกหน้าในบริบท<br>3. **Delta-Page Ring Buffer** (Active Recalled Pages เช่น 32–64 หน้าต่อชั้น) | 1. FP16/BF16 หรือ `q8_0`<br>2. INT8 (เล็กกว่า Full K 32–64 เท่า)<br>3. FP16/BF16 หรือ `q8_0` | คำนวณ Attention แบบ Exact บนหน้าที่ถูกเลือก โดยใช้ VRAM รวมเพียง ~5–15% ของ KV เต็ม |
+| **Tier 0: VRAM (Hot)** | 1. `System Sink + Recent Window` (2K–4K tokens)<br>2. **Page Key-Summary (`K_min`, `K_max`)** ของทุกหน้าในบริบท<br>3. **Delta-Page Ring Buffer** (Active Recalled Pages เช่น 32–64 หน้าต่อชั้น)<br>4. **Foveated Summary (`K_mean`, `V_mean`)** หน้าละ 1 คู่ ของทุกหน้าในบริบท (v2.3) | 1. FP16/BF16 หรือ `q8_0`<br>2. INT8 (เล็กกว่า Full K 32–64 เท่า)<br>3. FP16/BF16 หรือ `q8_0`<br>4. `1/P` ของ KV เต็ม (≈ +0.09 GB ที่ 262K บน Qwen3.5-4B `q8_0`) | คำนวณ Attention แบบ Exact บนหน้าที่ถูกเลือก โดยใช้ VRAM รวมเพียง ~5–15% ของ KV เต็ม |
 | **Tier 1: Host RAM (Warm)** | **Full-Precision KV Pages** ของ active sessions + **In-RAM N-gram Inverted Index** | FP16/BF16 หรือ `q8_0` | รับภาระส่ง **Delta Pages** ข้าม PCIe เข้า VRAM ระหว่าง decode เพื่อไม่ให้เกิด NVMe stall |
 | **Tier 2: NVMe SSD (Cold)** | Cold KV Pages ของบริบทยาวมาก, High-Concurrency Slots และ Paused Session Snapshots | Page-Aligned Binary | เก็บ KV เต็มแบบถาวรต่อ session ภายใต้เพดานพื้นที่ที่ผู้ใช้กำหนด (`max_kv_ssd_gb`) |
 
@@ -72,12 +74,24 @@
    - จำกัดโควตาไม่เกิน **25% ของ `M`** จัดอันดับด้วย `IDF × Score_page`
 3. **Zero-RoPE-Shift Exactness:** ทุกหน้าที่ดึงกลับคือ KV Page ต้นฉบับจาก trajectory เดิม จึงมีตำแหน่ง RoPE และ causal context ตรง 100% โดยไม่ต้อง recompute
 
+#### Foveated Coarse-to-Fine Global Overview (`K_mean / V_mean`) — v2.3
+- **แนวคิด:** แทนที่จะตัด Cold Pages อีก ~95% ทิ้งเป็นน้ำหนัก `0` ใน Attention ให้เก็บเวกเตอร์สรุป **`(K_mean, V_mean)`** หน้าละ 1 ตัวไว้ใน VRAM ตลอดเวลา เพื่อให้โมเดลเห็น "ภาพรวมหยาบ ๆ ของทั้ง 262K tokens" ทุก step (**Coarse Overview**) ขณะที่ Top-M Active Pages + N-gram Pinned Pages คำนวณด้วย **Exact 64-token KV** (**Fine Exact View**)
+- **Self-Zooming ระหว่าง `<think>`:** โมเดลอ่านภาพรวมทั้งเอกสารจาก `(K_mean, V_mean)` แล้วเมื่อเริ่มเอ่ยถึงหัวข้อ/ตัวแปรเฉพาะจุดใน `<think>` ตัว `Q_t` + **Window Pin** จะ promote หน้านั้นขึ้นมาเป็น Exact 64-token KV อัตโนมัติ พอใช้งานเสร็จก็ยุบกลับเป็น `(K_mean, V_mean)`
+- **ข้อกำหนดคณิตศาสตร์บังคับ (ห้ามทำ Post-RoPE Mean ตรง ๆ):**
+  1. **Pre-RoPE Mean + Mid-Page RoPE:** คำนวณ `K_mean` จาก **Pre-RoPE Key** ของทั้ง `P = 64` tokens ในหน้า แล้วค่อยหมุนด้วยตำแหน่งกลางหน้า (`pos_mid = page_start + P/2`) เพื่อป้องกัน RoPE high-frequency rotation cancellation ที่ทำให้ `||K_mean||` หดตัว
+  2. **Log-Count Softmax Weighting:** ใน logit ของหน้าเย็น (`Q · K_mean`) ต้องบวก **`+ ln(P)`** (สำหรับ `P = 64` คือ `+ ln(64) ≈ +4.16`) เพื่อให้ 1 summary vector มีน้ำหนักใน Softmax เทียบเท่ากับ `P` tokens จริง
+- **ต้นทุน VRAM (ตัวเลขใน RFC, Qwen3.5-4B `q8_0`, 262K = 4,096 หน้า):** `(K_mean, V_mean)` = `1/64` ของ `5.6 GB` ≈ **`+0.09 GB` (~90 MB)** รวม VRAM Tier 0 ต่อ 1 session × 262K จาก `~0.35 GB` เป็น **`~0.44 GB`** โดยไม่เพิ่ม PCIe transfer เลย
+- **Explicit Non-Goal:** ไม่ใช้ Streaming Online-Softmax Full-KV Fallback จาก Host RAM ใน v2.3 (ช้าเกินไป ~200–300 ms/step สำหรับ real-time decode)
+
 ---
 
 ### ชั้นที่ 3: Two-Path Transfer (Speculative Prefetch vs Blocking Demand Fetch)
 เพราะ $Q_t^{(\ell)}$ ใน Axis 1 เกิดขึ้นหลังชั้นก่อนหน้าคำนวณเสร็จ **หน้าที่เพิ่งเปลี่ยนใหม่จาก $Q_t^{(\ell)}$ จึง prefetch ล่วงหน้าก่อนถึงชั้น `ℓ` ไม่ได้** ระบบจึงแยกเส้นทางโอนข้อมูลผ่าน PCIe เป็น 2 เส้นทาง (วัด exposure ตามโมเดลของ [SlackTier (arXiv:2611.13413)](https://arxiv.org/html/2611.13413v1)):
 
-1. **Path 1 — Speculative Async Prefetch (ซ่อนในหน้าต่าง 3 ชั้น DeltaNet ได้จริง):** โอนล่วงหน้าแบบ non-blocking สำหรับหน้าที่รู้หรือคาดการณ์ได้ก่อนถึงชั้น `ℓ` ได้แก่ (a) หน้าจาก **Axis 2 (CPU N-gram Pin)** และ (b) หน้าที่คาดการณ์จาก **step ก่อนหน้า** หรือ **proxy query จาก hidden state ชั้นก่อนหน้า** (แนวทาง [InfiniGen (arXiv:2406.19707)](https://arxiv.org/abs/2406.19707))
+1. **Path 1 — Speculative Async Prefetch (ซ่อนในหน้าต่าง 3 ชั้น DeltaNet ได้จริง):** โอนล่วงหน้าแบบ non-blocking สำหรับหน้าที่รู้หรือคาดการณ์ได้ก่อนถึงชั้น `ℓ` ได้แก่ (a) หน้าจาก **Axis 2 (CPU N-gram Pin)** และ (b) หน้าที่คาดการณ์จาก **step ก่อนหน้า** หรือ **proxy query จาก hidden state ชั้นก่อนหน้า** (แนวทาง [InfiniGen (arXiv:2406.19707)](https://arxiv.org/abs/2406.19707)) แหล่งสัญญาณล่วงหน้า 3 ระดับ (v2.3; ทุกตัวเป็น Zero-Training, Zero Second Model):
+   - **Signal A (Primary) — Mid-DeltaNet Proxy Query ($\hat{Q}_t^{(\ell)}$):** หลังจบ Gated DeltaNet ชั้นที่ 1 (เหลืออีก **2 ชั้น DeltaNet** ให้ซ่อนเวลา PCIe DMA) นำ residual hidden state ชั่วคราว $h_{\text{mid}}$ คูณ $W_Q^{(\ell)}$ แบบย่อ (แนวทาง InfiniGen) เพื่อสร้าง Proxy Query $\hat{Q}_t^{(\ell)}$ มาสแกน `K_min/K_max` แล้วสั่ง Async PCIe DMA ดึง **Delta Pages** มารอก่อนถึงชั้น Full Attention `ℓ`
+   - **Signal B — Early Token & Optional MTP-Ahead N-gram Pin:** ต้น step (ก่อน Layer 0) ใช้ `token_t` ที่เพิ่งเลือกยิง CPU N-gram Pin สั่ง prefetch ทันทีก่อนเริ่ม forward pass และ (Optional, รุ่นที่มี MTP Head เช่น Qwen3.5-4B) ทดลองใช้ draft tokens (`t+1, t+2`) จาก MTP head ยิง N-gram Pin ล่วงหน้าข้าม 1–2 decode steps (เก็บเป็น ablation arm แยก)
+   - **Signal C — Coarse-to-Fine Cross-Layer Lookahead:** หน้าเย็นที่คะแนน `Q · K_mean` พุ่งสูงขึ้นในชั้น Full Attention `ℓ - 1` (แม้ยังไม่ติด Top-M ของชั้นนั้น) ให้เข้าคิว Speculative Prefetch ล่วงหน้าสำหรับชั้น `ℓ` หรือ step `t+1`
 2. **Path 2 — Blocking Demand Fetch (สำหรับ Delta Pages ที่คาดพลาด):** เมื่อคำนวณ $Q_t^{(\ell)}$ เสร็จแล้วพบหน้าใหม่ที่ไม่อยู่ใน VRAM Ring Buffer และไม่ได้ถูก speculative prefetch ไว้ จะโอนแบบ **blocking DMA ภายใต้ hard cap (`≤ 8 หน้า/step/layer`)** (2–5 หน้า × 172 KB ≈ 0.34–0.86 MB ใช้เวลา ~0.02–0.05 ms/ชั้น บน PCIe Gen4 x16)
 
 ---
@@ -88,9 +102,9 @@
 
 | กรณีใช้งาน (Qwen3.5-4B, `q8_0` KV) | Full Dense KV ใน VRAM | Tiered Dual-Axis KV (เสนอใหม่) | ฟิสิกส์ PCIe Transfer (Per-Layer Delta) |
 | :--- | :--- | :--- | :--- |
-| **1 Session × 262K tokens** | ~5.6 GB *(พอใส่ใน 16 GB ได้)* | **~0.35 GB** (Sink/Recent 4K + Summary + Ring 64 หน้า) | ~2–5 Delta Pages/step/layer ≈ **~3–7 MB/step รวม 8 ชั้น (~0.15–0.3 ms บน PCIe Gen4 x16)** |
-| **Multi-Slot (`-np 13`) × 262K tokens** | **~73.2 GB** *(ล้น VRAM ขาด)* | **~4.5 GB VRAM** + Host RAM/SSD Pool | Speculative Prefetch ซ่อนใน DeltaNet + Demand Fetch คุม cap ≤ 8 หน้า/ชั้น |
-| **Pure Transformer 32B (1 Session × 128K FP16)** | **~32–40 GB** *(ล้นการ์ดจอ 16 GB)* | **~2.5–3.5 GB VRAM** + Host RAM/SSD Pool | Cross-layer speculative prefetch + Demand Fetch cap |
+| **1 Session × 262K tokens** | ~5.6 GB *(พอใส่ใน 16 GB ได้)* | **~0.44 GB** (Sink/Recent 4K + Summary + Ring 64 หน้า + `K_mean/V_mean` ~0.09 GB; ค่าคำนวณของ v2.3 ยังไม่ได้วัด) | ~2–5 Delta Pages/step/layer ≈ **~3–7 MB/step รวม 8 ชั้น (~0.15–0.3 ms บน PCIe Gen4 x16)** |
+| **Multi-Slot (`-np 13`) × 262K tokens** | **~73.2 GB** *(ล้น VRAM ขาด)* | **~5.7 GB VRAM** (ค่าคำนวณของ v2.3 รวม `K_mean/V_mean` ยังไม่ได้วัด) + Host RAM/SSD Pool | Speculative Prefetch ซ่อนใน DeltaNet + Demand Fetch คุม cap ≤ 8 หน้า/ชั้น |
+| **Pure Transformer 32B (1 Session × 128K FP16)** | **~32–40 GB** *(ล้นการ์ดจอ 16 GB)* | **~2.5–3.5 GB VRAM** (ยังไม่รวม `K_mean/V_mean` ของ v2.3 ซึ่งตามสัดส่วน `1/64` จะเพิ่มราว 0.5–0.63 GB เป็นค่าคำนวณ ยังไม่ได้วัด) + Host RAM/SSD Pool | Cross-layer speculative prefetch + Demand Fetch cap |
 
 ---
 
@@ -114,7 +128,7 @@
 | **3** | *"N-gram Pinning ดูแค่ token ล่าสุดจะพลาดคำถาม NIAH"* | คีย์เวิร์ดมักอยู่ใน User Prompt แต่ตอนตอบ token ล่าสุดเป็นคำทั่วไป | ใช้ **Two-Window Pinning:** Turn-Persistent Query Pin ค้างคีย์จาก User Prompt ตลอดเทิร์น + Sliding `<think>`/Output Window Pin (64–128 tokens) จำกัดโควตา ≤ 25% ของ Top-M |
 | **4** | *"Sparse KV อาจทำลายงาน Long Reasoning โดยที่ `ΔPPL` ไม่ขยับ"* | พลาดหน้าเดียวที่เก็บค่ากลาง (intermediate value ที่ MIP steer เข้าไป) ทำให้คำตอบสุดท้ายผิด | บังคับเพิ่มแขนวัด **`right→wrong` บน `MATH-500` และ `DeepMind`** (ชุดเดียวกับ `stack`) ใน Phase 0 เพื่อจับ regression ของค่ากลางโดยตรง |
 | **5** | *"การดึงบางหน้ากลับมาจะทำให้ RoPE หรือ Causal Mask เพี้ยนไหม?"* | ความเข้าใจผิดว่าเป็นการประกอบบริบทใหม่ | **ไม่เพี้ยน:** ทุกหน้าเก็บค่า KV และมุม RoPE ตามตำแหน่งจริงใน trajectory เดิม Attention kernel แค่คำนวณ `Q_t · K_p^T` บน subset ของหน้าเดิม |
-| **6** | *"จะเกิดอะไรขึ้นถ้าเจอโจทย์ที่ต้องสรุปเอกสารทั้ง 200K tokens พร้อมกัน?"* | Sparse selection ไม่ได้เห็นทุกหน้าพร้อมกันใน step เดียว | ระบุไว้ใน Explicit Limitations ชัดเจนว่าเป็นจุดอ่อนของ Sparse KV ทุกชนิด สำหรับงาน Dense Global Synthesis ควรใช้ Map-Reduce / Chunked Aggregation แทน |
+| **6** | *"จะเกิดอะไรขึ้นถ้าเจอโจทย์ที่ต้องสรุปเอกสารทั้ง 200K tokens พร้อมกัน?"* | Sparse selection ไม่ได้เห็นทุกหน้าพร้อมกันใน step เดียว | ตั้งแต่ v2.3 หน้าเย็นทุกหน้ายังเห็นเป็นภาพรวมหยาบผ่าน **Foveated `(K_mean, V_mean)`** (Pre-RoPE `pos_mid` + `ln(P)`) ไม่ได้ถูกตัดเป็นศูนย์ ส่วนงานสรุปรายละเอียดระดับทุกประโยคยังเป็นข้อจำกัดตรงไปตรงมาใน Explicit Limitations และควรใช้ Map-Reduce / Chunked Aggregation แทน |
 
 ---
 
@@ -122,9 +136,9 @@
 
 | เฟส | การทดสอบ, แหล่งข้อมูล และแขนเปรียบเทียบ | ตัวชี้วัดหลัก (Metrics) | เกณฑ์ผ่านขั้นต่ำ (Pass Gate) |
 | :--- | :--- | :--- | :--- |
-| **Phase -1: Offline Q/K Trace-Replay** *(ทำก่อนเขียน CUDA Kernel)* | **แหล่ง Trace:** Dump เทนเซอร์ `Q` และ `K` ของ 8 ชั้น Full Attention ใหม่ 1 รอบด้วย **Hugging Face `transformers`** (งานวิจัย engine แยกจาก MIP; ไม่ใช้ `tokprob`/`signals.jsonl` เพราะไม่มี Q/K)<br>**ชุดข้อมูล:** คัดเฉพาะ trajectory ของ **`MATH-500` / `DeepMind` ที่มีความยาว thinking > 8K tokens** (ต่ำกว่า 8K ถูก Sink+Recent ครอบหมด)<br>**ทดสอบ:** Axis 1 (`sum` vs `max` ข้าม GQA groups) + Axis 2 (Two-Window N-gram Pin) | 1. Temporal Page Reuse Rate (%) ระหว่าง step $t-1 \to t$<br>2. Speculative Prefetch Hit Rate (%)<br>3. Demand Fetch Count ต่อ step/layer<br>4. Attention Mass Recall (%) เทียบ Full Dense | 1. Temporal Page Reuse ≥ 85%<br>2. Demand Fetch เฉลี่ย ≤ 5 หน้า/step/layer<br>3. ยืนยัน `sum` vs `max` ข้าม GQA groups ก่อนลงมือเขียน CUDA kernel |
+| **Phase -1: Offline Q/K Trace-Replay** *(ทำก่อนเขียน CUDA Kernel)* | **แหล่ง Trace:** Dump เทนเซอร์ `Q` และ `K` ของ 8 ชั้น Full Attention ใหม่ 1 รอบด้วย **Hugging Face `transformers`** (งานวิจัย engine แยกจาก MIP; ไม่ใช้ `tokprob`/`signals.jsonl` เพราะไม่มี Q/K)<br>**ชุดข้อมูล:** คัดเฉพาะ trajectory ของ **`MATH-500` / `DeepMind` ที่มีความยาว thinking > 8K tokens** (ต่ำกว่า 8K ถูก Sink+Recent ครอบหมด)<br>**ทดสอบ:** Axis 1 (`sum` vs `max` ข้าม GQA groups) + Axis 2 (Two-Window N-gram Pin) | 1. Temporal Page Reuse Rate (%) ระหว่าง step $t-1 \to t$<br>2. Speculative Prefetch Hit Rate (%)<br>3. Demand Fetch Count ต่อ step/layer<br>4. Attention Mass Recall (%) เทียบ Full Dense<br>5. **Proxy Query Hit Rate (v2.3):** ความแม่นยำของ $\hat{Q}_t^{(\ell)}$ หลัง DeltaNet ชั้นที่ 1 vs ชั้นที่ 2 ในการทำนาย Top-64 หน้าจริงของชั้น `ℓ`<br>6. **Foveated Ablation (v2.3):** `+ K_mean/V_mean` vs Sparse-Only วัด `ΔPPL` และคะแนนบนโจทย์ภาพรวมเอกสาร (Global Overview / Multi-Section QA) พร้อมเทียบ **Pre-RoPE `pos_mid` + `ln(P)`** กับ Post-RoPE mean | 1. Temporal Page Reuse ≥ 85%<br>2. Demand Fetch เฉลี่ย ≤ 5 หน้า/step/layer<br>3. ยืนยัน `sum` vs `max` ข้าม GQA groups ก่อนลงมือเขียน CUDA kernel<br>4. Proxy Query Hit Rate ≥ 85–90% (กด Blocking Demand Fetch เฉลี่ยให้ต่ำที่สุด; ค่าตั้งต้นจาก Update Brief ยังไม่มีที่มา ดู `docs/OPEN-WORK-LEDGER.md`)<br>5. ยืนยันสูตร Pre-RoPE `pos_mid` + `ln(P)` จาก Foveated Ablation |
 | **Phase 0: Quality, Needle & Long Reasoning** | เทียบ 5 แขนบน **RULER / Multi-Query NIAH** (32K–262K) **และชุด Long Reasoning (`MATH-500`, `DeepMind` ชุดเดียวกับ `stack`):**<br>1. **Full Dense KV (`q8_0`/FP16)** (Control)<br>2. **Uniform INT4 KV** (Baseline)<br>3. **Quest-Only** (ไม่มี N-gram Pin)<br>4. **Dual-Axis Tiered KV (Per-Layer — Default)**<br>5. **Dual-Axis Tiered KV (Shared-Layer — Ablation)** | 1. `ΔPPL` เทียบ Full KV<br>2. Single-Token/ID Needle Recall (%)<br>3. **`right→wrong` บน `MATH-500` / `DeepMind`**<br>4. VRAM Peak (GB) | 1. `ΔPPL ≤ 0.05` เทียบ Full KV<br>2. Needle Recall ≥ 99% ของ Full KV และชนะ Quest-Only<br>3. **`right→wrong` บนชุด Reasoning = 0 (หรือผ่านเกณฑ์ non-regression)**<br>4. ลด VRAM ลง ≥ 80% |
-| **Phase 1: Multi-Slot Concurrency & Throughput** | วัด Decode Throughput (tok/s) และ PCIe Stall Exposure (ตามโมเดล SlackTier) บน Multi-Slot (`-np 8` ถึง `-np 13`) ที่บริบท 64K–262K | 1. Ring Buffer Hit Rate (%)<br>2. Demand Fetch Stall Time (ms/step)<br>3. Decode tok/s เทียบ VRAM-resident baseline | 1. Ring Buffer Hit Rate ≥ 85%<br>2. Decode Throughput คงไว้ได้ ≥ 90% ของ baseline |
+| **Phase 1: Multi-Slot Concurrency & Throughput** | วัด Decode Throughput (tok/s) และ PCIe Stall Exposure (ตามโมเดล SlackTier) บน Multi-Slot (`-np 8` ถึง `-np 13`) ที่บริบท 64K–262K | 1. Ring Buffer Hit Rate (%)<br>2. Demand Fetch Stall Time (ms/step)<br>3. Decode tok/s เทียบ VRAM-resident baseline<br>4. **Per-Batch PCIe Stall Exposure (v2.3):** กราฟ Per-Batch PCIe Stall Time (ms/batch step) เทียบกับจำนวน `-np` เพราะหลาย slot อาจ miss พร้อมกันใน batch step เดียว (DMA คูณตามจำนวน slot ที่ miss, `~40–90 MB/batch step` เป็นค่าประมาณจาก Update Brief ยังไม่มีที่มา) พร้อมผลของ `Demand Fetch Hard Cap` ระดับ batch | 1. Ring Buffer Hit Rate ≥ 85%<br>2. Decode Throughput คงไว้ได้ ≥ 90% ของ baseline |
 | **Phase 2: Cold SSD Tier & Session Swap** | บังคับย้าย Cold Pages ลง NVMe SSD และทดสอบสลับ Session ไปมาภายใต้เพดาน `max_kv_ssd_gb` (รวม Chunked Dense Prefill ตอน resume) | 1. Cold Page Promotion Latency<br>2. Session Resume TTFT เทียบ Re-Prefill ใหม่ทั้งหมด | Session Resume เร็วกว่าการ Re-Prefill ใหม่ ≥ 5 เท่า และไม่เกินเพดาน `max_kv_ssd_gb` |
 
 ---

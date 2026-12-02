@@ -20,9 +20,11 @@ and not before. These are targets from the RFC, not results.
 ## Non-goals
 
 **Lossless dense global synthesis** — a task that weighs every line of a 200K-token document equally
-is a stated weakness of all sparse KV; use map-reduce there. **Recurrent / linear state** — on hybrid
-models DKV touches only the full-attention layers. **A MIP module** — DKV never reads or writes
-hidden state and never passes through MIP's token channel.
+is a stated weakness of all sparse KV. Since RFC v2.3 every page still contributes a coarse summary
+(`K_mean`, `V_mean`), which narrows the gap for whole-document overview, but sentence-level detail across
+the whole document still calls for map-reduce. **Recurrent / linear state** — on hybrid
+models DKV touches only the full-attention layers. **A MIP module** — DKV never sends hidden state to
+MIP and never passes through MIP's token channel (Signal A's Proxy Query reads a residual inside the engine only).
 
 ## Principles
 
@@ -47,7 +49,7 @@ hidden state and never passes through MIP's token channel.
 
 ## สิ่งที่ไม่ทำ
 
-**สรุปทั้งเอกสารแบบ dense โดยไม่เสียเลย** งานที่ต้องให้น้ำหนักทุกบรรทัดของเอกสาร 200K tokens เท่า ๆ กัน เป็นจุดอ่อนที่ระบุไว้ของ sparse KV ทุกแบบ งานแบบนั้นให้ใช้ map-reduce **state แบบ recurrent / linear** บนโมเดล hybrid DKV ยุ่งเฉพาะชั้น full attention **module ของ MIP** DKV ไม่อ่านหรือเขียน hidden state และไม่ผ่าน token channel ของ MIP
+**สรุปทั้งเอกสารแบบ dense โดยไม่เสียเลย** งานที่ต้องให้น้ำหนักทุกบรรทัดของเอกสาร 200K tokens เท่า ๆ กัน เป็นจุดอ่อนที่ระบุไว้ของ sparse KV ทุกแบบ ตั้งแต่ RFC v2.3 ทุกหน้ายังมีสรุปแบบหยาบ (`K_mean`, `V_mean`) ทำให้ช่องว่างเรื่องภาพรวมทั้งเอกสารแคบลง แต่รายละเอียดระดับประโยคทั่วทั้งเอกสารยังต้องใช้ map-reduce **state แบบ recurrent / linear** บนโมเดล hybrid DKV ยุ่งเฉพาะชั้น full attention **module ของ MIP** DKV ไม่ส่ง hidden state ไปยัง MIP และไม่ผ่าน token channel ของ MIP (Proxy Query ของ Signal A ใช้ residual ภายใน engine เท่านั้น)
 
 ## หลักการ
 
