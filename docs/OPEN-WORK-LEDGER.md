@@ -15,10 +15,10 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
-| KV rollback to an earlier position (MIP steps back before a guessed name and forks) — absent from the RFC | 🔴 | design decision | `README.md:12` → file an issue; decide whether it belongs in RFC v2.3 |
+| KV rollback to an earlier position (MIP steps back before a guessed name and forks) — absent from the RFC | 🔴 | design decision | `README.md:12` → file an issue; decide whether it belongs in the next RFC version |
 | Parity gate against Full Dense KV, or a separate build label for results on DKV (DKV is lossy) | 🔴 | — | `README.md:13` → file an issue |
-| Gates by paired sign test (lead ≥ 2, one-sided p < 0.05) with a stop rule, not `right->wrong = 0` alone | 🔴 | — | `README.md:14`; RFC §6 Phase 0 gate (line 126) still says `right→wrong = 0` "or a non-regression threshold", with no test named → file an issue |
-| A source for every constant (P = 64, 75/25 split, ≤ 8 pages, ≥ 85% reuse, ΔPPL 0.05), fixed before data | 🔴 | before Phase -1 data | `README.md:15` → file an issue |
+| Gates by paired sign test (lead ≥ 2, one-sided p < 0.05) with a stop rule, not `right->wrong = 0` alone | 🔴 | — | `README.md:14`; RFC §6 Phase 0 gate (line 140 since v2.3) still says `right→wrong = 0` "or a non-regression threshold", with no test named → file an issue |
+| A source for every constant (P = 64, 75/25 split, ≤ 8 pages, ≥ 85% reuse, ΔPPL 0.05; from RFC v2.3: proxy-query hit rate ≥ 85-90 %, `~40-90 MB/batch step`, the ~200-300 ms/step fallback cost), fixed before data | 🔴 | before Phase -1 data | `README.md:15`; RFC v2.3 §2, §6 → file an issue |
 
 ## Track 2 — Premises to check before they are repeated
 

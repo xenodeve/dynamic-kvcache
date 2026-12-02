@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.2) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.3) for
 every definition, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -11,13 +11,14 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 |------|-----------|-----------------|
 | **Page** | A fixed block of `P = 64` tokens of KV. The unit that is scored, moved and recalled. The original KV is never deleted. | block, chunk (a prefill chunk of **Chunked Dense Prefill** is something else) |
 | **All-KV-Head Layer Page** | The default storage and transfer granularity: one **Page** × every KV head of one layer. | head page |
-| **Tier 0 (VRAM, Hot)** | Holds the **Sink + Recent Window**, the **Key Summary** of every page, and the **Delta-Page Ring Buffer**. | GPU cache |
+| **Tier 0 (VRAM, Hot)** | Holds the **Sink + Recent Window**, the **Key Summary** and the **Foveated Summary** of every page, and the **Delta-Page Ring Buffer**. | GPU cache |
 | **Tier 1 (Host RAM, Warm)** | Full-precision pages of active sessions plus the **N-gram Inverted Index**; feeds **Delta Pages** to VRAM over PCIe during decode. | CPU cache, swap |
 | **Tier 2 (NVMe, Cold)** | Cold pages, high-concurrency slots and paused-session snapshots, under the `max_kv_ssd_gb` ceiling. Never read on every decode step. | disk cache |
 | **Sink + Recent Window** | The system-sink tokens plus the most recent 2K–4K tokens, always resident in VRAM. | context window |
 | **Key Summary** | Per page, per layer: `K_min` / `K_max` (INT8), the bounding box used by **Axis 1**. | page summary, centroid |
 | **Delta Page** | A page selected this step that is not already in the **Delta-Page Ring Buffer**. | miss page |
 | **Delta-Page Ring Buffer** | VRAM slots for recalled pages (e.g. 32–64 per layer). | page cache |
+| **Foveated Summary** | One `(K_mean, V_mean)` per page, always in **Tier 0**: `K_mean` is the mean of the page's pre-RoPE keys rotated at the page's middle position, and its logit gets `+ ln(P)`. Gives attention a coarse view of every page it does not read exactly (RFC v2.3). | page centroid, summary token |
 
 ## Selection
 
@@ -37,6 +38,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 |------|-----------|-----------------|
 | **Speculative Prefetch** | Path 1: non-blocking transfer of pages known or predicted before layer `ℓ` runs (Axis 2 pins, previous-step or proxy-query predictions). | prefetch (alone) |
 | **Demand Fetch** | Path 2: blocking DMA of pages found only after `Q_t^(ℓ)` is computed, under a hard cap of ≤ 8 pages / step / layer. | sync fetch, page fault |
+| **Proxy Query** | Signal A of **Speculative Prefetch**: a query for attention layer `ℓ` predicted from the residual after the first DeltaNet layer before it, used to scan the **Key Summary** early. Engine-internal; never sent to MIP (RFC v2.3). | early query, predicted Q |
 | **Chunked Dense Prefill** | Prefill in 2K–4K-token chunks with dense attention over all earlier pages, streaming finished pages out to Tier 1/2. | streaming prefill |
 
 ## Validation
@@ -62,7 +64,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.2) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.3) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
@@ -70,13 +72,14 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 |------|-----------|-----------------|
 | **Page** | บล็อก KV ขนาดคงที่ `P = 64` tokens เป็นหน่วยที่ถูกให้คะแนน ย้าย และดึงกลับ KV ต้นฉบับไม่ถูกลบทิ้ง | block, chunk (prefill chunk ของ **Chunked Dense Prefill** เป็นคนละอย่าง) |
 | **All-KV-Head Layer Page** | หน่วยเก็บและโอนข้อมูลค่าเริ่มต้น: หนึ่ง **Page** × ทุก KV head ของหนึ่งชั้น | head page |
-| **Tier 0 (VRAM, Hot)** | เก็บ **Sink + Recent Window**, **Key Summary** ของทุกหน้า และ **Delta-Page Ring Buffer** | GPU cache |
+| **Tier 0 (VRAM, Hot)** | เก็บ **Sink + Recent Window**, **Key Summary** และ **Foveated Summary** ของทุกหน้า และ **Delta-Page Ring Buffer** | GPU cache |
 | **Tier 1 (Host RAM, Warm)** | หน้าความละเอียดเต็มของ session ที่ใช้งานอยู่ และ **N-gram Inverted Index** ส่ง **Delta Pages** เข้า VRAM ผ่าน PCIe ระหว่าง decode | CPU cache, swap |
 | **Tier 2 (NVMe, Cold)** | หน้าเย็น, slot ของงาน concurrency สูง และ snapshot ของ session ที่หยุดไว้ ภายใต้เพดาน `max_kv_ssd_gb` ไม่ถูกอ่านทุก step ของ decode | disk cache |
 | **Sink + Recent Window** | token sink ของระบบ กับ 2K–4K tokens ล่าสุด อยู่ใน VRAM ตลอด | context window |
 | **Key Summary** | ต่อหน้า ต่อชั้น: `K_min` / `K_max` (INT8) คือ bounding box ที่ **Axis 1** ใช้ | page summary, centroid |
 | **Delta Page** | หน้าที่ถูกเลือกใน step นี้ แต่ยังไม่อยู่ใน **Delta-Page Ring Buffer** | miss page |
 | **Delta-Page Ring Buffer** | ช่องใน VRAM สำหรับหน้าที่ดึงกลับมา (เช่น 32–64 หน้าต่อชั้น) | page cache |
+| **Foveated Summary** | `(K_mean, V_mean)` หน้าละหนึ่งชุด อยู่ใน **Tier 0** ตลอด `K_mean` คือค่าเฉลี่ยของ key ก่อน RoPE ในหน้า แล้วหมุนที่ตำแหน่งกลางหน้า และ logit ของมันบวก `+ ln(P)` ทำให้ attention เห็นภาพรวมหยาบของทุกหน้าที่ไม่ได้อ่านแบบละเอียด (RFC v2.3) | page centroid, summary token |
 
 ## การเลือกหน้า
 
@@ -96,6 +99,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 |------|-----------|-----------------|
 | **Speculative Prefetch** | เส้นทาง 1: โอนแบบไม่ block สำหรับหน้าที่รู้หรือคาดได้ก่อนชั้น `ℓ` ทำงาน (pin จาก Axis 2, การคาดจาก step ก่อนหรือจาก proxy query) | prefetch (คำเดียว) |
 | **Demand Fetch** | เส้นทาง 2: DMA แบบ block สำหรับหน้าที่เพิ่งรู้หลังคำนวณ `Q_t^(ℓ)` เสร็จ ภายใต้เพดาน ≤ 8 หน้า / step / ชั้น | sync fetch, page fault |
+| **Proxy Query** | Signal A ของ **Speculative Prefetch**: query ของชั้น attention `ℓ` ที่ทำนายจาก residual หลัง DeltaNet ชั้นแรกก่อนหน้านั้น ใช้สแกน **Key Summary** ล่วงหน้า ใช้ภายใน engine เท่านั้น ไม่ส่งไปยัง MIP (RFC v2.3) | early query, predicted Q |
 | **Chunked Dense Prefill** | prefill ทีละ chunk 2K–4K tokens ด้วย dense attention ข้ามทุกหน้าก่อนหน้า แล้วทยอยส่งหน้าที่เสร็จลง Tier 1/2 | streaming prefill |
 
 ## การตรวจสอบ

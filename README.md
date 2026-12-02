@@ -1,8 +1,8 @@
 # Dynamic KVCache (DKV): Dual-Axis Tiered Paging Architecture
 
-**A proposed new KV cache architecture.** DKV keeps the full KV of every page and moves pages across three tiers (VRAM hot ring, host-RAM warm pool, NVMe cold store), choosing at each decode step which pages attention reads by two axes: a GPU key bounding box per page (`K_min`/`K_max`) and a CPU n-gram inverted index pinned to the user's query and the recent thinking. Aim: 80-95 % less KV VRAM, near-lossless on fact and needle recall, multi-hop QA and long reasoning; more slots and longer context per card.
+**A proposed new KV cache architecture.** DKV keeps the full KV of every page and moves pages across three tiers (VRAM hot ring, host-RAM warm pool, NVMe cold store), choosing at each decode step which pages attention reads by two axes: a GPU key bounding box per page (`K_min`/`K_max`) and a CPU n-gram inverted index pinned to the user's query and the recent thinking. Pages it does not read exactly still count: each keeps one `(K_mean, V_mean)` summary in VRAM, so attention always sees a coarse view of the whole context, and pages are fetched ahead of need from signals inside the engine (a proxy query after the first DeltaNet layer, the token just chosen, and the summaries' scores in the previous layer). Aim: 80-95 % less KV VRAM, near-lossless on fact and needle recall, multi-hop QA and long reasoning; more slots and longer context per card.
 
-- **Status:** a proposal (RFC v2.2, [`docs/rfc-v2.2.md`](docs/rfc-v2.2.md)); nothing built or measured. The first stage is Phase -1, an offline Q/K trace replay, before any CUDA kernel.
+- **Status:** a proposal (RFC v2.3, [`docs/rfc-v2.2.md`](docs/rfc-v2.2.md)); nothing built or measured. The first stage is Phase -1, an offline Q/K trace replay, before any CUDA kernel.
 - **What it is not:** not a MIP module. It is an engine feature (attention kernel, KV memory, PCIe transfer), developed apart from [mip-research](https://github.com/xenodeve/mip-research); MIP benefits from it as a user of the engine.
 - **Prior art it builds on:** Quest, ShadowKV, InfiniGen, ArkVale (links in the RFC; each to be read before it is described).
 
@@ -20,9 +20,9 @@ Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per
 
 ## ภาษาไทย
 
-**ข้อเสนอสถาปัตยกรรม KV cache แบบใหม่** DKV เก็บ KV เต็มของทุกหน้าไว้ และย้ายหน้าไปมาระหว่างสามชั้น (VRAM hot ring, host RAM warm pool, NVMe cold store) ในแต่ละ step ของการ decode จะเลือกว่า attention อ่านหน้าไหนด้วยสองแกน คือ bounding box ของ key ต่อหน้าบน GPU (`K_min`/`K_max`) และ n-gram inverted index บน CPU ที่ pin ตามคำถามของผู้ใช้และการคิดล่าสุด เป้าหมาย: ลด VRAM ของ KV ลง 80-95% โดยแทบไม่เสียความแม่นยำในงานดึงข้อเท็จจริง, needle, multi-hop QA และการคิดยาว ได้ slot มากขึ้นและ context ยาวขึ้นต่อการ์ด
+**ข้อเสนอสถาปัตยกรรม KV cache แบบใหม่** DKV เก็บ KV เต็มของทุกหน้าไว้ และย้ายหน้าไปมาระหว่างสามชั้น (VRAM hot ring, host RAM warm pool, NVMe cold store) ในแต่ละ step ของการ decode จะเลือกว่า attention อ่านหน้าไหนด้วยสองแกน คือ bounding box ของ key ต่อหน้าบน GPU (`K_min`/`K_max`) และ n-gram inverted index บน CPU ที่ pin ตามคำถามของผู้ใช้และการคิดล่าสุด หน้าที่ไม่ได้อ่านแบบละเอียดก็ยังมีผล: แต่ละหน้าเก็บสรุป `(K_mean, V_mean)` หนึ่งชุดไว้ใน VRAM ทำให้ attention เห็นภาพรวมหยาบของ context ทั้งหมดเสมอ และหน้าต่าง ๆ ถูกดึงมาก่อนจะต้องใช้ จากสัญญาณภายใน engine (proxy query หลัง DeltaNet ชั้นแรก, token ที่เพิ่งเลือก และคะแนนของสรุปในชั้นก่อนหน้า) เป้าหมาย: ลด VRAM ของ KV ลง 80-95% โดยแทบไม่เสียความแม่นยำในงานดึงข้อเท็จจริง, needle, multi-hop QA และการคิดยาว ได้ slot มากขึ้นและ context ยาวขึ้นต่อการ์ด
 
-- **สถานะ:** เป็นข้อเสนอ (RFC v2.2, [`docs/rfc-v2.2.md`](docs/rfc-v2.2.md)) ยังไม่ได้สร้างหรือวัดอะไร ขั้นแรกคือ Phase -1 replay trace ของ Q/K แบบ offline ก่อนเขียน CUDA kernel
+- **สถานะ:** เป็นข้อเสนอ (RFC v2.3, [`docs/rfc-v2.2.md`](docs/rfc-v2.2.md)) ยังไม่ได้สร้างหรือวัดอะไร ขั้นแรกคือ Phase -1 replay trace ของ Q/K แบบ offline ก่อนเขียน CUDA kernel
 - **สิ่งที่ไม่ใช่:** ไม่ใช่ module ของ MIP เป็นฟีเจอร์ของ engine (attention kernel, หน่วยความจำ KV, การโอนข้าม PCIe) พัฒนาแยกจาก mip-research โดย MIP ได้ประโยชน์ในฐานะผู้ใช้ engine
 - **งานก่อนหน้าที่ต่อยอด:** Quest, ShadowKV, InfiniGen, ArkVale (ลิงก์อยู่ใน RFC ต้องอ่านก่อนอ้าง)
 

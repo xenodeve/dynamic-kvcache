@@ -39,13 +39,17 @@ longer context per card.
 ```
 prefill  ─► Chunked Dense Prefill ─► per finished Page:
               K_min/K_max → Tier 0 Key Summary
+              pre-RoPE mean, rotated at mid-page → Tier 0 Foveated Summary (K_mean, V_mean)
               rare n-grams → Tier 1 N-gram Inverted Index (+ Query Pin)
               page beyond Sink+Recent → async flush to Tier 1 / Tier 2
 decode   ─► per step, per Full-Attention layer ℓ:
-              Axis 2 pins ─► Speculative Prefetch (hidden in DeltaNet layers)
+              Speculative Prefetch (hidden in DeltaNet layers) from Axis 2 pins (Query / Window), and:
+                A Proxy Query after the first DeltaNet layer · B token_t's n-gram pin
+                C pages whose Q·K_mean rose in layer ℓ-1
               Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M
               selected ∉ Delta-Page Ring Buffer ─► Demand Fetch (≤ 8 pages)
-              exact attention over Sink+Recent + selected Pages
+              exact attention over Sink+Recent + selected Pages,
+              coarse attention over every other page's Foveated Summary (+ ln P)
 ```
 
 ### Truth hierarchy
@@ -99,13 +103,17 @@ _ไม่ควรใช้_: page fault, sync fetch
 ```
 prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ:
               K_min/K_max → Key Summary ใน Tier 0
+              ค่าเฉลี่ยก่อน RoPE หมุนที่กลางหน้า → Foveated Summary ใน Tier 0 (K_mean, V_mean)
               n-gram หายาก → N-gram Inverted Index ใน Tier 1 (+ Query Pin)
               หน้าที่พ้น Sink+Recent → flush แบบ async ลง Tier 1 / Tier 2
 decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
-              pin จาก Axis 2 ─► Speculative Prefetch (ซ่อนในชั้น DeltaNet)
+              Speculative Prefetch (ซ่อนในชั้น DeltaNet) จาก pin ของ Axis 2 (Query / Window) และ:
+                A Proxy Query หลัง DeltaNet ชั้นแรก · B n-gram pin ของ token_t
+                C หน้าที่ Q·K_mean พุ่งขึ้นในชั้น ℓ-1
               Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M
               หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer ─► Demand Fetch (≤ 8 หน้า)
               attention แบบ exact บน Sink+Recent + Pages ที่เลือก
+              attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P)
 ```
 
 ### ลำดับความจริงของข้อมูล
