@@ -4,9 +4,9 @@ Operating manual for the coding agent, which is this repo's primary developer.
 
 ## North star
 
-DKV is a **proposed** KV cache architecture (RFC v2.7, `docs/rfc-v2.2.md`; the file keeps its v2.2 name): full KV for every page,
+DKV is a **proposed** KV cache architecture (RFC v2.8 — Lean Production Core, `docs/rfc-v2.2.md`; the file keeps its v2.2 name): full KV for every page,
 moved across three tiers, with pages for attention chosen by two axes. **Nothing is built or
-measured yet.** The first stage is **Phase -1**, an offline Q/K trace replay, before any CUDA kernel.
+measured yet.** The first stage is **Phase -1**, an offline Q/K/V trace replay, before any CUDA kernel.
 
 Every number in the RFC is a target or a premise until a record measures it. Never repeat an RFC
 figure as a measured fact; `README.md` names two premises that are already in doubt.

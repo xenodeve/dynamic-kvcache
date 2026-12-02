@@ -4,7 +4,7 @@ description: nothing is built or measured; RFC figures are targets or premises, 
 type: project
 ---
 
-As of 2026-12-02 DKV is an RFC only (v2.7 since 2026-12-02, `docs/rfc-v2.2.md`). No code, no trace, no benchmark.
+As of 2026-12-02 DKV is an RFC only (v2.8 — Lean Production Core since 2026-12-02, `docs/rfc-v2.2.md`; pruned items in `docs/ERRATA.md`). No code, no trace, no benchmark.
 Two RFC figures are already in doubt (`README.md:17`): "np 13 = 73 GB" and "21.5 KB/token measured".
 
 **Why:** the RFC's Thai prose states several numbers as "วัดได้จริง" (measured). Repeating one as
