@@ -24,8 +24,8 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
-| "np 13 = 73 GB" assumes a window per slot; the mip-research PC layer runs `-kvu` (one shared KV pool) | 🔴 | — | `README.md:17`; RFC §3 table row 2 → recompute or relabel |
-| "21.5 KB/token measured" has no record | 🔴 | — | `README.md:17`; RFC §1, §3 → measure, or relabel as an estimate |
+| "np 13 = 73 GB" assumes a window per slot; the mip-research PC layer runs `-kvu` (one shared KV pool) | ✅ | — | Restated in RFC §3 (#41 Step 0): 13 × 4.56 GB = 59.3 GB with a window per slot; under `-kvu`, total cached tokens × 17.4 KB. `docs/ERRATA.md` DKV-07 |
+| "21.5 KB/token measured" has no record | ✅ | — | Closed by derivation (#41 Step 0): 8 full-attention layers × 2 × 4 KV heads × `head_dim` 256 = 16,384 values/token → 17.4 KB/token at `q8_0`, 32.8 KB at FP16 (`Qwen/Qwen3.5-4B` `config.json`). `docs/ERRATA.md` DKV-07 |
 | Prior art (Quest, ShadowKV, InfiniGen, ArkVale; plus v2.7–v2.9 candidates: StreamingLLM, Sun et al. Massive Activations, PyramidKV, DuoAttention, Ada-KV, RazorAttention, EliteKV, TidalDecode, R-KV, Vegas, SSV) to be read before detailed citation | 🔴 | — | `README.md:9`, RFC v2.9 §7 → read primary papers; record findings in `docs/research/` |
 
 ## Track 3 — Phase -1 (offline Q/K/V trace replay)
