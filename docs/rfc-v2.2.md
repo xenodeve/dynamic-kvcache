@@ -86,7 +86,7 @@
 
 อ้างอิงค่า KV จริงของ [Qwen3.5-4B](https://github.com/codespaceDrifter/qwen3.5_interp/blob/main/qwen_architecture.md) (8 ชั้น Full Attention: **~21.5 KB/token ที่ `q8_0`** หรือ **~36 KB/token ที่ FP16**, `P = 64 tokens/page`, All-KV-Head Layer Page = **~172 KB/page/layer ที่ `q8_0`**):
 
-| กรณีใช้งาน (Qwen3.5-4B, `q8_0` KV) | Full Dense KV ใน VRAM | Tiered Dual-Axis KV (เสนอใหม่) | ฟิสิกส์ PCIe Transfer (Per-Layer Delta) |
+| กรณีใช้งาน (Qwen3.5-4B, `q8_0` KV) | Full Dense KV ใน VRAM | DKV (เสนอใหม่) | ฟิสิกส์ PCIe Transfer (Per-Layer Delta) |
 | :--- | :--- | :--- | :--- |
 | **1 Session × 262K tokens** | ~5.6 GB *(พอใส่ใน 16 GB ได้)* | **~0.35 GB** (Sink/Recent 4K + Summary + Ring 64 หน้า) | ~2–5 Delta Pages/step/layer ≈ **~3–7 MB/step รวม 8 ชั้น (~0.15–0.3 ms บน PCIe Gen4 x16)** |
 | **Multi-Slot (`-np 13`) × 262K tokens** | **~73.2 GB** *(ล้น VRAM ขาด)* | **~4.5 GB VRAM** + Host RAM/SSD Pool | Speculative Prefetch ซ่อนใน DeltaNet + Demand Fetch คุม cap ≤ 8 หน้า/ชั้น |

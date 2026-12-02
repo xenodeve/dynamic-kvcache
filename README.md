@@ -16,6 +16,8 @@ What MIP needs from DKV before any MIP result runs on it:
 
 Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per slot, while the mip-research PC layer runs `-kvu` (one KV pool for every slot); "21.5 KB/token measured" has no record yet.
 
+Update brief (developer, 2026-12-02, recorded in mip-research `docs/plans/2026-12-02-dks-dkv-update-brief.md`): the stack is named MIP Hub + DKS + DKV; DKV stays an engine track (llama.cpp / Strata-xeno), apart from the MIP protocol, and starts at Phase -1 (offline Q/K trace replay through HF `transformers` on MATH-500 / DeepMind trajectories with thinking > 8K tokens: temporal page reuse, speculative prefetch hit rate, demand fetches, GQA aggregation `sum` against `max`) before any CUDA kernel. Two premises of that phase: (1) the brief's checklist says DKV touches no hidden state, but Phase -1 dumps `Q`, an activation that is not KV state; that is fine for this engine track and stays out of MIP (MIP's rule: nothing reads or writes the model's hidden state); (2) the dump runs the model through `transformers` on a GPU (or a heavy CPU job) on the developer's PC, so it needs the developer's yes and a report like mip-research's nine items; MATH L5 is never opened there.
+
 ---
 
 ## ภาษาไทย
@@ -34,3 +36,5 @@ Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per
 4. ที่มาของค่าคงที่ทุกตัว (P = 64, 75/25, <= 8 หน้าต่อ step ต่อชั้น, reuse >= 85%, delta-PPL 0.05) ตั้งก่อนเห็นข้อมูล
 
 ต้องตรวจก่อนอ้าง: "np 13 = 73 GB" สมมติ window ต่อ slot แต่ PC layer ของ mip-research ใช้ `-kvu` (KV pool เดียวทุก slot) และ "21.5 KB/token ที่วัดได้" ยังไม่มี record
+
+brief อัปเดต (ผู้พัฒนา 2026-12-02 บันทึกใน mip-research `docs/plans/2026-12-02-dks-dkv-update-brief.md`): ชื่อ stack คือ MIP Hub + DKS + DKV; DKV ยังเป็นงานฝั่ง engine (llama.cpp / Strata-xeno) แยกจาก protocol ของ MIP เริ่มที่ Phase -1 (replay trace Q/K แบบ offline ผ่าน HF `transformers` บน trajectory ของ MATH-500 / DeepMind ที่คิดยาวเกิน 8K token: temporal page reuse, speculative prefetch hit rate, demand fetch, การรวม GQA แบบ `sum` เทียบ `max`) ก่อนเขียน CUDA kernel ใดๆ สมมติฐานสองข้อของ phase นี้: (1) checklist ของ brief บอกว่า DKV ไม่แตะ hidden state แต่ Phase -1 dump `Q` ซึ่งเป็น activation ไม่ใช่ KV state สำหรับงานฝั่ง engine นี้ทำได้ แต่ต้องอยู่นอก MIP (กฎของ MIP: ไม่อ่านไม่เขียน hidden state ของ model); (2) การ dump รัน model ผ่าน `transformers` บน GPU (หรืองาน CPU หนัก) บนเครื่องของผู้พัฒนา จึงต้องรอผู้พัฒนาอนุมัติ และรายงานแบบ 9 ข้อของ mip-research; ไม่เปิด MATH L5
