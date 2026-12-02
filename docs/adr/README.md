@@ -11,6 +11,7 @@ confirms it and code encodes it, or when the developer decides it ahead of code 
 | # | Title | Area | Status |
 |---|-------|------|--------|
 | [0001](0001-engine-strata-xeno-qwen35-4b.md) | Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU | Engine | Accepted — **impl pending** (P1-P3) |
+| [0002](0002-phase-1a-bf16-traces-and-evidence-order.md) | Phase -1A runs on HF bf16 traces; other Phase -1 items wait for a measured gap | Research plan | Accepted — **impl pending** (Phase -1A PRD) |
 
 ## Conventions
 
