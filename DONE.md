@@ -6,6 +6,19 @@
 
 ---
 
+## Step 0 of #41: corrections-only errata DKV-05..09 (2026-12-03), branch `docs/step0-errata-dkv05-09`
+
+**Goal:** withdraw or correct five statements on `main` (`c3df79d`) that the #41 discussion showed to be wrong, and nothing else (Turn 3 Amendment A, the allow-list; Turn 5 added the `+ b_sb` softcap rule under DKV-06).
+
+**Shipped:**
+- `docs/ERRATA.md`: rows DKV-05 (Dynamic Superblock key frame, probe VRAM), DKV-06 (Gemma 3 softcap, `+ b_sb` outside `tanh`), DKV-07 (21.5 → 17.4 KB/token and derived figures), DKV-08 (KV-ECC "SECDED" / "0% pollution" / "0 ms GPU stall"), DKV-09 ("Zero-Stall" CPU-First on Miss).
+- `docs/master-plan.md`, `README.md`, `CONTEXT.md`, `UBIQUITOUS_LANGUAGE.md`, `PRODUCT.md`: each corrected sentence and its copies, EN and TH; `docs/OPEN-WORK-LEDGER.md` Track 2 rows "np 13 = 73 GB" and "21.5 KB/token" closed by derivation; the Track 3 Fixed `+M` row now carries the open S2 scheduling, and the Track 2 row carries the Tier 0 totals still to recompute.
+- Out by design: S1b, per-layer S1, drift guards, adapter text, deferral markers (Step 2), the sign-test text (Step 1).
+
+**Validation:** `sh scripts/check-docs.sh`; `code-review` + `scrutinize` on the final diff (see the PR).
+
+---
+
 ## RFC v2.9 precision refinements, training-free Dense-model hardening & Model-Agnostic Adapter Contract (2026-12-03), branch `docs/39-v2.9-refinements-adapters`
 
 **Goal:** integrate the final 5 precision refinements, 6 training-free Dense-model hardening mechanisms, and the **Model-Agnostic Adapter Contract** into the RFC v2.9 working plan while keeping all new thresholds unfixed before Phase -1 / Phase 0 measurement (#39).
