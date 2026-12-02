@@ -10,7 +10,7 @@ One `CONTEXT.md` at the root covers the whole repository.
 /
 ├── CONTEXT.md               ← system context
 ├── UBIQUITOUS_LANGUAGE.md   ← canonical glossary
-├── docs/rfc-v2.2.md         ← the architecture RFC (source of the design)
+├── docs/master-plan.md         ← the architecture RFC (source of the design)
 └── docs/adr/                ← architectural decision records
 ```
 
@@ -21,7 +21,7 @@ context-scoped `docs/adr/` — once a second package/context is added.)
 
 - **`CONTEXT.md`** at the repo root — the system-context doc; the **canonical term glossary is
   `UBIQUITOUS_LANGUAGE.md`** (`CONTEXT.md` points at it and defers to it on any conflict).
-- **`docs/rfc-v2.2.md`** — the design. Its numbers are targets or premises, not measurements.
+- **`docs/master-plan.md`** — the design. Its numbers are targets or premises, not measurements.
 - **`docs/adr/`** — read ADRs touching the area you're about to work in before proposing alternatives.
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest

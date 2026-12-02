@@ -5,7 +5,7 @@ alternatives rejected, and the consequences. They document decisions **already i
 (unless marked *pending*), so a new maintainer — human or agent — can recover the *why* without
 re-deriving it. A decision that overturns an earlier one marks the old ADR **Superseded**.
 
-The design decisions so far live in `docs/rfc-v2.2.md`; an RFC choice becomes an ADR when Phase -1 (or later)
+The design decisions so far live in `docs/master-plan.md`; an RFC choice becomes an ADR when Phase -1 (or later)
 confirms it and code encodes it, or when the developer decides it ahead of code (marked *impl pending*).
 
 | # | Title | Area | Status |
