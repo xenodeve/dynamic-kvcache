@@ -78,7 +78,7 @@ every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the fla
 |------|-----------|-----------------|
 | **Phase -1** | Offline Q/K/V trace replay with reference outputs/logits (Hugging Face `transformers`, MATH-500 / DeepMind trajectories with thinking > 8K tokens; see `docs/ERRATA.md` `DKV-04`), before any CUDA kernel. | prototype, PoC |
 | **Full Dense KV** | The control arm: every page in VRAM, no selection. | baseline (the RFC's baseline arm is Uniform INT4 KV) |
-| **Temporal Page Reuse** | Share of pages selected at step `t` that were also selected at `t-1`. Phase -1 gate: ≥ 85%. | hit rate (that is the **Delta-Page Ring Buffer** hit rate) |
+| **Temporal Page Reuse** | Share of pages selected at step `t` that were also selected at `t-1`. Its Phase -1A gate is in `docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md`. | hit rate (that is the **Delta-Page Ring Buffer** hit rate) |
 | **right→wrong** | Answers correct under **Full Dense KV** and wrong under DKV, on MATH-500 / DeepMind. | regression count |
 
 ## Relationships
@@ -170,7 +170,7 @@ every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the fla
 |------|-----------|-----------------|
 | **Phase -1** | replay trace ของ Q/K/V พร้อม reference outputs/logits แบบ offline (Hugging Face `transformers`, trajectory ของ MATH-500 / DeepMind ที่ thinking ยาวเกิน 8K tokens; ดู `docs/ERRATA.md` `DKV-04`) ก่อนเขียน CUDA kernel ใด ๆ | prototype, PoC |
 | **Full Dense KV** | แขนควบคุม: ทุกหน้าอยู่ใน VRAM ไม่มีการเลือก | baseline (แขน baseline ของ RFC คือ Uniform INT4 KV) |
-| **Temporal Page Reuse** | สัดส่วนหน้าที่ถูกเลือกใน step `t` ที่ถูกเลือกใน `t-1` ด้วย เกณฑ์ผ่าน Phase -1: ≥ 85% | hit rate (นั่นคือ hit rate ของ **Delta-Page Ring Buffer**) |
+| **Temporal Page Reuse** | สัดส่วนหน้าที่ถูกเลือกใน step `t` ที่ถูกเลือกใน `t-1` ด้วย gate ของ Phase -1A อยู่ใน `docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md` | hit rate (นั่นคือ hit rate ของ **Delta-Page Ring Buffer**) |
 | **right→wrong** | คำตอบที่ถูกภายใต้ **Full Dense KV** แต่ผิดภายใต้ DKV บน MATH-500 / DeepMind | regression count |
 
 ## ความสัมพันธ์

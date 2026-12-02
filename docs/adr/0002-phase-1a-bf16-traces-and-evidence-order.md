@@ -1,6 +1,6 @@
 # ADR 0002 — Phase -1A runs on HF bf16 traces; other Phase -1 items wait for a measured gap
 
-- **Status:** Accepted (2026-12-03) — **impl pending** (no trace exists yet; the Phase -1A PRD is unwritten)
+- **Status:** Accepted (2026-12-03) — **impl pending** (no trace exists yet; the Phase -1A PRD is `docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md`, #48)
 - **Area:** Research plan (Phase -1)
 - **Who decided:** the maintainer agent with its advisor model, under the developer's standing delegation of
   decisions, which reached it through the maintainer session. The external agent on #41 relayed a developer approval
@@ -11,6 +11,11 @@
   the developer's own words on the tracker.
 - **Related:** ADR 0001 (its open item, `0001-engine-strata-xeno-qwen35-4b.md:68`, is resolved here); #41 (Turns 1-5);
   `docs/OPEN-WORK-LEDGER.md` Tracks 3 and 3b; `docs/agents/research.md` §2, §7
+
+- **Amended 2026-12-03 (#48):** the Phase -1A list in Decision 2 is superseded by the plan doc
+  `docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md`, converged on #41 (Turns 6-9). The decision itself stands. The
+  plan adds the Foveated Summary in the sparse arms, the `P` diagnostics, the bound-tightness log, a 512-step window, a
+  64-token sink and the OlympiadBench pool; the list lives there only.
 
 ## Context
 

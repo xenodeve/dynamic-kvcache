@@ -190,7 +190,7 @@
 
 | กรณีใช้งาน (Qwen3.5-4B, `q8_0` KV) | Full Dense KV ใน VRAM | Tiered Dual-Axis KV (เสนอใหม่) | ฟิสิกส์ PCIe Transfer (Per-Layer Delta) |
 | :--- | :--- | :--- | :--- |
-| **1 Session × 262K tokens** | ~4.56 GB *(พอใส่ใน 16 GB ได้)* | **ต้องคำนวณใหม่** (ค่าคำนวณ ยังไม่ได้วัด: Sink/Recent 4K ≈ 0.071 GB + Ring 64 หน้า × 8 ชั้น ≈ 0.071 GB + `K_mean/V_mean` ≈ 0.071 GB + Key Summary ที่ยังไม่ได้คำนวณใหม่; ค่าเดิม ~0.44 GB คิดจาก 21.5 KB/token) | ~2–5 Delta Pages/step/layer ≈ **~2.2–5.6 MB/step รวม 8 ชั้น (~0.12–0.24 ms บน PCIe Gen4 x16)** |
+| **1 Session × 262K tokens** | ~4.56 GB *(พอใส่ใน 16 GB ได้)* | **ต้องคำนวณใหม่** (ค่าคำนวณ ยังไม่ได้วัด: Sink/Recent 4K ≈ 0.071 GB + Ring 64 หน้า × 8 ชั้น ≈ 0.071 GB + `K_mean/V_mean` ≈ 0.071 GB + Key Summary ที่ยังไม่ได้คำนวณใหม่; ค่าเดิม ~0.44 GB คิดจาก 21.5 KB/token; ค่าที่คำนวณภายใต้สมมติฐานรูปแบบ Key Summary อยู่ในตารางค่าคงที่ของแผน Phase -1A §H) | ~2–5 Delta Pages/step/layer ≈ **~2.2–5.6 MB/step รวม 8 ชั้น (~0.12–0.24 ms บน PCIe Gen4 x16)** |
 | **Multi-Slot (`-np 13`) × 262K tokens** | **~59.3 GB** ถ้าคิด window ต่อ slot (13 × 4.56 GB); ภายใต้ `-kvu` ที่ใช้ pool เดียว = จำนวน token ที่ cache ทั้งหมด × 17.4 KB *(ล้น VRAM ขาด)* | **ต้องคำนวณใหม่** (ค่าเดิม ~5.7 GB คิดจาก ~0.44 GB/slot) + Host RAM/SSD Pool | Speculative Prefetch ซ่อนใน DeltaNet + miss เสิร์ฟด้วย CPU Partial Attention หรือ Demand Fetch (cap ≤ 8 หน้า/ชั้น) ตามจุดตัดที่วัดได้ (v2.4) |
 | **Pure Transformer 32B (1 Session × 128K FP16)** | **~32–40 GB** *(ล้นการ์ดจอ 16 GB)* | **~2.5–3.5 GB VRAM** (ยังไม่รวม `K_mean/V_mean` ของ v2.3 ซึ่งตามสัดส่วน `1/64` จะเพิ่มราว 0.5–0.63 GB เป็นค่าคำนวณ ยังไม่ได้วัด) + Host RAM/SSD Pool | Cross-layer speculative prefetch + CPU Partial Attention หรือ Demand Fetch cap ตามจุดตัด (v2.4) |
 
@@ -255,7 +255,7 @@ DKV ออกแบบให้ใช้งานข้ามโมเดลไ�
 
 ## 6. แผนการทดสอบแบบล้มล้างสมมติฐานได้ (Falsifiable Validation Gates)
 
-> **ลำดับของ Phase -1 (ADR 0002, 2026-12-03):** Phase -1A รันเฉพาะรายการใน [`docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`](adr/0002-phase-1a-bf16-traces-and-evidence-order.md) บน trace แบบ bf16 ส่วนรายการอื่นในแถว Phase -1 ด้านล่างเป็นแขนของ Phase -1B ที่รันเฉพาะเมื่อ Phase -1A วัดเห็นช่องว่างที่แขนนั้นตั้งใจปิด ไม่ได้ตัดข้อความใดออก
+> **ลำดับของ Phase -1 (ADR 0002, 2026-12-03):** Phase -1A รันเฉพาะรายการใน [`docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`](adr/0002-phase-1a-bf16-traces-and-evidence-order.md) บน trace แบบ bf16 ส่วนรายการอื่นในแถว Phase -1 ด้านล่างเป็นแขนของ Phase -1B ที่รันเฉพาะเมื่อ Phase -1A วัดเห็นช่องว่างที่แขนนั้นตั้งใจปิด ไม่ได้ตัดข้อความใดออก ชุดข้อมูล การ generate และ gate ของ Phase -1A อยู่ใน [`docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md`](superpowers/plans/2026-12-03-phase-1a-trace-replay.md) (#48) ซึ่งแทน gate 1-2 และชุดข้อมูลของแถว Phase -1 ด้านล่างสำหรับ Phase -1A
 
 > **v2.4:** ตัวชี้วัดและเกณฑ์ที่เขียนว่า "Demand Fetch" (Count, ≤ 5 หน้า, Stall Time) หมายถึงจำนวน **miss** ทั้งหมด ไม่ว่าจะเสิร์ฟด้วย CPU Partial Attention หรือ Demand Fetch โดยรายงานแยกสองทางด้วย
 
