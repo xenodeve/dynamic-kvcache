@@ -6,6 +6,16 @@
 
 ---
 
+## Rename `docs/rfc-v2.2.md` → `docs/master-plan.md` (2026-12-02), branch `chore/33-rename-master-plan`
+
+**Goal:** remove the confusing `v2.2` filename on the active RFC (now v2.9) and update every active reference and relative link across the repository (#33).
+
+**Shipped:** `git mv docs/rfc-v2.2.md docs/master-plan.md`; updated references in `CLAUDE.md`, `CONTEXT.md`, `PRODUCT.md`, `README.md`, `UBIQUITOUS_LANGUAGE.md`, `Obsidian-dynamic-kvcache/dkv-is-a-proposal.md`, `docs/OPEN-WORK-LEDGER.md`, `docs/adr/0001-engine-strata-xeno-qwen35-4b.md`, `docs/adr/README.md`, `docs/agents/domain.md`, `docs/reports/survey-manifest/README.md`, and `docs/research/README.md`.
+
+**Validation:** `git grep "rfc-v2\.2"` returns zero active hits outside historical `DONE.md` entries; `sh scripts/check-docs.sh` → `check-docs: ok`.
+
+---
+
 ## RFC v2.9: KV-ECC Single-Mode Auto Error Correction + Auto I-Frame Async Background Sweep (2026-12-02), branch `docs/31-rfc-v2.9-kv-ecc-iframe`
 
 **Goal:** unify in-turn and cross-turn error control into a single-mode **KV-ECC** loop (catching confidently-wrong omissions via S1 `ρ_coarse` + S2 `Δ_logit` and correcting inline *before* token emission) and add **Auto I-Frame Async Background Sweep** (+ optional `LOD 3` Mipmap in Tier 1 RAM) to address Dense Global Synthesis with 0 ms GPU stall and 0 extra VRAM (#31).

@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.9 — Lean Production Core + KV-ECC & Auto I-Frame Sweep) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/master-plan.md` (RFC v2.9 — Lean Production Core + KV-ECC & Auto I-Frame Sweep) for
 every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -87,7 +87,7 @@ every definition, `docs/ERRATA.md` for superseded terms, `README.md` for the fla
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.9 — Lean Production Core + KV-ECC & Auto I-Frame Sweep) รายการที่ถูก superseded อยู่ใน `docs/ERRATA.md` ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/master-plan.md` (RFC v2.9 — Lean Production Core + KV-ECC & Auto I-Frame Sweep) รายการที่ถูก superseded อยู่ใน `docs/ERRATA.md` ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 

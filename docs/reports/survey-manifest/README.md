@@ -16,7 +16,7 @@ only `git diff <last_commit>..HEAD -- <path>`.
 - **read_date:** 2026-12-02
 - **findings:** mip-research requirements at lines 12-15; premises in doubt at line 17; prior-art reading rule at line 7. All carried into `docs/OPEN-WORK-LEDGER.md` Tracks 1-2.
 
-### docs/rfc-v2.2.md
+### docs/master-plan.md
 - **last_commit:** 9dd0ca3073d515930f5b5b5d3fe0f5c1e7900e89
 - **lines_covered:** 1-139 (full)
 - **read_date:** 2026-12-02

@@ -2,7 +2,7 @@
 
 <!-- lang:en -->
 > Product brief: who DKV is for and what it must achieve. There is no `DESIGN.md` — DKV has no
-> user interface. The technical design lives in `docs/rfc-v2.2.md`.
+> user interface. The technical design lives in `docs/master-plan.md`.
 
 ## Users
 
@@ -30,7 +30,7 @@ Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weigh
 
 <!-- lang:th -->
 > สรุปตัวผลิตภัณฑ์: DKV ทำเพื่อใคร และต้องทำได้แค่ไหน ไม่มี `DESIGN.md` เพราะ DKV ไม่มีหน้าจอให้ผู้ใช้
-> การออกแบบเชิงเทคนิคอยู่ใน `docs/rfc-v2.2.md`
+> การออกแบบเชิงเทคนิคอยู่ใน `docs/master-plan.md`
 
 ## ผู้ใช้
 

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (2026-12-02) — impl pending; Phase 0/1 gated on P1-P3 below (ledger Track 3b)
 - **Area:** Engine
-- **Related:** `docs/rfc-v2.2.md` §1 (engine left open); xenodeve/Strata-xeno#297 (Qwen3.5-4B port); xenodeve/Strata-xeno#298 (NVFP4 on Strata-xeno, 35B)
+- **Related:** `docs/master-plan.md` §1 (engine left open); xenodeve/Strata-xeno#297 (Qwen3.5-4B port); xenodeve/Strata-xeno#298 (NVFP4 on Strata-xeno, 35B)
 
 ## Context
 

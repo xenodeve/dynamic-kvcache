@@ -26,7 +26,7 @@ _Avoid_: page fault, sync fetch
 
 ## Architecture as proposed — 2026-12-02
 
-**Status: proposal only.** Source: `docs/rfc-v2.2.md`. Nothing below is built or measured.
+**Status: proposal only.** Source: `docs/master-plan.md`. Nothing below is built or measured.
 
 ### Scope
 
@@ -101,7 +101,7 @@ _ไม่ควรใช้_: page fault, sync fetch
 
 ## สถาปัตยกรรมตามข้อเสนอ — 2026-12-02
 
-**สถานะ: เป็นข้อเสนอเท่านั้น** ที่มา: `docs/rfc-v2.2.md` ทุกอย่างด้านล่างยังไม่ได้สร้างหรือวัด
+**สถานะ: เป็นข้อเสนอเท่านั้น** ที่มา: `docs/master-plan.md` ทุกอย่างด้านล่างยังไม่ได้สร้างหรือวัด
 
 ### ขอบเขต
 
