@@ -57,7 +57,7 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 | Flash-Next KV miss count with `--kv-resident` (generate mode prints none) | 🔴 | before any DKV Flash-Next claim on streamed KV | add the counter, then rerun Strata-xeno#346's long stage |
 | Q8-vs-HF teacher-forced run above 8K on qwen35dense: **not run**. Engine vs llama.cpp W4A8 is flat to 16K; llama.cpp **bf16** vs HF is shown only at 2,048 (median 1.6e-5, #297 c7334584286) | 🔴 | this is what P1 still needs | a RAM-sized HF oracle at ≥ 16K (Colab) |
 | Phase -1 trace weights: HF bf16 vs the NVFP4 checkpoint | ✅ | — | Decided: HF bf16 for Phase -1A (`docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`) |
-| Optional earlier check of the Phase -1A premise on the NVFP4 W4A8 build: the same questions on Strata-xeno, reporting the overlap of selected pages with bf16, never pooled (ADR 0002, Decision 1) | 🔴 | the pin `7a6400b01`, and a Q/K/V dump from Strata (not checked to exist), and a Q/K/V dump from Strata (not checked to exist) | file an issue when the gate opens |
+| Optional earlier check of the Phase -1A premise on the NVFP4 W4A8 build: the same questions on Strata-xeno, reporting the overlap of selected pages with bf16, never pooled (ADR 0002, Decision 1) | 🔴 | the pin `7a6400b01`, and a Q/K/V dump from Strata (not checked to exist) | file an issue when the gate opens |
 
 ## Track 4 — Bootstrap follow-ups
 
