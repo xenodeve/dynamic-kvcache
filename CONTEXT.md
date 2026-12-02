@@ -58,12 +58,14 @@ decode   ─► per step, per Full-Attention layer ℓ:
               exact attention over Sink+Recent + selected Pages,
               coarse attention over every other page's Foveated Summary (+ ln P;
                 v2.5 candidate: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
+resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► reload Tier 0 summaries + Tier 1 index ─► pre-warm hot Pages into Delta-Page Ring Buffer
+              (optional opt-in: export Attention Hot-Page Map for external clients; never MIP's token channel)
 ```
 
 ### Truth hierarchy
 
 ```
-Tier 2  NVMe        — durable full KV per session, under max_kv_ssd_gb
+Tier 2  NVMe        — durable full KV + Session Map Snapshot per session, under max_kv_ssd_gb
 Tier 1  Host RAM    — full KV of active sessions; the source Delta Pages are copied from
 Tier 0  VRAM        — Sink+Recent, Key Summaries, Delta-Page Ring Buffer copies of recalled Pages
 ```
@@ -129,12 +131,14 @@ decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
               attention แบบ exact บน Sink+Recent + Pages ที่เลือก
               attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P;
                 ตัวเลือกของ v2.5: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
+resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► โหลด summary กลับ Tier 0 + index กลับ Tier 1 ─► pre-warm หน้า hot เข้า Delta-Page Ring Buffer
+              (ตัวเลือก opt-in: export Attention Hot-Page Map ให้ client ภายนอก ไม่ผ่าน token channel ของ MIP)
 ```
 
 ### ลำดับความจริงของข้อมูล
 
 ```
-Tier 2  NVMe        — KV เต็มแบบถาวรต่อ session ภายใต้ max_kv_ssd_gb
+Tier 2  NVMe        — KV เต็มแบบถาวร + Session Map Snapshot ต่อ session ภายใต้ max_kv_ssd_gb
 Tier 1  Host RAM    — KV เต็มของ session ที่ใช้งานอยู่ เป็นต้นทางที่ Delta Pages ถูกคัดลอกไป
 Tier 0  VRAM        — Sink+Recent, Key Summary, สำเนาของ Pages ที่ดึงกลับมาใน Delta-Page Ring Buffer
 ```
