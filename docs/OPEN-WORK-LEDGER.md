@@ -34,6 +34,15 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 |---|---|---|---|
 | Phase -1 trace replay (HF `transformers`, MATH-500 / DeepMind, thinking > 8K tokens) | 🟡 | Tracks 1–2 constants fixed first | `docs/rfc-v2.2.md` §6 → `/grill-me` → PRD → issues |
 
+## Track 3b — Engine preconditions (ADR 0001)
+
+| Item | Status | Gate | Next action |
+|---|---|---|---|
+| P1: `qwen35dense` dense parity with HF at > 8K tokens (long-prompt drift, KL mean 0.103-0.125 at 2,048) | 🟡 | xenodeve/Strata-xeno#297 localisation | blocks DKV Phase 0/1 on Strata; track in #297 |
+| P2: Qwen3.5-4B NVFP4 build on Strata-xeno, with its own parity record | 🔴 | — | file an issue on xenodeve/Strata-xeno |
+| P3: KV streaming wired for `qwen35dense` full-attention layers (#297: "Not wired yet") | 🔴 | — | file an issue on xenodeve/Strata-xeno |
+| Phase -1 trace weights: HF bf16 vs the NVFP4 checkpoint | 🔴 | decision | decide in the Phase -1 PRD |
+
 ## Track 4 — Bootstrap follow-ups
 
 | Item | Status | Gate | Next action |

@@ -5,11 +5,12 @@ alternatives rejected, and the consequences. They document decisions **already i
 (unless marked *pending*), so a new maintainer — human or agent — can recover the *why* without
 re-deriving it. A decision that overturns an earlier one marks the old ADR **Superseded**.
 
-No ADRs yet. The design decisions so far live in `docs/rfc-v2.2.md`; an RFC choice becomes an ADR
-when Phase -1 (or later) confirms it and code encodes it.
+The design decisions so far live in `docs/rfc-v2.2.md`; an RFC choice becomes an ADR when Phase -1 (or later)
+confirms it and code encodes it, or when the developer decides it ahead of code (marked *impl pending*).
 
 | # | Title | Area | Status |
 |---|-------|------|--------|
+| [0001](0001-engine-strata-xeno-qwen35-4b.md) | Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU | Engine | Accepted — **impl pending** (P1-P3) |
 
 ## Conventions
 
