@@ -119,6 +119,20 @@ A `not-run` still needs a checkable reason written where the work is reported.
 - **Package manager:** none yet. Bun is the T4 default for JS; Phase -1 is likely Python
   (Hugging Face `transformers`), so decide when that code is scaffolded.
 
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `xenodeve/dynamic-kvcache`, via `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage roles plus the T4 Type / Severity / Lifecycle groups. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: root `CONTEXT.md` + `UBIQUITOUS_LANGUAGE.md` + `docs/adr/`. See `docs/agents/domain.md`.
+
 ## Session end
 
 Report each skill rule that did not hold this session as a `skill-feedback` issue on
