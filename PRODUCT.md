@@ -31,7 +31,8 @@ MIP and never passes through MIP's token channel (Signal A's Proxy Query reads a
 1. **Measure before claiming** — every figure is an RFC target or premise until a record exists.
 2. **Never delete the original KV** — pages move between tiers; recall is exact.
 3. **Falsifiable gates, fixed before data** — each phase has a pass gate stated in advance.
-4. **Hide what can be hidden, cap what cannot** — Speculative Prefetch vs a hard Demand Fetch cap.
+4. **Hide what can be hidden, compute the rest in place** — Speculative Prefetch, then CPU Partial Attention or a
+   capped Demand Fetch by a measured cutoff (RFC v2.4).
 5. **Offline replay before kernels** — Phase -1 decides the design before CUDA is written.
 <!-- lang:end -->
 
@@ -56,6 +57,6 @@ MIP and never passes through MIP's token channel (Signal A's Proxy Query reads a
 1. **วัดก่อนอ้าง** ตัวเลขทุกตัวเป็นเป้าหรือสมมติฐานจาก RFC จนกว่าจะมี record
 2. **ไม่ลบ KV ต้นฉบับ** หน้าแค่ย้ายระหว่างชั้นหน่วยความจำ การดึงกลับจึงตรงเป๊ะ
 3. **gate ที่ล้มได้ และตั้งไว้ก่อนเห็นข้อมูล** ทุกเฟสมีเกณฑ์ผ่านที่ระบุไว้ล่วงหน้า
-4. **ซ่อนส่วนที่ซ่อนได้ จำกัดส่วนที่ซ่อนไม่ได้** Speculative Prefetch กับเพดานตายตัวของ Demand Fetch
+4. **ซ่อนส่วนที่ซ่อนได้ ที่เหลือคำนวณในที่ที่มันอยู่** Speculative Prefetch แล้วตามด้วย CPU Partial Attention หรือ Demand Fetch ที่มีเพดาน ตามจุดตัดที่วัดได้ (RFC v2.4)
 5. **replay แบบ offline ก่อนเขียน kernel** Phase -1 ตัดสินการออกแบบก่อนเขียน CUDA
 <!-- lang:end -->

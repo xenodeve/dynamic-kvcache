@@ -17,8 +17,8 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 |---|---|---|---|
 | KV rollback to an earlier position (MIP steps back before a guessed name and forks) — absent from the RFC | 🔴 | design decision | `README.md:12` → file an issue; decide whether it belongs in the next RFC version |
 | Parity gate against Full Dense KV, or a separate build label for results on DKV (DKV is lossy) | 🔴 | — | `README.md:13` → file an issue |
-| Gates by paired sign test (lead ≥ 2, one-sided p < 0.05) with a stop rule, not `right->wrong = 0` alone | 🔴 | — | `README.md:14`; RFC §6 Phase 0 gate (line 140 since v2.3) still says `right→wrong = 0` "or a non-regression threshold", with no test named → file an issue |
-| A source for every constant (P = 64, 75/25 split, ≤ 8 pages, ≥ 85% reuse, ΔPPL 0.05; from RFC v2.3: proxy-query hit rate ≥ 85-90 %, `~40-90 MB/batch step`, the ~200-300 ms/step fallback cost), fixed before data | 🔴 | before Phase -1 data | `README.md:15`; RFC v2.3 §2, §6 → file an issue |
+| Gates by paired sign test (lead ≥ 2, one-sided p < 0.05) with a stop rule, not `right->wrong = 0` alone | 🔴 | — | `README.md:14`; RFC §6 Phase 0 gate (line 159 since v2.4) still says `right→wrong = 0` "or a non-regression threshold", with no test named → file an issue |
+| A source for every constant (P = 64, 75/25 split, ≤ 8 pages, ≥ 85% reuse, ΔPPL 0.05; from RFC v2.3: proxy-query hit rate ≥ 85-90 %, `~40-90 MB/batch step`, the ~200-300 ms/step fallback cost; from RFC v2.4: PCIe ~24-26 GB/s vs DDR5 ~60-90 GB/s, `Q` and `(O, m, l)` ~4-8 KB, 2.5-3.5×, 0.1-0.5 ms wake latency, the `k` and `-np` grids), fixed before data | 🔴 | before Phase -1 data | `README.md:15`; RFC v2.3 §2, §6 → file an issue |
 
 ## Track 2 — Premises to check before they are repeated
 
@@ -32,6 +32,9 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
+| RFC v2.4: promotion policy (LFU-decay / windowed hit rate / LRU) and `θ_promote` sweep on the Phase -1 traces. **No cutoff is fixed in advance.** | 🟡 | Phase -1 traces exist | RFC v2.4 §6 → part of the Phase -1 PRD |
+| RFC v2.4 open design question: the Foveated Double-Count Guard is sufficient only if each Page is in exactly one set per step and layer (GPU-exact, CPU-exact, DMA-exact, coarse). Residency must be snapshotted when `Q` is issued, so an async promotion or late prefetch landing mid-step cannot count a Page twice; exact-on-GPU Pages need their summary excluded too. Found by review of #19. | 🔴 | before the Phase 1 kernel design | state the partition invariant in the RFC with the developer |
+| RFC v2.4: CPU-vs-PCIe crossover microbenchmark `T_cpu_partial(k, np)` vs `T_pcie_dma(k, np)`, `k ∈ {1, 2, 4, 8, 16, 32}`, `-np ∈ {1, 4, 8, 13}`, before any heuristic is locked. **No cutoff is fixed in advance.** | 🔴 | a CPU attention kernel (none in Strata-xeno's `src/kernels/cpu/` today) | RFC v2.4 §6 Phase 1 → file an issue when Phase 1 is planned |
 | Phase -1 trace replay (HF `transformers`, MATH-500 / DeepMind, thinking > 8K tokens) | 🟡 | Tracks 1–2 constants fixed first | `docs/rfc-v2.2.md` §6 → `/grill-me` → PRD → issues |
 
 ## Track 3b — Engine preconditions (ADR 0001)

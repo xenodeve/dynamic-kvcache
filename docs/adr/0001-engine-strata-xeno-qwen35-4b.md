@@ -32,7 +32,11 @@ Facts read on 2026-12-02 (no code was run for this ADR):
 ## Decision
 
 1. **Engine:** Strata-xeno. DKV's tiering reuses the `kv_stream` design (host copy, residency map, demand copy),
-   adapted to dense full-attention layers and 64-token **Pages**.
+   adapted to dense full-attention layers and 64-token **Pages**. Since RFC v2.4 (developer, 2026-12-02) it also
+   applies the patterns of Strata-xeno's `ExpertCache` (`include/strata/core/expert_cache.hpp`): the residency table
+   (`slot_of` → slot or `kNotResident`, l.38/141), per-layer slot admission (`R4.2g`, l.154), async `fill_slot` and
+   `verify_slot` (l.182/187), CPU execution on a miss, and an empirical policy sweep. `src/kernels/cpu/` has no
+   attention kernel today (expert and IQ kernels only), so **CPU Partial Attention** is new code.
 2. **Model:** Qwen3.5-4B, NVFP4 weights, on a single GPU. NVFP4 is the primary build, run as **W4A8** like MIP's PC
    layer: NVFP4 weights multiplied with q8_1 activations, with llama.cpp `1deefcca3` built for sm_89 only as the parity
    oracle on the same GGUF (developer, 2026-12-02; W4A4 FP4 on the RTX 5060 Ti was not chosen). It follows that a Q8_0
