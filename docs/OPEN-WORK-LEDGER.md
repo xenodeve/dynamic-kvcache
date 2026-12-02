@@ -39,8 +39,8 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 | Item | Status | Gate | Next action |
 |---|---|---|---|
 | P1: `qwen35dense` dense parity with HF at > 8K tokens (long-prompt drift, KL mean 0.103-0.125 at 2,048) | 🟡 | xenodeve/Strata-xeno#297 localisation | blocks DKV Phase 0/1 on Strata; track in #297 |
-| P2: Qwen3.5-4B NVFP4 build on Strata-xeno, with its own parity record | 🔴 | — | file an issue on xenodeve/Strata-xeno |
-| P3: KV streaming wired for `qwen35dense` full-attention layers (#297: "Not wired yet") | 🔴 | — | file an issue on xenodeve/Strata-xeno |
+| P2: Qwen3.5-4B NVFP4 **W4A8** build on Strata-xeno, parity with llama.cpp sm_89 (developer, 2026-12-02) | 🟡 | after P1 | xenodeve/Strata-xeno#347 |
+| P3: KV streaming wired for `qwen35dense` full-attention layers (#297: "Not wired yet") | 🟡 | after P1 | xenodeve/Strata-xeno#346 |
 | Phase -1 trace weights: HF bf16 vs the NVFP4 checkpoint | 🔴 | decision | decide in the Phase -1 PRD |
 
 ## Track 4 — Bootstrap follow-ups
