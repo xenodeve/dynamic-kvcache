@@ -255,6 +255,8 @@ DKV ออกแบบให้ใช้งานข้ามโมเดลไ�
 
 ## 6. แผนการทดสอบแบบล้มล้างสมมติฐานได้ (Falsifiable Validation Gates)
 
+> **ลำดับของ Phase -1 (ADR 0002, 2026-12-03):** Phase -1A รันเฉพาะรายการใน [`docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`](adr/0002-phase-1a-bf16-traces-and-evidence-order.md) บน trace แบบ bf16 ส่วนรายการอื่นในแถว Phase -1 ด้านล่างเป็นแขนของ Phase -1B ที่รันเฉพาะเมื่อ Phase -1A วัดเห็นช่องว่างที่แขนนั้นตั้งใจปิด ไม่ได้ตัดข้อความใดออก
+
 > **v2.4:** ตัวชี้วัดและเกณฑ์ที่เขียนว่า "Demand Fetch" (Count, ≤ 5 หน้า, Stall Time) หมายถึงจำนวน **miss** ทั้งหมด ไม่ว่าจะเสิร์ฟด้วย CPU Partial Attention หรือ Demand Fetch โดยรายงานแยกสองทางด้วย
 
 | เฟส | การทดสอบ, แหล่งข้อมูล และแขนเปรียบเทียบ | ตัวชี้วัดหลัก (Metrics) | เกณฑ์ผ่านขั้นต่ำ (Pass Gate) |

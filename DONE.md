@@ -6,6 +6,19 @@
 
 ---
 
+## Step 1 of #41 and the two Step 2 decisions (2026-12-03), branch `docs/step1-ledger-rows`
+
+**Goal:** give every open 🔴 row in ledger Tracks 1–2 an issue, add the two rows #41 agreed (Page Map idea, Phase -1B logs) plus the optional W4A8 check row, and record the Phase -1 trace-weight and evidence-order decisions.
+
+**Shipped:**
+- Issues #43 (parity gate / build label), #44 (sign test in the Phase 0 gate), #45 (a source for every constant), #46 (prior art); the four ledger rows link them.
+- `docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`: Phase -1A on HF bf16 traces as a premise test; Phase -1A's inclusion list; everything else in RFC §6 Phase -1 waits for a measured gap. ADR 0001's open item and the ADR index point to it; RFC §6 carries one pointer line.
+- `docs/OPEN-WORK-LEDGER.md`: trace-weights row decided; new rows for the optional W4A8 check (Track 3b), the Phase -1B logs and the Unified KV Page Map idea (Track 3); the sweep row states the order; the Management Plan's tracking step marked done.
+
+**Validation:** `sh scripts/check-docs.sh`; `code-review` (both axes) on `c10056b`; `d92e3cc` and later are its fixes (see the PR).
+
+---
+
 ## Step 0 of #41: corrections-only errata DKV-05..09 (2026-12-03), branch `docs/step0-errata-dkv05-09`
 
 **Goal:** withdraw or correct five statements on `main` (`c3df79d`) that the #41 discussion showed to be wrong, and nothing else (Turn 3 Amendment A, the allow-list; Turn 5 added the `+ b_sb` softcap rule under DKV-06).

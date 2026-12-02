@@ -65,6 +65,7 @@ Facts read on 2026-12-02 (no code was run for this ADR):
 - **Negative / limits:** DKV's Phase 0/1 is blocked until P1-P3 hold. Results on Strata are not a `llama-server`
   result for MIP (the README's parity/build-label requirement still applies). RFC §3's figures are stated for
   `q8_0` / FP16 KV and must be re-derived for the KV format actually used with NVFP4 weights.
-- **Open (not decided here):** which weights the Phase -1 Q/K traces come from (HF bf16 vs the NVFP4 checkpoint).
+- **Open when written (not decided here):** which weights the Phase -1 Q/K traces come from (HF bf16 vs the NVFP4
+  checkpoint). Since decided in ADR 0002 (2026-12-03): HF bf16 for Phase -1A.
 - **Reopen if:** P1 cannot be met on Strata, or the long-prompt drift turns out to come from the attention path
   DKV would replace.
