@@ -7,6 +7,7 @@
 - [[gpu-shared-with-mip]] — MIP runs in parallel on the PC; check `nvidia-smi` before any GPU use
 
 ## project — ongoing goals / constraints not derivable from the code
+- [[nvfp4-w4a8-primary]] — the primary build is Qwen3.5-4B NVFP4 W4A8, like MIP's PC layer
 - [[dkv-is-a-proposal]] — nothing is built or measured; RFC figures are targets or premises, never results
 
 ## reference — pointers to external resources

@@ -25,18 +25,26 @@ Facts read on 2026-12-02 (no code was run for this ADR):
   (0.239-0.256 on stage 2); short prompts are within quantisation noise. Localisation is in progress. mip-research
   `docs/ERRATA.md` rows XS-37 and XS-38 correct earlier claims in #297, XS-39 marks one unconfirmed, XS-40 one superseded.
 - #297 is Q8_0. No NVFP4 build of Qwen3.5-4B exists on Strata-xeno; NVFP4 work there targets the 35B (#298).
+- MIP's PC layer runs the AxionML NVFP4 4B on llama.cpp `1deefcca3` built for sm_89 only, so NVFP4 multiplies with
+  q8_1 activations (W4A8) on both cards; a build with sm_120 runs W4A4 on the 5060 Ti (mip-research `AGENTS.md:438-444`,
+  `C:/Users/xenod/mip-work/build-w4a8.cmd:2-3`).
 
 ## Decision
 
 1. **Engine:** Strata-xeno. DKV's tiering reuses the `kv_stream` design (host copy, residency map, demand copy),
    adapted to dense full-attention layers and 64-token **Pages**.
-2. **Model:** Qwen3.5-4B, NVFP4 weights, on a single GPU.
+2. **Model:** Qwen3.5-4B, NVFP4 weights, on a single GPU. NVFP4 is the primary build, run as **W4A8** like MIP's PC
+   layer: NVFP4 weights multiplied with q8_1 activations, with llama.cpp `1deefcca3` built for sm_89 only as the parity
+   oracle on the same GGUF (developer, 2026-12-02; W4A4 FP4 on the RTX 5060 Ti was not chosen). It follows that a Q8_0
+   run is a debugging aid, not a DKV result.
 3. **Phase -1 stays engine-free:** offline Q/K trace replay in Hugging Face `transformers`, as RFC §6 states.
 4. **Preconditions before Phase 0 or Phase 1 runs on Strata:**
    - **P1 — dense parity at length.** The `qwen35dense` **Full Dense KV** path matches HF within quantisation noise
      at the lengths DKV's gates use (> 8K tokens), because every Phase 0 gate is relative to **Full Dense KV**.
-   - **P2 — NVFP4 4B build.** Qwen3.5-4B runs on Strata-xeno with NVFP4 weights, with its own parity record.
-   - **P3 — KV streaming for `qwen35dense`.** Host-copy K/V with demand copy works on the 4B's full-attention layers.
+   - **P2 — NVFP4 W4A8 4B build** (xenodeve/Strata-xeno#347). Qwen3.5-4B runs on Strata-xeno with NVFP4 weights and
+     q8_1 activations, at parity with the llama.cpp sm_89 oracle.
+   - **P3 — KV streaming for `qwen35dense`** (xenodeve/Strata-xeno#346). Host-copy K/V with demand copy works on the
+     4B's full-attention layers.
 
 ## Alternatives considered
 
