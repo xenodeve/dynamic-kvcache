@@ -39,25 +39,26 @@ longer context per card.
 
 ```
 prefill  ─► Chunked Dense Prefill ─► per finished Page:
-              K_min/K_max → Tier 0 Key Summary
+              K_min/K_max (v2.7 candidate: Hybrid RoPE-Invariant Bound) → Tier 0 Key Summary
               pre-RoPE mean, rotated at mid-page → Tier 0 Foveated Summary (K_mean, V_mean)
-              rare n-grams → Tier 1 N-gram Inverted Index (+ Query Pin)
+              Token-ID Direct N-gram Index (v2.7, async CPU thread) → Tier 1 N-gram Inverted Index (+ Query Pin)
               page beyond Sink+Recent → async flush to Tier 1 / Tier 2
-decode   ─► per step, per Full-Attention layer ℓ:
+decode   ─► per step, per Full-Attention layer ℓ (for MTP verify n_q > 1: Overlap-Aware Union Selection, v2.7):
               Speculative Prefetch (hidden in DeltaNet layers) from Axis 2 pins (Query / Window), and:
                 A Proxy Query after the first DeltaNet layer · B token_t's n-gram pin
-                C pages whose Q·K_mean rose in layer ℓ-1
-              Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M
+                C pages whose Q·K_mean rose in layer ℓ-1 (+ Tier 2 NVMe → Tier 1 RAM Pre-staging, v2.7)
+              Q_t^(ℓ) ─► Axis 1 scores vs Key Summary ─► Top-M (or Retrieval-Head Per-KV-Head Budget, v2.7)
                 (v2.5 candidate: Adaptive Mass-Threshold Selection, add Pages until the residual cold mass < ε, at most M_max)
               selected ∉ Delta-Page Ring Buffer (a miss, still in Tier 1), by a measured cutoff:
-                CPU Partial Attention on the missed Pages, in parallel with the GPU ─► (O, m, l)
-                  or Demand Fetch (≤ 8 pages)
-                Pages beyond the Ring Buffer quota in a hard step → CPU Burst (v2.5 candidate)
+                CPU Partial Attention on the missed Pages (batched across n_q for MTP), in parallel with the GPU ─► (O, m, l)
+                  or Demand Fetch (≤ 8 pages); un-prestaged Tier 2 NVMe miss → Split Cold-Miss Policy (v2.7)
+                Pages beyond the Ring Buffer quota in a hard/uncertain step → CPU Burst (v2.5/v2.7 Uncertainty-Gated Burst)
               Online Softmax Merge of GPU and CPU parts (a CPU-computed Page's K_mean/V_mean masked)
               Hit-Rate-Gated Promotion: a Page above θ_promote (or predicted by Signal A/B/C) → async copy into its layer's slots
               exact attention over Sink+Recent + selected Pages,
               coarse attention over every other page's Foveated Summary (+ ln P;
                 v2.5 candidate: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
+rollback ─► Epoch-Stamped Rollback (O(1), v2.7): set n_valid_pages, bump page_gen[p] on fork overwrite (lazy trim), trim Recent Window
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► reload Tier 0 summaries + Tier 1 index ─► pre-warm hot Pages into Delta-Page Ring Buffer
               (optional opt-in: export Attention Hot-Page Map for external clients; never MIP's token channel)
 ```
@@ -72,7 +73,7 @@ Tier 0  VRAM        — Sink+Recent, Key Summaries, Delta-Page Ring Buffer copie
 
 ### Constraints carried from mip-research (`README.md`)
 
-KV rollback to an earlier position is required by MIP and absent from the RFC; results on DKV need a
+KV rollback to an earlier position is required by MIP (design added in RFC v2.7 as **Epoch-Stamped Rollback**, awaiting implementation); results on DKV need a
 parity gate or their own build label; gates use a paired sign test with a stop rule; every RFC
 constant needs a source fixed before data. Tracked in `docs/OPEN-WORK-LEDGER.md`.
 <!-- lang:end -->
@@ -112,25 +113,26 @@ _ไม่ควรใช้_: page fault, sync fetch
 
 ```
 prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ:
-              K_min/K_max → Key Summary ใน Tier 0
+              K_min/K_max (ตัวเลือกของ v2.7: Hybrid RoPE-Invariant Bound) → Key Summary ใน Tier 0
               ค่าเฉลี่ยก่อน RoPE หมุนที่กลางหน้า → Foveated Summary ใน Tier 0 (K_mean, V_mean)
-              n-gram หายาก → N-gram Inverted Index ใน Tier 1 (+ Query Pin)
+              Token-ID Direct N-gram Index (v2.7, async CPU thread) → N-gram Inverted Index ใน Tier 1 (+ Query Pin)
               หน้าที่พ้น Sink+Recent → flush แบบ async ลง Tier 1 / Tier 2
-decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
+decode   ─► ทุก step, ทุกชั้น Full Attention ℓ (สำหรับ MTP verify n_q > 1: Overlap-Aware Union Selection, v2.7):
               Speculative Prefetch (ซ่อนในชั้น DeltaNet) จาก pin ของ Axis 2 (Query / Window) และ:
                 A Proxy Query หลัง DeltaNet ชั้นแรก · B n-gram pin ของ token_t
-                C หน้าที่ Q·K_mean พุ่งขึ้นในชั้น ℓ-1
-              Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M
+                C หน้าที่ Q·K_mean พุ่งขึ้นในชั้น ℓ-1 (+ Tier 2 NVMe → Tier 1 RAM Pre-staging, v2.7)
+              Q_t^(ℓ) ─► Axis 1 ให้คะแนนเทียบ Key Summary ─► Top-M (หรือ Retrieval-Head Per-KV-Head Budget, v2.7)
                 (ตัวเลือกของ v2.5: Adaptive Mass-Threshold Selection เพิ่ม Pages จนมวลหน้าเย็นที่เหลือ < ε ไม่เกิน M_max)
               หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer (miss ซึ่งยังอยู่ใน Tier 1) ตามจุดตัดที่วัดได้:
-                CPU Partial Attention บนหน้าที่ miss ขนานกับ GPU ─► (O, m, l)
-                  หรือ Demand Fetch (≤ 8 หน้า)
-                Pages ที่เกินโควตา Ring Buffer ใน step ยาก → CPU Burst (ตัวเลือกของ v2.5)
+                CPU Partial Attention บนหน้าที่ miss (batched ข้าม n_q สำหรับ MTP) ขนานกับ GPU ─► (O, m, l)
+                  หรือ Demand Fetch (≤ 8 หน้า); miss ถึง Tier 2 NVMe ที่ไม่ได้ pre-stage → Split Cold-Miss Policy (v2.7)
+                Pages ที่เกินโควตา Ring Buffer ใน step ยาก/ลังเล → CPU Burst (v2.5/v2.7 Uncertainty-Gated Burst)
               Online Softmax Merge ส่วนของ GPU กับ CPU (mask K_mean/V_mean ของหน้าที่ CPU คำนวณ)
               Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal A/B/C คาดว่าใช้ต่อ) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
               attention แบบ exact บน Sink+Recent + Pages ที่เลือก
               attention แบบหยาบบน Foveated Summary ของหน้าอื่นทุกหน้า (+ ln P;
                 ตัวเลือกของ v2.5: Foveated Variance Correction, + ½ Σ_d q_d² σ²_d)
+rollback ─► Epoch-Stamped Rollback (O(1), v2.7): ตั้ง n_valid_pages, เพิ่ม page_gen[p] เมื่อ fork เขียนทับ (lazy trim), ตัดความยาว Recent Window
 resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► โหลด summary กลับ Tier 0 + index กลับ Tier 1 ─► pre-warm หน้า hot เข้า Delta-Page Ring Buffer
               (ตัวเลือก opt-in: export Attention Hot-Page Map ให้ client ภายนอก ไม่ผ่าน token channel ของ MIP)
 ```
@@ -145,5 +147,5 @@ Tier 0  VRAM        — Sink+Recent, Key Summary, สำเนาของ Pages
 
 ### ข้อจำกัดที่มาจาก mip-research (`README.md`)
 
-MIP ต้องย้อน KV กลับไปตำแหน่งก่อนหน้าได้ แต่ RFC ยังไม่มี ผลที่รันบน DKV ต้องผ่าน gate parity หรือติด label build ของตัวเอง gate ต้องใช้ sign test แบบจับคู่พร้อมกฎหยุด และค่าคงที่ทุกตัวใน RFC ต้องมีที่มาที่ตั้งไว้ก่อนเห็นข้อมูล ติดตามอยู่ใน `docs/OPEN-WORK-LEDGER.md`
+MIP ต้องย้อน KV กลับไปตำแหน่งก่อนหน้าได้ (RFC v2.7 เพิ่มแบบ **Epoch-Stamped Rollback** แล้ว รอสร้างจริง) ผลที่รันบน DKV ต้องผ่าน gate parity หรือติด label build ของตัวเอง gate ต้องใช้ sign test แบบจับคู่พร้อมกฎหยุด และค่าคงที่ทุกตัวใน RFC ต้องมีที่มาที่ตั้งไว้ก่อนเห็นข้อมูล ติดตามอยู่ใน `docs/OPEN-WORK-LEDGER.md`
 <!-- lang:end -->

@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.6) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.7) for
 every definition, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -48,6 +48,13 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | **Chunked Dense Prefill** | Prefill in 2K–4K-token chunks with dense attention over all earlier pages, streaming finished pages out to Tier 1/2. | streaming prefill |
 | **Session Map Snapshot** | Per-session metadata saved beside the **Tier 2** NVMe snapshot after a turn or on pause (hot-page residency map, windowed hit-rate state, **Key Summary**, **Foveated Summary**, **N-gram Inverted Index**), reloaded on resume to pre-warm the **Delta-Page Ring Buffer** without rebuilding summaries or indexes (RFC v2.6). | cache dump, checkpoint map |
 | **Attention Hot-Page Map** | Optional, opt-in engine telemetry listing the highest-weight **Pages** / token ranges from the last decode turn for external clients or agents (append-only if fed back to a prompt, so prefix KV stays intact; never injected into MIP's token channel) (RFC v2.6). | attention dump, hidden-state export |
+| **Hybrid RoPE-Invariant Bound** | Phase -1 **Key Summary** candidate splitting RoPE channels into low-frequency Pre-RoPE `[K_min, K_max]` (with query rotated back by `pos_mid`) and high-frequency per-pair **Max Radial Norm** `r_max` (exact Cauchy-Schwarz upper bound), plus channel DC-centering before INT8 quantization (RFC v2.7). | RoPE box, radial key |
+| **Retrieval-Head Calibration** | Zero-training offline pass classifying KV-head groups into Retrieval vs Streaming groups so **Delta-Page Ring Buffer** and `Top-M` quotas protect specialized retrieval heads; paired with a **Per-KV-Head Page** ablation in Phase -1 (RFC v2.7). | head pruning, head weighting |
+| **Uncertainty-Gated Burst** | Triggering a **CPU Burst** expansion only on high-uncertainty decode steps where Top-1 vs Top-2 logit margin `< δ` to curb autoregressive error compounding in long reasoning; `δ` is swept in Phase -1/0, not fixed beforehand (RFC v2.7). | entropy burst, confidence gate |
+| **Overlap-Aware Union Selection** | Speculative verification (`n_q > 1`) strategy combining draft queries into one bounded union page set (`M_union`) served by batched **CPU Partial Attention** (amortizing Host RAM reads across `n_q` queries) and feeding verified attention back to **Hit-Rate-Gated Promotion** (RFC v2.7). | multi-query top-k, draft union |
+| **Epoch-Stamped Rollback** | `O(1)` KV rollback from `T → T'` via valid-page horizon (`n_valid_pages`), Recent-Window boundary trimming, per-page generation counter `page_gen[page_id]` (incremented on fork overwrite) with `(page_id, gen)` append-only N-gram postings filtered on lookup (`page_id < n_valid_pages && gen == page_gen[page_id]`) + lazy trim, and a Recent-Window scratch buffer for uncommitted drafts (RFC v2.7). | cache rewind, metadata delete |
+| **NVMe Pre-staging & Split Cold-Miss Policy** | Async read of rising cold **Pages** from **Tier 2** NVMe into **Tier 1** Host RAM (`k_prestage`); for an un-prestaged NVMe miss, Axis 1 semantic misses use a 1-step **Foveated Summary** fallback + async load while Axis 2 N-gram Pin or high-spike misses use a sync NVMe read (RFC v2.7). | SSD prefetch, cold fallback |
+| **Token-ID Direct N-gram Index** | Computing 2-gram/3-gram hashes directly on `uint32_t token_id` (no detokenization) with precomputed subword-rarity IDF on a lock-free async CPU thread during **Chunked Dense Prefill** (RFC v2.7). | text n-gram, sync indexing |
 
 ## Validation
 
@@ -72,7 +79,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.6) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.7) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
@@ -117,6 +124,13 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | **Chunked Dense Prefill** | prefill ทีละ chunk 2K–4K tokens ด้วย dense attention ข้ามทุกหน้าก่อนหน้า แล้วทยอยส่งหน้าที่เสร็จลง Tier 1/2 | streaming prefill |
 | **Session Map Snapshot** | metadata ต่อ session ที่บันทึกคู่กับ snapshot บน **Tier 2** NVMe หลังจบเทิร์นหรือเมื่อ pause (hot-page residency map, สถานะ windowed hit-rate, **Key Summary**, **Foveated Summary**, **N-gram Inverted Index**) เพื่อโหลดกลับตอน resume และ pre-warm **Delta-Page Ring Buffer** โดยไม่ต้องสร้าง summary หรือ index ใหม่ (RFC v2.6) | cache dump, checkpoint map |
 | **Attention Hot-Page Map** | telemetry แบบ opt-in จาก engine ที่ระบุ **Pages** / ช่วง token ที่ attention ให้น้ำหนักสูงสุดในเทิร์นล่าสุด สำหรับ client หรือ agent ภายนอก (หากนำไปเติมใน prompt ต้องต่อท้ายแบบ append-only เพื่อไม่ให้ prefix KV พัง และไม่เคยแทรกเข้า token channel ของ MIP) (RFC v2.6) | attention dump, hidden-state export |
+| **Hybrid RoPE-Invariant Bound** | ตัวเลือก **Key Summary** ใน Phase -1 ที่แยกมิติ RoPE เป็นความถี่ต่ำแบบ Pre-RoPE `[K_min, K_max]` (หมุน query กลับด้วย `pos_mid`) และความถี่สูงแบบ **Max Radial Norm** `r_max` ต่อคู่ RoPE (exact Cauchy-Schwarz upper bound) บวก channel DC-centering ก่อน INT8 (RFC v2.7) | RoPE box, radial key |
+| **Retrieval-Head Calibration** | การปรับเทียบแบบ Zero-Training ครั้งเดียวเพื่อแยกกลุ่ม KV-head เป็น Retrieval vs Streaming เพื่อโอนโควตา **Delta-Page Ring Buffer** และ `Top-M` ไปปกป้อง retrieval heads พร้อมแขน ablation แบบ **Per-KV-Head Page** ใน Phase -1 (RFC v2.7) | head pruning, head weighting |
+| **Uncertainty-Gated Burst** | การเปิด **CPU Burst** เฉพาะ decode step ที่โมเดลลังเล (`logit_1 - logit_2 < δ`) เพื่อลด error compounding ในการคิดยาว โดย sweep ค่า `δ` ใน Phase -1/0 ไม่ล็อกล่วงหน้า (RFC v2.7) | entropy burst, confidence gate |
+| **Overlap-Aware Union Selection** | กลยุทธ์สำหรับ speculative verification (`n_q > 1`) ที่รวม draft queries เป็นชุดหน้า union เดียวภายใต้เพดาน `M_union` เสิร์ฟด้วย **CPU Partial Attention** แบบ batched (แชร์การอ่าน Host RAM ข้าม `n_q` queries) และป้อนผลกลับเข้า **Hit-Rate-Gated Promotion** (RFC v2.7) | multi-query top-k, draft union |
+| **Epoch-Stamped Rollback** | การย้อน KV แบบ `O(1)` จาก `T → T'` ด้วย valid-page horizon (`n_valid_pages`), การตัดหน้าขอบใน Recent Window, ตัวนับ generation ต่อหน้า `page_gen[page_id]` (เพิ่มเมื่อ fork เขียนทับ) คู่กับ posting list แบบ `(page_id, gen)` ที่กรองตอน lookup (`page_id < n_valid_pages && gen == page_gen[page_id]`) + lazy trim และ scratch buffer ใน Recent Window สำหรับ draft ที่ยังไม่ถูก accept (RFC v2.7) | cache rewind, metadata delete |
+| **NVMe Pre-staging & Split Cold-Miss Policy** | การสั่งอ่าน **Pages** หน้าเย็นที่คะแนนเริ่มไต่ขึ้นแบบ async จาก **Tier 2** NVMe มารอใน **Tier 1** Host RAM (`k_prestage`) และเมื่อเกิด miss ถึง NVMe โดยไม่ได้ pre-stage ไว้ Axis 1 semantic miss ใช้ **Foveated Summary** แทน 1 step + async read ส่วน Axis 2 N-gram Pin หรือ high-spike miss ใช้ sync NVMe read (RFC v2.7) | SSD prefetch, cold fallback |
+| **Token-ID Direct N-gram Index** | การคำนวณ 2-gram/3-gram hash บน `uint32_t token_id` ตรงๆ (ไม่ detokenize) ร่วมกับ static subword-rarity IDF บน background CPU thread แบบ lock-free async ระหว่าง **Chunked Dense Prefill** (RFC v2.7) | text n-gram, sync indexing |
 
 ## การตรวจสอบ
 
