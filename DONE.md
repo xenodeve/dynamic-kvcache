@@ -6,6 +6,16 @@
 
 ---
 
+## RFC v2.6: Session Map Snapshot, Pre-warm & Optional Attention Hot-Page Map Export (2026-12-02), branch `docs/23-rfc-v2.6`
+
+**Goal:** add Phase 2 **Session Map Snapshot** & **Delta-Page Ring Buffer** pre-warm on resume (cutting cold-start misses without rebuilding summaries/indexes) and opt-in **Attention Hot-Page Map** telemetry for external clients/agents, synced across all governance docs (#23).
+
+**Shipped:** `docs/rfc-v2.2.md` (v2.6 header, Tier 2 row, §2 Session Map Snapshot & Optional Attention Hot-Page Map Export subsection, §6 Phase 2 gate), `UBIQUITOUS_LANGUAGE.md` (**Session Map Snapshot**, **Attention Hot-Page Map**, EN/TH), `CONTEXT.md` (`resume` data-flow + Tier 2 truth hierarchy, EN/TH), `docs/OPEN-WORK-LEDGER.md` (Phase 2 snapshot schema / `N`-token window / pre-warm sizing row), and version sync in `README.md`, `CLAUDE.md`, `Obsidian-dynamic-kvcache/dkv-is-a-proposal.md`. No `N`-token window or pre-warm count is fixed before Phase 2 measurement.
+
+**Validation:** `sh scripts/check-docs.sh` → `check-docs: ok`; diff reviewed for bilingual mirror parity, canonical glossary terms, and no unsourced constants.
+
+---
+
 ## RFC v2.3 → v2.5 from the developer's update briefs (2026-12-02), PRs #18, #20, branch `docs/21-rfc-v2.5`
 
 **Goal:** apply three developer update briefs to `docs/rfc-v2.2.md` and the docs that follow it (glossary, CONTEXT, PRODUCT, README, ledger, ADR 0001, vault).

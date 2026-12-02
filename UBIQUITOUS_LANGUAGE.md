@@ -2,7 +2,7 @@
 # Ubiquitous Language
 
 Canonical term glossary for Dynamic KVCache (DKV). When a term appears in **bold**, use it exactly
-as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.5) for
+as written — in code identifiers, PR descriptions, issue titles, and conversation. Sources: `docs/rfc-v2.2.md` (RFC v2.6) for
 every definition, `README.md` for the flagged doubts. These describe the **proposed** design; nothing is built.
 
 ## Memory
@@ -46,6 +46,8 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | **CPU Burst** | **CPU Partial Attention** for the pages an **Adaptive Mass-Threshold Selection** step selects beyond the **Delta-Page Ring Buffer** quota, for that step only, merged by **Online Softmax Merge**; the Ring Buffer does not grow. Its p95/p99 latency sets `M_max` (RFC v2.5). | overflow pages, spill |
 | **Proxy Query** | Signal A of **Speculative Prefetch**: a query for attention layer `ℓ` predicted from the residual after the first DeltaNet layer before it, used to scan the **Key Summary** early. Engine-internal; never sent to MIP (RFC v2.3). | early query, predicted Q |
 | **Chunked Dense Prefill** | Prefill in 2K–4K-token chunks with dense attention over all earlier pages, streaming finished pages out to Tier 1/2. | streaming prefill |
+| **Session Map Snapshot** | Per-session metadata saved beside the **Tier 2** NVMe snapshot after a turn or on pause (hot-page residency map, windowed hit-rate state, **Key Summary**, **Foveated Summary**, **N-gram Inverted Index**), reloaded on resume to pre-warm the **Delta-Page Ring Buffer** without rebuilding summaries or indexes (RFC v2.6). | cache dump, checkpoint map |
+| **Attention Hot-Page Map** | Optional, opt-in engine telemetry listing the highest-weight **Pages** / token ranges from the last decode turn for external clients or agents (append-only if fed back to a prompt, so prefix KV stays intact; never injected into MIP's token channel) (RFC v2.6). | attention dump, hidden-state export |
 
 ## Validation
 
@@ -70,7 +72,7 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 <!-- lang:th -->
 # Ubiquitous Language — คำศัพท์มาตรฐาน
 
-คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.5) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
+คลังคำศัพท์หลักของ Dynamic KVCache (DKV) คำที่เป็น**ตัวหนา**ให้ใช้ตามที่เขียนไว้ทุกตัวอักษร ทั้งในชื่อในโค้ด คำอธิบาย PR ชื่อ issue และการคุยกัน ที่มาของทุกนิยามคือ `docs/rfc-v2.2.md` (RFC v2.6) ส่วนข้อสงสัยที่ระบุไว้มาจาก `README.md` ทั้งหมดนี้อธิบายการออกแบบที่**เสนอไว้** ยังไม่มีอะไรสร้างจริง
 
 ## หน่วยความจำ
 
@@ -113,6 +115,8 @@ every definition, `README.md` for the flagged doubts. These describe the **propo
 | **CPU Burst** | **CPU Partial Attention** สำหรับหน้าที่ **Adaptive Mass-Threshold Selection** เลือกเกินโควตาของ **Delta-Page Ring Buffer** เฉพาะ step นั้น แล้วรวมด้วย **Online Softmax Merge** โดยไม่ขยาย Ring Buffer ค่า latency p95/p99 ของมันเป็นตัวตั้ง `M_max` (RFC v2.5) | overflow pages, spill |
 | **Proxy Query** | Signal A ของ **Speculative Prefetch**: query ของชั้น attention `ℓ` ที่ทำนายจาก residual หลัง DeltaNet ชั้นแรกก่อนหน้านั้น ใช้สแกน **Key Summary** ล่วงหน้า ใช้ภายใน engine เท่านั้น ไม่ส่งไปยัง MIP (RFC v2.3) | early query, predicted Q |
 | **Chunked Dense Prefill** | prefill ทีละ chunk 2K–4K tokens ด้วย dense attention ข้ามทุกหน้าก่อนหน้า แล้วทยอยส่งหน้าที่เสร็จลง Tier 1/2 | streaming prefill |
+| **Session Map Snapshot** | metadata ต่อ session ที่บันทึกคู่กับ snapshot บน **Tier 2** NVMe หลังจบเทิร์นหรือเมื่อ pause (hot-page residency map, สถานะ windowed hit-rate, **Key Summary**, **Foveated Summary**, **N-gram Inverted Index**) เพื่อโหลดกลับตอน resume และ pre-warm **Delta-Page Ring Buffer** โดยไม่ต้องสร้าง summary หรือ index ใหม่ (RFC v2.6) | cache dump, checkpoint map |
+| **Attention Hot-Page Map** | telemetry แบบ opt-in จาก engine ที่ระบุ **Pages** / ช่วง token ที่ attention ให้น้ำหนักสูงสุดในเทิร์นล่าสุด สำหรับ client หรือ agent ภายนอก (หากนำไปเติมใน prompt ต้องต่อท้ายแบบ append-only เพื่อไม่ให้ prefix KV พัง และไม่เคยแทรกเข้า token channel ของ MIP) (RFC v2.6) | attention dump, hidden-state export |
 
 ## การตรวจสอบ
 
