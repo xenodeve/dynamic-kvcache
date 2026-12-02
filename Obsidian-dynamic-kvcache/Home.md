@@ -4,6 +4,7 @@
 > One note = one memory. Unresolved `[[links]]` = memories worth writing.
 
 ## feedback — how agents should work here
+- [[gpu-shared-with-mip]] — MIP runs in parallel on the PC; check `nvidia-smi` before any GPU use
 
 ## project — ongoing goals / constraints not derivable from the code
 - [[dkv-is-a-proposal]] — nothing is built or measured; RFC figures are targets or premises, never results

@@ -29,7 +29,7 @@ _Avoid_: page fault, sync fetch
 
 ### Scope
 
-An inference-engine feature (a `llama.cpp` patch or `Strata-xeno`), in the same layer as KV
+An inference-engine feature, to be built on `Strata-xeno` with Qwen3.5-4B NVFP4 on one GPU (ADR 0001), in the same layer as KV
 quantization, the attention kernel and the PCIe DMA ring. It does not read or write model hidden
 state and does not pass through MIP's token channel. MIP is a beneficiary: more concurrent slots and
 longer context per card.
@@ -92,7 +92,7 @@ _ไม่ควรใช้_: page fault, sync fetch
 
 ### ขอบเขต
 
-เป็นฟีเจอร์ของ inference engine (patch ของ `llama.cpp` หรือ `Strata-xeno`) อยู่ชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP ฝั่ง MIP ได้ประโยชน์คือ slot พร้อมกันมากขึ้นและ context ยาวขึ้นต่อการ์ด
+เป็นฟีเจอร์ของ inference engine ที่จะสร้างบน `Strata-xeno` ด้วย Qwen3.5-4B NVFP4 บนการ์ดใบเดียว (ADR 0001) อยู่ชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP ฝั่ง MIP ได้ประโยชน์คือ slot พร้อมกันมากขึ้นและ context ยาวขึ้นต่อการ์ด
 
 ### การไหลของข้อมูล
 

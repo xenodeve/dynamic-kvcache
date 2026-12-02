@@ -6,6 +6,16 @@
 
 ---
 
+## ADR 0001: engine and model (2026-12-02), branch `docs/9-adr-0001-engine`
+
+**Goal:** record the developer's choice of Strata-xeno + Qwen3.5-4B NVFP4 (single GPU), which RFC §1 left open.
+
+**Shipped:** `docs/adr/0001-engine-strata-xeno-qwen35-4b.md`, its index row, the `CONTEXT.md` scope line (EN/TH), ledger Track 3b (P1-P3).
+
+**Validation:** facts cited from xenodeve/Strata-xeno#297 comments and `include/strata/kernels/kv_stream.hpp` (read, not run); `sh scripts/check-docs.sh` → ok.
+
+---
+
 ## Tracker and triage-label conventions (2026-12-02, /setup-matt-pocock-skills + /code-review), branch `chore/7-tracker-conventions`
 
 **Goal:** close the bootstrap follow-up: the engineering skills read `docs/agents/issue-tracker.md` and `triage-labels.md`, which `CLAUDE.md` already pointed at.
