@@ -24,6 +24,7 @@ mkdir -p $W $O; cd $W
 export PYTHONPATH=$PKG${PYTHONPATH:+:$PYTHONPATH}
 export HF_HOME=$W/hf                           # the model and datasets: big, outside $OUT
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # #76: the growing cache fragmented the allocator (4.29 GiB stranded)
 case $STAGE in preflight|setup) ;; *) export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 ;; esac   # setup downloaded everything
 CARD=${CARD:?the plan sets CARD}; BATCH=${BATCH:?the plan sets BATCH}; FIT=${FIT:?the plan sets FIT (all or stage)}
 SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712, so the smoke's windows select (checked there)

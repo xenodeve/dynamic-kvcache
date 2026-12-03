@@ -275,8 +275,16 @@ def cmd_long(a):
           f'{a.batch_size} at full length on {total / 2**30:.1f} GiB: {"fits" if fit else "DOES NOT FIT"}')
     if peak >= full:
         raise SystemExit('the prefill peak reaches the full-sequence logits: logits_to_keep=1 is not in effect')
-    if not fit:
-        raise SystemExit(f'batch {a.batch_size} does not fit this card at full length')
+    del pre
+    torch.cuda.empty_cache()
+    # #76: the estimate above missed the decode-time K/V copies and fragmentation; decide on the measured decode peak
+    dp = generate.decode_peak(model, batch=a.batch_size, length=T, steps=4, device='cuda')
+    ok = bundle.decode_fits(dp['peak_reserved'], total)
+    print(f"decode at batch {a.batch_size}, T {T} ({dp['attention']}): peak allocated {dp['peak_allocated'] / 2**30:.2f} GiB, "
+          f"reserved {dp['peak_reserved'] / 2**30:.2f} GiB of {total / 2**30:.1f} GiB, {dp['step_s'] * 1e3:.1f} ms/step: "
+          f"{'fits' if ok else 'DOES NOT FIT'} (estimate: {'fits' if fit else 'does not fit'})")
+    if not ok:
+        raise SystemExit(f'batch {a.batch_size} does not fit this card when decoding at full length (measured)')
     return 0
 
 

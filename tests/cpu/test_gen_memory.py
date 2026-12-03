@@ -1,8 +1,8 @@
 """#76: generation's decode attention must not copy K / V out to every query head (transformers' repeat_kv), and the
 smoke must measure the real decode peak at full batch near the cap."""
 import torch
-
 import transformers.integrations.sdpa_attention as S
+
 from phase1a import generate, replay_attn
 from phase1a.tiny import tiny_model
 
