@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A Pass 1 logs and the replay driver (2026-12-03), branch `pr/53-replay`
+
+**Goal:** plan F's Pass 1 logs and slices 5 / 6's per-question replay through E1-E7 (#53, #54).
+
+**Shipped:** `phase1a/pass1.py` (every plan F log on E1's dense query, sync-free) and `phase1a/replay.py` with its CLI (per question: prefill once, E1 with Pass 1, E2-E7 one at a time; KL, flips, S2, selections, misses; the summary and .npz per question, resumable; development fail-closed with STOP); the logger hook in arms.py.
+
+**Validation:** red then green in several rounds; independent reviews of Pass 1 and of the driver with their findings fixed; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A arms E1-E7 behind the attention seam (2026-12-03), branch `pr/50-arms`
 
 **Goal:** plan E's arms on transformers' Qwen3.5 through a registered attention function (#50).
