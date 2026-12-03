@@ -8,6 +8,7 @@ mixes pool, build, harness commit or W_recent, and the re-read is read alone, ne
 import argparse
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,9 @@ GATED = ('E4', 'E6', 'E7')                           # G2: E4; G3: E6 and E7; ea
 SELECTORS = ('E6', 'E7')                             # G1 reads the selector's own selection
 FAILS = frozenset({'stop', 'not passed'})
 UNIFORM = ('pool', 'build', 'card', 'harness_commit', 'w_recent')
+SHARED = ('build', 'harness_commit', 'w_recent')     # C5 / slice 7: the re-read runs at the main reading's W_recent and commit
+NOT_PASSED = 'not passed: no Phase 0 PRD follows, and the result goes back to #41 (plan G2)'
+G1_BUDGET = round(g1_miss_budget(), 2)               # plan G: "<= 5.05"
 BIN_NAMES = tuple(name for _, _, name in L_BINS)
 PCT_METHOD = 'linear'                                # numpy.percentile
 
@@ -45,8 +49,13 @@ NOTES = (
     'kl_mean: per question, the mean per-token KL(p_E1 || p_arm) over the window. "kl_mean p99" is the p99 across '
     'questions of that mean; "kl_p99 median" is the median across questions of each question\'s per-token p99.',
     f'Medians are numpy.median; p90 and p99 are numpy.percentile, method "{PCT_METHOD}".',
-    f'G1 budget = BW * T_budget / (np * L_full * page_bytes) = {g1_miss_budget()!r} misses per step per layer (plan G '
-    f'rounds it to 5.05), from assumed inputs: {BW_DDR5 / 1e9:g} GB/s DDR5 and a {T_STEP * 1e3:g} ms step.',
+    f'G1 budget = {G1_BUDGET!r}: plan G\'s "<= 5.05", BW * T_budget / (np * L_full * page_bytes) = {g1_miss_budget()!r} '
+    f'misses per step per layer rounded to two places, from assumed inputs: {BW_DDR5 / 1e9:g} GB/s DDR5 and a '
+    f'{T_STEP * 1e3:g} ms step.',
+    'A second inconclusive, or an inconclusive gate whose re-read is unread, is not passed: no Phase 0 PRD follows, and the '
+    'result goes back to #41 (plan G2).',
+    "Gates are read even when a question's invariants are false: slice 5's fail-closed stop guards them upstream; "
+    'such questions are listed per reading.',
 )
 
 
@@ -80,7 +89,7 @@ def sign_test(arm_kl, comparator_kl):
 
 def g1(misses):
     """G1: the median across the gate set of per-question mean misses per step per layer <= the plan's budget."""
-    med, budget = _median(misses), g1_miss_budget()
+    med, budget = _median(misses), G1_BUDGET
     return dict(median=med, p90=_pct(misses, 90), budget=budget, outcome='pass' if med <= budget else 'fail')
 
 
@@ -98,7 +107,7 @@ def _meta(rows):
         meta[k] = vals.pop()
     keys = [(r['pool'], r['id']) for r in rows]
     if len(set(keys)) != len(keys):
-        raise ValueError(f'duplicate questions: {sorted({k for k in keys if keys.count(k) > 1})}')
+        raise ValueError(f'duplicate questions: {sorted(k for k, c in Counter(keys).items() if c > 1)}')
     bad = sorted({r['l_bin'] for r in rows} - set(BIN_NAMES))
     if bad:
         raise ValueError(f'unknown l_bin {bad}')
@@ -143,8 +152,8 @@ def _row(row, carrier, g1_outcomes, reading, outcomes, note):
 
 
 def route(main, reread=None):
-    """The routing row. The re-read is read alone, its inconclusive is not passed, and an unread re-read is not passed on
-    every gate; there is no third reading."""
+    """The routing row. The re-read is read alone and its inconclusive is not passed. An unread re-read turns only the
+    main reading's inconclusive gates into not passed, keeping its conclusive outcomes and G1. There is no third reading."""
     if not main['read']:
         note = f'gates not read: {main["n"]} held-out gate questions, fewer than {MIN_GATE}'
         return _row(None, None, None, 'main', None, note + ('; re-read supplied but not read' if reread is not None else ''))
@@ -155,12 +164,19 @@ def route(main, reread=None):
     if reread is None:
         return _row(6, None, main['g1'], 'main', main['outcomes'], 're-read pending (C5)')
     if not reread['read']:
-        o = dict.fromkeys(GATED, 'not passed')
-        return _row(*_table(o, None), None, 'reread', o,
-                    f'unread re-read: {reread["n"]} held-out gate questions, fewer than {MIN_GATE}; every gate is not passed')
-    o = {a: 'not passed' if v == 'inconclusive' else v for a, v in reread['outcomes'].items()}
+        o = _not_passed(main['outcomes'])
+        row, carrier = _table(o, main['g1'])
+        return _row(row, carrier, main['g1'], 'main, re-read unread', o,
+                    f'unread re-read: {reread["n"]} held-out gate questions, fewer than {MIN_GATE}; '
+                    f"the main reading's inconclusive gates are {NOT_PASSED}")
+    o = _not_passed(reread['outcomes'])
     row, carrier = _table(o, reread['g1'])
-    return _row(row, carrier, reread['g1'], 'reread', o, 'the re-read, read alone; a second inconclusive is not passed')
+    note = 'the re-read, read alone' + (f'; a second inconclusive is {NOT_PASSED}' if 'not passed' in o.values() else '')
+    return _row(row, carrier, reread['g1'], 'reread', o, note)
+
+
+def _not_passed(outcomes):
+    return {a: 'not passed' if v == 'inconclusive' else v for a, v in outcomes.items()}
 
 
 def _cell(rs, half, stratum, l_bin):
@@ -189,8 +205,13 @@ def build_report(main_rows, reread_rows=None):
     """The re-read's reading and cells are reported only when the route reads it."""
     main = read_gates(main_rows)
     rr = read_gates(reread_rows) if reread_rows is not None else None
-    if rr is not None and rr['meta']['pool'] == main['meta']['pool']:
-        raise ValueError(f'the re-read pool is the main pool ({main["meta"]["pool"]}): never pooled')
+    if rr is not None:
+        m, r = main['meta'], rr['meta']
+        if r['pool'] == m['pool']:
+            raise ValueError(f'the re-read pool is the main pool ({m["pool"]}): never pooled')
+        bad = [k for k in SHARED if r[k] != m[k]]
+        if bad:
+            raise ValueError(f're-read differs from the main reading in {bad} (C5, slice 7)')
     rt = route(main, rr)
     if rt['reading'] == 'main':
         rr, reread_rows = None, None
