@@ -6,6 +6,16 @@
 
 ---
 
+## Capped-row continuation to a raised cap (2026-12-04), branch `feat/cap-continue`
+
+**Goal:** #86 (the 32,768 cap is under review in #48): a tool that continues a half's capped ('length') rows to a raised cap, without changing `CAP`.
+
+**Shipped:** `phase1a.generate.continue_rows` and `--continue-capped --new-cap N [--card-gib G]`. Rows are taken in rank order in fixed batches, the seed is set before every batch, each row is cut to new_cap before the EOS search, and the outputs are `gen/<pool>-<half>.c<N>.jsonl` and `gen/tok/<pool>-<id>.c<N>.npy`; the originals are only read. The prefill runs in chunks of max(4096, longest left pad + 1), and the chunk is refused at or below the pad. `cont_batch_fits` is a derived (not measured) memory bound (on the L4 at new_cap 65,536 it allows batch 3), `--card-gib` refuses a batch size that does not fit it, and each batch logs its CUDA peak so the first L4 batch measures it.
+
+**Validation:** red then green; on the tiny fp32 CPU model, a split greedy generation continued equals the unsplit one, including with chunked prefill and left padding; ruff, pytest (483), check-docs, from a clean worktree; re-reviewed twice (prefill memory).
+
+---
+
 ## Premise read on development before held-out (2026-12-04), branch `feat/dev-read-first`
 
 **Goal:** #84 (advisor-directed): replay-dev and an exploratory development reading run before held-out is generated, so a failed premise stops the run cheaply.
