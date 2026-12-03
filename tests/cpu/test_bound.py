@@ -136,6 +136,31 @@ def test_rotate_pages_matches_rope_rotate_at_absolute_positions():
         assert torch.equal(got[:, n], rope.rotate(k_pre[:, n], torch.arange(s, s + 16), inv))
 
 
+@pytest.mark.parametrize('name', CFGS)
+def test_each_pair_takes_the_tighter_of_box_plus_slack_and_the_radial_norm(name):
+    """The Hybrid bound: per rotary pair, min(box + slack, ‖q_pair‖·r). So the rotary part never exceeds the radial sum,
+    and on a page whose keys sit on one saturated pair (α ≥ π), U is exactly ‖q_pair‖·r."""
+    cfg = CFGS[name]
+    inv = rope.inv_freq(cfg)
+    half, d, n_kv, n_q = inv.numel(), cfg.head_dim, cfg.num_key_value_heads, cfg.num_attention_heads
+    gen = torch.Generator().manual_seed(8)
+    for page in (P, *P_DIAG):
+        k_pre, starts, q = _draw(gen, cfg, page, 8, 0.3)
+        box = bound.boxes(k_pre, starts, inv)
+        rot, _ = bound.bound_parts(q, box, inv)
+        q_pair = torch.sqrt(q[:, :half] ** 2 + q[:, half:2 * half] ** 2)        # rotation keeps a pair's norm
+        radial = torch.einsum('hj,hnj->hn', q_pair, box.r.repeat_interleave(n_q // n_kv, 0))
+        assert (rot <= radial + 1e-4 * radial.abs().max()).all()
+    j = int(torch.nonzero(P // 2 * inv >= math.pi)[0])
+    k_pre = torch.zeros(n_kv, 1, P, d)
+    k_pre[..., j] = torch.randn(n_kv, 1, P, generator=gen)
+    k_pre[..., j + half] = torch.randn(n_kv, 1, P, generator=gen)
+    q = torch.randn(n_q, d, generator=gen)
+    box = bound.boxes(k_pre, torch.tensor([4096]), inv)
+    want = torch.sqrt(q[:, j] ** 2 + q[:, j + half] ** 2)[:, None] * box.r[:, :, j].repeat_interleave(n_q // n_kv, 0)
+    assert torch.allclose(bound.bound(q, box, inv), want, atol=1e-5)
+
+
 def test_slack_is_exact_when_the_query_aligns_with_the_worst_rotation():
     """One key repeated over a page (K_min = K_max) on one low-frequency pair, and q_mid along (R(δ*) − I)k at
     δ* = −P//2: the slack term is attained, so U equals the true max. A wrong α, pos_mid or pairing fails this."""
