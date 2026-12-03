@@ -97,7 +97,7 @@ def test_p_diagnostic_by_hand(hand):
     a = hand.arrays()
     assert a['p_diag'].tolist() == [2, 4] and a['m_diag'].tolist() == [4, 2]   # equal M·P = 8
     # P = 2, M = 4: U puts pages 4, 6 (41), 2 (40) first, then column 1 (page 3) on a tie; every head's page is in
-    assert a['pdiag_recall'][0, 0].tolist() == pytest.approx([[1.0, 1.0], [0.0, 0.1]], abs=1e-6)
+    assert np.allclose(a['pdiag_recall'][0, 0], [[1.0, 1.0], [0.0, 0.1]], atol=1e-6)
     assert a['pdiag_misses'][0, 0].tolist() == [-1, -1]
     assert a['pdiag_misses'][1, 0].tolist() == [1, 2]     # P = 2: page 6 -> page 10; P = 4 as Axis 1 at M = 2
 

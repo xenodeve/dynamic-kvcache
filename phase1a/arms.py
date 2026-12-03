@@ -81,9 +81,9 @@ def _dense(q, k, v, scaling):
 class ArmAttention:
     """The attention function for one arm over one window; holds the per-question precompute and the step logs."""
 
-    def __init__(self, arm, pre: Prefill, inv, *, t_end, P, sink, w_recent, M, check=True, keep_kv=False):
+    def __init__(self, arm, pre: Prefill, inv, *, t_end, P, sink, w_recent, M, check=True, keep_kv=False, logger=None):
         self.arm, self.inv, self.P, self.sink, self.w, self.M, self.check = arm, inv, P, sink, w_recent, M, check
-        self.keep_kv = keep_kv
+        self.keep_kv, self.logger = keep_kv, logger
         self.res = Result(logits=torch.empty(0))
         self.prev, self.box, self.summ, self.shadow = {}, {}, {}, {}
         dev = next(iter(pre.k_pre.values())).device if pre.k_pre else None
@@ -125,7 +125,9 @@ class ArmAttention:
         if self.keep_kv:
             self.res.kv[layer] = (k, v)
         if self.arm.select == 'dense':
-            out, _ = _dense(q, k, v, scaling)
+            out, w = _dense(q, k, v, scaling)
+            if self.logger:
+                self.logger.step(layer, q, k, v, scaling, w=w)
         else:
             out = self._sparse(layer, q, k, v, scaling)
         return out.to(query.dtype)[None, None], None
@@ -172,12 +174,12 @@ def prefill(model, tokens, t0) -> Prefill:
 
 
 def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True,
-           keep_kv=False) -> Result:
+           keep_kv=False, logger=None) -> Result:
     """Teacher-forced decode on a copy of the prefill cache: step i feeds the input at position t0 + i, so the window is
     input positions [t0, t0 + steps) (plan D: t0 = window_start); logits[i] is the prediction after position t0 + i."""
     inv = rope.inv_freq(model.config)
     att = ArmAttention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M, check=check,
-                       keep_kv=keep_kv)
+                       keep_kv=keep_kv, logger=logger)
     name = register_attention(att)
     old = model.config._attn_implementation
     model.config._attn_implementation = name

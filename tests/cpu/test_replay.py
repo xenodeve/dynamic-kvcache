@@ -1,5 +1,6 @@
 """The replay driver (slices 5 / 6): one question through E1-E7, its summary and arrays, resume, and the fail-closed stop."""
 import json
+import pathlib
 
 import numpy as np
 import pytest
@@ -63,3 +64,37 @@ def test_pass1_logs_and_the_window_token_ids_go_into_the_arrays(model):
                                                                                                     m_curve=(2, 3), p_diag=(16,)))
     assert any(k.startswith('p1_') for k in arr)
     assert np.array_equal(arr['token_ids'], tok[240:264].numpy())
+
+
+def test_a_stop_file_refuses_a_rerun_and_a_failed_question_writes_no_summary(model, tmp_path, monkeypatch):
+    toks = torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(2))
+    monkeypatch.setattr(replay, '_invariants', lambda *a, **k: {'finite': False})
+    with pytest.raises(replay.Stop):
+        replay.run(model, [_row(240, 264)], lambda r: toks, tmp_path, w_recent=1024, card='cpu', commit='abc', build='tiny',
+                   small=SMALL)
+    assert not (tmp_path / 'olympiadbench-7.json').exists()
+    monkeypatch.undo()
+    with pytest.raises(replay.Stop):
+        replay.run(model, [_row(240, 264, qid='8')], lambda r: toks, tmp_path, w_recent=1024, card='cpu', commit='abc',
+                   build='tiny', small=SMALL)
+    assert not (tmp_path / 'olympiadbench-8.json').exists()
+
+
+def test_the_window_length_must_be_the_steps(model):
+    tok = torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(5))
+    with pytest.raises(ValueError):
+        replay.run_question(model, tok, _row(240, 250), w_recent=1024, card='cpu', commit='abc', build='tiny', small=SMALL)
+
+
+def test_summaries_are_written_atomically(tmp_path, monkeypatch):
+    calls = []
+    real = pathlib.Path.replace
+
+    def spy(self, target):
+        calls.append((self.name, pathlib.Path(target).name))
+        return real(self, target)
+
+    monkeypatch.setattr(pathlib.Path, 'replace', spy)
+    replay.write_json_atomic(tmp_path / 'olympiadbench-1.json', {'a': 1})
+    assert calls == [('olympiadbench-1.json.tmp', 'olympiadbench-1.json')]
+    assert json.loads((tmp_path / 'olympiadbench-1.json').read_text()) == {'a': 1}
