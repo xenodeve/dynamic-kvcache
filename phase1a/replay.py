@@ -36,18 +36,20 @@ class Stop(Exception):
     """A deliberate stop (a plan stop condition); the CLI exits constants.STOP_EXIT."""
 
 
-def _kl_flip(lp_ref, logits):
-    lp = torch.log_softmax(logits.double(), -1)
-    kl = (lp_ref.exp() * (lp_ref - lp)).sum(-1)
-    flip = lp_ref.argmax(-1) != lp.argmax(-1)
-    return kl.float(), flip
-
-
-def _s2(logits):
-    top = torch.topk(logits.double(), 2, -1).values
-    p = torch.softmax(logits.double(), -1)
-    pt = torch.topk(p, 2, -1).values
-    return (top[:, 0] - top[:, 1]).float(), pt[:, 0].float(), (pt[:, 0] - pt[:, 1]).float()
+def _kl_flip_s2(lp_ref, logits, chunk=64):
+    """Per step: KL(p_ref || p_arm), the top-1 flip, and S2 (logit_1 - logit_2, p_1, p_1 - p_2), in fp64, `chunk` steps at
+    a time so only a slice of [steps, vocab] is ever in fp64. Returns CPU tensors."""
+    kl, flip, s2 = [], [], []
+    for i in range(0, logits.shape[0], chunk):
+        lr = lp_ref[i:i + chunk].double()
+        lg = logits[i:i + chunk].double()
+        lp = torch.log_softmax(lg, -1)
+        kl.append((lr.exp() * (lr - lp)).sum(-1).float().cpu())
+        flip.append((lr.argmax(-1) != lp.argmax(-1)).cpu())
+        top = torch.topk(lg, 2, -1).values
+        pt = torch.topk(lp, 2, -1).values.exp()
+        s2.append(torch.stack([top[:, 0] - top[:, 1], pt[:, 0], pt[:, 0] - pt[:, 1]]).float().cpu())
+    return torch.cat(kl), torch.cat(flip), torch.cat(s2, 1)
 
 
 def _layered(d, steps, width=None, fill=-1):
@@ -61,12 +63,11 @@ def _layered(d, steps, width=None, fill=-1):
     return out
 
 
-def _invariants(results, kl, steps, m):
-    inv = {'finite': bool(all(torch.isfinite(r.logits).all() for r in results.values())),
-           'kl_nonneg': bool((kl >= -1e-6).all()),
-           'steps': all(r.logits.shape[0] == steps for r in results.values())}
+def _invariants(finite, kl, n_steps, steps, selected, m):
+    inv = {'finite': all(finite.values()), 'kl_nonneg': bool((kl >= -1e-6).all()),
+           'steps': all(n == steps for n in n_steps.values())}
     for name in ('E4', 'E5', 'E6', 'E7'):
-        sel = results[name].selected
+        sel = selected[name]
         inv[f'{name}_m_pages'] = bool(sel) and all(len(x) == m for s in sel.values() for x in s)
     return inv
 
@@ -75,24 +76,34 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     """Returns (replay summary, arrays). `small` overrides P / sink / M / steps for the CPU tests only."""
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
     ws, steps = row['window_start'], s['steps']
+    if row['window_end'] - ws != steps:
+        raise ValueError(f"window [{ws}, {row['window_end']}) is not {steps} steps")
     kw = dict(P=s['P'], sink=s['sink'], w_recent=s.get('w_recent', w_recent), M=s['M'])
     pre = arms.prefill(model, tokens, ws)
     logger = pass1(pre, kw) if pass1 else None
-    results = {'E1': arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], **kw, **({'logger': logger} if logger else {}))}
-    for name in OTHERS:
-        results[name] = arms.decode(model, pre, tokens, steps, arms.ARMS[name], **kw)
-    lp1 = torch.log_softmax(results['E1'].logits.double(), -1)
-    kl, flip = zip(*(_kl_flip(lp1, results[n].logits) for n in OTHERS), strict=True)
-    kl, flip = torch.stack(kl), torch.stack(flip)
-    arr = {'kl': kl.numpy(), 'top1_flip': flip.numpy(), 'token_ids': tokens[ws:ws + steps].cpu().numpy()}
-    s2 = [_s2(results[n].logits) for n in SPARSE]
-    for i, key in enumerate(('s2_margin', 's2_p1', 's2_gap')):
-        arr[key] = torch.stack([x[i] for x in s2]).numpy()
-    for n in ('E6', 'E7'):
-        arr[f'selected_{n}'] = _layered(results[n].selected, steps, kw['M'])
-        arr[f'misses_{n}'] = _layered(results[n].misses, steps)
-    for n in SPARSE:
-        arr[f'rho_{n}'] = _layered(results[n].rho, steps)
+    e1 = arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], logger=logger, **kw)
+    lp1 = torch.log_softmax(e1.logits, -1)                  # fp32 [steps, vocab], kept for every arm's KL
+    finite, n_steps, selected = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}, {}
+    del e1
+    kl, flip, s2 = [], [], []
+    arr = {'token_ids': tokens[ws:ws + steps].cpu().numpy()}
+    for name in OTHERS:                                       # one arm's logits alive at a time
+        r = arms.decode(model, pre, tokens, steps, arms.ARMS[name], **kw)
+        finite[name], n_steps[name], selected[name] = bool(torch.isfinite(r.logits).all()), r.logits.shape[0], r.selected
+        k, f, x = _kl_flip_s2(lp1, r.logits)
+        kl.append(k)
+        flip.append(f)
+        if name in SPARSE:
+            s2.append(x)
+            arr[f'rho_{name}'] = _layered(r.rho, steps)
+        if name in ('E6', 'E7'):
+            arr[f'selected_{name}'] = _layered(r.selected, steps, kw['M'])
+            arr[f'misses_{name}'] = _layered(r.misses, steps)
+        del r
+    del pre, lp1
+    kl, flip, s2 = torch.stack(kl), torch.stack(flip), torch.stack(s2)
+    arr.update(kl=kl.numpy(), top1_flip=flip.numpy(), s2_margin=s2[:, 0].numpy(), s2_p1=s2[:, 1].numpy(),
+               s2_gap=s2[:, 2].numpy())
     if logger:
         arr.update({f'p1_{k}': v for k, v in logger.arrays().items()})
     misses = {n: float(arr[f'misses_{n}'][1:].mean()) for n in ('E6', 'E7')}
@@ -101,7 +112,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(OTHERS)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(OTHERS)},
                    misses_mean=misses, harness_commit=commit, build=build, card=card,
-                   invariants=_invariants(results, kl, steps, kw['M']))
+                   invariants=_invariants(finite, kl, n_steps, steps, selected, kw['M']))
     return schema.validate_replay(summary), arr
 
 
@@ -120,24 +131,28 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
     """Replay `rows` in order, skipping questions already written; returns the ids replayed now."""
     out = pathlib.Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    if (out / 'STOP').exists():
+        raise Stop(f"{out / 'STOP'} exists: a fail-closed stop is not resumed ({(out / 'STOP').read_text().strip()})")
     done = []
     for row in rows:
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
             continue
         t0 = time.time()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         summary, arr = run_question(model, tokens_of(row), row, w_recent=w_recent, card=card, commit=commit, build=build,
                                     small=small, pass1=pass1)
+        bad = [k for k, v in summary['invariants'].items() if not v]
+        if bad and fail_closed:
+            (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
+            raise Stop(f'{stem}: invariants failed: {bad}')
         np.savez_compressed(out / f'{stem}.npz', **arr)
         (out / f'{stem}.json').write_text(json.dumps(summary))
         peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
         print(f"replay {stem} T={row['window_end']} steps={arr['kl'].shape[1]} arms=7 seconds={time.time() - t0:.1f} "
               f"peak_gb={peak:.2f}", flush=True)
         done.append(row['id'])
-        bad = [k for k, v in summary['invariants'].items() if not v]
-        if bad and fail_closed:
-            (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
-            raise Stop(f'{stem}: invariants failed: {bad}')
     return done
 
 
