@@ -552,3 +552,23 @@ Each one names its source and the reason it exists.
 **Not copied:** the line "No VM opens before the developer approves it" appears only in mip-research's archived handoff
 (`docs/archive/2026-11-28-handoff.md`), not in a current rule. The current rule is "check the balance and tell the
 developer" (section 1.1).
+
+### 2.x Getting an A100 80 GB (developer, 2026-12-04, #87)
+
+- **`colab new --gpu A100` alone gives an A100-SXM4-40GB** (DKV, account d, 2026-12-04: `nvidia-smi` read
+  `NVIDIA A100-SXM4-40GB, 40960 MiB`; 7 min of it cost 0.81 CU, about 9.6 CU/h). The CLI has no size option
+  (`--gpu` takes T4, L4, G4, H100, A100).
+- **Ask with `--high-mem`:** `colab new -s <session> --gpu A100 --high-mem` (the request carries `shape=hm`). MIP's
+  `scripts/a100/vm.py:57` asks this way and `docs/benchmarks.md` records "Colab A100 80 GB".
+- **The developer's model of it:** with `--high-mem` an 80 GB card comes only when one is free; otherwise Colab may give a
+  40 GB card instead. Without `--high-mem` it is always 40 GB. A refused request ("Service Unavailable") costs nothing.
+- **The 40 GB card is not wanted** (developer: "เรารู้อยู่แล้วของ 40GB", MIP measured it: 9.12 CU per million tokens against
+  the L4's 3.95). So check the card the moment the VM opens and stop it at once if `memory.total` is under 70 GB.
+- **MIP's `session_driver.py` does not pass `--high-mem`.** DKV runs it with a stand-in for `colab.exe`
+  (`--colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd`, which calls `colab80.py`): on `new` it appends `--high-mem`, reads
+  `nvidia-smi --query-gpu=memory.total`, and below 70,000 MiB stops the session and exits 1, so the driver retries as if
+  no VM was assigned. Every other command passes through unchanged.
+- **Race it** like any VM (section 2, #80): one driver per account with CU to cover the plan, the first 80 GB VM wins, the
+  rest are killed and any second VM stopped; then `colab usage` on every account.
+- **H100: not an option for these accounts** (developer, 2026-12-04). The CLI lists `--gpu H100`, but that is the CLI's
+  list, not what these accounts are given; it was never requested or checked here.

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # DKV Phase -1A (#48; slices 3-7) on one Colab card, the VM side, run stage by stage by MIP's driver
 # (mip-research scripts/colab/session_driver.py + vm_stages.py; colab/plan.json, colab/plan-dev.json, colab/README.md).
-#   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | census-dev | gen-heldout | census-heldout |
-#                        replay-dev | replay-heldout | report | reread
+#   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | census-dev | replay-dev | dev-read |
+#                        gen-heldout | census-heldout | replay-heldout | report | reread
+# #84: development is replayed and read (dev-read) before held-out is bought; E3 leading E4 there stops the run (exit 3).
 # Plan: docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md (C4, D, E, G and section I's implementation calls).
 # Exit codes: 0 passed; 3 a deliberate stop (a plan stop condition; its reason in $OUT/<stage>/STOP); anything else, 1.
 # Every stage runs only when the one before wrote its .ok (`need`): the runner starts the next stage after a budget cut, so
@@ -143,7 +144,9 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
   run $O/tf.log $PF tf --model "$M" --rows 2 --steps $WINDOW
   # 6. the report on fake summaries, and the re-read gate on its report.json (fakes that pass: not needed)
   run $O/report.log $BUNDLE fake-summaries --out $O/fake --n $MIN_GATE --commit $COMMIT --card $CARD
-  run $O/report.log $REPORT --replay $O/fake --out $O/fake-report
+  run $O/report.log $REPORT --replay $O/fake --dev-replay $O/replay --out $O/fake-report
+  # the dev-read CLI on the smoke's real replay directory (capped rows only: it reads no question, it checks the path)
+  run $O/report.log $REPORT --exploratory-dev --replay $O/replay --out $O/dev-read
   $BUNDLE reread-needed $O/fake-report/report.json; rc=$?
   [ $rc = 1 ] || { echo "the re-read gate on passing fakes gave $rc, want 1 (not needed)"; exit 1; }
   echo "--- timing.txt"; cat $TIMING
@@ -167,20 +170,8 @@ census-dev)   # C4: keep 1,024, fall back to 512, or stop (exit 3) before held-o
   need gen-dev; restored; rm -f $O/census-dev.ok
   run $O/census.log $CENSUS --gen $OUT/gen-dev/gen --pool olympiadbench --half dev --out $O/census
   ok ;;
-gen-heldout)   # C4.5: hash order until MIN_GATE are exercised at the chosen W_recent, or the half ends
-  need census-dev; restored; rm -f $O/gen-heldout.ok; vram_on
-  gate gen-heldout
-  run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half heldout --until-exercised $(const MIN_GATE) \
-    --census-dev $OUT/census-dev/census/olympiadbench-dev.json --out $O --batch-size $BATCH --card $CARD
-  echo "peak VRAM: $(vram_peak) MiB"
-  ok ;;
-census-heldout)   # the gate set: the prefix through the MIN_GATE-th exercised row; below it, stop (exit 3)
-  need gen-heldout; restored; rm -f $O/census-heldout.ok
-  mkdir -p $O/census; cp $OUT/census-dev/census/olympiadbench-dev.json $O/census/   # the CLI reads the decision there
-  run $O/census.log $CENSUS --gen $OUT/gen-heldout/gen --pool olympiadbench --half heldout --out $O/census
-  ok ;;
 replay-dev)   # slice 5: every arm on the exercised development questions, fail-closed; records the harness commit
-  need census-heldout; restored; rm -f $O/replay-dev.ok; vram_on
+  need census-dev; restored; rm -f $O/replay-dev.ok; vram_on
   if [ "${FRESH_REPLAY:-0}" = 1 ]; then   # a fixed-commit rerun after a fail-closed stop (README): slice 5 starts over
     echo "FRESH_REPLAY=1: removing $O/replay, $O/COMMIT and $O/STOP"; rm -rf "${O:?}/replay" "${O:?}/COMMIT" "${O:?}/STOP"
   fi
@@ -195,8 +186,25 @@ replay-dev)   # slice 5: every arm on the exercised development questions, fail-
     --strata capped --limit $(python3 -c "from colab.bundle import DEV_CAPPED; print(DEV_CAPPED)")
   echo "slice 5 ends: harness commit $COMMIT recorded for slice 6"; echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
+dev-read)   # #84: G2's sign test on the exercised development questions, exploratory, not a gate. E3 leading E4 under the
+  # mirrored rule writes STOP and exits 3: held-out is not bought, and the result goes back to #41. CPU only.
+  need replay-dev; restored; rm -f $O/dev-read.ok $O/STOP
+  run $O/dev-read.log $REPORT --exploratory-dev --replay $OUT/replay-dev/replay --out $O
+  ok ;;
+gen-heldout)   # C4.5: hash order until MIN_GATE are exercised at the chosen W_recent, or the half ends
+  need dev-read; restored; rm -f $O/gen-heldout.ok; vram_on
+  gate gen-heldout
+  run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half heldout --until-exercised $(const MIN_GATE) \
+    --census-dev $OUT/census-dev/census/olympiadbench-dev.json --out $O --batch-size $BATCH --card $CARD
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+census-heldout)   # the gate set: the prefix through the MIN_GATE-th exercised row; below it, stop (exit 3)
+  need gen-heldout; restored; rm -f $O/census-heldout.ok
+  mkdir -p $O/census; cp $OUT/census-dev/census/olympiadbench-dev.json $O/census/   # the CLI reads the decision there
+  run $O/census.log $CENSUS --gen $OUT/gen-heldout/gen --pool olympiadbench --half heldout --out $O/census
+  ok ;;
 replay-heldout)   # slice 6: the gate set and the capped stratum, once, at slice 5's commit
-  need replay-dev; restored; rm -f $O/replay-heldout.ok; vram_on
+  need census-heldout replay-dev dev-read; restored; rm -f $O/replay-heldout.ok; vram_on
   same_commit
   gate replay-heldout
   run $O/replay.log $REPLAY --model "$(model)" --gen $OUT/gen-heldout/gen \
@@ -206,7 +214,7 @@ replay-heldout)   # slice 6: the gate set and the capped stratum, once, at slice
 report)   # slice 7: G1-G3 and the route
   need replay-heldout; restored; rm -f $O/report.ok
   run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
-    --out $O/report
+    --dev-replay $OUT/replay-dev/replay --out $O/report
   ok ;;
 reread)   # plan G / C5: only when the main reading routes to the re-read; the AIME held-out half, read alone
   need report; restored; rm -f $O/reread.ok
@@ -226,13 +234,13 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
   if [ "$rc" = 3 ] && grep -aq '"decision": "unread"' $RC; then
     echo "the re-read is unread (fewer than $(const MIN_GATE) exercised): it counts as not passed; reporting without a replay"
     run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
-      --reread-census $RC --out $O/report
+      --reread-census $RC --dev-replay $OUT/replay-dev/replay --out $O/report
   else
     [ "$rc" = 0 ] || { echo "reread: the census failed (exit $rc)"; exit 1; }
     run $O/replay.log $REPLAY --model "$(model)" --gen $O/gen --census $RC --out $O/replay --card $CARD --commit $COMMIT \
       --strata gate,capped
     run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
-      --reread $O/replay --reread-census $RC --out $O/report
+      --reread $O/replay --reread-census $RC --dev-replay $OUT/replay-dev/replay --out $O/report
   fi
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;

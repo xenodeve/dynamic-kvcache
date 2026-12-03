@@ -22,9 +22,9 @@ from phase1a.tiny import TINY, tiny_model
 
 ROOT = Path(__file__).resolve().parents[2]
 COLAB = ROOT / 'colab'
-STAGES = ('preflight', 'setup', 'smoke', 'budget', 'gen-dev', 'census-dev', 'gen-heldout', 'census-heldout', 'replay-dev',
-          'replay-heldout', 'report', 'reread')
-DEV_PLAN_END = 'replay-dev'
+STAGES = ('preflight', 'setup', 'smoke', 'budget', 'gen-dev', 'census-dev', 'replay-dev', 'dev-read', 'gen-heldout',
+          'census-heldout', 'replay-heldout', 'report', 'reread')
+DEV_PLAN_END = 'dev-read'                                 # #84: the premise is read on development before held-out is bought
 
 
 def _git(cwd, *args):
@@ -125,6 +125,49 @@ def test_every_plan_stage_has_a_branch_in_vm_sh():
     text = (COLAB / 'vm.sh').read_text(encoding='utf-8')
     labels = {w for m in re.finditer(r'^([a-z|-]+)\)', text, re.M) for w in m.group(1).split('|')}
     assert set(STAGES) <= labels, sorted(set(STAGES) - labels)
+
+
+def _branch(stage):
+    """The vm.sh case branch of one stage, its label line through its `;;`."""
+    text = (COLAB / 'vm.sh').read_text(encoding='utf-8')
+    m = re.search(rf'^{re.escape(stage)}\)(.*?)^\s*(?:ok\s*)?;;', text, re.M | re.S)
+    assert m, stage
+    return m.group(1)
+
+
+def _needs(stage):
+    return {w for m in re.finditer(r'^\s*need ([a-z -]+?);', _branch(stage), re.M) for w in m.group(1).split()}
+
+
+@pytest.mark.parametrize('stage', STAGES[1:])
+def test_every_stage_needs_the_stage_before_it(stage):
+    assert STAGES[STAGES.index(stage) - 1] in _needs(stage)
+
+
+def test_the_development_reading_comes_before_held_out_is_bought():
+    # #84: replay-dev reads only the development census; held-out generation waits for the exploratory reading
+    assert _needs('replay-dev') == {'census-dev'}
+    assert _needs('dev-read') == {'replay-dev'}
+    assert _needs('gen-heldout') == {'dev-read'}
+    assert {'census-heldout', 'replay-dev', 'dev-read'} <= _needs('replay-heldout')
+
+
+def test_dev_read_runs_the_exploratory_cli_and_the_reports_carry_it():
+    assert '--exploratory-dev --replay $OUT/replay-dev/replay --out $O' in _branch('dev-read')
+    for stage in ('report', 'reread'):
+        joined = re.sub(r'\\\r?\n\s*', ' ', _branch(stage))                     # a call's continuation lines, one line
+        calls = [ln for ln in joined.splitlines() if '$REPORT' in ln]
+        assert calls and all('--dev-replay $OUT/replay-dev/replay' in ln for ln in calls), stage
+
+
+def test_slice_6_keeps_its_commit_check_and_slice_5_its_fresh_restart():
+    assert 'same_commit' in _branch('replay-heldout') and 'FRESH_REPLAY' in _branch('replay-dev')
+    assert 'echo $COMMIT > $O/COMMIT' in _branch('replay-dev')
+
+
+def test_resumable_stages_follow_the_stage_order():
+    assert 'dev-read' in B.RESUMABLE
+    assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
 def _bash():
@@ -281,6 +324,39 @@ def test_projection_reads_replay_windows_from_the_census(tmp_path):
     # development: every gate row, plus at most DEV_CAPPED capped rows
     assert p['replay-dev']['questions'] == 3 + min(1, B.DEV_CAPPED)
     assert p['replay-dev']['minutes'] == pytest.approx((3 * 100.0 + min(1, B.DEV_CAPPED) * 300.0) / 60)
+
+
+def test_projection_follows_the_stage_order(tmp_path):
+    names = [p['stage'] for p in B.project(tmp_path, B.parse_timing(TIMING), batch=8)]
+    assert names == [s for s in STAGES if s in names]
+    assert names == ['gen-dev', 'replay-dev', 'dev-read', 'gen-heldout', 'replay-heldout', 'report', 'reread']
+
+
+def test_after_gen_dev_the_next_stage_is_replay_dev_then_dev_read_then_gen_heldout(tmp_path):
+    out = tmp_path / 'out'
+    t = B.parse_timing(TIMING)
+    _write_gen(out, 'gen-dev', 'olympiadbench', 'dev', [_gen_rec(i) for i in range(DEV_CENSUS)])
+    rows = [dict(id=str(i), stratum='gate', window_end=4600) for i in range(2)]
+    cen = out / 'census-dev' / 'census'
+    cen.mkdir(parents=True)
+    (cen / 'olympiadbench-dev.json').write_text(json.dumps(_census('keep-1024', 0.4, rows=rows)))
+
+    def next_stage():
+        return next(p['stage'] for p in B.project(out, t, batch=8) if p['minutes'] > 0)
+
+    assert next_stage() == 'replay-dev'
+    rep = out / 'replay-dev' / 'replay'
+    rep.mkdir(parents=True)
+    for i in range(2):
+        (rep / f'olympiadbench-{i}.json').write_text('{}')
+    assert next_stage() == 'dev-read'
+    p = {x['stage']: x for x in B.project(out, t, batch=8)}
+    assert p['dev-read']['minutes'] == B.REPORT_MIN and p['dev-read']['unit'] == B.REPORT_MIN
+    (out / 'dev-read').mkdir()
+    (out / 'dev-read' / 'dev-read.ok').touch()
+    assert next_stage() == 'gen-heldout'
+    ok, why = B.fits([x for x in B.project(out, t, batch=8) if not x.get('conditional')], 10, 'stage')
+    assert not ok and 'gen-heldout' in why                 # one batch to the cap does not fit 10 minutes
 
 
 def test_remaining_minutes_from_the_runner_plan(tmp_path):

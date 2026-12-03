@@ -1,10 +1,13 @@
 """Plan G and slice 7: the paired sign tests (G2, G3), G1, the routing table with its precedence and single re-read, and the
 report by stratum and L bin. `python -m phase1a.report --replay OUT/replay [--reread OUT/replay-reread]
-[--census CENSUS.json] [--reread-census CENSUS.json] --out OUT/report`; exits STOP_EXIT when the gates are not read.
+[--census CENSUS.json] [--reread-census CENSUS.json] [--dev-replay OUT/replay-dev] --out OUT/report`; exits STOP_EXIT
+when the gates are not read. `python -m phase1a.report --exploratory-dev --replay OUT/replay-dev --out OUT/dev-read`: the
+exploratory development reading alone (#84), read before held-out is bought; exits STOP_EXIT when E3 leads.
 
 One reading is one set of replay summaries (phase1a.schema.validate_replay): the main held-out replay, or the re-read
 pool's. Gates read held-out `gate` rows only; capped and development rows are reported, never gated. A reading never
-mixes pool, build, harness commit or W_recent, and the re-read is read alone, never pooled with the main reading.
+mixes pool, build, harness commit or W_recent, and the re-read is read alone, never pooled with the main reading. The
+exploratory development reading is G2's sign test on development gate rows: labelled, never a gate, never in the route.
 """
 import argparse
 import json
@@ -31,6 +34,9 @@ NOT_PASSED = f'not passed: {G2_NEXT} (plan G2)'
 G1_BUDGET = round(g1_miss_budget(), 2)               # plan G: "<= 5.05"
 BIN_NAMES = tuple(name for _, _, name in L_BINS)
 PCT_METHOD = 'linear'                                # numpy.percentile
+EXPLORATORY = 'exploratory, not a gate'
+DEV_STOP_NEXT = 'held-out is not bought; the result goes back to #41'
+DEV_CONTINUE_NEXT = 'held-out is bought: gen-heldout follows'
 
 # Plan G, "Reading the outcome": each row's Meaning and Next, verbatim.
 ROWS = {
@@ -252,9 +258,31 @@ def unread_reading(census):
                 n=n, read=False, outcomes=None, sign=None, g1=None, g1_detail=None)
 
 
-def build_report(main_rows, reread_rows=None, census=None, reread_census=None):
+def exploratory_dev(rows):
+    """#84: G2's sign test on the exercised development questions (half 'dev', stratum 'gate'), read before held-out is
+    bought; exploratory, not a gate. Forward: E4 against E3, as G2 reads it. Mirrored: E3 against E4. The reading stops
+    only when the mirrored test passes (E3 lower on SIGN_LEAD more questions than E4, one-sided p < ALPHA); E4 leading,
+    or no lead either way, continues. No development gate row: nothing to read, and the run continues (a note says so)."""
+    dev = [r for r in rows if r['half'] == 'dev' and r['stratum'] == 'gate']
+    out = dict(label=EXPLORATORY, n=len(dev), meta=_meta(rows) if rows else None, forward=None, mirrored=None,
+               outcome='continue', next=DEV_CONTINUE_NEXT, note='no exercised development question: nothing to read')
+    if not dev:
+        return out
+    e3, e4 = [r['kl_mean'][COMPARATOR] for r in dev], [r['kl_mean']['E4'] for r in dev]
+    fwd, mir = sign_test(e4, e3), sign_test(e3, e4)
+    lead = f'mirrored sign test E3 vs E4: {mir["wins"]} vs {mir["losses"]}, p = {_f(mir["p"])}, n = {len(dev)}'
+    if mir['outcome'] == 'pass':
+        out.update(outcome='stop', next=DEV_STOP_NEXT, note=f'E3 leads E4 on the development gate questions ({lead})')
+    else:
+        out.update(note=f'E3 does not lead E4 under the mirrored rule ({lead})')
+    out.update(forward=fwd, mirrored=mir)
+    return out
+
+
+def build_report(main_rows, reread_rows=None, census=None, reread_census=None, dev_rows=None):
     """The re-read's reading and cells are reported only when the route reads it. An unread re-read census with no rows
-    stands in for the re-read (counted as not passed by `route`), and no shared-row check applies to it."""
+    stands in for the re-read (counted as not passed by `route`), and no shared-row check applies to it. `dev_rows` (the
+    development replay) adds the exploratory reading beside the gates; it changes no gate and not the route."""
     main = read_gates(main_rows, census)
     if reread_rows is None and reread_census is not None:
         rr = unread_reading(reread_census)
@@ -270,8 +298,11 @@ def build_report(main_rows, reread_rows=None, census=None, reread_census=None):
     rt = route(main, rr)
     if rt['reading'] == 'main':
         rr, reread_rows = None, None
-    return dict(main=main, reread=rr, route=rt,
-                cells=cells(main_rows) + (cells(reread_rows) if reread_rows is not None else []), notes=list(NOTES))
+    rep = dict(main=main, reread=rr, route=rt,
+               cells=cells(main_rows) + (cells(reread_rows) if reread_rows is not None else []), notes=list(NOTES))
+    if dev_rows is not None:
+        rep['exploratory_dev'] = exploratory_dev(dev_rows)
+    return rep
 
 
 def _f(x):
@@ -299,6 +330,25 @@ def _reading_md(name, r):
     return lines + ['']
 
 
+def exploratory_md(x, level='##'):
+    lines = [f'{level} Development reading ({x["label"]})', '',
+             f'Read on the exercised development questions before held-out is bought (#84). It changes no gate and not '
+             f'the route. n = {x["n"]} distinct questions.', '']
+    if x['meta']:
+        m = x['meta']
+        lines += [f'Build **{m["build"]}** · harness `{m["harness_commit"]}` · W_recent {m["w_recent"]}', '']
+    if x['forward'] is not None:
+        lines += ['| Reading | Arm vs comparator | wins | losses | ties | n_eff | p | sign-test outcome |',
+                  '|---|---|---|---|---|---|---|---|']
+        for name, arms, s in (("forward (G2's direction)", 'E4 vs E3', x['forward']), ('mirrored', 'E3 vs E4', x['mirrored'])):
+            lines.append(f'| {name} | {arms} | {s["wins"]} | {s["losses"]} | {s["ties"]} | {s["n_eff"]} | {_f(s["p"])} | '
+                         f'{s["outcome"]} |')
+        lines += ['', f'The reading stops only when the mirrored row passes: E3 lower on at least {SIGN_LEAD} more questions '
+                      f'than E4, one-sided p < {ALPHA}. The forward row names what G2\'s rule would say; it decides nothing '
+                      'here.', '']
+    return lines + [f'**Outcome: {x["outcome"]}.** {x["note"]}. Next: {x["next"]}.', '']
+
+
 def to_markdown(rep):
     rt = rep['route']
     lines = ['# Phase -1A report', '']
@@ -315,6 +365,8 @@ def to_markdown(rep):
                   f'- **Meaning:** {rt["meaning"]}', f'- **Next:** {rt["next"]}', '']
         if rt['note']:
             lines += [rt['note'], '']
+    if rep.get('exploratory_dev') is not None:
+        lines += exploratory_md(rep['exploratory_dev'])
     lines += ['## Results by stratum and L bin', '']
     head = '| pool | half | stratum | L bin | n | build |'
     for title, key, arms in (('kl_mean median', 'kl_mean_median', ARMS), ('kl_mean p99', 'kl_mean_p99', ARMS),
@@ -347,16 +399,38 @@ def _census(path):
     return json.loads(Path(path).read_text(encoding='utf-8')) if path else None
 
 
+def _exploratory_cli(rows, out):
+    x = exploratory_dev(rows)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'exploratory.json').write_text(json.dumps(x, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    (out / 'exploratory.md').write_text('\n'.join(exploratory_md(x, '#')), encoding='utf-8')
+    if x['outcome'] == 'stop':                       # a deliberate stop (#84): held-out is never generated
+        reason = f'dev-read: {x["note"]}; {x["next"]}'
+        (out / 'STOP').write_text(reason + '\n', encoding='utf-8')
+        print(f'STOP: {reason}', file=sys.stderr)
+        raise SystemExit(STOP_EXIT)
+    print(f'dev-read: {x["note"]}; {x["next"]}')
+    return x
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m phase1a.report', description='Phase -1A gates, route and report (plan G).')
-    ap.add_argument('--replay', required=True, help='the main replay summaries')
+    ap.add_argument('--replay', required=True, help='the main replay summaries; with --exploratory-dev, the development replay')
+    ap.add_argument('--exploratory-dev', action='store_true',
+                    help='#84: only the exploratory development reading (exploratory.json, .md); STOP_EXIT when E3 leads')
+    ap.add_argument('--dev-replay', help='the development replay: the report carries its exploratory reading (not a gate)')
     ap.add_argument('--reread', help="the re-read pool's replay summaries (read alone)")
     ap.add_argument('--census', help='the held-out census whose gate set the main gate rows must be')
     ap.add_argument('--reread-census', help="the re-read pool's held-out census; alone, when it decided 'unread'")
     ap.add_argument('--out', required=True)
     a = ap.parse_args(argv)
-    rep = build_report(load(a.replay), load(a.reread) if a.reread else None, _census(a.census), _census(a.reread_census))
     out = Path(a.out)
+    if a.exploratory_dev:
+        if a.reread or a.census or a.reread_census or a.dev_replay:
+            ap.error('--exploratory-dev reads the development replay alone')
+        return _exploratory_cli(load(a.replay), out)
+    rep = build_report(load(a.replay), load(a.reread) if a.reread else None, _census(a.census), _census(a.reread_census),
+                       load(a.dev_replay) if a.dev_replay else None)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'report.json').write_text(json.dumps(rep, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     (out / 'report.md').write_text(to_markdown(rep), encoding='utf-8')
