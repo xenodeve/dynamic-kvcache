@@ -16,6 +16,16 @@
 
 ---
 
+## P3 dense-4B gate met at the pin (2026-12-03), branch `docs/41-p3-pin-met`
+
+**Goal:** close the last "pending" in the P1-P3 preconditions: the P3 integration gate re-run on the pin build `7a6400b01`.
+
+**Shipped:** ledger P3 row and ADR 0001 status line now cite Strata-xeno#346 c7365153758.
+
+**Validation:** Colab L4 (account b, 1.30 CU): resident vs `--kv-resident 20480` byte-equal on both prompt paths (23,999 logpos rows, 64 generated tokens). The stage exited 1 on a case-sensitive guard (`KV streaming` vs the engine's `kv streaming`) before comparing; the stage's own comparison lines were run on the pulled files. The guard fix in `C:/Strata-exp/dkv-p1/intgate-colab/vm.sh` was not re-run.
+
+---
+
 ## Engine preconditions met: P1 by P1′ (2026-12-03), branch `docs/41-p1-met`
 
 **Goal:** record that the engine preconditions P1-P3 hold at the pin `7a6400b01` (P1 on positions 8,192-16,383; the P3 dense-4B gate re-run at the pin pending); #348 stays 🟡.
