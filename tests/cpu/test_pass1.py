@@ -212,3 +212,11 @@ def test_m_covering_every_eligible_page_gives_recall_one_and_no_misses(full):
     for s in range(STEPS):                                # 19 eligible pages of M = 32: the rest is padding
         n = pages.layout(TT0 + 1 + s, SMALL['w_recent'], SMALL['P'], SMALL['sink'])[0].numel()
         assert (a['axis1_ids'][s, :, :n] >= 0).all() and (a['axis1_ids'][s, :, n:] == -1).all()
+
+
+def test_the_selectors_and_granularities_are_logged_apart(small):
+    a = small[0].arrays()
+    pairs = [('max_recall', 'axis1_recall'), ('selfnorm_recall', 'axis1_recall'), ('gran_kv_oracle', 'gran_kv_axis1'),
+             ('gran_kv_oracle', 'gran_token'), ('gran_kv_axis1', 'gran_token')]
+    for x, y in pairs:                                    # M = 4 of 19: each pair differs on some step
+        assert (np.abs(a[x] - a[y]) > 1e-3).any(), (x, y)
