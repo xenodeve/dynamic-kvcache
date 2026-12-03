@@ -32,6 +32,9 @@ def test_layout_around_page_boundaries(w, k):
     for T in (w + k * P - 1, w + k * P, w + k * P + 1):
         ids, tail = pages.layout(T, w)
         assert ids.tolist() == list(range(1, (T - w) // P))
+        if ids.numel() == 0:                    # T = w + 2P - 1: no full page fits yet, everything is exact
+            assert tail == SINK
+            continue
         assert tail == ids[-1].item() * P + P
         assert w <= T - tail < w + P            # the recent window plus the partial page before it
 
