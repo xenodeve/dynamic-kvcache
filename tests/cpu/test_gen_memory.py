@@ -79,7 +79,7 @@ def test_the_decode_attention_keeps_sdpa_precision_in_bf16():
     # review of #76: einsum rounded the scores to bf16 (0.021 off fp32); SDPA over the grouped query view keeps its precision
     from types import SimpleNamespace
     g = torch.Generator().manual_seed(7)
-    b, hkv, rep, t, d = 2, 2, 4, 300, 32
+    b, hkv, rep, t, d = 2, 2, 4, 4000, 64
     q = torch.randn(b, hkv * rep, 1, d, generator=g).bfloat16()
     k = torch.randn(b, hkv, t, d, generator=g).bfloat16()
     v = torch.randn(b, hkv, t, d, generator=g).bfloat16()
@@ -88,4 +88,4 @@ def test_the_decode_attention_keeps_sdpa_precision_in_bf16():
     mod = SimpleNamespace(num_key_value_groups=rep, is_causal=True, training=False)
     want, _ = S.sdpa_attention_forward(mod, q, k, v, mask, scaling=d ** -0.5)
     got, _ = replay_attn.gqa_attention(mod, q, k, v, mask, scaling=d ** -0.5)
-    assert torch.allclose(got.float(), want.float(), atol=2e-3), (got.float() - want.float()).abs().max()
+    assert torch.allclose(got.float(), want.float(), atol=1e-6), (got.float() - want.float()).abs().max()
