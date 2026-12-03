@@ -27,7 +27,7 @@ def _logits(model, tokens, arm, **kw):
 def test_a_teacher_forced_decode_step_equals_the_dense_prefill_position(run):
     model, tokens = run
     with torch.no_grad():
-        full = model(tokens[None]).logits[0, T0 - 1:T0 - 1 + STEPS]
+        full = model(tokens[None]).logits[0, T0:T0 + STEPS]
     got = _logits(model, tokens, arms.ARMS['E1'])
     assert torch.allclose(got, full.float(), atol=2e-4)
 
@@ -52,7 +52,7 @@ def test_a_sparse_arm_at_small_m_moves_the_logits_but_stays_close(run, name):
 def test_a_quantised_dense_arm_attends_over_the_quantised_kv(run):
     model, tokens = run
     r = arms.replay(model, tokens, T0, STEPS, arms.ARMS['E2'], **SMALL)
-    for layer, (k, v) in r.kv.items():          # the fp32 KV the arm attended over at the last step
+    for k, v in r.kv.values():                  # the fp32 KV the arm attended over at the last step
         assert torch.equal(k, qdq(k, 'q8_0')) and torch.equal(v, qdq(v, 'q8_0'))
     dense = _logits(model, tokens, arms.ARMS['E1'])
     e3 = _logits(model, tokens, arms.ARMS['E3'])
