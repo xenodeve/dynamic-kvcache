@@ -116,6 +116,14 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     return schema.validate_replay(summary), arr
 
 
+def write_json_atomic(path, obj):
+    """Write to `<name>.tmp`, then rename: a summary on disk is always whole, so resume can trust its presence."""
+    path = pathlib.Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(path)
+
+
 def pass1_factory(model, steps=WINDOW, **extra):
     """Pass 1's logger (phase1a/pass1.py) for E1, built per question from its prefill."""
     cfg = model.config
@@ -148,7 +156,7 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
             raise Stop(f'{stem}: invariants failed: {bad}')
         np.savez_compressed(out / f'{stem}.npz', **arr)
-        (out / f'{stem}.json').write_text(json.dumps(summary))
+        write_json_atomic(out / f'{stem}.json', summary)
         peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
         print(f"replay {stem} T={row['window_end']} steps={arr['kl'].shape[1]} arms=7 seconds={time.time() - t0:.1f} "
               f"peak_gb={peak:.2f}", flush=True)
