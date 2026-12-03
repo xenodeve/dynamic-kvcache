@@ -13,7 +13,7 @@
 **Shipped:**
 - RFC §2 opens with the v3.0 grouping: (A) what Phase -1A tests, (B) engine mechanics, (C) candidates with the number that admits each; every mechanism is tagged where it stands (a departure from Turn 16's "moves blocks", stated in #60). A bytes-per-step table, each figure with its tier, no total. The Non-Goal keeps a derived 76 ms.
 - Channel DC-Centering cut: ERRATA `DKV-11`; RFC and glossary copies; DKV-10 cites pinned to `c4ec2fd`.
-- Plan citations re-pointed (+49 lines; each checked to hit the same RFC text). README, PRODUCT and glossary summaries; ledger idea rows updated, one added (micro-span, relayed).
+- Plan citations re-pointed (+50 lines; each checked to hit the same RFC text). README (both languages), PRODUCT, CONTEXT (flow labels) and glossary summaries; CLAUDE.md North-star lines 7-8 synced to v3.0; ledger idea rows updated, one added (micro-span, relayed).
 
 **Validation:** `sh scripts/check-docs.sh`; a word-level diff of `master-plan.md` removes only DC-Centering text and version strings; code-review and scrutinize on the reviewed head named in the PR.
 

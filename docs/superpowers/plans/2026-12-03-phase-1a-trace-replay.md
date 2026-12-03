@@ -135,19 +135,19 @@ The failure modes most likely to make a result wrong without any test failing, a
   prefill (`logits_to_keep=1`, chunked if needed) builds exact KV and recurrent state. Within it, single-token
   teacher-forced decode runs over the stored text.
 - **Always exact:** the first 64 tokens (the system sink) and the last `W_recent` = 1,024 tokens. This departs from the
-  RFC's 2K-4K (`master-plan.md:102`) on purpose: a smaller window forces more selection, so it is the harder test.
-- **Page:** `P` = 64, the All-KV-Head Layer Page (`:128`).
+  RFC's 2K-4K (`master-plan.md:103`) on purpose: a smaller window forces more selection, so it is the harder test.
+- **Page:** `P` = 64, the All-KV-Head Layer Page (`:129`).
 - **Axis 1 as run:**
   - per GQA group, the max over its heads of an exact fp32 box bound on keys after QK-Norm and before RoPE;
   - the 192 unrotated dims use a plain `[K_min, K_max]` box, and the 64 rotary dims add the RFC's exact rotation slack;
-  - groups are summed (E5, E6: the RFC default, `master-plan.md:126`) or maxed (E7: the RFC's named ablation, `:127`);
+  - groups are summed (E5, E6: the RFC default, `master-plan.md:127`) or maxed (E7: the RFC's named ablation, `:128`);
   - no value-norm term and no INT8;
   - top `M` = 32 eligible pages per layer per step.
 - **The Oracle:** the top `M` eligible pages by true attention mass summed over the 16 query heads.
   - In Pass 1's selection metrics it ranks with the dense query.
   - In the Oracle fidelity arm it ranks with that arm's own query at each layer.
 - **Cold pages:** in sparse arms, each non-selected eligible page counts through its **Foveated Summary**: a pre-RoPE
-  mean rotated at `pos_mid`, plus `ln(P)` (RFC `:146-147`). The **Strict Partition Invariant** holds: an exact page never
+  mean rotated at `pos_mid`, plus `ln(P)` (RFC `:147-148`). The **Strict Partition Invariant** holds: an exact page never
   also counts through its summary.
 - **Propagation:** in every sparse arm all 8 full-attention layers are sparse at once.
 - **Quantised KV:** llama.cpp `q8_0` and `q4_0`, in 32-value blocks along `head_dim` with one fp16 scale per block. K is
@@ -205,9 +205,9 @@ selection metrics in F cover the other `M`.
   ship. Per question, the mean misses per step per layer over the window.
 - **Pass:** the median across the gate set ≤ **5.05**. The p90 is reported.
 - **Source:** the formula `BW · T_budget / (np · L_full · page_bytes)` with:
-  - BW = 60 GB/s (assumed, RFC `:192`). DDR5 and not PCIe, because **CPU-First on Miss** serves a miss from Host RAM
+  - BW = 60 GB/s (assumed, RFC `:193`). DDR5 and not PCIe, because **CPU-First on Miss** serves a miss from Host RAM
     on the CPU and only `Q` and `(O, m, l)` cross PCIe (RFC v2.4). With PCIe's ~24 GB/s the bound would be about 2.0;
-  - `T_budget` = 10% × 12.2 ms (assumed: the Phase 1 ≥ 90% throughput floor, `:315`; 81.4-81.6 tok/s, a Q8_0
+  - `T_budget` = 10% × 12.2 ms (assumed: the Phase 1 ≥ 90% throughput floor, `:316`; 81.4-81.6 tok/s, a Q8_0
     single-slot decode on Strata, ADR 0001 `:16`, rounded down);
   - np = 13;
   - `L_full` = 8;
@@ -260,19 +260,19 @@ Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,
 |---|---|---|
 | KV per token | derived | 8 × 2 × 4 × 256 = 16,384 values → 17.4 KB at `q8_0`, 32.8 KB at FP16 (ERRATA DKV-07) |
 | `P` | fixed | 64 for Phase -1A's propagated arms; 16 and 32 are selection-only diagnostics (F) |
-| `M`, `B` | fixed | `M` = 32: the lower end of the RFC buffer range (`master-plan.md:102`), and the `M` at which `PRODUCT.md`'s former two targets agree (`2b84825:PRODUCT.md:15`, #41 Turn 3). `B = M` |
+| `M`, `B` | fixed | `M` = 32: the lower end of the RFC buffer range (`master-plan.md:103`), and the `M` at which `PRODUCT.md`'s former two targets agree (`2b84825:PRODUCT.md:15`, #41 Turn 3). `B = M` |
 | RFC §6 Phase -1 gates 1-2 (reuse ≥ 85%, miss ≤ 5) | superseded for Phase -1A | replaced by G1 (5.05 misses; reuse ≥ 84.2% at `M` = 32) |
-| `np` | fixed | 13: the RFC's multi-slot configuration (`master-plan.md:243`) and the slot count behind the README's "np 13" premise (`README.md`, "Notes carried from mip-research") |
+| `np` | fixed | 13: the RFC's multi-slot configuration (`master-plan.md:244`) and the slot count behind the README's "np 13" premise (`README.md`, "Notes carried from mip-research") |
 | Development census size | fixed | the first 100 development rows in hash order |
 | `L` bins | fixed | `< 16K` (fallback only), 16-20K, 20-24K, 24-28K, 28-32K, `> 32K` (capped) |
-| Group aggregation | fixed | `sum` for E5 / E6 and `max` for E7: the RFC's default and its named ablation (`master-plan.md:126-127`) |
-| `W_recent`, sink | fixed | 1,024 (fallback 512, once) and 64; a stated departure from `:102` |
+| Group aggregation | fixed | `sum` for E5 / E6 and `max` for E7: the RFC's default and its named ablation (`master-plan.md:127-128`) |
+| `W_recent`, sink | fixed | 1,024 (fallback 512, once) and 64; a stated departure from `:103` |
 | Window, exercised bound | fixed | 512 steps; `</think>` ≥ 16,192 (13,632 at the fallback) |
 | Generation cap, seed, sampling | fixed | 32,768; `20261203`; the preset in B |
 | Loop rule | fixed | `repeat_cycle`: an exact cycle, 20 rounds, 8 past 512 tokens |
 | Sample minimum | fixed | 40 gate-set questions |
 | Sign-test rule | fixed | lead ≥ 2, one-sided p < 0.05, ties dropped, stop when the comparator leads (`README.md:16`, `research.md` §7) |
-| DDR5 bandwidth (G1 input) | assumed | 60 GB/s (RFC `:192`, an Update Brief figure) until the Phase 1 crossover microbenchmark |
+| DDR5 bandwidth (G1 input) | assumed | 60 GB/s (RFC `:193`, an Update Brief figure) until the Phase 1 crossover microbenchmark |
 | Decode step time (G1 input) | assumed | 12.2 ms: 81.4-81.6 tok/s, Q8_0, single slot, on Strata (ADR 0001 `:16`) |
 | Salt and order | fixed | `dkv-p1a/`, `dkv-p1a/order/` |
 | Sparsity guard | derived | `64 + W_recent + M·P ≤ 0.20·L` (the sink included), from the 80-95% KV-VRAM target (`README.md:3`, `PRODUCT.md`); the factor 5 in C1 is `1/0.20` |
