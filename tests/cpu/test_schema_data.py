@@ -38,7 +38,8 @@ def test_gen_record_rejects_missing_and_extra_fields():
 
 def test_census_and_replay_records_validate():
     row = dict(pool='olympiadbench', id='1606', half='dev', rank=0, stratum='gate', window_start=16388,
-               window_end=16900, l_bin='16-20K', ngram8_ratio=0.93, exercised_1024=True, exercised_512=True)
+               window_end=16900, l_bin='16-20K', ngram8_ratio=0.93, exercised_1024=True, exercised_512=True,
+               tok='gen/tok/olympiadbench-1606.npy')
     assert schema.validate_census_row(row) == row
     cen = dict(rows=[row], w_recent=1024, decision='keep-1024', r=0.5, r_prime=None, gate_ids=[], reason='r x 332 >= 40')
     assert schema.validate_census(cen) == cen

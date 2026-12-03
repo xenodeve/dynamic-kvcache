@@ -14,7 +14,7 @@ SMALL = dict(P=16, sink=16, w_recent=32, M=3, steps=24)   # the summary still re
 
 def _row(ws, we, rank=0, stratum='gate', qid='7'):
     return dict(pool='olympiadbench', id=qid, half='dev', rank=rank, stratum=stratum, window_start=ws, window_end=we,
-                l_bin='<16K', ngram8_ratio=0.9, exercised_1024=True, exercised_512=True)
+                l_bin='<16K', ngram8_ratio=0.9, exercised_1024=True, exercised_512=True, tok=f'gen/tok/olympiadbench-{qid}.npy')
 
 
 @pytest.fixture(scope='module')

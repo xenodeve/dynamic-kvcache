@@ -322,7 +322,8 @@ def write_replay(d, rows):
 def census_for(rows):
     """A held-out census whose gate set is exactly these rows."""
     crows = [dict(pool=r['pool'], id=r['id'], half=r['half'], rank=r['rank'], stratum='gate', window_start=r['window_start'],
-                  window_end=r['window_end'], l_bin=r['l_bin'], ngram8_ratio=0.9, exercised_1024=True, exercised_512=True)
+                  window_end=r['window_end'], l_bin=r['l_bin'], ngram8_ratio=0.9, exercised_1024=True, exercised_512=True,
+                  tok=f"gen/tok/{r['pool']}-{r['id']}.npy")
              for r in rows]
     return validate_census(dict(rows=crows, w_recent=1024, decision='keep-1024', r=0.5, r_prime=None,
                                 gate_ids=[r['id'] for r in rows], reason='r x 332 >= 40'))
@@ -404,7 +405,8 @@ def test_cli_fails_on_an_empty_replay_directory(tmp_path):
 
 def unread_census(k=MIN_GATE - 3, pool='aime'):
     rows = [dict(pool=pool, id=str(i), half='heldout', rank=i, stratum='gate' if i < k else 'short', window_start=None,
-                 window_end=None, l_bin=None, ngram8_ratio=None, exercised_1024=i < k, exercised_512=i < k) for i in range(185)]
+                 window_end=None, l_bin=None, ngram8_ratio=None, exercised_1024=i < k, exercised_512=i < k,
+                 tok=f'gen/tok/{pool}-{i}.npy') for i in range(185)]
     for r in rows[:k]:
         r.update(window_start=16388, window_end=16900, l_bin='16-20K', ngram8_ratio=0.9)
     return validate_census(dict(rows=rows, w_recent=1024, decision='unread', r=0.3, r_prime=None, gate_ids=[],

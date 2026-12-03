@@ -338,3 +338,121 @@ def test_cli_rejects_records_of_another_pool_or_half(tmp_path):
     (tmp_path / 'gen' / 'olympiadbench-dev.jsonl').rename(tmp_path / 'gen' / 'olympiadbench-heldout.jsonl')
     with pytest.raises(ValueError):
         census.main(['--gen', str(tmp_path / 'gen'), '--pool', 'olympiadbench', '--half', 'heldout', '--out', str(out)])
+
+
+# #91: the merged view (a continued record in place of its first-pass record) and the token file a census row names
+
+
+CONT_N = 40_000                                         # a continued row's generated tokens (any value past CAP)
+
+
+def cont_tokens(r):
+    """A continued row's tokens, unlike any first-pass row's (tokens_of), so a test sees which file was read."""
+    return (np.arange(r['n_prompt'] + r['n_gen'], dtype=np.int32) * 7 + 3) % 997
+
+
+def write_cont(gen_dir, recs, n=CONT_N):
+    """The continuation stage's records and npy files in `gen_dir` (its own stage folder); returns the records."""
+    out = []
+    (gen_dir / 'tok').mkdir(parents=True, exist_ok=True)
+    for r in recs:
+        c = dict(r, n_gen=n, tok=f"gen/tok/{r['pool']}-{r['id']}.c{n + 1}.npy", seed=SEED + 1)
+        np.save(gen_dir.parent / c['tok'], cont_tokens(c))
+        out.append(c)
+    (gen_dir / f"{recs[0]['pool']}-{recs[0]['half']}.c{n + 1}.jsonl").write_text(
+        ''.join(json.dumps(c) + '\n' for c in out), encoding='utf-8')
+    return out
+
+
+def capped_dev(tmp_path):
+    """DEV_CENSUS development rows, the 14th capped (finish 'length', no loop), written as gen-dev's first pass."""
+    recs = half_records(['gate'] * 13 + ['capped'] + ['short'] * (DEV_CENSUS - 14))
+    write_gen(tmp_path / 'gen-dev', recs)
+    return recs, recs[13]
+
+
+def test_merged_records_put_each_continued_record_in_place_of_its_first_pass_record(tmp_path):
+    recs, capped = capped_dev(tmp_path)
+    gen, cgen = tmp_path / 'gen-dev' / 'gen', tmp_path / 'cont-dev' / 'gen'
+    c, = write_cont(cgen, [capped])
+    got = census.merged_records([gen, cgen], 'olympiadbench', 'dev')
+    assert [r['id'] for r in got] == [r['id'] for r in recs]
+    for g, r in zip(got, recs, strict=True):
+        want = c if r['id'] == capped['id'] else r
+        assert {k: v for k, v in g.items() if k != 'tok'} == {k: v for k, v in want.items() if k != 'tok'}
+        root = tmp_path / ('cont-dev' if r['id'] == capped['id'] else 'gen-dev')
+        assert g['tok'] == (root / want['tok']).as_posix()            # each record names its own file
+    assert np.array_equal(np.load(got[13]['tok']), cont_tokens(c))
+    assert np.array_equal(np.load(got[0]['tok']), tokens_of(recs[0]))
+
+
+def test_merged_records_without_a_continuation_are_the_first_pass(tmp_path):
+    recs, _ = capped_dev(tmp_path)
+    gen = tmp_path / 'gen-dev' / 'gen'
+    for dirs in ([gen], [gen, tmp_path / 'cont-dev' / 'gen']):           # a cont stage with no row writes no gen/
+        got = census.merged_records(dirs, 'olympiadbench', 'dev')
+        assert [r['n_gen'] for r in got] == [r['n_gen'] for r in recs]
+        assert all(g['tok'] == (tmp_path / 'gen-dev' / r['tok']).as_posix() for g, r in zip(got, recs, strict=True))
+
+
+def test_merged_records_refuse_a_continued_id_the_first_pass_lacks(tmp_path):
+    recs, capped = capped_dev(tmp_path)
+    cgen = tmp_path / 'cont-dev' / 'gen'
+    write_cont(cgen, [capped, dict(capped, id=ids_of('dev', DEV_CENSUS + 1)[-1])])
+    with pytest.raises(ValueError, match='no first-pass record'):
+        census.merged_records([tmp_path / 'gen-dev' / 'gen', cgen], 'olympiadbench', 'dev')
+
+
+def test_merged_records_refuse_two_continuation_files_for_one_half(tmp_path):
+    recs, capped = capped_dev(tmp_path)
+    cgen = tmp_path / 'cont-dev' / 'gen'
+    write_cont(cgen, [capped])
+    write_cont(tmp_path / 'gen-dev' / 'gen', [capped], n=CONT_N + 1)
+    with pytest.raises(ValueError, match='two continuation files|continuation files'):
+        census.merged_records([tmp_path / 'gen-dev' / 'gen', cgen], 'olympiadbench', 'dev')
+
+
+def test_merged_records_refuse_a_continuation_that_left_a_capped_row_behind(tmp_path):
+    recs, capped = capped_dev(tmp_path)
+    gen = tmp_path / 'gen-dev'
+    recs[14] = rec('capped', recs[14]['id'], rank=14)                     # a second capped non-loop row
+    (gen / 'gen' / 'olympiadbench-dev.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in recs), encoding='utf-8')
+    np.save(gen / recs[14]['tok'], tokens_of(recs[14]))
+    cgen = tmp_path / 'cont-dev' / 'gen'
+    write_cont(cgen, [capped])
+    with pytest.raises(ValueError, match='not continued'):
+        census.merged_records([gen / 'gen', cgen], 'olympiadbench', 'dev')
+
+
+def test_a_census_row_names_the_token_file_it_read():
+    r = rec('capped', tok='somewhere/gen/tok/olympiadbench-1.c44032.npy')
+    assert census.census_row(r, tokens_of(r), W_RECENT)['tok'] == r['tok']
+
+
+def test_a_continued_rows_census_window_and_replay_tokens_come_from_the_continued_npy(tmp_path, monkeypatch):
+    """#91, end to end through both CLIs: census --cont, then replay loads exactly the file the census row names."""
+    from phase1a import replay
+    recs, capped = capped_dev(tmp_path)
+    c, = write_cont(tmp_path / 'cont-dev' / 'gen', [capped])
+    out = tmp_path / 'census-dev' / 'census'
+    assert census.main(['--gen', str(tmp_path / 'gen-dev' / 'gen'), '--cont', str(tmp_path / 'cont-dev' / 'gen'),
+                        '--pool', 'olympiadbench', '--half', 'dev', '--out', str(out)]) == 0
+    cen = schema.validate_census(json.loads((out / 'olympiadbench-dev.json').read_text(encoding='utf-8')))
+    row = next(r for r in cen['rows'] if r['id'] == capped['id'])
+    L = c['n_prompt'] + c['n_gen']
+    assert (row['stratum'], row['window_start'], row['window_end']) == ('capped', L - WINDOW, L)
+    assert row['tok'] == (tmp_path / 'cont-dev' / c['tok']).as_posix()
+    assert row['ngram8_ratio'] == pytest.approx(census.ngram8_ratio(cont_tokens(c)[L - WINDOW:L]))
+    seen = {}
+
+    def fake_run(model, rows, tokens_of, out, **kw):
+        seen.update({r['id']: tokens_of(r) for r in rows})
+        return []
+
+    monkeypatch.setattr(replay, 'load_model', lambda path, device: object())
+    monkeypatch.setattr(replay, 'pass1_factory', lambda model: None)
+    monkeypatch.setattr(replay, 'run', fake_run)
+    assert replay.main(['--model', 'm', '--census', str(out / 'olympiadbench-dev.json'), '--out', str(tmp_path / 'replay'),
+                        '--card', 'L4', '--commit', 'abc', '--strata', 'capped', '--device', 'cpu']) == 0
+    assert list(seen) == [capped['id']]
+    assert np.array_equal(seen[capped['id']].numpy(), cont_tokens(c))
