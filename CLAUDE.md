@@ -63,7 +63,7 @@ build step. A new check goes into `.github/workflows/t4-verify.yml` and `.claude
 **How DKV is researched, measured and reported, and how this PC's GPUs are shared with MIP:**
 `docs/agents/research.md` (adapted from mip-research). Before any GPU use: the shared `engine.lock`, `nvidia-smi`
 and `tasklist` (§6). Before any live run: the nine-item test report (§5). Every result carries its build label (§7).
-A Colab VM is requested from every logged-in account at once; the first wins and the rest are stopped (§4, #80).
+Every Colab session follows `docs/agents/colab.md` (MIP's Colab rules copied verbatim, plus DKV's: race every account, #80).
 
 ## Routing — `using-t4` is the standing default
 
