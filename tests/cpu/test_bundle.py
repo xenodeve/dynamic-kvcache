@@ -28,7 +28,8 @@ HEAD = ('preflight', 'setup', 'smoke', 'budget')          # every session's own 
 A100_STAGES = HEAD + ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout')
 L4_STAGES = HEAD + ('replay-dev', 'dev-read', 'replay-heldout', 'report', 'reread')
 STAGES = A100_STAGES + L4_STAGES[len(HEAD):]
-PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES}
+# #91 review: the L4 smoke runs alone first, so its long-trace replay peak is read before any A100 time is spent
+PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3]}
 # #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
 # reversed); a dev-read STOP still blocks the held-out replay.
 NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
@@ -123,9 +124,11 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
     ('plan-a100.json', 'A100', dict(CARD='A100', BATCH='40', CONT_BATCH='16', MIN_MIB='70000', FIT='stage'), 9.6),
-    ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='4', FIT='stage'), 2.73)])
-def test_the_two_plans_cards_and_batches(name, gpu, env, rate):
-    # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 4 on the L4
+    ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
+    ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73)])
+def test_the_plans_cards_and_batches(name, gpu, env, rate):
+    # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
+    # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
     plan = _plan(name)
     assert plan['gpu'] == gpu and plan['rate_guess'] == rate
     assert all(s['env'] == env for s in plan['stages'])
@@ -190,7 +193,8 @@ def _joined(stage):
 @pytest.mark.parametrize('half', ['dev', 'heldout'])
 def test_each_half_is_continued_from_its_gen_stage_into_its_own_folder(half):
     b = _joined(f'cont-{half}')
-    assert (f'python3 -m phase1a.generate --continue-capped --src $OUT/gen-{half} --out $O --new-cap $(const CONT_CAP) '
+    # #91 review: through $PF gen, so the snapshot loads with the clean-load refusal and the class check
+    assert (f'$PF gen --model "$(model)" -- --continue-capped --src $OUT/gen-{half} --out $O --new-cap $(const CONT_CAP) '
             '--batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib)') in b
     assert f'--pool olympiadbench --half {half}' in b and 'ok' in b
     # the card's memory from nvidia-smi, MiB to GiB
@@ -202,7 +206,8 @@ def test_each_half_is_continued_from_its_gen_stage_into_its_own_folder(half):
 
 def test_the_reread_continues_its_capped_rows_before_its_census():
     b = _joined('reread')
-    i = b.index('--continue-capped --src $O --out $O/cont --new-cap $(const CONT_CAP) --batch-size $CONT_BATCH')
+    i = b.index('$PF gen --model "$(model)" -- --continue-capped --src $O --out $O/cont --new-cap $(const CONT_CAP) '
+                '--batch-size $CONT_BATCH')
     assert i < b.index('$CENSUS --gen $O/gen --cont $O/cont/gen')
 
 
@@ -236,10 +241,14 @@ def test_preflight_refuses_a_card_below_the_plans_memory_floor():
 
 def test_the_smoke_continues_through_src_and_reads_the_merged_census():
     b = _joined('smoke')
-    i = b.index('python3 -m phase1a.generate --continue-capped --src $O --out $O/cont --new-cap $((SMOKE_CAP + 64)) '
+    i = b.index('$PF gen --model "$M" -- --continue-capped --src $O --out $O/cont --new-cap $((SMOKE_CAP + 64)) '
                 '--pool olympiadbench --half dev --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib)')
-    assert i < b.index('smoke-census --gen $O/gen --cont $O/cont/gen ')
+    assert i < b.index('smoke-census --gen $O/gen --cont $O/cont/gen --cont-cap $((SMOKE_CAP + 64)) ')
     assert '$PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH --cap $(const CONT_CAP)' in b
+
+
+def test_no_stage_loads_the_model_by_repo_id():
+    assert 'python3 -m phase1a.generate' not in (COLAB / 'vm.sh').read_text(encoding='utf-8')
 
 
 def test_dev_read_runs_the_exploratory_cli_and_the_reports_carry_it():
@@ -633,6 +642,39 @@ def test_load_takes_the_text_model_with_every_weight(saved):
         assert torch.equal(v, want[k].to(v.dtype)), k
 
 
+def _broken(saved, tmp_path, how):
+    """The saved checkpoint with one weight missing, or one unexpected weight added."""
+    from safetensors.torch import load_file, save_file
+    d, _ = saved
+    bad = tmp_path / 'bad'
+    shutil.copytree(d, bad)
+    f = next(bad.glob('*.safetensors'))
+    w = {k: v.clone() for k, v in load_file(f).items()}   # copies: Windows refuses to overwrite a mapped file
+    gc.collect()
+    key = next(k for k in w if k.endswith('layers.0.mlp.gate_proj.weight'))
+    if how == 'missing':
+        w.pop(key)
+    else:
+        w[key.replace('gate_proj', 'stray_proj')] = w[key].clone()
+    f.unlink()
+    save_file(w, f, metadata={'format': 'pt'})
+    return bad
+
+
+@pytest.mark.parametrize('how', ['missing', 'unexpected'])
+def test_the_continuation_loads_through_the_checked_loader(saved, tmp_path, how):
+    """#91 review: the cont stages run `$PF gen --model <snapshot> -- --continue-capped ...`, so a weight missing from or
+    unexpected in the checkpoint stops the continuation before any row is generated."""
+    src = tmp_path / 'gen-dev'
+    (src / 'gen').mkdir(parents=True)
+    (src / 'gen' / 'olympiadbench-dev.jsonl').write_text(json.dumps(_rec('1', 3, 4)) + chr(10), encoding='utf-8')
+    with pytest.raises(SystemExit, match=how):
+        PF.main(['gen', '--model', str(_broken(saved, tmp_path, how)), '--', '--pool', 'olympiadbench', '--half', 'dev',
+                 '--continue-capped', '--new-cap', '9', '--src', str(src), '--out', str(tmp_path / 'cont-dev'),
+                 '--batch-size', '2', '--card', 'CPU', '--device', 'cpu'])
+    assert not (tmp_path / 'cont-dev' / 'gen').exists()
+
+
 def test_load_fails_loudly_on_a_missing_weight(saved, tmp_path):
     from safetensors.torch import load_file, save_file
     d, _ = saved
@@ -960,7 +1002,7 @@ def test_the_smoke_census_reads_the_continued_rows(tmp_path):
         np.save(cgen.parent / c['tok'], np.concatenate([np.load(gen.parent / r['tok']), more]).astype(np.int32))
     (cgen / f'olympiadbench-dev.c{n}.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in cont), encoding='utf-8')
     out = tmp_path / 'smoke' / 'census' / 'olympiadbench-dev.json'
-    assert PF.main(['smoke-census', '--gen', str(gen), '--cont', str(cgen), '--out', str(out)]) == 0
+    assert PF.main(['smoke-census', '--gen', str(gen), '--cont', str(cgen), '--cont-cap', str(n), '--out', str(out)]) == 0
     cen = schema.validate_census(json.loads(out.read_text(encoding='utf-8')))
     assert [r['tok'] for r in cen['rows']] == [(cgen.parent / c['tok']).as_posix() for c in cont]
     assert all(r['window_end'] == 150 + n and len(np.load(r['tok'])) == 150 + n for r in cen['rows'])

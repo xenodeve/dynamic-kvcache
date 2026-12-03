@@ -8,6 +8,7 @@ import pytest
 from phase1a import census, data, schema
 from phase1a.constants import (
     CAP,
+    CONT_CAP,
     DEV_CENSUS,
     MIN_GATE,
     SEED,
@@ -343,23 +344,20 @@ def test_cli_rejects_records_of_another_pool_or_half(tmp_path):
 # #91: the merged view (a continued record in place of its first-pass record) and the token file a census row names
 
 
-CONT_N = 40_000                                         # a continued row's generated tokens (any value past CAP)
-
-
 def cont_tokens(r):
     """A continued row's tokens, unlike any first-pass row's (tokens_of), so a test sees which file was read."""
     return (np.arange(r['n_prompt'] + r['n_gen'], dtype=np.int32) * 7 + 3) % 997
 
 
-def write_cont(gen_dir, recs, n=CONT_N):
-    """The continuation stage's records and npy files in `gen_dir` (its own stage folder); returns the records."""
+def write_cont(gen_dir, recs, n=CONT_CAP):
+    """The continuation stage's records (each to its cap `n`) and npy files in `gen_dir` (its own stage folder)."""
     out = []
     (gen_dir / 'tok').mkdir(parents=True, exist_ok=True)
     for r in recs:
-        c = dict(r, n_gen=n, tok=f"gen/tok/{r['pool']}-{r['id']}.c{n + 1}.npy", seed=SEED + 1)
+        c = dict(r, n_gen=n, tok=f"gen/tok/{r['pool']}-{r['id']}.c{n}.npy", seed=SEED + 1)
         np.save(gen_dir.parent / c['tok'], cont_tokens(c))
         out.append(c)
-    (gen_dir / f"{recs[0]['pool']}-{recs[0]['half']}.c{n + 1}.jsonl").write_text(
+    (gen_dir / f"{recs[0]['pool']}-{recs[0]['half']}.c{n}.jsonl").write_text(
         ''.join(json.dumps(c) + '\n' for c in out), encoding='utf-8')
     return out
 
@@ -406,11 +404,41 @@ def test_merged_records_refuse_a_continued_id_the_first_pass_lacks(tmp_path):
 
 def test_merged_records_refuse_two_continuation_files_for_one_half(tmp_path):
     recs, capped = capped_dev(tmp_path)
-    cgen = tmp_path / 'cont-dev' / 'gen'
+    cgen, cgen2 = tmp_path / 'cont-dev' / 'gen', tmp_path / 'cont-again' / 'gen'
     write_cont(cgen, [capped])
-    write_cont(tmp_path / 'gen-dev' / 'gen', [capped], n=CONT_N + 1)
-    with pytest.raises(ValueError, match='two continuation files|continuation files'):
-        census.merged_records([tmp_path / 'gen-dev' / 'gen', cgen], 'olympiadbench', 'dev')
+    write_cont(cgen2, [capped])
+    with pytest.raises(ValueError, match='continuation files'):
+        census.merged_records([tmp_path / 'gen-dev' / 'gen', cgen, cgen2], 'olympiadbench', 'dev')
+
+
+def test_a_continuation_file_in_the_first_pass_dir_is_not_merged(tmp_path):
+    """#91 review: only the --cont dirs are merged; a stale c-file beside the first pass (#86's in-place layout) is not."""
+    recs, capped = capped_dev(tmp_path)
+    gen = tmp_path / 'gen-dev' / 'gen'
+    write_cont(gen, [capped])
+    got = census.merged_records([gen], 'olympiadbench', 'dev')
+    assert [r['n_gen'] for r in got] == [r['n_gen'] for r in recs]
+    out = tmp_path / 'census'
+    assert census.main(['--gen', str(gen), '--pool', 'olympiadbench', '--half', 'dev', '--out', str(out)]) == 0
+    row = next(r for r in json.loads((out / 'olympiadbench-dev.json').read_text(encoding='utf-8'))['rows']
+               if r['id'] == capped['id'])
+    assert row['tok'] == (tmp_path / 'gen-dev' / capped['tok']).as_posix()
+    assert row['window_end'] == capped['n_prompt'] + capped['n_gen']
+
+
+def test_a_continuation_file_at_another_cap_is_refused(tmp_path):
+    """#91 review: the merged cap is pinned (--cont-cap, default CONT_CAP); a c-file at another N is refused."""
+    recs, capped = capped_dev(tmp_path)
+    gen, cgen = tmp_path / 'gen-dev' / 'gen', tmp_path / 'cont-dev' / 'gen'
+    short = CONT_CAP - 1_024
+    write_cont(cgen, [capped], n=short)
+    with pytest.raises(ValueError, match='cap'):
+        census.merged_records([gen, cgen], 'olympiadbench', 'dev')
+    args = ['--gen', str(gen), '--cont', str(cgen), '--pool', 'olympiadbench', '--half', 'dev', '--out', str(tmp_path / 'c')]
+    with pytest.raises(ValueError, match='cap'):
+        census.main(args)
+    assert census.merged_records([gen, cgen], 'olympiadbench', 'dev', cont_cap=short)[13]['n_gen'] == short
+    assert census.main(args + ['--cont-cap', str(short)]) == 0
 
 
 def test_merged_records_refuse_a_continuation_that_left_a_capped_row_behind(tmp_path):
