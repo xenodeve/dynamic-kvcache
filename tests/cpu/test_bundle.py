@@ -1,6 +1,5 @@
 """The Colab bundle (#48): the flat upload and its manifest, the plans, the budget projection, the stage gates, the smoke's
 synthetic inputs and the model-side checks. CPU only: the tiny model, synthetic files, a throwaway git repo; no network."""
-import copy
 import json
 import math
 import re
@@ -12,9 +11,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+
 from colab import bundle as B
 from colab import preflight as PF
-
 from phase1a import census, report, schema
 from phase1a.constants import CAP, DEV_CENSUS, HEAD_DIM, L_FULL, MIN_GATE, N_KV_HEADS, SPLIT_COUNTS, W_RECENT, WINDOW, M
 from phase1a.tiny import TINY, tiny_model
@@ -125,9 +124,27 @@ def test_every_plan_stage_has_a_branch_in_vm_sh():
     assert set(STAGES) <= labels, sorted(set(STAGES) - labels)
 
 
-@pytest.mark.skipif(shutil.which('bash') is None, reason='no bash')
-def test_vm_sh_parses():
-    p = subprocess.run(['bash', '-n', str(COLAB / 'vm.sh')], capture_output=True, text=True)
+def _bash():
+    """A bash that runs: Git's on Windows (System32's bash.exe is WSL's launcher and may have no distribution)."""
+    cands = [shutil.which('bash')]
+    try:
+        cands.insert(0, str(Path(_git('.', '--exec-path').strip()).parents[2] / 'bin' / 'bash.exe'))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    for c in cands:
+        try:
+            if c and subprocess.run([c, '-c', 'true'], capture_output=True, timeout=30).returncode == 0:
+                return c
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+def test_vm_sh_parses(tmp_path):
+    lf = tmp_path / 'vm-lf.sh'                            # as the stage command runs it: CRs stripped (a CRLF checkout)
+    lf.write_bytes((COLAB / 'vm.sh').read_bytes().replace(bytes([13]), b''))
+    p = subprocess.run([_bash(), '-n', str(lf)], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
 
 
@@ -257,6 +274,18 @@ def test_fit_rule(fit, minutes, left, stop):
     assert ok is (not stop) and why
 
 
+def test_a_resumable_stage_starts_when_one_unit_fits():
+    proj = [dict(stage='gen-heldout', minutes=400, unit=25), dict(stage='replay-dev', minutes=100, unit=4)]
+    assert B.fits(proj, 30, 'stage')[0] and not B.fits(proj, 20, 'stage')[0]
+    assert not B.fits(proj, 450, 'all')[0]
+
+
+def test_projected_units_are_one_batch_and_one_question_at_the_largest_t(tmp_path):
+    p = {x['stage']: x for x in B.project(tmp_path, B.parse_timing(TIMING), batch=8)}
+    assert p['gen-dev']['unit'] == pytest.approx(B.gen_minutes(1, 8, 0.03, 0.0))
+    assert p['replay-heldout']['unit'] == pytest.approx(300.0 / 60)
+
+
 def test_batch_fits_the_card_at_full_length():
     kv_row = (CAP + 1_000) * L_FULL * 2 * N_KV_HEADS * HEAD_DIM * 2       # bf16 K and V, the plan's 32.8 KB per token
     assert B.kv_bytes_per_token() == L_FULL * 2 * N_KV_HEADS * HEAD_DIM * 2
@@ -356,9 +385,12 @@ def test_load_takes_the_text_model_with_every_weight(saved):
     d, full = saved
     model = PF.load(d, device='cpu')                     # replay.load_model: the loader every stage uses
     assert type(model).__name__ == 'Qwen3_5ForCausalLM' and model.dtype == torch.bfloat16
-    x = torch.randint(0, TINY['vocab_size'], (1, 12))
-    with torch.no_grad():
-        assert torch.equal(model(x).logits, copy.deepcopy(full).to(torch.bfloat16)(input_ids=x).logits)
+    want = {k.replace('model.language_model.', 'model.', 1): v for k, v in full.state_dict().items()
+            if not k.startswith('model.visual.')}
+    got = model.state_dict()
+    assert set(got) == set(want)
+    for k, v in got.items():                              # random weights: a weight not loaded would differ
+        assert torch.equal(v, want[k].to(v.dtype)), k
 
 
 def test_load_fails_loudly_on_a_missing_weight(saved, tmp_path):
