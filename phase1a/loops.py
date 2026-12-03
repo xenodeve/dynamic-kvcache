@@ -1,6 +1,9 @@
 """C2: `repeat_cycle`, ported from mip-research tools/igc/stream_detect.py (exact_cycle and RepeatCycle's 16-token cadence).
 
-Ported: the exact-cycle test only. Not ported: masked_counting, the line-end trigger, the reset at `</think>`.
+C2's rule is MIP's `exact_cycle` alone: the tail of the generated tokens is one exact cycle of 20 rounds for a period
+<= 512, or 8 rounds for a longer period, up to 4,096. MIP's `masked_counting`, its line-end checks and its reset at
+`</think>` are not part of C2. The rule is checked every 16 generated tokens, so `loop_at` can land up to 15 tokens
+after the token at which the cycle first holds.
 """
 from phase1a.constants import LOOP_LONG_PERIOD, LOOP_LONGEST, LOOP_ROUNDS, LOOP_ROUNDS_LONG
 
