@@ -114,7 +114,8 @@ def test_plan_uploads_cover_the_harness_flat(name):
     assert all(r.startswith('/content/') and r.count('/') == 2 for _, r in plan['uploads'])
     assert all(k == v for k, v in remote.items())        # the staged file keeps its flat name
     need = {B.flat_name(f'phase1a/{p.name}') for p in (ROOT / 'phase1a').glob('*.py')}
-    need |= {B.flat_name(p) for p in B.LATE} | {B.flat_name(f'colab/{n}') for n in ('bundle.py', 'preflight.py', 'vm.sh')}
+    need |= {B.flat_name(p) for p in B.LATE} | {B.flat_name(f'colab/{p.name}') for p in COLAB.glob('*.py')}
+    need |= {B.flat_name('colab/vm.sh'), B.flat_name('colab/__init__.py')}       # colab is a package on the VM too
     need.add('MANIFEST.json')
     assert need <= set(remote), sorted(need - set(remote))
     assert len({local for local, _ in plan['uploads']}) == len(plan['uploads'])
