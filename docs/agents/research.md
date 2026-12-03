@@ -73,6 +73,12 @@ DKV's one list of open work is `docs/OPEN-WORK-LEDGER.md`; `CLAUDE.md` "Session 
 - **What this PC can run is run here first,** to save Colab compute units (dev 2026-11-29).
 - **One Colab session carries every test that is ready** (dev 2026-11-25): staged, cheapest and the one that can stop the
   rest first, built once, stopped the moment the last stage ends. Check the unit balance and tell the developer first.
+- **Race every logged-in Colab account for the VM** (dev 2026-12-03, #80): one driver per account, each with its own plan
+  copy (session name, local folder) and its PID saved. The first driver whose VM opens wins. Every other driver is killed
+  while it sleeps between tries. One that also got a VM is killed and its session stopped (`colab stop -s`, under that
+  account's `USERPROFILE`), so one VM runs. Then `colab usage` on every account confirms one rate above zero. Waiting on
+  one account cost hours of "Service Unavailable". An account whose balance cannot cover the plan's `max_cu` is left out,
+  or raced knowing the run may be cut.
 - **The accelerator is chosen by calculation** (dev 2026-11-25): cost = rate per hour × (setup + tokens / the card's measured
   tok/s at the slots the job fills); take the cheapest card that fits model + KV at full context. **A card of another
   architecture is another environment** (mip 395-396): NVFP4 runs as W4A8 on an sm_89 build and as W4A4 on sm_120, so the
