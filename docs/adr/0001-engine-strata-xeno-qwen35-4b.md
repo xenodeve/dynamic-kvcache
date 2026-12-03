@@ -1,6 +1,6 @@
 # ADR 0001 — Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU
 
-- **Status:** Accepted (2026-12-02) — impl pending; Phase 0/1 gated on P1-P3 below (ledger Track 3b). **2026-12-03:** P1-P3 hold at the pin `dkv/p23-integration` `7a6400b01` (#347 c7361464639): P1 as HF fp32 parity on positions 8,192-16,383, both prompt paths, closed by its registered successor P1′ under a pooled rule after the first run failed by one row (Strata-xeno#297 c7364140238, rule c7363204562); P3 dense-4B gate re-run at the pin: pending (ledger Track 3b)
+- **Status:** Accepted (2026-12-02) — impl pending; Phase 0/1 gated on P1-P3 below (ledger Track 3b). **2026-12-03:** P1-P3 hold at the pin `dkv/p23-integration` `7a6400b01` (#347 c7361464639): P1 as HF fp32 parity on positions 8,192-16,383, both prompt paths, closed by its registered successor P1′ under a pooled rule after the first run failed by one row (Strata-xeno#297 c7364140238, rule c7363204562); P3 dense-4B gate re-run at the pin: met on a Colab L4, streamed equal to resident on both prompt paths (Strata-xeno#346 c7365153758)
 - **Area:** Engine
 - **Related:** `docs/master-plan.md` §1 (engine left open); xenodeve/Strata-xeno#297 (Qwen3.5-4B port); xenodeve/Strata-xeno#298 (NVFP4 on Strata-xeno, 35B)
 
