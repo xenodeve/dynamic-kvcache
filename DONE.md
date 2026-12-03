@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A harness scaffold (2026-12-03), branch `feat/50-scaffold`
+
+**Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
+
+**Shipped:** `pyproject.toml`, `uv.lock`, `.python-version`, `phase1a/constants.py` (plan H), `schema.py` (the records the slices pass on), `data.py` (plan A split and order), `rope.py` (Qwen3.5 text RoPE), `tiny.py` (the tiny test model), with tests; `.claude/t4.json` `"verify"` and the CI `test` job run ruff and pytest; CLAUDE.md Commands and package-manager line; the implementation calls in plan section I.
+
+**Validation:** the constants test red (import error) then green; `uv run ruff check`, `uv run pytest -q tests/cpu`, `sh scripts/check-docs.sh`.
+
+---
+
 ## P3 dense-4B gate met at the pin (2026-12-03), branch `docs/41-p3-pin-met`
 
 **Goal:** close the last "pending" in the P1-P3 preconditions: the P3 integration gate re-run on the pin build `7a6400b01`.

@@ -100,15 +100,15 @@ The failure modes most likely to make a result wrong without any test failing, a
 - **Length:** natural stop, or 32,768 new tokens. This is the one departure from `research.md` §5's "never
   `--max-tokens`": Phase -1A scores no answers, and the cap bounds KV memory. The card recommends 81,920 for
   competition math; raising the cap is a Phase -1B question if capped traces turn out to matter.
-- **Recorded per answer:** `finish_kind` ∈ {`stop`, `length`}, the position of `</think>` (or none), and whether
-  `repeat_cycle` fired (C2).
+- **Recorded per answer:** `finish_kind` ∈ {`stop`, `length`}, the position of `</think>` (or none) and the tokenizer's
+  `</think>` id, and whether `repeat_cycle` fired (C2).
 
 ## C. Which questions are read
 
 1. **Exercised:** the answer finishes by `stop`, is not a loop, and has `</think>` at position ≥ 16,192, which is
    5·(64 + 1,024 + 32·64) + 512.
-2. **Loop:** `repeat_cycle` fires (an exact cycle repeated 20 rounds, 8 of them past 512 tokens, as #29 Turn 1
-   describes). Loops are reported separately and never gated.
+2. **Loop:** `repeat_cycle` fires: the tail is one exact cycle of 20 rounds for a period up to 512 tokens, or of 8
+   rounds for a longer period up to 4,096 (MIP's `exact_cycle`, #29 Turn 1). Loops are reported separately and never gated.
 3. **Strata:**
    - the **gate set** is the exercised questions;
    - **capped** traces (`length`, still inside `<think>`, not a loop) are replayed and reported as a second stratum,
@@ -139,7 +139,8 @@ The failure modes most likely to make a result wrong without any test failing, a
 - **Page:** `P` = 64, the All-KV-Head Layer Page (`:129`).
 - **Axis 1 as run:**
   - per GQA group, the max over its heads of an exact fp32 box bound on keys after QK-Norm and before RoPE;
-  - the 192 unrotated dims use a plain `[K_min, K_max]` box, and the 64 rotary dims add the RFC's exact rotation slack;
+  - the 192 unrotated dims use a plain `[K_min, K_max]` box, and the 64 rotary dims add the RFC's exact rotation slack,
+    each pair capped by its radial term (section I);
   - groups are summed (E5, E6: the RFC default, `master-plan.md:127`) or maxed (E7: the RFC's named ablation, `:128`);
   - no value-norm term and no INT8;
   - top `M` = 32 eligible pages per layer per step.
@@ -269,7 +270,7 @@ Phase -1A passes, is the document-overview bucket with the RFC's `W_recent` = 2,
 | `W_recent`, sink | fixed | 1,024 (fallback 512, once) and 64; a stated departure from `:103` |
 | Window, exercised bound | fixed | 512 steps; `</think>` ≥ 16,192 (13,632 at the fallback) |
 | Generation cap, seed, sampling | fixed | 32,768; `20261203`; the preset in B |
-| Loop rule | fixed | `repeat_cycle`: an exact cycle, 20 rounds, 8 past 512 tokens |
+| Loop rule | fixed | `repeat_cycle`: an exact cycle, 20 rounds for a period ≤ 512, 8 for a period up to 4,096 |
 | Sample minimum | fixed | 40 gate-set questions |
 | Sign-test rule | fixed | lead ≥ 2, one-sided p < 0.05, ties dropped, stop when the comparator leads (`README.md:16`, `research.md` §7) |
 | DDR5 bandwidth (G1 input) | assumed | 60 GB/s (RFC `:193`, an Update Brief figure) until the Phase 1 crossover microbenchmark |
@@ -362,3 +363,40 @@ Added in the amendment PR, not yet put to the external agent (open to objection 
 
 - **Precedence:** when E6 passes, E6 carries the route whatever E7 shows, and E6 inconclusive goes to the re-read even if
   E7 passes. This keeps the RFC default unless it fails, and fills two table cases Turn 12 did not name.
+
+Implementation calls (#50-#55 and the Colab bundle; made with the advisor while building, open to objection on #48):
+
+- **Generation stays on HF `generate`** (B), batched with left padding. A CPU test pins that a padded batch equals unbatched
+  generation row by row (greedy) on a tiny model, because padding passes through the recurrent layers. The seed `20261203`
+  (H) is set again before every batch, with a fixed batch size in hash order; batch composition is logged, so a rerun on
+  the same card and batch size reproduces it.
+- **Gate-set membership does not depend on batch size:** the held-out gate set is the hash-order prefix up to and including
+  the 40th exercised row; rows generated past it (batch overshoot) are discarded from both strata.
+- **Boxes and summaries come from the exact bf16 prefill keys and values, before RoPE**, for every arm, E6 and E7 included.
+  Eligible pages hold prefill tokens only (the window is 512 ≤ `W_recent`), so they are captured once per question. For
+  E6 and E7 the box therefore bounds the bf16 keys, not the `q8_0` keys they attend with; F's bound tightness is against
+  the bf16 keys.
+- **The partial page before the recent window** (fewer than 64 tokens) is exact, as part of the recent window.
+- **One Colab session** (the developer's request, relayed 2026-12-03): slice 5 becomes a fail-closed stop. Harness
+  invariants are checked on development output only (never an E4-E7 KL comparison); any failure stops the session with
+  held-out unread. A second plan ends after the development replay. The bundle PR amends the "replay stays on the 5060 Ti"
+  line and records the card in the build label.
+- **A deliberate stop exits non-zero and writes its reason,** distinct from a crash; token ids are stored as produced, so a
+  stopped session resumes without regenerating.
+- **Positions are absolute** indices into the full sequence, prompt included; `think_end` is the index of `</think>`
+  (`phase1a/schema.py`). The `L` bins use K = 1,000, so the exercised bound 16,192 sits in 16-20K and the fallback's
+  13,632 in `< 16K` (`phase1a/constants.py`).
+- **`verify`** also runs `ruff` (`sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q
+  tests/cpu`), a superset of slice 2's line.
+- **Axis 1's rotary pairs take the tighter of two exact bounds:** box + rotation slack, or the radial term ‖q_pair‖·r
+  (the RFC's Hybrid bound). Both bound the same pair term, so the min is a valid and tighter bound; it changes E5-E7's selector from the
+  slack-only form of D. Boxes and the query's mid-frame rotation are fp32 (`phase1a/bound.py`).
+- **Every arm attends in fp32** in the decode steps (dense arms included), so E1-E7 share one arithmetic path; the
+  quantised arms attend over an fp32 shadow of the dequantised KV, never re-rounded to bf16.
+- **G1's mean misses exclude each layer's first window step:** the buffer B = M holds no previous selection there.
+- **G1 is compared against 5.05** as G states, not the unrounded 5.054 of the formula.
+- **An unread re-read** turns into "not passed" only the gates that were inconclusive on the main pool; conclusive main
+  outcomes stand. A re-read that is read is read alone, as G says, E4 included. Whenever a gate the route reads ends "not passed", the route's Next is G2's "no Phase 0 PRD follows,
+  and the result goes back to #41", over the row's own Next.
+- **The `repeat_cycle` rule is MIP's `exact_cycle` alone** (20 rounds for a period ≤ 512, 8 for a longer one, up to
+  4,096, checked every 16 tokens); MIP's masked counting test is not part of C2.
