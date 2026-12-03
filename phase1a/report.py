@@ -1,5 +1,6 @@
 """Plan G and slice 7: the paired sign tests (G2, G3), G1, the routing table with its precedence and single re-read, and the
-report by stratum and L bin. `python -m phase1a.report --replay OUT/replay [--reread OUT/replay-reread] --out OUT/report`.
+report by stratum and L bin. `python -m phase1a.report --replay OUT/replay [--reread OUT/replay-reread]
+[--census CENSUS.json] [--reread-census CENSUS.json] --out OUT/report`; exits STOP_EXIT when the gates are not read.
 
 One reading is one set of replay summaries (phase1a.schema.validate_replay): the main held-out replay, or the re-read
 pool's. Gates read held-out `gate` rows only; capped and development rows are reported, never gated. A reading never
@@ -8,13 +9,16 @@ mixes pool, build, harness commit or W_recent, and the re-read is read alone, ne
 import argparse
 import json
 import math
+import sys
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
 
-from phase1a.constants import ALPHA, BW_DDR5, L_BINS, MIN_GATE, SIGN_LEAD, T_STEP, g1_miss_budget
-from phase1a.schema import ARMS, validate_replay
+from phase1a.constants import ALPHA, BW_DDR5, L_BINS, MIN_GATE, SIGN_LEAD, STOP_EXIT, T_STEP, g1_miss_budget
+from phase1a.data import hash_order
+from phase1a.schema import ARMS, validate_census, validate_replay
 
 COMPARATOR = 'E3'
 GATED = ('E4', 'E6', 'E7')                           # G2: E4; G3: E6 and E7; each against E3
@@ -112,14 +116,37 @@ def _meta(rows):
     bad = sorted({r['l_bin'] for r in rows} - set(BIN_NAMES))
     if bad:
         raise ValueError(f'unknown l_bin {bad}')
+    for half in sorted({r['half'] for r in rows}):
+        # rank is the hash-order position within the half (plan A): distinct, and increasing in hash order
+        by_id = {r['id']: r['rank'] for r in rows if r['half'] == half}
+        ranks = [by_id[q] for q in hash_order(by_id)]
+        if any(a >= b for a, b in pairwise(ranks)):
+            raise ValueError(f'{half}: ranks are not distinct and increasing in hash order')
     meta['invariants_false'] = sorted(r['id'] for r in rows if any(v is False for v in r['invariants'].values()))
     return meta
 
 
-def read_gates(rows):
-    """One reading: G2 / G3 sign tests and G1 on each selector, over the held-out gate rows; unread below MIN_GATE."""
+def _check_census(gate, census, pool):
+    """The held-out gate rows read are exactly the census gate set, id and rank."""
+    validate_census(census)
+    ids = set(census['gate_ids'])
+    named_rows = [c for c in census['rows'] if c['id'] in ids]
+    named = {(c['id'], c['rank']) for c in named_rows}
+    if len(named) != len(ids) or any(c['pool'] != pool or c['half'] != 'heldout' for c in named_rows):
+        raise ValueError(f'census gate set is not {len(ids)} held-out {pool} rows')
+    read = {(r['id'], r['rank']) for r in gate}
+    if read != named:
+        raise ValueError(f'gate rows differ from the census gate set: replay only {sorted(read - named)}, '
+                         f'census only {sorted(named - read)}')
+
+
+def read_gates(rows, census=None):
+    """One reading: G2 / G3 sign tests and G1 on each selector, over the held-out gate rows; unread below MIN_GATE.
+    With the census, the gate rows must be exactly its gate set."""
     meta = _meta(rows)
     gate = [r for r in rows if r['stratum'] == 'gate' and r['half'] == 'heldout']
+    if census is not None:
+        _check_census(gate, census, meta['pool'])
     out = dict(meta=meta, n=len(gate), read=len(gate) >= MIN_GATE, outcomes=None, sign=None, g1=None, g1_detail=None)
     if not out['read']:
         return out
@@ -213,10 +240,10 @@ def cells(rows):
     return out
 
 
-def build_report(main_rows, reread_rows=None):
+def build_report(main_rows, reread_rows=None, census=None, reread_census=None):
     """The re-read's reading and cells are reported only when the route reads it."""
-    main = read_gates(main_rows)
-    rr = read_gates(reread_rows) if reread_rows is not None else None
+    main = read_gates(main_rows, census)
+    rr = read_gates(reread_rows, reread_census) if reread_rows is not None else None
     if rr is not None:
         m, r = main['meta'], rr['meta']
         if r['pool'] == m['pool']:
@@ -285,28 +312,39 @@ def to_markdown(rep):
 
 
 def load(path):
-    """Every replay summary under a directory: one per line in *.jsonl, one per *.json file."""
+    """The replay directory: one <pool>-<id>.json summary per question."""
     p = Path(path)
     rows = []
-    for f in sorted(p.glob('*.jsonl')):
-        rows += [json.loads(s) for s in f.read_text(encoding='utf-8').splitlines() if s.strip()]
-    rows += [json.loads(f.read_text(encoding='utf-8')) for f in sorted(p.glob('*.json'))]
+    for f in sorted(p.glob('*.json')):
+        r = validate_replay(json.loads(f.read_text(encoding='utf-8')))
+        if f.stem != f'{r["pool"]}-{r["id"]}':
+            raise ValueError(f'{f.name} holds {r["pool"]}-{r["id"]}')
+        rows.append(r)
     if not rows:
-        raise ValueError(f'{p}: no replay summaries (*.jsonl, *.json)')
+        raise ValueError(f'{p}: no replay summaries (<pool>-<id>.json)')
     return rows
+
+
+def _census(path):
+    return json.loads(Path(path).read_text(encoding='utf-8')) if path else None
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m phase1a.report', description='Phase -1A gates, route and report (plan G).')
     ap.add_argument('--replay', required=True, help='the main replay summaries')
     ap.add_argument('--reread', help="the re-read pool's replay summaries (read alone)")
+    ap.add_argument('--census', help='the held-out census whose gate set the main gate rows must be')
+    ap.add_argument('--reread-census', help="the re-read pool's held-out census")
     ap.add_argument('--out', required=True)
     a = ap.parse_args(argv)
-    rep = build_report(load(a.replay), load(a.reread) if a.reread else None)
+    rep = build_report(load(a.replay), load(a.reread) if a.reread else None, _census(a.census), _census(a.reread_census))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'report.json').write_text(json.dumps(rep, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     (out / 'report.md').write_text(to_markdown(rep), encoding='utf-8')
+    if rep['route']['row'] is None:                  # a plan stop (C4: below MIN_GATE), reason written above; not a crash
+        print(rep['route']['note'], file=sys.stderr)
+        raise SystemExit(STOP_EXIT)
     return rep
 
 
