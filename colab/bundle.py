@@ -23,7 +23,8 @@ VM_PLAN, VM_START = '/content/plan.json', '/content/stages/preflight.start'
 MARGIN_MIN = 10                    # the driver keeps 5 for its pulls and stop (session_driver.MARGIN_MIN); 5 for the stage's end
 DEV_CAPPED = 2                     # capped dev rows replayed in slice 5: slice 6's capped path (the largest T) runs on dev first
 REPORT_MIN = 3
-RESUMABLE = ('gen-dev', 'census-dev', 'gen-heldout', 'census-heldout', 'replay-dev', 'replay-heldout', 'report', 'reread')
+RESUMABLE = ('gen-dev', 'census-dev', 'replay-dev', 'dev-read', 'gen-heldout', 'census-heldout', 'replay-heldout', 'report',
+             'reread')                     # in stage order (#84: development is replayed and read before held-out is bought)
 MEM_FRACTION = 0.9                 # of the card's memory: allocator slack and activations (a stated margin, not measured)
 
 
@@ -216,8 +217,9 @@ def _need(cen, n_half):
 
 
 def project(out, timing, batch, t_max=None):
-    """Minutes for each remaining stage from the measured times. Counts are known when their files exist, else the
-    ceiling (a whole half, every development row), and every line says which."""
+    """Minutes for each remaining stage from the measured times, in stage order (`fits` takes the first unfinished one).
+    Counts are known when their files exist, else the ceiling (a whole half, every development row), and every line says
+    which."""
     from phase1a.constants import CAP, DEV_CENSUS, MIN_GATE, SPLIT_COUNTS
     out = Path(out)
     g = timing['gen'][-1] if timing['gen'] else None
@@ -234,11 +236,6 @@ def project(out, timing, batch, t_max=None):
     unit = gm(1)                                      # one batch: generation resumes batch by batch
     proj.append(dict(stage='gen-dev', rows=DEV_CENSUS - done, minutes=gm(DEV_CENSUS - done), unit=unit,
                      how=f'known: {DEV_CENSUS} rows, {done} done'))
-    need, how = _need(cdev, SPLIT_COUNTS[pool][1])
-    done = len(_jsonl_ids(out / 'gen-heldout' / 'gen' / f'{pool}-heldout.jsonl'))
-    proj.append(dict(stage='gen-heldout', rows=max(need - done, 0), minutes=gm(need - done), unit=unit,
-                     how=f'{how}; {done} done'))
-
     if cdev:
         ts = [r['window_end'] for r in cdev['rows'] if r['stratum'] == 'gate']
         ts += [r['window_end'] for r in cdev['rows'] if r['stratum'] == 'capped'][:DEV_CAPPED]
@@ -248,6 +245,13 @@ def project(out, timing, batch, t_max=None):
     done = len(list((out / 'replay-dev' / 'replay').glob('*.json')))
     proj.append(dict(stage='replay-dev', questions=len(ts), minutes=sum(rs(t) for t in ts[done:]) / 60,
                      unit=rs(max(ts, default=t_max)) / 60, how=how))
+    m = 0 if (out / 'dev-read' / 'dev-read.ok').exists() else REPORT_MIN
+    proj.append(dict(stage='dev-read', minutes=m, unit=m, how='fixed: CPU only' + ('; done' if not m else '')))
+
+    need, how = _need(cdev, SPLIT_COUNTS[pool][1])
+    done = len(_jsonl_ids(out / 'gen-heldout' / 'gen' / f'{pool}-heldout.jsonl'))
+    proj.append(dict(stage='gen-heldout', rows=max(need - done, 0), minutes=gm(need - done), unit=unit,
+                     how=f'{how}; {done} done'))
 
     if cheld:
         ts = [r['window_end'] for r in cheld['rows'] if r['stratum'] in ('gate', 'capped')]

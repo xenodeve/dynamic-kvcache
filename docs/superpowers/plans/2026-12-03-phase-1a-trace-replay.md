@@ -337,10 +337,10 @@ Smoke run first. **Blocked by:** slice 2.
 
 **Slice 5 — every arm end to end on development questions.**
 - **What runs:** Pass 1 with every log in F, E2-E7, and the selection curves over `M` and `P`, all on the exercised development questions.
-- **What it is for:** finding and fixing harness bugs here, where reading is allowed. No gate is read on development.
+- **What it is for:** finding and fixing harness bugs here, where reading is allowed. No gate is read on development. The exploratory development reading (`dev-read`, section I, #84) is not a gate.
 - **The slice ends** by recording the harness commit that slice 6 must use.
 
-**Blocked by:** slice 4.
+**Blocked by:** slice 4's development census (since #84 it runs before held-out generation; section I).
 
 **Slice 6 — the held-out replay, once.** Pass 1 and E2-E7 over the held-out gate set and the capped stratum, at slice 5's recorded harness commit. A bug found after this run is reported, not fixed and re-read (`research.md` §3). **Blocked by:** slice 5.
 
@@ -410,3 +410,11 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Both change the generation build, not a band: no answer had been
   generated (the allocator setting also applies to the replay). The smoke decides batch size from the measured decode peak
   at full batch near the cap, not an estimate, and stops on any allocator OOM retry.
+- **The premise is read on development before held-out is bought (#84, advisor-directed, before any trace data):** the
+  bundle runs gen-dev, census-dev, **replay-dev** (slice 5), then **dev-read**, and only then gen-heldout,
+  census-heldout, replay-heldout, the report and the re-read. `dev-read` reads G2 on the exercised development questions
+  (E4 against E3, the same paired sign test), labelled "exploratory, not a gate", with its n. If E3 leads under the
+  mirrored rule (E3 lower on at least 2 more questions, one-sided p < 0.05), the run stops: held-out is not bought and the
+  result goes back to #41. C4's held-out rule is unchanged (which rows and how many depend on length, finish kind and
+  loops only); the reading can only cancel the purchase as a whole, and the generation code and seed do not change.
+  G1-G3 on held-out are unchanged. The plan gives no blinding reason for the old order.

@@ -6,6 +6,16 @@
 
 ---
 
+## Premise read on development before held-out (2026-12-04), branch `feat/dev-read-first`
+
+**Goal:** #84 (advisor-directed): replay-dev and an exploratory development reading run before held-out is generated, so a failed premise stops the run cheaply.
+
+**Shipped:** the stage order gen-dev → census-dev → replay-dev → dev-read → gen-heldout → census-heldout → replay-heldout → report → reread; `phase1a.report.exploratory_dev` and `--exploratory-dev` / `--dev-replay` (labelled "exploratory, not a gate"; STOP when E3 leads under the mirrored rule); `plan-dev.json` ends at dev-read; plan section I and the pre-run report (the "smallest offline test" line withdrawn).
+
+**Validation:** red then green; ruff, pytest (450), check-docs, `bash -n colab/vm.sh`; generation code and seed untouched.
+
+---
+
 ## DeltaNet kernel set fixed on the torch fallback (2026-12-03), branch `fix/kernel-set`
 
 **Goal:** #78: run-dev-1's causal-conv1d source build ran into its 900 s timeout (no wheel for torch 2.14.1+cu130 / Python 3.13).

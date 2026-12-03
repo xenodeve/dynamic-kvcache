@@ -92,9 +92,11 @@ amended in the bundle PR (the maintainer's commit).
     unread re-read counts as not passed:** when the AIME half ends below 40 exercised, there is no replay, and the report
     turns the main reading's inconclusive gates into not passed.
   The routing table in plan G maps the outcomes to the Phase 0 PRD, a Phase -1B arm, or the design's stop.
-- **Why:** this is the smallest offline test that can falsify DKV's premise (ADR 0002).
+- **Why:** ~~this is the smallest offline test that can falsify DKV's premise (ADR 0002).~~ Withdrawn (#84): an exploratory
+  development reading (`dev-read`, E4 against E3, not a gate) now runs before held-out is bought and can stop the run;
+  the held-out gates remain the decisive test.
 - Slice 5 runs every arm on development questions first and fails closed on any harness invariant, with held-out unread.
-  No gate is read on development.
+  No gate is read on development; the exploratory `dev-read` (#84) is not a gate.
 - Every number carries its build label, its stratum and its count of distinct questions.
 
 **9. Every flag of every arm.**
@@ -183,7 +185,8 @@ smoke วัดเวลาต่อ step ของ generation (fit เป็น
   - ยังสรุปไม่ได้: กรณีอื่นทั้งหมด อ่านอีกครั้งบนชุดอ่านซ้ำ ถ้ายังสรุปไม่ได้เป็นครั้งที่สองถือว่าไม่ผ่าน **การอ่านซ้ำที่อ่านไม่ได้ถือว่าไม่ผ่าน:** ถ้าครึ่ง AIME หมดโดยมีข้อ exercised ไม่ถึง 40 ข้อ จะไม่มี replay และ report จะเปลี่ยน gate ที่ยังสรุปไม่ได้ของการอ่านหลักเป็นไม่ผ่าน
 
   ตารางเส้นทางใน plan G บอกว่าผลแต่ละแบบไปทางไหน: PRD ของ Phase 0, arm ของ Phase -1B หรือหยุดการออกแบบ
-- **ทำไม:** เป็นการทดสอบ offline ที่เล็กที่สุดที่ล้ม premise ของ DKV ได้ (ADR 0002)
+- **ทำไม:** ~~เป็นการทดสอบ offline ที่เล็กที่สุดที่ล้ม premise ของ DKV ได้ (ADR 0002)~~ ถอนแล้ว (#84): การอ่านเชิงสำรวจฝั่ง
+  development (`dev-read`, E4 เทียบ E3, ไม่ใช่ gate) รันก่อนซื้อ held-out และหยุดการรันได้ ส่วน gate บน held-out ยังเป็นการทดสอบที่ชี้ขาด
 - slice 5 รันทุก arm บนโจทย์ development ก่อน และหยุดทันทีถ้า invariant ของ harness ข้อไหนไม่ผ่าน โดยยังไม่ได้อ่าน held-out ไม่มีการอ่าน gate บน development
 - ทุกตัวเลขมี build label, stratum และจำนวนโจทย์ที่ไม่ซ้ำกันติดไปด้วย
 

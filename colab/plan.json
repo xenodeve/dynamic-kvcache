@@ -170,6 +170,28 @@
    }
   },
   {
+   "name": "replay-dev",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh replay-dev",
+   "out": "/content/dkv-out/replay-dev",
+   "budget_min": 144,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "dev-read",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh dev-read",
+   "out": "/content/dkv-out/dev-read",
+   "budget_min": 5,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
    "name": "gen-heldout",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-heldout",
    "out": "/content/dkv-out/gen-heldout",
@@ -185,17 +207,6 @@
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-heldout",
    "out": "/content/dkv-out/census-heldout",
    "budget_min": 5,
-   "env": {
-    "CARD": "L4",
-    "BATCH": "8",
-    "FIT": "stage"
-   }
-  },
-  {
-   "name": "replay-dev",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh replay-dev",
-   "out": "/content/dkv-out/replay-dev",
-   "budget_min": 144,
    "env": {
     "CARD": "L4",
     "BATCH": "8",

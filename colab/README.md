@@ -9,7 +9,7 @@ The pre-run report (`research.md` §5) is [phase-1a-pre-run-report.md](../docs/r
 ```sh
 # 1. stage the harness at HEAD, flat, with MANIFEST.json (refuses uncommitted changes under phase1a/ or colab/)
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
-# 2. the session (plan-dev.json stops after the development replay)
+# 2. the session (plan-dev.json stops after dev-read, the development replay's exploratory reading)
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan.json
 # 3. a session that stopped or was cut: the next one uploads the pulled packs and resumes from them. --pulled takes every
 #    earlier session's pull folder, oldest first; per stage the newest final pack wins, else the newest partial one
@@ -53,11 +53,12 @@ A stage runs only when the stage before it wrote its `.ok`. A deliberate stop ex
 | budget | Projects every remaining stage from `timing.txt`. `FIT=all`: all of it must fit the session. `FIT=stage`: one unit (a batch to the cap, or one question at its largest T) of the next unfinished stage must fit. |
 | gen-dev | The first 100 development rows: `python -m phase1a.generate`'s `main`, run through `colab/preflight.py gen` (the smoke's path, with a clean load and a step timer). |
 | census-dev | C4: keep 1,024, fall back to 512, or stop. |
-| gen-heldout | Held-out rows in hash order until 40 are exercised, or the half ends (generate's `--until-exercised 40 --census-dev`). |
+| replay-dev | Slice 5: every arm on the exercised development questions, plus 2 capped development rows, fail-closed. Records the commit. It reads only the development census, so it runs before anything held-out (#84). |
+| dev-read | #84: G2's sign test on the exercised development questions, E4 against E3, labelled "exploratory, not a gate", with its n. Mirrored rule: when E3 is lower on at least 2 more questions than E4 with one-sided p < 0.05, it writes `STOP` and exits 3. Held-out is then not bought, and the result goes back to #41. Otherwise (E4 leads, or no lead either way) the run continues. No exercised development question: it continues, and says so. CPU only. **plan-dev.json ends here.** |
+| gen-heldout | Runs only after dev-read continues. Held-out rows in hash order until 40 are exercised, or the half ends (generate's `--until-exercised 40 --census-dev`). |
 | census-heldout | The gate set. Below 40 exercised, stop. |
-| replay-dev | Slice 5: every arm on the exercised development questions, plus 2 capped development rows, fail-closed. Records the commit. **plan-dev.json ends here.** |
 | replay-heldout | Slice 6: the gate set and the capped stratum, once, at slice 5's commit. |
-| report | Slice 7: G1-G3 and the route. |
+| report | Slice 7: G1-G3 and the route. The exploratory development reading is carried beside them; it changes no gate and not the route. |
 | reread | Runs only when the report routes to row 6. The AIME held-out half until 40 exercised, its census, replay and report, read alone. Below 40 the census decides `unread`: no replay, and the report is written from that census, as not passed. |
 
 Each long stage checks its own projection at its start. Generation resumes batch by batch and the replay question by
@@ -99,9 +100,10 @@ setup 60 and smoke 120 are headroom. Everything below is **unmeasured**:
 | replay, one question | 512 steps × 7 arms × 0.060 s = 215 s | 3.6 |
 | replay-dev, r = 0.30 | 100 × 0.30 + 2 = 32 questions × 215 s | 115 |
 | replay-heldout, r = 0.30 | 40 + 0.30 × 134 = 81 questions × 215 s | 290 |
-| preflight, setup, smoke, budget, censuses, report | 2 + 25 + 30 + 1 + 4 + 3 | 65 |
-| **the run at r = 0.30, no re-read** | 65 + 315 + 411 + 115 + 290 | **1,196 (19.9 h); × 2.73 / 60 = 54 CU** |
-| the run at r = 0.12, no re-read | 65 + 315 + 1,016 + (14 × 3.6 = 50) + (140 × 3.6 = 502) | 1,948 (32.5 h), 89 CU |
+| preflight, setup, smoke, budget, censuses, dev-read, report | 2 + 25 + 30 + 1 + 4 + 3 + 3 | 68 |
+| **the run at r = 0.30, no re-read** | 68 + 315 + 411 + 115 + 290 | **1,199 (20.0 h); × 2.73 / 60 = 55 CU** |
+| the run at r = 0.12, no re-read | 68 + 315 + 1,016 + (14 × 3.6 = 50) + (140 × 3.6 = 502) | 1,951 (32.5 h), 89 CU |
+| plan-dev.json, r = 0.30 | 2 + 25 + 30 + 1 + 315 + 2 (census-dev) + 115 + 3 (dev-read) | 493 (8.2 h), 22 CU |
 | the re-read, if read (r = 0.30 stands in for AIME) | 411 + 290 | +701 (11.7 h), +32 CU |
 
 **The whole run does not fit one 12-hour L4 session at these figures.** It needs about 20 hours. Whether an A100 fits
@@ -109,12 +111,13 @@ one session is unknown: it would need to be about 2× faster per step at twice t
 measured for this build. So the developer's request for one session and the cost rule pull apart, and **the choice
 between several L4 sessions and one A100 session is the maintainer's**:
 - **`plan.json` as committed:** L4, `FIT=stage`, and the run continues across sessions. That is about three sessions,
-  with about 60 minutes of setup and smoke each: about 1,316 minutes and 60 CU at r = 0.30.
+  with about 60 minutes of setup and smoke each: about 1,319 minutes and 60 CU at r = 0.30.
 - **`FIT=all`:** the single-session switch. The budget stage stops unless everything left fits.
   **Before census-dev it cannot pass.** Until the development census exists, the projection uses the ceilings: all 332
   held-out rows, and every development and held-out row replayed at the largest T. So `FIT=all` is useful only on a
   resumed session, after census-dev.
-- **`plan-dev.json` (through slice 5):** also about 15 hours at r = 0.30. It is the first session's natural stopping point,
-  not a session that fits.
+- **`plan-dev.json` (through slice 5 and dev-read, #84):** about 493 minutes (8.2 h) at r = 0.30, from the unmeasured
+  figures above. Held-out is no longer in it, so at these figures it fits one session under the 690-minute cap; the
+  smoke's measured times decide. A STOP at dev-read ends the run there, with no held-out bought.
 
 Check the unit balance before launch (`research.md` §4).
