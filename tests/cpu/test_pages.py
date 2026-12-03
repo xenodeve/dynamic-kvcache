@@ -20,9 +20,9 @@ def test_layout_first_eligible_page_threshold(w):
 
 
 def test_layout_thresholds_by_hand():
-    assert pages.layout(1_151, 1_024)[0].tolist() == [] and pages.layout(1_152, 1_024)[0].tolist() == [1]
-    assert pages.layout(639, 512)[0].tolist() == [] and pages.layout(640, 512)[0].tolist() == [1]
-    ids, tail = pages.layout(16_191, 1_024)      # 15,167 // 64 = 236: pages 1..235, the partial page [15,104, 15,167) exact
+    assert pages.layout(1_151, W_RECENT)[0].tolist() == [] and pages.layout(1_152, W_RECENT)[0].tolist() == [1]
+    assert pages.layout(639, W_RECENT_FALLBACK)[0].tolist() == [] and pages.layout(640, W_RECENT_FALLBACK)[0].tolist() == [1]
+    ids, tail = pages.layout(16_191, W_RECENT)     # 15,167 // 64 = 236: pages 1..235, the partial page [15,104, 15,167) exact
     assert ids.tolist() == list(range(1, 236)) and tail == 15_104
 
 

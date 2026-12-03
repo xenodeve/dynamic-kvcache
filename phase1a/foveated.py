@@ -18,7 +18,7 @@ def summaries(k_pre: torch.Tensor, v: torch.Tensor, page_ids: torch.Tensor, inv_
     tok = page_tokens(page_ids, P)
     k_mean = k_pre[:, tok].float().mean(2)
     v_mean = v[:, tok].float().mean(2)
-    return rope.rotate(k_mean, page_ids * P + P // 2, inv_freq), v_mean
+    return rope.rotate(k_mean, (page_ids * P + P // 2).to(k_mean.device), inv_freq), v_mean
 
 
 def cold_mask(ids: torch.Tensor, sel: torch.Tensor) -> torch.Tensor:
