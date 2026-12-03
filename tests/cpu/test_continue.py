@@ -254,10 +254,11 @@ def test_resume_skips_done_ids_and_keeps_batches_fixed(model, tmp_path, monkeypa
     want = toks(out, fresh)
     path = out / 'gen' / 'olympiadbench-dev.c10.jsonl'
     lines = path.read_text(encoding='utf-8').splitlines()
-    path.write_text(lines[0] + '\n', encoding='utf-8')                          # row 1 lost: batch 0 runs again, whole
+    path.write_text(lines[0] + '\n' + lines[2] + '\n', encoding='utf-8')       # row 1 lost: batch 0 runs again, whole
     calls = count_generate(monkeypatch)
     got = cont(model, out, a, new_cap=10, batch_size=2)
-    assert calls == [2] and [r['id'] for r in got] == ['0', '1', '2'] == [r['id'] for r in read_jsonl(path)]
+    assert calls == [2] and [r['id'] for r in got] == ['0', '1', '2']
+    assert [r['id'] for r in read_jsonl(path)] == ['0', '2', '1']
     assert toks(out, got) == want
     path.write_text('\n'.join(lines[:2]) + '\n' + lines[2][:20], encoding='utf-8')   # row 2's line torn by a crash
     calls.clear()
