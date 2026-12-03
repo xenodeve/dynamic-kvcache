@@ -17,14 +17,24 @@ import torch
 from colab import bundle as B
 from colab import preflight as PF
 from phase1a import census, report, schema
+from phase1a import constants as C
 from phase1a.constants import CAP, DEV_CENSUS, HEAD_DIM, L_FULL, MIN_GATE, N_KV_HEADS, SPLIT_COUNTS, W_RECENT, WINDOW, M
 from phase1a.tiny import TINY, tiny_model
 
 ROOT = Path(__file__).resolve().parents[2]
 COLAB = ROOT / 'colab'
-STAGES = ('preflight', 'setup', 'smoke', 'budget', 'gen-dev', 'census-dev', 'replay-dev', 'dev-read', 'gen-heldout',
-          'census-heldout', 'replay-heldout', 'report', 'reread')
-DEV_PLAN_END = 'dev-read'                                 # #84: the premise is read on development before held-out is bought
+HEAD = ('preflight', 'setup', 'smoke', 'budget')          # every session's own stages, then the plan's
+# #91: generation (both halves) on an A100 80 GB, each half's capped non-loop rows continued before its census; replay on an L4
+A100_STAGES = HEAD + ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout')
+L4_STAGES = HEAD + ('replay-dev', 'dev-read', 'replay-heldout', 'report', 'reread')
+STAGES = A100_STAGES + L4_STAGES[len(HEAD):]
+PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES}
+# #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
+# reversed); a dev-read STOP still blocks the held-out replay.
+NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
+         'census-dev': {'cont-dev'}, 'gen-heldout': {'census-dev'}, 'cont-heldout': {'gen-heldout'},
+         'census-heldout': {'cont-heldout'}, 'replay-dev': {'census-dev'}, 'dev-read': {'replay-dev'},
+         'replay-heldout': {'census-heldout', 'replay-dev', 'dev-read'}, 'report': {'replay-heldout'}, 'reread': {'report'}}
 
 
 def _git(cwd, *args):
@@ -93,21 +103,39 @@ def _plan(name):
     return json.loads((COLAB / name).read_text(encoding='utf-8'))
 
 
-@pytest.mark.parametrize('name, stages', [('plan.json', STAGES), ('plan-dev.json', STAGES[:STAGES.index(DEV_PLAN_END) + 1])])
+@pytest.mark.parametrize('name, stages', PLANS.items())
 def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
     plan = _plan(name)
-    assert tuple(s['name'] for s in plan['stages']) == stages
+    names = tuple(s['name'] for s in plan['stages'])
+    assert names == stages
+    assert [s for s in names if s in B.RESUMABLE] == [s for s in B.RESUMABLE if s in names]
     for s in plan['stages']:
         assert s['cmd'] == B.stage_cmd(s['name'])
         assert s['out'] == f"/content/dkv-out/{s['name']}"
         assert s['budget_min'] > 0
         assert s.get('setup', False) == (s['name'] == 'setup')
+        assert {'CARD', 'BATCH', 'CONT_BATCH', 'FIT'} <= set(s['env']), s['name']
+        assert s['env'] == plan['stages'][0]['env']          # one card, one batch size per plan (resume refuses another)
     assert plan['max_minutes'] <= 12 * 60                 # a notebook runs at most 12 hours in general
     # the driver's deadline is min(max_minutes, max_cu / rate x 60): max_cu is the minutes at the plan's rate, no lower
     assert plan['max_cu'] >= plan['rate_guess'] * plan['max_minutes'] / 60 - 0.05
 
 
-@pytest.mark.parametrize('name', ['plan.json', 'plan-dev.json'])
+@pytest.mark.parametrize('name, gpu, env, rate', [
+    ('plan-a100.json', 'A100', dict(CARD='A100', BATCH='40', CONT_BATCH='16', MIN_MIB='70000', FIT='stage'), 9.6),
+    ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='4', FIT='stage'), 2.73)])
+def test_the_two_plans_cards_and_batches(name, gpu, env, rate):
+    # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 4 on the L4
+    plan = _plan(name)
+    assert plan['gpu'] == gpu and plan['rate_guess'] == rate
+    assert all(s['env'] == env for s in plan['stages'])
+
+
+def test_the_old_single_card_plans_are_gone():
+    assert not (COLAB / 'plan.json').exists() and not (COLAB / 'plan-dev.json').exists()
+
+
+@pytest.mark.parametrize('name', PLANS)
 def test_plan_uploads_cover_the_harness_flat(name):
     plan = _plan(name)
     remote = {Path(r).name: Path(local).name for local, r in plan['uploads']}
@@ -140,23 +168,78 @@ def _needs(stage):
 
 
 @pytest.mark.parametrize('stage', STAGES[1:])
-def test_every_stage_needs_the_stage_before_it(stage):
-    assert STAGES[STAGES.index(stage) - 1] in _needs(stage)
+def test_every_stage_needs_exactly_its_stages(stage):
+    assert _needs(stage) == NEEDS[stage]
 
 
-def test_the_development_reading_comes_before_held_out_is_bought():
-    # #84: replay-dev reads only the development census; held-out generation waits for the exploratory reading
-    assert _needs('replay-dev') == {'census-dev'}
-    assert _needs('dev-read') == {'replay-dev'}
-    assert _needs('gen-heldout') == {'dev-read'}
+def test_the_development_reading_comes_before_held_out_is_replayed():
+    # #84, as #91 leaves it: replay-dev reads only the development census; the held-out replay waits for the exploratory
+    # reading, held-out generation no longer does
+    assert _needs('gen-heldout') == {'census-dev'}
     assert {'census-heldout', 'replay-dev', 'dev-read'} <= _needs('replay-heldout')
+
+
+def _joined(stage):
+    return re.sub(r'\\\r?\n\s*', ' ', _branch(stage))                        # a call's continuation lines, one line
+
+
+@pytest.mark.parametrize('half', ['dev', 'heldout'])
+def test_each_half_is_continued_from_its_gen_stage_into_its_own_folder(half):
+    b = _joined(f'cont-{half}')
+    assert (f'python3 -m phase1a.generate --continue-capped --src $OUT/gen-{half} --out $O --new-cap $(const CONT_CAP) '
+            '--batch-size $CONT_BATCH --card $CARD --card-gib') in b
+    assert f'--pool olympiadbench --half {half}' in b and 'memory.total' in b and 'ok' in b
+    c = _joined(f'census-{half}')
+    assert f'$CENSUS --gen $OUT/gen-{half}/gen --cont $OUT/cont-{half}/gen ' in c
+
+
+def test_the_reread_continues_its_capped_rows_before_its_census():
+    b = _joined('reread')
+    i = b.index('--continue-capped --src $O --out $O/cont --new-cap $(const CONT_CAP) --batch-size $CONT_BATCH')
+    assert i < b.index('$CENSUS --gen $O/gen --cont $O/cont/gen')
+
+
+def test_replay_reads_the_census_rows_token_files_only():
+    text = (COLAB / 'vm.sh').read_text(encoding='utf-8')
+    calls = [ln for ln in re.sub(r'\\\r?\n\s*', ' ', text).splitlines() if '$REPLAY --' in ln]
+    assert len(calls) >= 6 and not any('--gen' in ln for ln in calls)
+
+
+def test_every_budget_call_passes_the_continuation_batch():
+    text = re.sub(r'\\\r?\n\s*', ' ', (COLAB / 'vm.sh').read_text(encoding='utf-8'))
+    calls = [ln for ln in text.splitlines() if '$BUNDLE budget' in ln]
+    assert len(calls) >= 2 and all('--cont-batch $CONT_BATCH' in ln for ln in calls)
+    assert 'CONT_BATCH=${CONT_BATCH:?' in text
+
+
+def test_the_kernels_are_compared_per_card():
+    # #91: setup compares this session's DeltaNet kernels only with earlier sessions on the same card
+    s = _joined('setup')
+    assert 'kernels.txt 2>/dev/null' not in s and '$OUT/gen-dev/kernels.txt' not in s
+    assert '$BUNDLE kernels --line "$k" --out $OUT --card $CARD' in s
+    for stage in ('gen-dev', 'cont-dev', 'gen-heldout', 'cont-heldout', 'replay-dev', 'replay-heldout', 'reread'):
+        assert 'kernels_rec' in _branch(stage), stage
+    assert '[ -f $O/kernels-$CARD.txt ] || cp $W/kernels.txt $O/kernels-$CARD.txt' in (COLAB / 'vm.sh').read_text()
+
+
+def test_preflight_refuses_a_card_below_the_plans_memory_floor():
+    b = _joined('preflight')
+    assert 'python3 $P/colab-bundle.py mem-floor "$(head -1 $O/gpu.txt)" "$MIN_MIB"' in b
+    assert b.index('mem-floor') < b.index('unpack')       # the floor runs before the harness exists, stdlib only
+
+
+def test_the_smoke_continues_through_src_and_reads_the_merged_census():
+    b = _joined('smoke')
+    i = b.index('python3 -m phase1a.generate --continue-capped --src $O --out $O/cont --new-cap $((SMOKE_CAP + 64)) '
+                '--pool olympiadbench --half dev --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib)')
+    assert i < b.index('smoke-census --gen $O/gen --cont $O/cont/gen ')
+    assert '$PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH --cap $(const CONT_CAP)' in b
 
 
 def test_dev_read_runs_the_exploratory_cli_and_the_reports_carry_it():
     assert '--exploratory-dev --replay $OUT/replay-dev/replay --out $O' in _branch('dev-read')
     for stage in ('report', 'reread'):
-        joined = re.sub(r'\\\r?\n\s*', ' ', _branch(stage))                     # a call's continuation lines, one line
-        calls = [ln for ln in joined.splitlines() if '$REPORT' in ln]
+        calls = [ln for ln in _joined(stage).splitlines() if '$REPORT' in ln]
         assert calls and all('--dev-replay $OUT/replay-dev/replay' in ln for ln in calls), stage
 
 
@@ -166,7 +249,8 @@ def test_slice_6_keeps_its_commit_check_and_slice_5_its_fresh_restart():
 
 
 def test_resumable_stages_follow_the_stage_order():
-    assert 'dev-read' in B.RESUMABLE
+    assert B.RESUMABLE == ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev',
+                           'dev-read', 'replay-heldout', 'report', 'reread')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
@@ -204,7 +288,7 @@ def _pulled(d, *files):
 def test_resume_plan_uploads_each_pulled_pack(tmp_path):
     pulled = _pulled(tmp_path / 'run-1', 'smoke.tar.gz', 'gen-dev.tar.gz', 'gen-heldout.partial.tar.gz', 'replay-dev.tar.gz',
                      'replay-dev.partial.tar.gz')
-    plan = _plan('plan.json')
+    plan = _plan('plan-a100.json')
     new = B.resume_plan(plan, [pulled], tmp_path / 'run-2')
     extra = [u for u in new['uploads'] if u not in plan['uploads']]
     assert sorted(Path(r).name for _, r in extra) == ['resume-gen-dev.tar.gz', 'resume-gen-heldout.tar.gz',
@@ -218,7 +302,7 @@ def test_resume_plan_reads_every_earlier_pull_newest_first(tmp_path):
     replay-dev. Session 3 gets gen-dev's final pack from run-1 and the newest partial pack of each other stage."""
     r1 = _pulled(tmp_path / 'run-1', 'gen-dev.tar.gz', 'gen-heldout.partial.tar.gz')
     r2 = _pulled(tmp_path / 'run-2', 'gen-heldout.partial.tar.gz', 'replay-dev.partial.tar.gz')
-    plan = _plan('plan.json')
+    plan = _plan('plan-a100.json')
     new = B.resume_plan(plan, [r1, r2], tmp_path / 'run-3')
     got = {Path(r).name: Path(lo) for lo, r in new['uploads'] if 'resume-' in r}
     assert got == {'resume-gen-dev.tar.gz': r1 / 'gen-dev.tar.gz', 'resume-gen-heldout.tar.gz': r2 / 'gen-heldout.partial.tar.gz',
@@ -228,7 +312,7 @@ def test_resume_plan_reads_every_earlier_pull_newest_first(tmp_path):
 def test_resume_plan_cli_takes_several_pull_folders(tmp_path):
     r1 = _pulled(tmp_path / 'run-1', 'gen-dev.tar.gz')
     r2 = _pulled(tmp_path / 'run-2', 'replay-dev.partial.tar.gz')
-    assert B.main(['resume-plan', '--plan', str(COLAB / 'plan.json'), '--pulled', str(r1), str(r2), '--local',
+    assert B.main(['resume-plan', '--plan', str(COLAB / 'plan-a100.json'), '--pulled', str(r1), str(r2), '--local',
                    str(tmp_path / 'run-3'), '--write', str(tmp_path / 'p.json')]) == 0
     names = {Path(r).name for _, r in json.loads((tmp_path / 'p.json').read_text())['uploads']}
     assert {'resume-gen-dev.tar.gz', 'resume-replay-dev.tar.gz'} <= names
@@ -298,18 +382,18 @@ def test_projection_uses_ceilings_before_the_census_and_counts_after(tmp_path):
     out = tmp_path / 'out'
     t = B.parse_timing(TIMING)
     _write_gen(out, 'gen-dev', 'olympiadbench', 'dev', [_gen_rec(i) for i in range(20)])
-    p = {x['stage']: x for x in B.project(out, t, batch=8)}
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
     assert p['gen-dev']['rows'] == DEV_CENSUS - 20 and p['gen-dev']['how'].startswith('known')
     assert p['gen-heldout']['rows'] == SPLIT_COUNTS['olympiadbench'][1] and 'ceiling' in p['gen-heldout']['how']
     # after census-dev: held-out rows = MIN_GATE / r at the chosen W_recent, capped at the half
     cen = out / 'census-dev' / 'census'
     cen.mkdir(parents=True)
     (cen / 'olympiadbench-dev.json').write_text(json.dumps(_census('keep-1024', 0.25)))
-    p = {x['stage']: x for x in B.project(out, t, batch=8)}
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
     assert p['gen-heldout']['rows'] == math.ceil(MIN_GATE / 0.25)
     assert p['gen-heldout']['minutes'] == pytest.approx(B.gen_minutes(160, 8, 0.03, 0.0))
     (cen / 'olympiadbench-dev.json').write_text(json.dumps(_census('fallback-512', 0.05, 0.2)))
-    assert {x['stage']: x for x in B.project(out, t, batch=8)}['gen-heldout']['rows'] == 200   # r' at the fallback
+    assert {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}['gen-heldout']['rows'] == 200   # r' at the fallback
 
 
 def test_projection_reads_replay_windows_from_the_census(tmp_path):
@@ -320,19 +404,73 @@ def test_projection_reads_replay_windows_from_the_census(tmp_path):
     cen = out / 'census-dev' / 'census'
     cen.mkdir(parents=True)
     (cen / 'olympiadbench-dev.json').write_text(json.dumps(_census('keep-1024', 0.4, rows=rows)))
-    p = {x['stage']: x for x in B.project(out, t, batch=8)}
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
     # development: every gate row, plus at most DEV_CAPPED capped rows
     assert p['replay-dev']['questions'] == 3 + min(1, B.DEV_CAPPED)
     assert p['replay-dev']['minutes'] == pytest.approx((3 * 100.0 + min(1, B.DEV_CAPPED) * 300.0) / 60)
 
 
 def test_projection_follows_the_stage_order(tmp_path):
-    names = [p['stage'] for p in B.project(tmp_path, B.parse_timing(TIMING), batch=8)]
+    names = [p['stage'] for p in B.project(tmp_path, B.parse_timing(TIMING), batch=8, cont_batch=4)]
     assert names == [s for s in STAGES if s in names]
-    assert names == ['gen-dev', 'replay-dev', 'dev-read', 'gen-heldout', 'replay-heldout', 'report', 'reread']
+    assert names == ['gen-dev', 'cont-dev', 'gen-heldout', 'cont-heldout', 'replay-dev', 'dev-read', 'replay-heldout', 'report',
+                     'reread']
 
 
-def test_after_gen_dev_the_next_stage_is_replay_dev_then_dev_read_then_gen_heldout(tmp_path):
+def _cont_recs(out, stage, ids, pool='olympiadbench', half='dev'):
+    d = out / stage / 'gen'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f'{pool}-{half}.c{C.CONT_CAP}.jsonl').write_text(''.join(json.dumps(dict(id=str(i))) + '\n' for i in ids))
+
+
+def test_a_continuation_projects_its_capped_non_loop_rows_from_cap_to_cont_cap(tmp_path):
+    out, t = tmp_path / 'out', B.parse_timing(TIMING)
+    one = B.steps_seconds(0.03, 0.0, CAP, C.CONT_CAP)           # one batch, every row from CAP to CONT_CAP
+    assert one == pytest.approx(0.03 * (C.CONT_CAP - CAP))
+    assert B.steps_seconds(0.0, 1e-6, CAP, C.CONT_CAP) == pytest.approx(1e-6 * sum(range(CAP, C.CONT_CAP)))
+    assert B.batch_seconds(0.0, 1e-6) == pytest.approx(B.steps_seconds(0.0, 1e-6, 0, CAP))
+    assert B.cont_minutes(9, 4, 0.03, 0.0) == pytest.approx(3 * one / 60)
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
+    assert p['cont-dev']['rows'] == DEV_CENSUS and 'ceiling' in p['cont-dev']['how']   # no gen record yet: every row may cap
+    recs = [_gen_rec(i, kind='length', te=None) for i in range(10)] + [_gen_rec(i, kind='length', te=None, loop=True)
+                                                                       for i in range(10, 13)]
+    recs += [_gen_rec(i) for i in range(13, DEV_CENSUS)]
+    _write_gen(out, 'gen-dev', 'olympiadbench', 'dev', recs)
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
+    assert p['cont-dev']['rows'] == 10                       # the loops stay at the first cap
+    assert p['cont-dev']['minutes'] == pytest.approx(B.cont_minutes(10, 4, 0.03, 0.0))
+    assert p['cont-dev']['unit'] == pytest.approx(B.cont_minutes(1, 4, 0.03, 0.0))
+    _cont_recs(out, 'cont-dev', range(4))
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
+    assert p['cont-dev']['rows'] == 6 and p['cont-dev']['minutes'] == pytest.approx(B.cont_minutes(6, 4, 0.03, 0.0))
+
+
+def test_a_stage_with_its_ok_projects_zero_minutes(tmp_path):
+    out, t = tmp_path / 'out', B.parse_timing(TIMING)
+    for stage in ('gen-dev', 'cont-dev', 'gen-heldout', 'cont-heldout', 'replay-dev', 'replay-heldout'):
+        assert {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}[stage]['minutes'] > 0
+        (out / stage).mkdir(parents=True)
+        (out / stage / f'{stage}.ok').touch()
+        assert {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}[stage]['minutes'] == 0
+
+
+def test_the_projection_counts_only_the_plans_stages(tmp_path):
+    t = B.parse_timing(TIMING)
+    names = [p['stage'] for p in B.project(tmp_path, t, batch=8, cont_batch=4, stages=L4_STAGES)]
+    assert names == ['replay-dev', 'dev-read', 'replay-heldout', 'report', 'reread']
+    names = [p['stage'] for p in B.project(tmp_path, t, batch=8, cont_batch=4, stages=A100_STAGES)]
+    assert names == ['gen-dev', 'cont-dev', 'gen-heldout', 'cont-heldout']
+
+
+def test_the_reread_projects_its_continuation_too(tmp_path):
+    t = B.parse_timing(TIMING)
+    p = {x['stage']: x for x in B.project(tmp_path, t, batch=8, cont_batch=4)}['reread']
+    n = SPLIT_COUNTS['aime'][1]                               # no census: the whole half, every row may cap
+    want = B.gen_minutes(n, 8, 0.03, 0.0) + B.cont_minutes(n, 4, 0.03, 0.0) + p['questions'] * 300.0 / 60
+    assert p['minutes'] == pytest.approx(want)
+
+
+def test_in_the_l4_plan_the_next_stage_is_replay_dev_then_dev_read_then_replay_heldout(tmp_path):
     out = tmp_path / 'out'
     t = B.parse_timing(TIMING)
     _write_gen(out, 'gen-dev', 'olympiadbench', 'dev', [_gen_rec(i) for i in range(DEV_CENSUS)])
@@ -342,7 +480,7 @@ def test_after_gen_dev_the_next_stage_is_replay_dev_then_dev_read_then_gen_heldo
     (cen / 'olympiadbench-dev.json').write_text(json.dumps(_census('keep-1024', 0.4, rows=rows)))
 
     def next_stage():
-        return next(p['stage'] for p in B.project(out, t, batch=8) if p['minutes'] > 0)
+        return next(p['stage'] for p in B.project(out, t, batch=8, cont_batch=4, stages=L4_STAGES) if p['minutes'] > 0)
 
     assert next_stage() == 'replay-dev'
     rep = out / 'replay-dev' / 'replay'
@@ -350,13 +488,14 @@ def test_after_gen_dev_the_next_stage_is_replay_dev_then_dev_read_then_gen_heldo
     for i in range(2):
         (rep / f'olympiadbench-{i}.json').write_text('{}')
     assert next_stage() == 'dev-read'
-    p = {x['stage']: x for x in B.project(out, t, batch=8)}
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
     assert p['dev-read']['minutes'] == B.REPORT_MIN and p['dev-read']['unit'] == B.REPORT_MIN
     (out / 'dev-read').mkdir()
     (out / 'dev-read' / 'dev-read.ok').touch()
-    assert next_stage() == 'gen-heldout'
-    ok, why = B.fits([x for x in B.project(out, t, batch=8) if not x.get('conditional')], 10, 'stage')
-    assert not ok and 'gen-heldout' in why                 # one batch to the cap does not fit 10 minutes
+    assert next_stage() == 'replay-heldout'
+    proj = B.project(out, t, batch=8, cont_batch=4, stages=L4_STAGES)
+    ok, why = B.fits([x for x in proj if not x.get('conditional')], 4, 'stage')
+    assert not ok and 'replay-heldout' in why               # one question at the largest T does not fit 4 minutes
 
 
 def test_remaining_minutes_from_the_runner_plan(tmp_path):
@@ -388,7 +527,7 @@ def test_a_resumable_stage_starts_when_one_unit_fits():
 
 
 def test_projected_units_are_one_batch_and_one_question_at_the_largest_t(tmp_path):
-    p = {x['stage']: x for x in B.project(tmp_path, B.parse_timing(TIMING), batch=8)}
+    p = {x['stage']: x for x in B.project(tmp_path, B.parse_timing(TIMING), batch=8, cont_batch=4)}
     assert p['gen-dev']['unit'] == pytest.approx(B.gen_minutes(1, 8, 0.03, 0.0))
     assert p['replay-heldout']['unit'] == pytest.approx(300.0 / 60)
 
@@ -575,8 +714,9 @@ def _budget(tmp_path, stage, session_s, budget_min, fit='stage'):
     (tmp_path / 't.txt').write_text(TIMING)
     (tmp_path / 'plan.json').write_text(json.dumps(dict(session_s=session_s, stages=[dict(name=stage, budget_min=budget_min)])))
     (tmp_path / 'start').write_text(str(int(time.time())))
-    return B.main(['budget', '--timing', str(tmp_path / 't.txt'), '--out', str(tmp_path / 'out'), '--batch', '8', '--fit', fit,
-                   '--stages', stage, '--plan', str(tmp_path / 'plan.json'), '--start', str(tmp_path / 'start')])
+    return B.main(['budget', '--timing', str(tmp_path / 't.txt'), '--out', str(tmp_path / 'out'), '--batch', '8',
+                   '--cont-batch', '4', '--fit', fit, '--stages', stage, '--plan', str(tmp_path / 'plan.json'),
+                   '--start', str(tmp_path / 'start')])
 
 
 def test_budget_cli_stops_with_3_when_a_unit_does_not_fit_the_session_or_the_stage_budget(tmp_path, capsys):
@@ -595,7 +735,7 @@ def test_the_card_matches_by_whole_name_parts(name, card, ok):
 
 
 def test_plan_stage_budgets_fit_the_session():
-    for name in ('plan.json', 'plan-dev.json'):
+    for name in PLANS:
         plan = _plan(name)
         assert all(s['budget_min'] <= plan['max_minutes'] - B.MARGIN_MIN for s in plan['stages'])
 
@@ -686,3 +826,142 @@ def test_setup_does_not_build_causal_conv1d():
     import pathlib
     vm = pathlib.Path(__file__).resolve().parents[2] / 'colab' / 'vm.sh'
     assert 'install --no-deps --no-build-isolation causal-conv1d' not in vm.read_text(encoding='utf-8')
+
+
+# --- #91: the memory floor, the kernels per card, the A100 packs on an L4, the long trace and the smoke's continuation ------
+
+A100_80 = 'NVIDIA A100-SXM4-80GB, 81920 MiB, 8.0'
+A100_40 = 'NVIDIA A100-SXM4-40GB, 40960 MiB, 8.0'
+
+
+def test_the_memory_floor_reads_nvidia_smis_memory_total():
+    assert B.mem_ok(A100_80, 70_000) and not B.mem_ok(A100_40, 70_000)
+    assert B.main(['mem-floor', A100_80, '70000']) == 0
+    assert B.main(['mem-floor', A100_40, '70000']) == 1          # an A100 40 GB passes card-match A100, not this
+    assert B.main(['mem-floor', A100_40, '']) == 0               # a plan with no MIN_MIB sets no floor
+
+
+def test_the_kernels_are_compared_only_with_sessions_on_the_same_card(tmp_path):
+    out = tmp_path / 'out'
+    for stage, card, line in (('gen-dev', 'A100', 'DeltaNet kernels: fast path ON'),
+                              ('replay-dev', 'L4', 'DeltaNet kernels: fast path OFF (torch fallback)')):
+        (out / stage).mkdir(parents=True)
+        (out / stage / f'kernels-{card}.txt').write_text(line + '\n')
+    off = 'DeltaNet kernels: fast path OFF (torch fallback)'
+    assert B.kernels_check(off, out, 'L4')[0] and not B.kernels_check(off, out, 'A100')[0]
+    assert B.kernels_check(off, tmp_path / 'fresh', 'L4')[0]                    # a first session: nothing to compare
+    assert B.main(['kernels', '--line', off, '--out', str(out), '--card', 'L4']) == 0
+    assert B.main(['kernels', '--line', 'DeltaNet kernels: fast path ON', '--out', str(out), '--card', 'L4']) == 1
+
+
+L4_TIMING = """gen batch=8 rows=8 steps=4096 seconds=300.0 a=0.0659 b=3.376e-06
+replay olympiadbench-17 T=4204 steps=512 arms=7 seconds=330.0 peak_gb=10.3
+replay olympiadbench-17 T=45359 steps=512 arms=7 seconds=371.0 peak_gb=19.8
+"""
+
+
+def _a100(rec):
+    return dict(rec, card='A100', batch_size=40, build='4B bf16 · HF transformers · A100')
+
+
+def _pack(pulled, out_src, stage, files):
+    """One stage's folder as the driver pulls it (arcname `<stage>/...`), with its .ok."""
+    d = out_src / stage
+    for rel, text in files.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        (d / rel).write_text(text, encoding='utf-8')
+    (d / f'{stage}.ok').touch()
+    pulled.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(pulled / f'resume-{stage}.tar.gz', 'w:gz') as t:
+        t.add(d, arcname=stage)
+    return pulled / f'resume-{stage}.tar.gz'
+
+
+def test_an_l4_session_takes_the_a100_packs_without_a_refusal(tmp_path, capsys):
+    """#91: generation, continuation and census made on the A100 at batch 40 restore into an L4 session at batch 8; the
+    finished stages count 0 minutes, and the budget counts only the L4 plan's stages."""
+    src, pulled, out = tmp_path / 'a100-out', tmp_path / 'pulled', tmp_path / 'out'
+    jl = lambda recs: ''.join(json.dumps(r) + '\n' for r in recs)              # noqa: E731
+    dev = [_a100(_gen_rec(i, kind='length', te=None)) for i in range(5)] + [_a100(_gen_rec(i)) for i in range(5, DEV_CENSUS)]
+    held = [_a100(_gen_rec(i, half='heldout')) for i in range(60)]           # fewer than ceil(40 / r) = 107: a cut half
+    rows = [dict(id=str(i), stratum='gate', window_end=20_000) for i in range(38)] + \
+           [dict(id=str(i), stratum='capped', window_end=45_000) for i in range(38, 40)]
+    kern = {'kernels-A100.txt': 'DeltaNet kernels: fast path ON\n'}
+    cdev = json.dumps(_census('keep-1024', 0.375, rows=rows))
+    packs = [_pack(pulled, src, 'gen-dev', {'gen/olympiadbench-dev.jsonl': jl(dev), **kern}),
+             _pack(pulled, src, 'cont-dev', {f'gen/olympiadbench-dev.c{C.CONT_CAP}.jsonl': jl(dev[:5]), **kern}),
+             _pack(pulled, src, 'census-dev', {'census/olympiadbench-dev.json': cdev}),
+             _pack(pulled, src, 'gen-heldout', {'gen/olympiadbench-heldout.jsonl': jl(held), **kern}),
+             _pack(pulled, src, 'cont-heldout', kern),
+             _pack(pulled, src, 'census-heldout', {'census/olympiadbench-heldout.json': json.dumps(_census('keep-1024', 0.375))})]
+    log = B.restore(packs, out)
+    assert len([x for x in log if x.startswith('restored')]) == 6
+    assert B.kernels_check('DeltaNet kernels: fast path OFF (torch fallback)', out, 'L4')[0]
+    t = B.parse_timing(L4_TIMING)
+    p = {x['stage']: x for x in B.project(out, t, batch=8, cont_batch=4)}
+    assert all(p[s]['minutes'] == 0 for s in ('gen-dev', 'cont-dev', 'gen-heldout', 'cont-heldout'))
+    assert p['replay-dev']['minutes'] > 0 and p['replay-dev']['how'].startswith('known')
+    (tmp_path / 't.txt').write_text(L4_TIMING)
+    plan = dict(session_s=3_600 * 100, stages=[dict(name=s, budget_min=600) for s in L4_STAGES])
+    (tmp_path / 'plan.json').write_text(json.dumps(plan))
+    (tmp_path / 'start').write_text(str(int(time.time())))
+    capsys.readouterr()
+    assert B.main(['budget', '--timing', str(tmp_path / 't.txt'), '--out', str(out), '--batch', '8', '--cont-batch', '4',
+                   '--fit', 'all', '--plan', str(tmp_path / 'plan.json'), '--start', str(tmp_path / 'start')]) == 0
+    text = capsys.readouterr().out
+    assert 'projection replay-dev' in text and 'projection gen-' not in text and 'projection cont-' not in text
+
+
+def test_the_budget_cli_without_a_plan_file_projects_every_stage(tmp_path, capsys):
+    (tmp_path / 't.txt').write_text(TIMING)
+    assert B.main(['budget', '--timing', str(tmp_path / 't.txt'), '--out', str(tmp_path / 'out'), '--batch', '8',
+                   '--cont-batch', '4', '--fit', 'stage', '--plan', str(tmp_path / 'none.json'),
+                   '--start', str(tmp_path / 'none')]) == 0
+    text = capsys.readouterr().out
+    assert all(f'projection {s}:' in text for s in ('gen-dev', 'cont-dev', 'replay-dev', 'reread'))
+
+
+def test_the_long_trace_is_at_the_continuation_cap_and_its_row_names_an_openable_file(tmp_path):
+    base = _rec('7', 300, 10)
+    prompt = np.arange(300) % 200 + 10
+    rec, toks = B.long_record(base, prompt, think_id=3, eos=[2, 5], vocab=TINY['vocab_size'], cap=C.CONT_CAP)
+    assert rec['n_gen'] == C.CONT_CAP and len(toks) == 300 + C.CONT_CAP
+    row, path = PF.long_files(tmp_path / 'long', rec, toks)
+    cen = schema.validate_census(json.loads(path.read_text(encoding='utf-8')))
+    assert cen['rows'] == [row] and (row['stratum'], row['window_end']) == ('capped', 300 + C.CONT_CAP)
+    assert np.array_equal(np.load(row['tok']), toks)                          # replay opens exactly this path
+
+
+def _smoke_first_pass(tmp_path):
+    rng = np.random.default_rng(1)
+    gen = tmp_path / 'smoke' / 'gen'
+    (gen / 'tok').mkdir(parents=True)
+    recs = [dict(_rec(q, 150, 4_096), rank=i) for i, q in enumerate('12')]
+    for r in recs:
+        np.save(gen.parent / r['tok'], rng.integers(10, 400, 150 + 4_096).astype(np.int32))
+    (gen / 'olympiadbench-dev.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in recs), encoding='utf-8')
+    return gen, recs, rng
+
+
+def test_the_smoke_census_reads_the_continued_rows(tmp_path):
+    gen, recs, rng = _smoke_first_pass(tmp_path)
+    cgen = tmp_path / 'smoke' / 'cont' / 'gen'
+    (cgen / 'tok').mkdir(parents=True)
+    n = 4_096 + 64
+    cont = [dict(r, n_gen=n, tok=f"gen/tok/olympiadbench-{r['id']}.c{n}.npy") for r in recs]
+    for c, r in zip(cont, recs, strict=True):
+        more = rng.integers(10, 400, 64)
+        np.save(cgen.parent / c['tok'], np.concatenate([np.load(gen.parent / r['tok']), more]).astype(np.int32))
+    (cgen / f'olympiadbench-dev.c{n}.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in cont), encoding='utf-8')
+    out = tmp_path / 'smoke' / 'census' / 'olympiadbench-dev.json'
+    assert PF.main(['smoke-census', '--gen', str(gen), '--cont', str(cgen), '--out', str(out)]) == 0
+    cen = schema.validate_census(json.loads(out.read_text(encoding='utf-8')))
+    assert [r['tok'] for r in cen['rows']] == [(cgen.parent / c['tok']).as_posix() for c in cont]
+    assert all(r['window_end'] == 150 + n and len(np.load(r['tok'])) == 150 + n for r in cen['rows'])
+
+
+def test_a_smoke_whose_continuation_continued_nothing_is_vacuous(tmp_path):
+    gen, _, _ = _smoke_first_pass(tmp_path)
+    with pytest.raises(SystemExit, match='vacuous'):
+        PF.main(['smoke-census', '--gen', str(gen), '--cont', str(tmp_path / 'smoke' / 'cont' / 'gen'),
+                 '--out', str(tmp_path / 'c.json')])
