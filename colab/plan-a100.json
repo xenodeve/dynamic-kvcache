@@ -1,10 +1,10 @@
 {
  "session": "dkv-p1a-a100",
  "gpu": "A100",
- "max_minutes": 700,
- "max_cu": 112.0,
+ "max_minutes": 618,
+ "max_cu": 135.0,
  "poll_s": 120,
- "rate_guess": 9.6,
+ "rate_guess": 13.1,
  "local": "C:/Strata-exp/dkv-p1a/run-a100-1",
  "new_wait_total_s": 5400,
  "uploads": [

@@ -219,6 +219,14 @@ def _open_capped(rec):
     return rec['finish_kind'] == 'length' and not rec['repeat_cycle']
 
 
+def cont_counts(recs, cont_cap=CONT_CAP):
+    """#91: the merged records' continued rows (their token file is a `.c<cont_cap>.npy`), how many of them still hit
+    `cont_cap` (finish 'length'), and the loop rows left capped at CAP (not continued)."""
+    cont = [r for r in recs if r['tok'].endswith(f'.c{cont_cap}.npy')]
+    return dict(continued=len(cont), at_cont_cap=sum(r['finish_kind'] == 'length' for r in cont),
+                loops=sum(r['finish_kind'] == 'length' and r['repeat_cycle'] for r in recs))
+
+
 def merged_records(gen_dirs, pool, half, cont_cap=CONT_CAP):
     """#91: the first pass in gen_dirs[0], each continued record (`<pool>-<half>.c<N>.jsonl` in a continuation dir,
     gen_dirs[1:]; never beside the first pass) in place of its first-pass record by id; every `tok` is its token file's
@@ -271,6 +279,9 @@ def main(argv=None):
     for r in recs:
         if (r['pool'], r['half']) != (a.pool, a.half):
             raise ValueError(f"{r['id']}: a {r['pool']}-{r['half']} record in {a.pool}-{a.half}.jsonl")
+    n = cont_counts(recs, a.cont_cap)
+    print(f"continuation: {n['continued']} rows continued to {a.cont_cap}; {n['at_cont_cap']} still at {a.cont_cap} "
+          f"(finish 'length'); {n['loops']} loop rows left at CAP")
     cen = build_census(recs, lambda r: np.load(r['tok']), dev)
     path = write_census(cen, a.out, a.pool, a.half)
     print(f"{path}: {cen['decision']} (w_recent {cen['w_recent']}); {cen['reason']}")

@@ -156,8 +156,11 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
   run $O/long.log $PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH --cap $(const CONT_CAP)
   # #76: any allocator OOM retry in a smoke log means the batch only fits through retries (run-dev-1 had them from T 2.6K)
   if grep -aq 'memory allocation failed with OOM' $O/*.log; then echo "STOP: the allocator retried on OOM in the smoke" > $O/STOP; exit 3; fi
+  n0=$(wc -l < $O/vram.csv)                         # #91: nvidia-smi over the largest-T replay alone (the L4 pass rule)
   run $O/replay-long.log $REPLAY --model "$M" --census $O/long/census.json --out $O/long/replay --card $CARD \
     --commit $COMMIT --strata capped
+  echo "replay-long nvidia-smi peak: $(tail -n +$((n0 + 1)) $O/vram.csv | cut -d, -f2 | tr -dc '0-9\n' | sort -n | tail -1) MiB" \
+    | tee $O/long-vram.txt
   grep -ah "^replay " $O/replay.log $O/replay-long.log >> $TIMING
   # 6. calibration: teacher-forced E1 against batched greedy generate on two real questions, a WINDOW-token prefix
   run $O/tf.log $PF tf --model "$M" --rows 2 --steps $WINDOW

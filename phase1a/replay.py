@@ -157,9 +157,11 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             raise Stop(f'{stem}: invariants failed: {bad}')
         np.savez_compressed(out / f'{stem}.npz', **arr)
         write_json_atomic(out / f'{stem}.json', summary)
-        peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+        cuda = torch.cuda.is_available()
+        peak = torch.cuda.max_memory_allocated() / 2**30 if cuda else 0.0
+        reserved = torch.cuda.max_memory_reserved() / 2**30 if cuda else 0.0      # #91: the L4 smoke's pass rule reads both
         print(f"replay {stem} T={row['window_end']} steps={arr['kl'].shape[1]} arms=7 seconds={time.time() - t0:.1f} "
-              f"peak_gb={peak:.2f}", flush=True)
+              f"peak_gb={peak:.2f} reserved_gb={reserved:.2f}", flush=True)
         done.append(row['id'])
     return done
 

@@ -17,9 +17,13 @@ In this order: the L4 smoke, then the A100 plan, then the L4 plan.
 ```sh
 # 1. stage the harness at HEAD, flat, with MANIFEST.json (refuses uncommitted changes under phase1a/ or colab/)
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
-# 2. the L4 smoke alone (preflight, setup, smoke). Read its long-trace replay peak, `peak_gb` in smoke/replay-long.log at
-#    T 45,327, against 0.9 x 22.03 = 19.83 GiB (the CONT_CAP derivation extrapolated it from two points, #91). Over it:
-#    stop, and nothing is bought on the A100
+# 2. the L4 smoke alone (preflight, setup, smoke). Its long-trace replay at T 45,327 passes only when all three hold
+#    (the CONT_CAP derivation extrapolated allocated memory from two points, #91):
+#      peak_gb (allocated, smoke/replay-long.log)             <= 19.83 GiB  (0.9 x 22.03)
+#      reserved_gb (reserved, the same line)                  <= 21.0 GiB   (>= 1 GiB under torch's 22.03: context, growth)
+#      nvidia-smi peak over that replay (smoke/long-vram.txt) <= 22,528 MiB (the card shows 23,034)
+#    Any one over: stop, nothing is bought on the A100, and CONT_CAP is re-derived from this third measured point
+#    (with generation's ~1.6 GiB reserved-over-allocated gap the reserved rule binds first, at CONT_CAP 41,984)
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-l4-smoke.json
 # 3. only then the A100 session: preflight, setup, smoke, budget, then gen / cont / census for both halves. The 80 GB card needs
 #    `--high-mem`, which the driver does not pass: run it through the colab80 stand-in (docs/agents/colab.md §2.x), with
@@ -117,8 +121,11 @@ rounded up. setup 60 and smoke 120 are headroom, as before. The inputs:
 - **Rates from 16 rows (L4 batches 1-2, #91):** 6 of 16 exercised (r = 0.375); 4 of 16 capped (3 loops, 1 genuine). The
   continuation counts use 4 / 16, loops included, as a ceiling on the capped non-loop share. The capped stratum replayed
   after the continuation uses the genuine 1 / 16. Both come from 16 rows.
-- **Card rates:** the L4 at 2.73 CU/h (DKV's P1 and P2 driver logs). The A100's `rate_guess` 9.6 CU/h is the measured
-  rate of an **A100 40 GB** (docs/agents/colab.md §2.x: 7 min for 0.81 CU). **The 80 GB rate is unmeasured.**
+- **Card rates:** the L4 at 2.73 CU/h (DKV's P1 and P2 driver logs). The A100 80 GB at **13.1 CU/h**, measured: in
+  run-a801a's driver log (account a) the usage rate read 2.73 with only the L4 running, then 15.83 CU/h once the 80 GB VM
+  opened beside it, so 15.83 − 2.73 = 13.1. (The 40 GB card's 9.6 CU/h, docs/agents/colab.md §2.x, is not this card's.)
+- **The census reports the continuation:** each census log has a line `continuation: K rows continued to 44032; M still
+  at 44032 (finish 'length'); L loop rows left at CAP`, so the rows that still hit `CONT_CAP` are counted per half.
 
 **plan-a100.json** (BATCH 40, CONT_BATCH 16, MIN_MIB 70,000):
 
@@ -132,11 +139,17 @@ rounded up. setup 60 and smoke 120 are headroom, as before. The inputs:
 | cont-heldout | ⌈107 × 4 / 16⌉ = 27 rows, 2 batches × 23.5 | 47.1 | 59 |
 | census-dev, census-heldout | CPU | 2 each | 5 each |
 | preflight, setup, smoke, budget | as before; the A100 smoke's gen is one batch of 40 to 4,096 (≤ 8.6 min) | 2 + 25 + 30 + 1 | 5, 60, 120, 3 |
-| **the session** | 58 + 205.5 + 47.1 + 2 + 205.5 + 47.1 + 2 | **567 (9.5 h)**; × 9.6 / 60 = 91 CU | |
+| **the session** | 58 + 205.5 + 47.1 + 2 + 205.5 + 47.1 + 2 | **567 (9.5 h)**; × 13.1 / 60 = 124 CU | |
 
-`max_minutes` 700 (a notebook runs at most 12 hours) and `max_cu` 112.0 = 9.6 × 700 / 60. At the floor r = 0.12,
-gen-heldout is 332 rows, 9 batches, 617 min: the session does not hold both halves, and FIT=stage carries gen-heldout
-into a second A100 session.
+The cont rows above are a ceiling (4 / 16, loops included). At the genuine 1 / 16 each half has about 7 capped non-loop
+rows, one batch of 23.5 min: cont-dev and cont-heldout 23.5 each, the session about 520 min, 114 CU.
+
+`max_cu` 135 (accounts b and d hold about 179 and 181) at 13.1 CU/h is 135 / 13.1 × 60 = **618 min, the ceiling that
+binds**; `max_minutes` is set to the same 618 (the driver takes the lower of the two). The expected 567 min fits under it
+with 51 min to spare. The stages' `budget_min` sum to 830: they are per-stage cuts (each long stage × 1.25), not a
+session total, and FIT=stage carries a cut stage into the next session. At the floor r = 0.12, gen-heldout is 332 rows,
+9 batches, 617 min: the session does not hold both halves, and FIT=stage carries gen-heldout into a second A100
+session.
 
 **plan-l4.json** (BATCH 8, CONT_BATCH 3):
 
