@@ -26,8 +26,9 @@ def _qdq_blocks(b: torch.Tensor, kind: str) -> torch.Tensor:
         q = _roundf(b * _inv(d)).to(torch.int8)                  # the int cast drops roundf's -0.0, as the reference's does
     else:
         a = b.abs()
+        # CUDA's argmax does not guarantee the first index on ties; weighting by descending position makes it unique
         pos = torch.arange(QK, 0, -1, device=b.device)
-        first = ((a == a.amax(-1, keepdim=True)) * pos).argmax(-1, keepdim=True)   # first max |x|, tie-proof on any device
+        first = ((a == a.amax(-1, keepdim=True)) * pos).argmax(-1, keepdim=True)
         d = b.gather(-1, first) / -8
         q = ((b * _inv(d) + 8.5).trunc().clamp(0, 15) - 8).to(torch.int8)
     return q.to(torch.float32) * d.to(torch.float16).to(torch.float32)
@@ -39,6 +40,8 @@ def qdq(x: torch.Tensor, kind: str) -> torch.Tensor:
         raise ValueError(f'kind {kind!r} is not one of {KINDS}')
     if x.shape[-1] % QK:
         raise ValueError(f'last dim {x.shape[-1]} is not a multiple of {QK}')
+    if not torch.isfinite(x).all():
+        raise ValueError('non-finite input: a diverged arm is not masked, and the reference is undefined there')
     b = x.to(torch.float32).reshape(*x.shape[:-1], -1, QK)
     return _qdq_blocks(b, kind).reshape(x.shape).to(x.dtype)
 
