@@ -81,6 +81,10 @@
    "/content/p1a-tiny.py"
   ],
   [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-__init__.py",
+   "/content/colab-__init__.py"
+  ],
+  [
    "C:/Strata-exp/dkv-p1a/bundle/colab-bundle.py",
    "/content/colab-bundle.py"
   ],
@@ -147,7 +151,7 @@
    "name": "gen-dev",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-dev",
    "out": "/content/dkv-out/gen-dev",
-   "budget_min": 690,
+   "budget_min": 394,
    "env": {
     "CARD": "L4",
     "BATCH": "8",
@@ -169,7 +173,7 @@
    "name": "gen-heldout",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-heldout",
    "out": "/content/dkv-out/gen-heldout",
-   "budget_min": 690,
+   "budget_min": 514,
    "env": {
     "CARD": "L4",
     "BATCH": "8",
@@ -191,7 +195,7 @@
    "name": "replay-dev",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh replay-dev",
    "out": "/content/dkv-out/replay-dev",
-   "budget_min": 690,
+   "budget_min": 144,
    "env": {
     "CARD": "L4",
     "BATCH": "8",
