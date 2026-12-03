@@ -3,7 +3,6 @@
 Reads only lengths, finish kinds, loops and the window's tokens, never a metric (C4). Positions are absolute (schema.py).
 """
 import argparse
-import itertools
 import json
 import sys
 from pathlib import Path
@@ -11,11 +10,20 @@ from pathlib import Path
 import numpy as np
 
 from phase1a import data, schema
-from phase1a.constants import DEV_CENSUS, MIN_GATE, SPLIT_COUNTS, W_RECENT, W_RECENT_FALLBACK, WINDOW, exercised_bound, l_bin
+from phase1a.constants import (
+    DEV_CENSUS,
+    MIN_GATE,
+    SPLIT_COUNTS,
+    STOP_EXIT,
+    W_RECENT,
+    W_RECENT_FALLBACK,
+    WINDOW,
+    exercised_bound,
+    l_bin,
+)
 
 PRIMARY_POOL = 'olympiadbench'
-UNREAD = 'unread'                 # C5: a re-read below MIN_GATE exercised; counts as not passed (G)
-STOP_EXIT = 3                     # a deliberate stop, distinct from a crash (section I)
+STOPS = frozenset({'stop', 'unread'})                 # unread: C5, a re-read below MIN_GATE exercised; counts as not passed (G)
 
 
 def exercised(rec, w_recent):
@@ -43,8 +51,8 @@ def window(rec, w_recent, L):
     if s == 'gate':
         te = rec['think_end']
         start, end = te - WINDOW, te
-        # review focus 1: the last input is the token before </think>, and </think> is inside the sequence
-        if not (0 <= start and end - 1 == te - 1 and te < L):
+        # the window and </think> fit in the sequence; census_row checks </think> on the tokens (review focus 1)
+        if not (0 <= start and te < L):
             raise AssertionError(f"{rec['id']}: gate window [{start}, {end}) vs think_end {te}, L {L}")
         return start, end
     if s == 'capped':
@@ -75,9 +83,8 @@ def ordered(records):
     for r in out:
         if (r['pool'], r['half']) != (pool, half) or data.half_of(r['id']) != half:
             raise ValueError(f"{r['id']}: {r['pool']}/{r['half']} is not {pool}/{half} under plan A's split")
-    ranks = [r['rank'] for r in out]
-    if any(a >= b for a, b in itertools.pairwise(ranks)):
-        raise ValueError(f'{pool}-{half}: ranks are not increasing in hash order')
+    if [r['rank'] for r in out] != list(range(len(out))):
+        raise ValueError(f'{pool}-{half}: ranks are not 0..{len(out) - 1} in hash order (a row missing or out of order)')
     return out
 
 
@@ -130,15 +137,25 @@ def gate_ids(heldout_records, w_recent):
     return None if pre is None else [r['id'] for r in pre if exercised(r, w_recent)]
 
 
+def _check_think_end(rec, tokens):
+    """Review focus 1, on the tokens: think_end is the first </think>, or there is none."""
+    te, tid = rec['think_end'], rec['think_id']
+    head = tokens if te is None else tokens[:te]
+    if (te is not None and tokens[te] != tid) or (head == tid).any():
+        raise AssertionError(f"{rec['id']}: think_end {te} is not the first </think> ({tid}) in the tokens")
+
+
 def census_row(rec, tokens, w_recent):
     L = rec['n_prompt'] + rec['n_gen']
     if len(tokens) != L:
         raise ValueError(f"{rec['id']}: {len(tokens)} tokens, record says {L}")
+    _check_think_end(rec, tokens)
     win = window(rec, w_recent, L)
     start, end = win if win else (None, None)
     return schema.validate_census_row(dict(
         pool=rec['pool'], id=rec['id'], half=rec['half'], rank=rec['rank'], stratum=stratum(rec, w_recent),
-        window_start=start, window_end=end, l_bin=win and l_bin(end), ngram8_ratio=win and ngram8_ratio(tokens[start:end]),
+        window_start=start, window_end=end, l_bin=l_bin(end) if win else None,
+        ngram8_ratio=ngram8_ratio(tokens[start:end]) if win else None,
         exercised_1024=exercised(rec, W_RECENT), exercised_512=exercised(rec, W_RECENT_FALLBACK)))
 
 
@@ -152,7 +169,7 @@ def build_census(records, tokens_of, dev=None):
         w, gate, keep = d['w_recent'], [], recs
         stratum_w = w or W_RECENT                     # a stop still reports strata, at the primary W_recent
     else:
-        if dev is None or dev['decision'] == 'stop' or dev['w_recent'] is None:
+        if dev is None or dev['decision'] in STOPS or dev['w_recent'] is None:
             raise ValueError(f'{pool}-{half}: no development decision to generate under: {dev}')
         w = stratum_w = dev['w_recent']
         d = dict(decision=dev['decision'], w_recent=w, r=dev['r'], r_prime=dev['r_prime'])
@@ -167,10 +184,11 @@ def build_census(records, tokens_of, dev=None):
         else:
             k = sum(exercised(r, w) for r in recs)
             gate, keep = [], recs
-            d['decision'] = 'stop'
-            d['reason'] = (f'{UNREAD}: the re-read pool ended with {k} < {MIN_GATE} exercised; counts as not passed'
-                           if pool != PRIMARY_POOL else
-                           f'the held-out half ended with {k} < {MIN_GATE} exercised; stop and report')
+            if pool == PRIMARY_POOL:
+                d.update(decision='stop', reason=f'the held-out half ended with {k} < {MIN_GATE} exercised; stop and report')
+            else:
+                d.update(decision='unread',
+                         reason=f'the re-read pool ended with {k} < {MIN_GATE} exercised; counts as not passed')
     rows = [census_row(r, np.asarray(tokens_of(r)), stratum_w) for r in keep]
     return schema.validate_census(dict(rows=rows, gate_ids=gate, **d))
 
@@ -199,12 +217,16 @@ def main(argv=None):
     gen = Path(a.gen)
     dev = None
     if a.half == 'heldout':
-        dev = json.loads((Path(a.out) / f'{PRIMARY_POOL}-dev.json').read_text(encoding='utf-8'))
-    cen = build_census(read_gen(gen, a.pool, a.half), lambda r: np.load(gen / 'tok' / Path(r['tok']).name), dev)
+        dev = schema.validate_census(json.loads((Path(a.out) / f'{PRIMARY_POOL}-dev.json').read_text(encoding='utf-8')))
+    recs = read_gen(gen, a.pool, a.half)
+    for r in recs:
+        if (r['pool'], r['half']) != (a.pool, a.half):
+            raise ValueError(f"{r['id']}: a {r['pool']}-{r['half']} record in {a.pool}-{a.half}.jsonl")
+    cen = build_census(recs, lambda r: np.load(gen / 'tok' / Path(r['tok']).name), dev)
     path = write_census(cen, a.out, a.pool, a.half)
     print(f"{path}: {cen['decision']} (w_recent {cen['w_recent']}); {cen['reason']}")
-    if cen['decision'] == 'stop':
-        print(f"STOP: {cen['reason']}", file=sys.stderr)
+    if cen['decision'] in STOPS:
+        print(f"{cen['decision'].upper()}: {cen['reason']}", file=sys.stderr)
         return STOP_EXIT
     return 0
 
