@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from phase1a import census, data, schema
-from phase1a.constants import DEV_CENSUS, MIN_GATE, SPLIT_COUNTS, W_RECENT, W_RECENT_FALLBACK, WINDOW, exercised_bound
+from phase1a.constants import CAP, DEV_CENSUS, MIN_GATE, SEED, SPLIT_COUNTS, W_RECENT, W_RECENT_FALLBACK, WINDOW, exercised_bound
 
 B1024, B512 = exercised_bound(W_RECENT), exercised_bound(W_RECENT_FALLBACK)   # 16,192 and 13,632
 N_PROMPT = 100
@@ -23,10 +23,10 @@ def rec(kind='gate', qid='1', half='dev', rank=0, pool='olympiadbench', **kw):
     te = {'gate': GATE_TE, 'fallback': FALLBACK_TE, 'short': SHORT_TE, 'capped': None, 'loop': GATE_TE,
           'nothink': None, 'cut': 30_000}[kind]
     finish = 'length' if kind in ('capped', 'cut') else 'stop'
-    n_gen = 32_768 if finish == 'length' else te + 200 - N_PROMPT if te else 3_000
+    n_gen = CAP if finish == 'length' else te + 200 - N_PROMPT if te else 3_000
     r = dict(pool=pool, id=qid, half=half, rank=rank, n_prompt=N_PROMPT, n_gen=n_gen, finish_kind=finish, think_end=te,
              repeat_cycle=kind == 'loop', loop_at=GATE_TE - 1_000 if kind == 'loop' else None, batch=0, batch_size=8,
-             seed=20261203, card='L4', build='4B bf16 · HF transformers · L4', seconds=1.0, tok=f'gen/tok/{pool}-{qid}.npy',
+             seed=SEED, card='L4', build='4B bf16 · HF transformers · L4', seconds=1.0, tok=f'gen/tok/{pool}-{qid}.npy',
              hf_rev='851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a', dataset_rev='4faaf1e6ec17d11a4218a9bf4c049ecaf954dd84',
              transformers='5.14.1')
     r.update(kw)
