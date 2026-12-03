@@ -175,13 +175,26 @@ def test_the_first_pass_does_not_chunk(model, tmp_path, monkeypatch):
 GIB = 2 ** 30
 
 
+def per_row(prefill, row, chunk):
+    """Re-derived here: full-attention K and V (bf16, 8 layers x 4 heads x 256) for every row token; repeat_kv's K and V
+    copies to 16 query heads plus the chunk's bool mask for every prefill token."""
+    return 2 * 8 * 4 * 256 * 2 * row + (2 * 16 * 256 * 2 + chunk) * prefill
+
+
 def test_cont_batch_fits_an_l4():
     total, weights = 22.03 * GIB, 7.83 * GIB
-    assert G.cont_batch_fits(4, 1_000, 65_536, total, weights)
-    assert not G.cont_batch_fits(8, 1_000, 65_536, total, weights)
-    per_row = 32 * 1024 * (1_000 + 65_536) + GIB / 4
-    assert G.cont_batch_fits(1, 1_000, 65_536, weights + per_row, weights)
-    assert not G.cont_batch_fits(1, 1_000, 65_536, weights + per_row - 1, weights)
+    assert G.cont_batch_fits(5, 33_768, 66_536, 4_096, total, weights)
+    assert not G.cont_batch_fits(6, 33_768, 66_536, 4_096, total, weights)
+    one = per_row(33_768, 66_536, 4_096)
+    assert G.cont_batch_fits(1, 33_768, 66_536, 4_096, weights + one, weights)
+    assert not G.cont_batch_fits(1, 33_768, 66_536, 4_096, weights + one - 1, weights)
+
+
+def test_prefill_chunk_is_shared_and_past_the_longest_pad(monkeypatch):
+    assert G.prefill_chunk([10, 50]) == 4_096
+    assert G.prefill_chunk([5_000, 10_000, 7_000]) == 5_001
+    monkeypatch.setattr(G, 'PREFILL_CHUNK', 1)
+    assert G.prefill_chunk([10, 50]) == 41 and G.prefill_chunk([7]) == 1
 
 
 # --- the cut to new_cap comes before the EOS search (constructed generate output) ---
@@ -367,12 +380,19 @@ def test_cli_without_source_records_stops(model, tmp_path):
 
 def test_cli_refuses_a_batch_that_does_not_fit_the_card(model, tmp_path, monkeypatch):
     out = tmp_path / 'out'
-    first(model, out, QS, cap=4)
+    a = first(model, out, QS, cap=4)
+    assert all(r['finish_kind'] == 'length' for r in a)
+    lengths = [r['n_prompt'] + r['n_gen'] for r in a]
+    prefill = max(lengths)
+    row = prefill + 9 - min(r['n_gen'] for r in a)
+    chunk = max(4_096, max(lengths) - min(lengths) + 1)
+    weights = sum(p.numel() * p.element_size() for p in model.parameters())
+    one = per_row(prefill, row, chunk)
     calls = count_generate(monkeypatch)
     with pytest.raises(SystemExit, match='largest batch that fits: 1'):
-        cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', '0.4')
+        cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', repr((weights + 1.99 * one) / GIB))
     assert calls == [] and not (out / 'gen' / 'olympiadbench-dev.c9.jsonl').exists()
-    code, _ = cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', '0.6')
+    code, _ = cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', repr((weights + 2.01 * one) / GIB))
     assert code == 0 and calls == [2, 1]
 
 
