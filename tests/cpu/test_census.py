@@ -6,10 +6,22 @@ import numpy as np
 import pytest
 
 from phase1a import census, data, schema
-from phase1a.constants import CAP, DEV_CENSUS, MIN_GATE, SEED, SPLIT_COUNTS, W_RECENT, W_RECENT_FALLBACK, WINDOW, exercised_bound
+from phase1a.constants import (
+    CAP,
+    DEV_CENSUS,
+    MIN_GATE,
+    SEED,
+    SPLIT_COUNTS,
+    STOP_EXIT,
+    W_RECENT,
+    W_RECENT_FALLBACK,
+    WINDOW,
+    exercised_bound,
+)
 
 B1024, B512 = exercised_bound(W_RECENT), exercised_bound(W_RECENT_FALLBACK)   # 16,192 and 13,632
 N_PROMPT = 100
+THINK_ID = 997                                          # never produced by tokens_of's filler (% 997)
 GATE_TE, SHORT_TE, FALLBACK_TE = B1024 + 300, 9_000, B512 + 100   # exercised at both / neither / 512 only
 
 
@@ -28,7 +40,7 @@ def rec(kind='gate', qid='1', half='dev', rank=0, pool='olympiadbench', **kw):
              repeat_cycle=kind == 'loop', loop_at=GATE_TE - 1_000 if kind == 'loop' else None, batch=0, batch_size=8,
              seed=SEED, card='L4', build='4B bf16 · HF transformers · L4', seconds=1.0, tok=f'gen/tok/{pool}-{qid}.npy',
              hf_rev='851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a', dataset_rev='4faaf1e6ec17d11a4218a9bf4c049ecaf954dd84',
-             transformers='5.14.1')
+             transformers='5.14.1', think_id=THINK_ID)
     r.update(kw)
     return schema.validate_gen(r)
 
@@ -39,7 +51,10 @@ def half_records(kinds, half='dev', pool='olympiadbench'):
 
 
 def tokens_of(r):
-    return np.arange(r['n_prompt'] + r['n_gen'], dtype=np.int32) % 997
+    t = np.arange(r['n_prompt'] + r['n_gen'], dtype=np.int32) % 997
+    if r['think_end'] is not None:
+        t[r['think_end']] = r['think_id']
+    return t
 
 
 # C1 / C2 / C3
@@ -97,6 +112,23 @@ def test_no_window_outside_the_two_replayed_strata(kind):
 def test_gate_window_asserts_think_end_is_inside_the_sequence(L):
     with pytest.raises(AssertionError):
         census.window(rec('gate'), W_RECENT, L)
+
+
+@pytest.mark.parametrize('kind, shift', [('gate', 1), ('gate', -1), ('short', 1), ('capped', None)])
+def test_census_row_checks_think_end_against_the_tokens(kind, shift):
+    r = rec(kind)
+    t = np.arange(r['n_prompt'] + r['n_gen'], dtype=np.int32) % 997
+    t[(r['think_end'] or 20_000) + (shift or 0)] = THINK_ID   # off by one, or a </think> in a trace recorded as capped
+    with pytest.raises(AssertionError):
+        census.census_row(r, t, W_RECENT)
+
+
+def test_census_row_rejects_an_earlier_think_id():
+    r = rec('gate')
+    t = tokens_of(r)
+    t[GATE_TE - 600] = THINK_ID                           # think_end must be the first </think>
+    with pytest.raises(AssertionError):
+        census.census_row(r, t, W_RECENT)
 
 
 # F: the census column (review focus 2)
@@ -160,6 +192,13 @@ def test_records_must_match_plan_a_split_and_order():
         census.decide([dict(r, rank=DEV_CENSUS - 1 - r['rank']) for r in rows])
 
 
+@pytest.mark.parametrize('ranks', [[*range(50), *range(51, DEV_CENSUS + 1)], list(range(1, DEV_CENSUS + 1))])
+def test_ranks_must_be_exactly_0_to_n_minus_1(ranks):
+    rows = dev_rows(DEV_CENSUS, 13, 0)
+    with pytest.raises(ValueError):                       # a gap, or a start past 0: a row is missing from the jsonl
+        census.decide([dict(r, rank=k) for r, k in zip(rows, ranks, strict=True)])
+
+
 # C4.5 and section I: the held-out gate set
 
 
@@ -201,7 +240,7 @@ def test_heldout_below_40_stops_only_once_the_half_has_ended():
     assert census.gate_ids(recs, W_RECENT) is None
     dev = dict(decision='keep-1024', w_recent=W_RECENT, r=0.2, r_prime=None)
     cen = census.build_census(recs, tokens_of, dev=dev)
-    assert cen['decision'] == 'stop' and cen['gate_ids'] == [] and not cen['reason'].startswith(census.UNREAD)
+    assert cen['decision'] == 'stop' and cen['gate_ids'] == []
     with pytest.raises(ValueError):                       # half not finished: a generation in progress, not a stop
         census.build_census(recs[:-1], tokens_of, dev=dev)
 
@@ -222,7 +261,7 @@ def test_reread_below_40_is_unread():
     dev = dict(decision='fallback-512', w_recent=W_RECENT_FALLBACK, r=0.1, r_prime=0.15)
     recs = half_records(['fallback'] * (MIN_GATE - 1) + ['short'] * (n - MIN_GATE + 1), 'heldout', 'aime')
     cen = census.build_census(recs, tokens_of, dev=dev)
-    assert cen['decision'] == 'stop' and cen['reason'].startswith(census.UNREAD) and cen['gate_ids'] == []
+    assert cen['decision'] == 'unread' and cen['gate_ids'] == []
     recs = half_records(['fallback'] * MIN_GATE + ['short'] * (n - MIN_GATE), 'heldout', 'aime')
     cen = census.build_census(recs, tokens_of, dev=dev)
     assert cen['decision'] == 'fallback-512' and len(cen['gate_ids']) == MIN_GATE and cen['w_recent'] == W_RECENT_FALLBACK
@@ -276,6 +315,26 @@ def test_cli_writes_a_valid_census_and_reads_the_dev_decision_for_heldout(tmp_pa
 def test_cli_stop_exits_nonzero_and_writes_its_reason(tmp_path):
     write_gen(tmp_path, dev_rows(DEV_CENSUS, 12, 0))
     args = ['--gen', str(tmp_path / 'gen'), '--pool', 'olympiadbench', '--half', 'dev', '--out', str(tmp_path / 'census')]
-    assert census.main(args) == census.STOP_EXIT != 0
+    assert census.main(args) == STOP_EXIT != 0
     cen = json.loads((tmp_path / 'census' / 'olympiadbench-dev.json').read_text(encoding='utf-8'))
     assert cen['decision'] == 'stop' and cen['reason']
+
+
+def test_cli_validates_the_dev_census_it_reads(tmp_path):
+    recs, _ = heldout_with_overshoot()
+    write_gen(tmp_path, recs)
+    (tmp_path / 'census').mkdir()
+    bad = dict(decision='keep-1024', w_recent=W_RECENT, r=0.2, r_prime=None)   # no rows, gate_ids, reason
+    (tmp_path / 'census' / 'olympiadbench-dev.json').write_text(json.dumps(bad), encoding='utf-8')
+    args = ['--gen', str(tmp_path / 'gen'), '--pool', 'olympiadbench', '--half', 'heldout', '--out', str(tmp_path / 'census')]
+    with pytest.raises(ValueError):
+        census.main(args)
+
+
+def test_cli_rejects_records_of_another_pool_or_half(tmp_path):
+    write_gen(tmp_path, dev_rows(DEV_CENSUS, 13, 0))
+    out = tmp_path / 'census'
+    assert census.main(['--gen', str(tmp_path / 'gen'), '--pool', 'olympiadbench', '--half', 'dev', '--out', str(out)]) == 0
+    (tmp_path / 'gen' / 'olympiadbench-dev.jsonl').rename(tmp_path / 'gen' / 'olympiadbench-heldout.jsonl')
+    with pytest.raises(ValueError):
+        census.main(['--gen', str(tmp_path / 'gen'), '--pool', 'olympiadbench', '--half', 'heldout', '--out', str(out)])
