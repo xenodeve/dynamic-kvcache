@@ -184,7 +184,7 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
                 think_end=think_end(seq, think), repeat_cycle=loop is not None,
                 loop_at=None if loop is None else len(prompt) + loop, batch=b // batch_size, batch_size=batch_size, seed=SEED,
                 card=card, build=f'{BUILD_LABEL} · {card}', seconds=float(seconds), tok=tok, hf_rev=HF_REV,
-                dataset_rev=POOL_SPEC[pool][2], transformers=transformers.__version__))
+                dataset_rev=POOL_SPEC[pool][2], transformers=transformers.__version__, think_id=think))
             _append(jsonl, rec)
             records.append(rec)
             done.add(qid)
