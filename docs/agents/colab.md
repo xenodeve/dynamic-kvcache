@@ -306,13 +306,14 @@ Source: mip-research `553a708`, `scripts/colab/card_smoke.sh`, header, lines 2-1
 
 ### 1.11 A build per card architecture
 
-Source: mip-research `553a708`, `scripts/colab/setup_l4.sh`, header, lines 2-6.
+Source: mip-research `553a708`, `scripts/colab/setup_l4.sh`, header, lines 2-4 and 9-10.
 
 ```text
 # Stage 3 Colab L4 (sm_89) environment setup for 4B NVFP4 W4A8 · llama.cpp (locked commit 1deefcca3).
 # Builds sm_89-only llama-server (NVFP4 weights with q8_1 activations, matching scripts/pc/build-w4a8.cmd)
 # and converts AxionML/Qwen3.5-4B-NVFP4 to GGUF, with optional Google Drive caching.
-set -euo pipefail
+# CUDA_ARCH: the build's architecture, 89 (the L4, the locked W4A8 build) unless set; 80 for the A100 (2026-11-27, the card smoke:
+# at 1deefcca3 sm_80 and sm_89 take the same W4A8 path, mmq-config-ampere.cuh NVFP4 with q8_1 activations and vec_dot_nvfp4_q8_1)
 ```
 
 [DKV: This is MIP's llama.cpp build. DKV runs transformers. The rule that carries over is that the card's architecture is part of the label (`research.md` §7).]
@@ -390,8 +391,9 @@ the stamp in a dry run).
 
 ### 1.16 Every stage dry-run on the PC; the balance read before the VM
 
-Source: mip-research `553a708`, `docs/plans/2026-11-26-colab-session3-plan.md`, section 4, items 6-7, lines 339-345.
+Source: mip-research `553a708`, `docs/plans/2026-11-26-colab-session3-plan.md`, section 4, items 6-7, lines 338-344.
 
+6. **Every stage dry-run on the PC** (`dryrun.py plan.json --commit <BUNDLE_COMMIT>`): `bash -n` of every command; every pilot arm's,
    the router control's and the last stage's tir4b line (from the launcher's `DRY_RUN=1`) parsed by tir4b's argparse and passed through
    the refusals run() makes first (`write_convention`, `sandbox_available`, `stream_flags`); every fork_probe line of `fb` parsed and the
    bank read; the router stage's flags (the stack plus `--system-route`) parsed and checked against the stamp for the bundle's commit;
@@ -424,6 +426,75 @@ Boot on a Colab CPU spent 620 s hashing the 92 GB model for the MIP binding (0.2
 
 [DKV: `STRATA_IGC_BINDING_CACHE` and the 49-question parity are Strata / MIP specific. The parity rule, with criteria fixed before the run, carries over.]
 
+### 1.19 The API reader runs on this PC only, never on a VM that runs model code
+
+Source: mip-research `553a708`, `AGENTS.md` "How a test is run", lines 495-498.
+
+- **Every test with a written answer also goes through the API reader** (`tools/igc/answer_check.py`). Report the rule's score, the
+  reader's and the corrected one, with a per-row verdict: really right, really wrong, or scorer wrong. Read every row where they
+  differ. A suite scored by its own tests (LiveCodeBench) needs no reader. **The reader runs on this PC only, never on a VM that
+  runs model code, so the key stays here.**
+
+[DKV: `tools/igc/answer_check.py` and the API reader are MIP's. The rule that carries over: no API key goes to a VM.]
+
+### 1.20 Model-written code runs on the throwaway VM
+
+Source: mip-research `553a708`, `AGENTS.md` "How a test is run", lines 501-502.
+
+- **Model-written code** runs on the A100 VM by default (2026-11-08). On the developer's PC only inside the AppContainer box
+  (`--box`), and only with the developer's approval for that kind of use; bare CPython on the PC never.
+
+[DKV: DKV runs no model-written code. The rule is kept in case it ever does.]
+
+### 1.21 The smoke streams its logs and packs whatever happens
+
+Source: mip-research `553a708`, `scripts/colab/smoke_l4.py`, module docstring, lines 1-12.
+
+```text
+"""The 2-row live smoke of the 2026-11-25 channel stack on a Colab L4 (4B NVFP4 W4A8 · llama.cpp+MIP · Colab L4), with every line of
+tir4b's stdout and stderr streamed as it comes and the logs and partial results packed whatever happens.
+
+Why (2026-11-25): the first smoke exited 1 after ~8 minutes and its traceback was lost, because the wrapper ran tir4b with
+subprocess.run and packed nothing on failure. Here:
+- tir4b runs with `python -u -X faulthandler`; stdout and stderr are read line by line on two threads, printed at once (prefixed
+  `[tir4b]` / `[tir4b!]`) and written to OUT/tir4b.out.log, OUT/tir4b.err.log and OUT/tir4b.log (both, in order of arrival);
+- the server's log is OUT/llama-smoke.log; on any failure its last lines and tir4b's stderr tail are printed again;
+- in `finally` the server is stopped and OUT is packed to PACK (default /content/smoke_out.tar.gz), leaving out any `.env`, key or
+  credential file by name; nothing is uploaded from here (the caller downloads PACK);
+- SKIP_STOCK=1: the stock build is not built (setup_l4.sh honours it) and Gate 1 (stock vs patched, MIP off) is skipped;
+  SKIP_SETUP=1: setup_l4.sh is not run (the binaries, GGUF and tokenizer are already in WORK).
+```
+
+[DKV: `tir4b`, the channel stack and Gate 1 are MIP's. What carries over: a stage streams its output as it comes and packs its folder on any exit, so a failure keeps its traceback.]
+
+### 1.22 The merged-tree gate on a Colab CPU runtime
+
+Source: mip-research `553a708`, `scripts/colab/run_gate_vm.sh`, header, lines 2-7.
+
+```text
+# run_gate_vm.sh: the merged tree checked whole (the unit suite, then scripts/pc/integration_gate.py) on a Colab CPU runtime, for when
+# the developer's PC cannot run it (developer, 2026-11-27: "the PC cannot be used now; use Colab only"). The same commands as on the PC;
+# the stamp it writes (out/preflight-stamp.json) is pulled back and goes into the GPU session's bundle (scripts/pc/make_bundle.py).
+#
+# Uploads (scripts/colab/session_driver.py plan): /content/repo.bundle (`git bundle create` of the branch: the gate runs `git diff`
+# and `git rev-parse`, so it needs the history, not an archive) and /content/q4b-tok.tar.gz (the Qwen3.5-4B tokenizer folder).
+```
+
+[DKV: The gate scripts are MIP's. For DKV the gate is the full verify (`CLAUDE.md`), run on a Colab CPU runtime only when this PC cannot run it.]
+
+### 1.23 Arms run concurrently because units are paid by wall time
+
+Source: mip-research `553a708`, `scripts/colab/run_concurrent.py`, module docstring, lines 1-4.
+
+```text
+"""run_concurrent.py: several tir4b arms at once against ONE llama-server with the MIP channel (Colab session 3, the developer's
+decision of 2026-11-27: the arms run concurrently to fill the server's slots and cut the session's wall time; compute units are paid
+by wall time). Started by scripts/colab/run_sandbox_available.sh with CONCURRENT=1, which builds every arm's command; this file runs
+them. Label of every arm: 4B NVFP4 W4A8 · llama.cpp+MIP · Colab L4.
+```
+
+[DKV: The arms, the channel and llama-server are MIP's. What carries over: compute units are paid by wall time, so a card is filled rather than left idle.]
+
 ## 2. DKV additions (2026-12-03)
 
 These are lessons from DKV's own sessions (P1, P2, Phase -1A run-dev-1) and the developer's instructions of 2026-12-03.
@@ -432,7 +503,8 @@ Each one names its source and the reason it exists.
 - **Race every logged-in Colab account for the VM** (dev 2026-12-03, #80). Run one driver per account, each with its
   own copy of the plan (its own session name and local folder) and its PID saved. The first driver whose VM opens wins.
   Every other driver is killed while it sleeps between tries. A driver that also got a VM is killed and its session
-  stopped (`colab stop -s <session>` under that account's `USERPROFILE`), so only one VM runs. *Why:* waiting on one
+  stopped (`colab stop -s <session>` under that account's `USERPROFILE`), so only one VM runs. Then `colab usage` on every account confirms
+  one rate above zero. *Why:* waiting on one
   account cost hours of "Service Unavailable". An account whose balance cannot cover the plan's `max_cu` is left out, or
   raced knowing that the run may be cut.
 - **Select an account with `USERPROFILE` and give the driver `--colab <path>`** (dev 2026-12-03; section 1.13). The
@@ -470,10 +542,13 @@ Each one names its source and the reason it exists.
   - the DeltaNet kernel set is the same (#78: no source build that sometimes finishes).
   Otherwise its results carry their own label. *Why:* DKV resumes runs across raced accounts, while MIP never compared
   accounts at all.
+- **A card of another architecture is another environment** (moved from `research.md` §4; mip `AGENTS.md` lines
+  395-396 at `93a5170`). NVFP4 runs as W4A8 on an sm_89 build and as W4A4 on sm_120, so the two are labelled apart and
+  never pooled. *Why:* a different kernel path is a different model.
 - **The model and caches stay outside the output folder; each stage writes only its own folder; one GPU job at a time on
   the VM** (DKV P1 / P2, `colab/vm.sh`). *Why:* packs stay small, a stage cannot overwrite another's results, and a second
   job would change the timings the budget relies on.
 
 **Not copied:** the line "No VM opens before the developer approves it" appears only in mip-research's archived handoff
 (`docs/archive/2026-11-28-handoff.md`), not in a current rule. The current rule is "check the balance and tell the
-developer" (section 1.1). During an AFK goal, decisions go to the advisor.
+developer" (section 1.1).

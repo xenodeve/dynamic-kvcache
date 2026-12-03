@@ -72,9 +72,10 @@ DKV's one list of open work is `docs/OPEN-WORK-LEDGER.md`; `CLAUDE.md` "Session 
   nothing refused), then run the rest. A Colab smoke also reaches the run's peak load ([`colab.md`](colab.md), #76).
 - **What this PC can run is run here first,** to save Colab compute units (dev 2026-11-29).
 - **How a Colab session is run** (dev 2026-12-03, #82): [`colab.md`](colab.md), with every Colab rule copied from
-  mip-research and DKV's additions. These include: one session carries every ready test; race every logged-in account
-  for the VM (#80); the accelerator chosen by calculation; a card of another architecture is another environment; a
-  Colab smoke that reaches the run's peak load (#76); pulling partial packs; confirming the stop.
+  mip-research and DKV's additions. These include: check the unit balance and tell the developer before a VM opens;
+  one session carries every ready test; race every logged-in account for the VM (#80); the accelerator chosen by
+  calculation; a card of another architecture is another environment; a Colab smoke that reaches the run's peak load
+  (#76); pulling partial packs; confirming the stop.
 
 ## 5. Running a test (mip 459-502; dev 2026-11-02 to 2026-11-11) (adapted)
 
