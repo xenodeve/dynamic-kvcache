@@ -20,6 +20,7 @@ import torch
 import transformers
 from transformers import GenerationConfig
 
+from phase1a.census import exercised
 from phase1a.constants import (
     BUILD_LABEL,
     CAP,
@@ -34,19 +35,10 @@ from phase1a.constants import (
     SPLIT_COUNTS,
     STOP_EXIT,
     TRANSFORMERS,
-    exercised_bound,
 )
 from phase1a.data import half_of, hash_order
 from phase1a.loops import first_loop
 from phase1a.schema import HALVES, validate_census, validate_gen
-
-try:
-    from phase1a.census import exercised
-except ImportError:                                  # slice 4 not merged yet: the same C1 predicate
-    def exercised(rec, w_recent):
-        """C1: a natural stop, not a loop, `</think>` at or past the bound for w_recent."""
-        return (rec['finish_kind'] == 'stop' and not rec['repeat_cycle'] and rec['think_end'] is not None
-                and rec['think_end'] >= exercised_bound(w_recent))
 
 POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD}
 QUESTION_FIELD = {'olympiadbench': 'question', 'aime': 'Question'}   # read at the repos' main, 2026-12-03
