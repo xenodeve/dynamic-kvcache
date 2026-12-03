@@ -177,15 +177,17 @@ GIB = 2 ** 30
 
 def per_row(prefill, row, chunk):
     """Re-derived here: full-attention K and V (bf16, 8 layers x 4 heads x 256) for every row token; repeat_kv's K and V
-    copies to 16 query heads plus the chunk's bool mask for every prefill token."""
-    return 2 * 8 * 4 * 256 * 2 * row + (2 * 16 * 256 * 2 + chunk) * prefill
+    copies to 16 query heads, the chunk's bool mask and its bf16 bias for every prefill token; 1 GiB fixed (the chunk's
+    activations and the Gated DeltaNet torch fallback)."""
+    return 2 * 8 * 4 * 256 * 2 * row + (2 * 16 * 256 * 2 + 3 * chunk) * prefill + GIB
 
 
 def test_cont_batch_fits_an_l4():
     total, weights = 22.03 * GIB, 7.83 * GIB
-    assert G.cont_batch_fits(5, 33_768, 66_536, 4_096, total, weights)
-    assert not G.cont_batch_fits(6, 33_768, 66_536, 4_096, total, weights)
-    one = per_row(33_768, 66_536, 4_096)
+    one = per_row(33_768, 66_536, 4_096)                                         # 3.93 GiB: 14.2 GiB free holds 3.6 rows
+    assert weights + 3 * one <= total < weights + 4 * one
+    assert G.cont_batch_fits(3, 33_768, 66_536, 4_096, total, weights)
+    assert not G.cont_batch_fits(4, 33_768, 66_536, 4_096, total, weights)
     assert G.cont_batch_fits(1, 33_768, 66_536, 4_096, weights + one, weights)
     assert not G.cont_batch_fits(1, 33_768, 66_536, 4_096, weights + one - 1, weights)
 
@@ -195,6 +197,29 @@ def test_prefill_chunk_is_shared_and_past_the_longest_pad(monkeypatch):
     assert G.prefill_chunk([5_000, 10_000, 7_000]) == 5_001
     monkeypatch.setattr(G, 'PREFILL_CHUNK', 1)
     assert G.prefill_chunk([10, 50]) == 41 and G.prefill_chunk([7]) == 1
+
+
+# --- the measured peak, logged after every continuation batch on CUDA ---
+
+def test_cuda_peak_gib_reads_and_resets(monkeypatch):
+    resets = []
+    monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda *a: 3 * GIB)
+    monkeypatch.setattr(torch.cuda, 'reset_peak_memory_stats', lambda *a: resets.append(1))
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    assert G.cuda_peak_gib() is None and resets == []
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    assert G.cuda_peak_gib() == 3.0 and resets == [1]
+
+
+@pytest.mark.parametrize('peak', [None, 1.5])
+def test_each_continuation_batch_logs_its_peak(model, tmp_path, monkeypatch, peak):
+    a = first(model, tmp_path, QS, cap=4)
+    monkeypatch.setattr(G, 'cuda_peak_gib', lambda: peak)
+    logs = []
+    cont(model, tmp_path, a, new_cap=8, batch_size=2, log=logs.append)
+    done = [line for line in logs if line.startswith('continuation batch') and ' s, ' in line]
+    assert len(done) == 2
+    assert all(('peak_allocated=1.50 GiB' in line) is (peak is not None) for line in done)
 
 
 # --- the cut to new_cap comes before the EOS search (constructed generate output) ---
@@ -390,7 +415,7 @@ def test_cli_refuses_a_batch_that_does_not_fit_the_card(model, tmp_path, monkeyp
     one = per_row(prefill, row, chunk)
     calls = count_generate(monkeypatch)
     with pytest.raises(SystemExit, match='largest batch that fits: 1'):
-        cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', repr((weights + 1.99 * one) / GIB))
+        cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', repr((weights + 1.99 * one) / GIB))   # 1 fits
     assert calls == [] and not (out / 'gen' / 'olympiadbench-dev.c9.jsonl').exists()
     code, _ = cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', repr((weights + 2.01 * one) / GIB))
     assert code == 0 and calls == [2, 1]
