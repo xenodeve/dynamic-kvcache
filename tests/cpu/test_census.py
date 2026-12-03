@@ -485,3 +485,15 @@ def test_a_continued_rows_census_window_and_replay_tokens_come_from_the_continue
                         '--card', 'L4', '--commit', 'abc', '--strata', 'capped', '--device', 'cpu']) == 0
     assert list(seen) == [capped['id']]
     assert np.array_equal(seen[capped['id']].numpy(), cont_tokens(c))
+
+
+def test_the_census_reports_how_many_continued_rows_still_hit_the_cont_cap(tmp_path, capsys):
+    """#91 follow-up: the census log says how many rows were continued and how many of them still hit CONT_CAP."""
+    recs, capped = capped_dev(tmp_path)
+    c, = write_cont(tmp_path / 'cont-dev' / 'gen', [capped])               # write_cont leaves it at the cap: 'length'
+    assert census.cont_counts(census.merged_records([tmp_path / 'gen-dev' / 'gen', tmp_path / 'cont-dev' / 'gen'],
+                                                    'olympiadbench', 'dev')) == dict(continued=1, at_cont_cap=1, loops=0)
+    assert census.cont_counts(recs) == dict(continued=0, at_cont_cap=0, loops=0)
+    assert census.main(['--gen', str(tmp_path / 'gen-dev' / 'gen'), '--cont', str(tmp_path / 'cont-dev' / 'gen'),
+                        '--pool', 'olympiadbench', '--half', 'dev', '--out', str(tmp_path / 'c')]) == 0
+    assert f'continuation: 1 rows continued to {CONT_CAP}; 1 still at {CONT_CAP}' in capsys.readouterr().out

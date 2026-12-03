@@ -1,6 +1,7 @@
 """The replay driver (slices 5 / 6): one question through E1-E7, its summary and arrays, resume, and the fail-closed stop."""
 import json
 import pathlib
+import re
 
 import numpy as np
 import pytest
@@ -98,3 +99,12 @@ def test_summaries_are_written_atomically(tmp_path, monkeypatch):
     replay.write_json_atomic(tmp_path / 'olympiadbench-1.json', {'a': 1})
     assert calls == [('olympiadbench-1.json.tmp', 'olympiadbench-1.json')]
     assert json.loads((tmp_path / 'olympiadbench-1.json').read_text()) == {'a': 1}
+
+
+def test_each_replay_line_carries_the_reserved_peak_beside_the_allocated(model, tmp_path, capsys):
+    """#91 follow-up: the L4 smoke's pass rule reads the reserved peak too (generation showed ~1.6 GiB above allocated)."""
+    toks = torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(0))
+    replay.run(model, [_row(240, 264, qid='a')], lambda r: toks, tmp_path, w_recent=1024, card='cpu', commit='abc',
+               build='tiny', small=SMALL)
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith('replay '))
+    assert re.search(r' peak_gb=\d+\.\d\d reserved_gb=\d+\.\d\d$', line), line

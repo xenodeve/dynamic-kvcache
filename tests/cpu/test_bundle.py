@@ -123,7 +123,7 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
 
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
-    ('plan-a100.json', 'A100', dict(CARD='A100', BATCH='40', CONT_BATCH='16', MIN_MIB='70000', FIT='stage'), 9.6),
+    ('plan-a100.json', 'A100', dict(CARD='A100', BATCH='40', CONT_BATCH='16', MIN_MIB='70000', FIT='stage'), 13.1),
     ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
@@ -1013,3 +1013,17 @@ def test_a_smoke_whose_continuation_continued_nothing_is_vacuous(tmp_path):
     with pytest.raises(SystemExit, match='vacuous'):
         PF.main(['smoke-census', '--gen', str(gen), '--cont', str(tmp_path / 'smoke' / 'cont' / 'gen'),
                  '--out', str(tmp_path / 'c.json')])
+
+
+def test_the_a100_plan_is_priced_at_the_measured_80_gb_rate():
+    """#91 follow-up: run-a801a's driver read 15.83 CU/h with the L4 (2.73) also running: the A100 80 GB is ~13.1 CU/h.
+    max_cu 135 then binds at 135 / 13.1 x 60 = 618 min, so max_minutes is 618, not 700 (the driver takes the lower)."""
+    plan = _plan('plan-a100.json')
+    assert (plan['rate_guess'], plan['max_cu'], plan['max_minutes']) == (13.1, 135.0, 618)
+
+
+def test_the_smoke_records_the_nvidia_smi_peak_of_the_largest_t_replay_alone():
+    """#91 follow-up: the L4 pass rule reads allocated, reserved (the replay line) and nvidia-smi over replay-long only."""
+    smoke = _branch('smoke')
+    assert 'long-vram.txt' in smoke
+    assert smoke.index('n0=$(wc -l < $O/vram.csv)') < smoke.index('run $O/replay-long.log') < smoke.index('long-vram.txt')
