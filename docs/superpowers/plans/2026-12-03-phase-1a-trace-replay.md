@@ -362,3 +362,21 @@ Added in the amendment PR, not yet put to the external agent (open to objection 
 
 - **Precedence:** when E6 passes, E6 carries the route whatever E7 shows, and E6 inconclusive goes to the re-read even if
   E7 passes. This keeps the RFC default unless it fails, and fills two table cases Turn 12 did not name.
+
+Implementation calls (#50-#55 and the Colab bundle; made with the advisor while building, open to objection on #48):
+
+- **Generation stays on HF `generate`** (B), batched with left padding. A CPU test pins that a padded batch equals unbatched
+  generation row by row (greedy) on a tiny model, because padding passes through the recurrent layers. The seed is set once
+  per batch, `SEED + batch index`, with a fixed batch size in hash order; batch composition is logged, so a rerun on the same
+  card and batch size reproduces it.
+- **Gate-set membership does not depend on batch size:** the held-out gate set is the hash-order prefix up to and including
+  the 40th exercised row; rows generated past it (batch overshoot) are discarded from both strata.
+- **Boxes and summaries come from the exact bf16 prefill keys and values, before RoPE**, for every arm, E6 and E7 included.
+  Eligible pages hold prefill tokens only (the window is 512 < `W_recent`), so they are captured once per question.
+- **The partial page before the recent window** (fewer than 64 tokens) is exact, as part of the recent window.
+- **One Colab session** (the developer's request, relayed 2026-12-03): slice 5 becomes a fail-closed stop. Harness
+  invariants are checked on development output only (never an E4-E7 KL comparison); any failure stops the session with
+  held-out unread. A second plan ends after the development replay. The bundle PR amends the "replay stays on the 5060 Ti"
+  line and records the card in the build label.
+- **A deliberate stop exits non-zero and writes its reason,** distinct from a crash; token ids are stored as produced, so a
+  stopped session resumes without regenerating.

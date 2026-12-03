@@ -38,12 +38,15 @@ scripts/check-docs.sh     the docs gate (local verify + CI `docs` job)
 
 | What | Command |
 |---|---|
-| Fast verify (same as CI `docs`) | `sh scripts/check-docs.sh` |
+| Fast verify (same as `.claude/t4.json` `"verify"`) | `sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q tests/cpu` |
+| Docs only (CI `docs`) | `sh scripts/check-docs.sh` |
+| Lint (CI `test`) | `uv run ruff check phase1a tests` |
+| CPU tests (CI `test`) | `uv run pytest -q tests/cpu` |
 | Enable the pre-push guards in this clone | `git config core.hooksPath .githooks` |
 | Read an issue | `gh issue view <n> --comments` |
 
-There is no build, lint or test command yet. When Phase -1 code lands, add them to
-`.github/workflows/t4-verify.yml`, `.claude/t4.json` `"verify"` and the ruleset together.
+The Phase -1A harness (`phase1a/`, #50) is Python 3.12 managed by `uv` (`pyproject.toml`, `uv.lock`). There is no
+build step. A new check goes into `.github/workflows/t4-verify.yml` and `.claude/t4.json` `"verify"` together.
 
 ## Session start — read in this order, stop when you have enough
 
@@ -127,8 +130,8 @@ A `not-run` still needs a checkable reason written where the work is reported.
   `.claude/t4.json` `"autoMerge": true`. A PR touching `.claude/`, `.githooks/`, `.github/workflows/` or `docs/adr/`
   asks too unless `"autoMergeEnforcementPaths": true`, which is set (developer, 2026-12-02, #15: no confirmation
   prompt); `verify` always runs before a merge. `docs/agents/research.md` §11.
-- **Package manager:** none yet. Bun is the T4 default for JS; Phase -1 is likely Python
-  (Hugging Face `transformers`), so decide when that code is scaffolded.
+- **Package manager:** `uv` with Python 3.12 for the Phase -1A harness (decided when it was scaffolded, #50, as the issue
+  and the plan's slice 2 name it). Bun stays the T4 default for any JS.
 
 ## Agent skills
 

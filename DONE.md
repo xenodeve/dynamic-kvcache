@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A harness scaffold (2026-12-03), branch `feat/50-scaffold`
+
+**Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
+
+**Shipped:** `pyproject.toml`, `uv.lock`, `.python-version`, `phase1a/constants.py`, `tests/cpu/test_constants.py`; `.claude/t4.json` `"verify"` and the CI `test` job run ruff and pytest; CLAUDE.md Commands and package-manager line; the implementation calls in plan section I.
+
+**Validation:** the constants test red (import error) then green; `uv run ruff check`, `uv run pytest -q tests/cpu`, `sh scripts/check-docs.sh`.
+
+---
+
 ## Engine preconditions met: P1 by P1′ (2026-12-03), branch `docs/41-p1-met`
 
 **Goal:** record that the engine preconditions P1-P3 hold at the pin `7a6400b01` (P1 on positions 8,192-16,383; the P3 dense-4B gate re-run at the pin pending); #348 stays 🟡.

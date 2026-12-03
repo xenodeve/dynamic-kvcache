@@ -1,11 +1,9 @@
 # T4 verify — the server-side ship gate. Local hooks only catch agent-run
 # commands; this also covers a human merging on the web.
 #
-# The repo is at RFC stage (no code), so the template's lint/typecheck/test/build
-# jobs have nothing to run and are deliberately absent: a job that runs a script
-# that does not exist is a red check that teaches everyone to ignore red checks.
-# Add them here (and to .claude/t4.json "verify" and the ruleset) when Phase -1
-# code lands.
+# Since #50 the Phase -1A harness (Python, uv) has a `test` job: ruff and the
+# CPU tests, the same commands as .claude/t4.json "verify". The ruleset does not
+# require it yet: Actions is billing-locked (#3).
 #
 # Required check names (ruleset "T4 main gate"): `docs`, `guards`.
 # No job sets `name:`, so each job KEY is its check context.
@@ -31,6 +29,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/check-docs.sh      # same command as .claude/t4.json "verify"
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: uv run ruff check phase1a tests
+      - run: uv run pytest -q tests/cpu
 
   guards:
     runs-on: ubuntu-latest

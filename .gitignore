@@ -1,2 +1,9 @@
 # Per-session skill-invocation log written by .claude/hooks/t4-skill-log; local data, not shared.
 Obsidian-dynamic-kvcache/skill-usage/.invocations.log
+
+# Python (Phase -1A harness, #50)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

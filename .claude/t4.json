@@ -1,8 +1,8 @@
 {
   "t4": true,
-  "verify": "sh scripts/check-docs.sh",
+  "verify": "sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q tests/cpu",
   "autoMerge": true,
   "autoMergeEnforcementPaths": true,
   "requireGreenCI": false,
-  "note": "Marker that flags this as a T4 repo — the hooks fire only when this file is present. \"verify\" is the FAST local ship gate that t4-gate runs before `gh pr merge`; it is the same command as the `docs` job in .github/workflows/t4-verify.yml. The repo has no code yet (RFC stage), so the gate checks docs only; extend both together when Phase -1 code lands. \"requireGreenCI\" stays false because the CI checks are enforced by the GitHub ruleset instead. \"autoMerge\" is true by the developer's ruling of 2026-12-02 (merge once the t4-dev-workflow is complete): it skips only the review-confirmation ask before `gh pr merge`; verify still runs, and a PR touching an enforcement path (.claude/, .githooks/, .github/workflows/, docs/adr/) still asks. \"autoMergeEnforcementPaths\": true (developer, 2026-12-02, #15; a local change to .claude/hooks/t4-gate) drops that ask for enforcement paths as well; verify still runs."
+  "note": "Marker that flags this as a T4 repo — the hooks fire only when this file is present. \"verify\" is the FAST local ship gate that t4-gate runs before `gh pr merge`; it is the same command as the `docs` job in .github/workflows/t4-verify.yml. Since #50 (Phase -1A harness) it also runs ruff and the CPU tests, as the `test` job does; extend both together. \"requireGreenCI\" stays false because the CI checks are enforced by the GitHub ruleset instead. \"autoMerge\" is true by the developer's ruling of 2026-12-02 (merge once the t4-dev-workflow is complete): it skips only the review-confirmation ask before `gh pr merge`; verify still runs, and a PR touching an enforcement path (.claude/, .githooks/, .github/workflows/, docs/adr/) still asks. \"autoMergeEnforcementPaths\": true (developer, 2026-12-02, #15; a local change to .claude/hooks/t4-gate) drops that ask for enforcement paths as well; verify still runs."
 }
