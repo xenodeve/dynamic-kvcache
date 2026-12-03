@@ -1,5 +1,6 @@
 """The Colab bundle (#48): the flat upload and its manifest, the plans, the budget projection, the stage gates, the smoke's
 synthetic inputs and the model-side checks. CPU only: the tiny model, synthetic files, a throwaway git repo; no network."""
+import gc
 import json
 import math
 import re
@@ -149,19 +150,44 @@ def test_vm_sh_parses(tmp_path):
     assert p.returncode == 0, p.stderr
 
 
+def _pulled(d, *files):
+    d.mkdir(parents=True)
+    for f in files:
+        (d / f).write_bytes(b'x')
+    return d
+
+
 def test_resume_plan_uploads_each_pulled_pack(tmp_path):
-    pulled = tmp_path / 'run-1'
-    pulled.mkdir()
-    for f in ('smoke.tar.gz', 'gen-dev.tar.gz', 'gen-heldout.partial.tar.gz', 'replay-dev.tar.gz',
-              'replay-dev.partial.tar.gz'):
-        (pulled / f).write_bytes(b'x')
+    pulled = _pulled(tmp_path / 'run-1', 'smoke.tar.gz', 'gen-dev.tar.gz', 'gen-heldout.partial.tar.gz', 'replay-dev.tar.gz',
+                     'replay-dev.partial.tar.gz')
     plan = _plan('plan.json')
-    new = B.resume_plan(plan, pulled, tmp_path / 'run-2')
+    new = B.resume_plan(plan, [pulled], tmp_path / 'run-2')
     extra = [u for u in new['uploads'] if u not in plan['uploads']]
     assert sorted(Path(r).name for _, r in extra) == ['resume-gen-dev.tar.gz', 'resume-gen-heldout.tar.gz',
                                                       'resume-replay-dev.tar.gz']
     assert dict((Path(r).name, Path(lo).name) for lo, r in extra)['resume-replay-dev.tar.gz'] == 'replay-dev.tar.gz'
     assert new['local'] == str(tmp_path / 'run-2') and new['stages'] == plan['stages']
+
+
+def test_resume_plan_reads_every_earlier_pull_newest_first(tmp_path):
+    """Session 1 finished gen-dev and was cut in gen-heldout; session 2 went further in gen-heldout and was cut in
+    replay-dev. Session 3 gets gen-dev's final pack from run-1 and the newest partial pack of each other stage."""
+    r1 = _pulled(tmp_path / 'run-1', 'gen-dev.tar.gz', 'gen-heldout.partial.tar.gz')
+    r2 = _pulled(tmp_path / 'run-2', 'gen-heldout.partial.tar.gz', 'replay-dev.partial.tar.gz')
+    plan = _plan('plan.json')
+    new = B.resume_plan(plan, [r1, r2], tmp_path / 'run-3')
+    got = {Path(r).name: Path(lo) for lo, r in new['uploads'] if 'resume-' in r}
+    assert got == {'resume-gen-dev.tar.gz': r1 / 'gen-dev.tar.gz', 'resume-gen-heldout.tar.gz': r2 / 'gen-heldout.partial.tar.gz',
+                   'resume-replay-dev.tar.gz': r2 / 'replay-dev.partial.tar.gz'}
+
+
+def test_resume_plan_cli_takes_several_pull_folders(tmp_path):
+    r1 = _pulled(tmp_path / 'run-1', 'gen-dev.tar.gz')
+    r2 = _pulled(tmp_path / 'run-2', 'replay-dev.partial.tar.gz')
+    assert B.main(['resume-plan', '--plan', str(COLAB / 'plan.json'), '--pulled', str(r1), str(r2), '--local',
+                   str(tmp_path / 'run-3'), '--write', str(tmp_path / 'p.json')]) == 0
+    names = {Path(r).name for _, r in json.loads((tmp_path / 'p.json').read_text())['uploads']}
+    assert {'resume-gen-dev.tar.gz', 'resume-replay-dev.tar.gz'} <= names
 
 
 def test_restore_unpacks_into_out_and_drops_a_torn_last_line(tmp_path):
@@ -177,11 +203,8 @@ def test_restore_unpacks_into_out_and_drops_a_torn_last_line(tmp_path):
     assert lines == ['{"id": "1"}', '{"id": "2"}'] and any('torn' in x for x in log)
 
 
-def test_repair_refuses_a_bad_line_before_the_last(tmp_path):
-    p = tmp_path / 'x.jsonl'
-    p.write_text('{"id": 1}\nnot json\n{"id": 3}\n')
-    with pytest.raises(ValueError, match='line 2'):
-        B.repair_jsonl(p)
+def test_the_bundle_keeps_no_copy_of_generates_helpers():
+    assert not hasattr(B, 'repair_jsonl') and not hasattr(B, 'until_gate')
 
 
 # --- the budget -------------------------------------------------------------------------------------------------------------
@@ -275,6 +298,12 @@ def test_fit_rule(fit, minutes, left, stop):
     assert ok is (not stop) and why
 
 
+def test_a_finished_stage_is_not_the_next_stage():
+    proj = [dict(stage='gen-dev', minutes=0, unit=5), dict(stage='gen-heldout', minutes=400, unit=25)]
+    ok, why = B.fits(proj, 10, 'stage')
+    assert not ok and 'gen-heldout' in why
+
+
 def test_a_resumable_stage_starts_when_one_unit_fits():
     proj = [dict(stage='gen-heldout', minutes=400, unit=25), dict(stage='replay-dev', minutes=100, unit=4)]
     assert B.fits(proj, 30, 'stage')[0] and not B.fits(proj, 20, 'stage')[0]
@@ -310,18 +339,6 @@ def test_fake_summaries_validate_and_route():
 def test_reread_is_not_needed_when_the_gates_were_not_read():
     rep = report.build_report(B.fake_summaries(MIN_GATE - 1, 'inconclusive', commit='abc', card='L4'))
     assert rep['route']['row'] is None and B.reread_needed(rep) is False
-
-
-def _ex(i, ok):
-    return dict(id=str(i), finish_kind='stop', repeat_cycle=False, think_end=20_000 if ok else 100)
-
-
-def test_until_gate_uses_the_dev_census_w_recent():
-    stop = B.until_gate(_census('keep-1024', 0.3))
-    assert not stop([_ex(i, True) for i in range(MIN_GATE - 1)] + [_ex(99, False)])
-    assert stop([_ex(i, True) for i in range(MIN_GATE)])
-    with pytest.raises(ValueError, match='no development decision'):
-        B.until_gate(_census('stop', 0.01, 0.01))
 
 
 # --- the smoke's synthetic inputs -------------------------------------------------------------------------------------------
@@ -400,8 +417,10 @@ def test_load_fails_loudly_on_a_missing_weight(saved, tmp_path):
     bad = tmp_path / 'bad'
     shutil.copytree(d, bad)
     f = next(bad.glob('*.safetensors'))
-    w = load_file(f)
+    w = {k: v.clone() for k, v in load_file(f).items()}   # copies: Windows refuses to overwrite a mapped file
+    gc.collect()
     w.pop(next(k for k in w if k.endswith('layers.0.mlp.gate_proj.weight')))
+    f.unlink()
     save_file(w, f, metadata={'format': 'pt'})
     with pytest.raises(SystemExit, match='missing'):
         PF.load(bad, device='cpu')
@@ -489,3 +508,79 @@ def test_budget_cli_stops_with_3_when_a_unit_does_not_fit_the_session_or_the_sta
     assert _budget(tmp_path, 'gen-dev', (batch_min + B.MARGIN_MIN - 1) * 60, 600) == 3
     assert _budget(tmp_path, 'gen-dev', 3_600 * 10, batch_min - 1) == 3
     assert 'DOES NOT FIT' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('name, card, ok', [
+    ('NVIDIA L4', 'L4', True), ('NVIDIA L40S', 'L4', False), ('NVIDIA A100-SXM4-40GB', 'A100', True),
+    ('NVIDIA A100-SXM4-40GB', 'A10', False), ('Tesla T4', 'T4', True), ('NVIDIA L4', 'L40S', False)])
+def test_the_card_matches_by_whole_name_parts(name, card, ok):
+    assert B.card_matches(name, card) is ok
+
+
+def test_plan_stage_budgets_fit_the_session():
+    for name in ('plan.json', 'plan-dev.json'):
+        plan = _plan(name)
+        assert all(s['budget_min'] <= plan['max_minutes'] - B.MARGIN_MIN for s in plan['stages'])
+
+
+# --- generation through generate.main -----------------------------------------------------------------------------------
+
+EOS, PAD, THINK = 2, 0, 3
+
+
+class Tok:
+    """The calls generate.py makes on Qwen's tokenizer (transformers 5 returns a dict from apply_chat_template)."""
+    eos_token_id, pad_token_id = EOS, PAD
+
+    def apply_chat_template(self, conversation, **kw):
+        text = conversation[-1]['content']
+        return {'input_ids': [1] + [10 + ord(c) % 400 for c in text] + [4]}
+
+    def convert_tokens_to_ids(self, token):
+        return {'</think>': THINK}[token]
+
+
+def _pool_rows(long_id=None):
+    """OlympiadBench-shaped rows whose ids split exactly as SPLIT_COUNTS says; `long_id` gets the longest question."""
+    from phase1a.data import half_of
+    dev, held = SPLIT_COUNTS['olympiadbench']
+    out, n, i = [], {'dev': 0, 'heldout': 0}, 0
+    while n['dev'] < dev or n['heldout'] < held:
+        h = half_of(i)
+        if n[h] < (dev if h == 'dev' else held):
+            n[h] += 1
+            out.append({'id': i, 'question': 'q' * (500 if i == long_id else 5 + i % 7)})
+        i += 1
+    return out
+
+
+def test_longest_prompt_comes_from_the_development_half_only():
+    from phase1a.data import half_of
+    rows = _pool_rows()
+    held = next(r['id'] for r in rows if half_of(r['id']) == 'heldout')
+    rows = _pool_rows(long_id=held)                       # the longest question of the pool is held-out
+    qid, prompt = PF.longest_dev_prompt(Tok(), loader=lambda *a: rows)
+    assert half_of(qid) == 'dev'
+    dev_lens = [len(r['question']) for r in rows if half_of(r['id']) == 'dev']
+    assert len(prompt) == max(dev_lens) + 2 + len('\n\n') + len(__import__('phase1a.constants').constants.PROMPT_SUFFIX)
+
+
+def test_gen_runs_generate_main_with_a_timed_model_and_logs_the_step_times(tmp_path):
+    model = tiny_model(seed=6)
+    timing = tmp_path / 'timing.txt'
+    rc = PF.gen(['--pool', 'olympiadbench', '--half', 'dev', '--limit', '4', '--out', str(tmp_path), '--batch-size', '2',
+                 '--card', 'CPU', '--device', 'cpu'], load=lambda device: (model, Tok()), loader=lambda *a: _pool_rows(),
+                cap=6, timing=timing)
+    assert rc == 0 and len((tmp_path / 'gen' / 'olympiadbench-dev.jsonl').read_text().splitlines()) == 4
+    g = B.parse_timing(timing.read_text())['gen']
+    assert len(g) == 1 and g[0]['batch'] == 2 and g[0]['rows'] == 4 and g[0]['steps'] <= 6
+
+
+def test_gen_stops_with_3_on_a_development_census_that_stopped(tmp_path):
+    cen = tmp_path / 'dev.json'
+    cen.write_text(json.dumps(_census('stop', 0.01, 0.01)))
+    rc = PF.gen(['--pool', 'olympiadbench', '--half', 'heldout', '--until-exercised', str(MIN_GATE), '--census-dev', str(cen),
+                 '--out', str(tmp_path), '--batch-size', '2', '--card', 'CPU', '--device', 'cpu'],
+                load=lambda device: (_ for _ in ()).throw(AssertionError('no model is loaded for a stopped census')),
+                loader=lambda *a: _pool_rows(), cap=6, timing=None)
+    assert rc == 3
