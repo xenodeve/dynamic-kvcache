@@ -51,7 +51,7 @@ def test_a_sparse_arm_at_small_m_moves_the_logits_but_stays_close(run, name):
 
 def test_a_quantised_dense_arm_attends_over_the_quantised_kv(run):
     model, tokens = run
-    r = arms.replay(model, tokens, T0, STEPS, arms.ARMS['E2'], **SMALL)
+    r = arms.replay(model, tokens, T0, STEPS, arms.ARMS['E2'], keep_kv=True, **SMALL)
     for k, v in r.kv.values():                  # the fp32 KV the arm attended over at the last step
         assert torch.equal(k, qdq(k, 'q8_0')) and torch.equal(v, qdq(v, 'q8_0'))
     dense = _logits(model, tokens, arms.ARMS['E1'])
@@ -67,3 +67,19 @@ def test_selections_are_logged_per_step_and_layer(run):
     assert all(len(s) == STEPS and all(len(x) == 3 for x in s) for s in r.selected.values())
     assert set(r.misses) == {3, 7} and all(len(m) == STEPS for m in r.misses.values())
     assert all(0 <= x <= 3 for m in r.misses.values() for x in m[1:])
+
+
+def test_decode_unregisters_its_attention_and_keeps_no_kv_by_default(run):
+    from transformers import AttentionInterface
+    model, tokens = run
+    before = set(AttentionInterface._global_mapping)
+    r = arms.replay(model, tokens, T0, STEPS, arms.ARMS['E6'], **SMALL)
+    assert set(AttentionInterface._global_mapping) == before
+    assert r.kv == {}
+
+
+def test_a_chunked_prefill_through_the_sdpa_path_is_refused():
+    q = torch.zeros(1, 4, 3, 8)
+    kv = torch.zeros(1, 2, 5, 8)
+    with pytest.raises(ValueError):
+        arms._sdpa(q, kv, kv, 1.0)
