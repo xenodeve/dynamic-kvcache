@@ -35,6 +35,7 @@ from phase1a.constants import (
     HF_REV,
     L_FULL,
     N_KV_HEADS,
+    N_Q_HEADS,
     PRIMARY,
     PROMPT_SUFFIX,
     REREAD,
@@ -58,7 +59,7 @@ HF_SAMPLING = {k: v for k, v in SAMPLING.items() if k != 'presence_penalty'}   #
 # mask and runs repeat_kv at full T, so it prefills in chunks of at least PREFILL_CHUNK, raised past the longest left pad.
 PREFILL_CHUNK = 4_096
 KV_TOKEN_BYTES = 2 * L_FULL * N_KV_HEADS * HEAD_DIM * 2   # K and V of every full-attention layer, bf16: 32 KiB per token
-PREFILL_ROW_BYTES = 2 ** 28                              # the chunked-prefill transient per row, 0.25 GiB
+REPEAT_TOKEN_BYTES = 2 * N_Q_HEADS * HEAD_DIM * 2         # repeat_kv's K and V copies to every query head, bf16: 16 KiB
 
 
 def _hf_load(repo, split, revision):
@@ -334,7 +335,7 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
             if len(seq) != r['n_prompt'] + r['n_gen']:
                 raise ValueError(f"continue: {r['id']} has {len(seq)} tokens, its record {r['n_prompt']} + {r['n_gen']}")
         gc = sampling_config(new_cap - min(r['n_gen'] for r in batch), pad, eos)
-        gc.prefill_chunk_size = max(PREFILL_CHUNK, max(map(len, seqs)) - min(map(len, seqs)) + 1)
+        gc.prefill_chunk_size = prefill_chunk([len(q) for q in seqs])
         log(f"continuation batch {i}: ids {[r['id'] for r in batch]} n_gen {[r['n_gen'] for r in batch]} "
             f'prefill_chunk_size={gc.prefill_chunk_size}; ' + sampling_header(gc))
         torch.manual_seed(SEED)
@@ -362,10 +363,20 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
     return [done[r['id']] for r in rows]
 
 
-def cont_batch_fits(batch, n_prompt_max, new_cap, total_bytes, weights_bytes):
-    """The weights plus, per row, the full-attention KV at n_prompt_max + new_cap tokens and the chunked-prefill transient
-    fit in `total_bytes`. Derived (#48 review), not measured: the Gated DeltaNet states and allocator slack are not counted."""
-    return weights_bytes + batch * (KV_TOKEN_BYTES * (n_prompt_max + new_cap) + PREFILL_ROW_BYTES) <= total_bytes
+def prefill_chunk(lengths):
+    """The continuation's prefill chunk for rows of these stored lengths: PREFILL_CHUNK, raised past the longest left pad."""
+    return max(PREFILL_CHUNK, max(lengths) - min(lengths) + 1)
+
+
+def cont_batch_fits(batch, prefill_tokens, row_tokens, chunk, total_bytes, weights_bytes):
+    """The weights plus, per row, the full-attention KV at `row_tokens` (the padded width + max_new_tokens) and the chunked
+    prefill's transient at `prefill_tokens`: repeat_kv's K and V copies to every query head and the chunk's bool mask, fit in
+    `total_bytes`. Derived (#48 review), not measured. The prefill and decode peaks are summed, which is conservative; the
+    Gated DeltaNet states and allocator slack are not counted. Risk not counted: if SDPA falls back to the math kernel for a
+    bool mask at HEAD_DIM 256, the scores are N_Q_HEADS x chunk x T per row, several GiB. The first L4 continuation batch's
+    peak is the measurement; lowering PREFILL_CHUNK is the lever."""
+    per_row = KV_TOKEN_BYTES * row_tokens + (REPEAT_TOKEN_BYTES + chunk) * prefill_tokens
+    return weights_bytes + batch * per_row <= total_bytes
 
 
 def until_exercised(n, w_recent):
@@ -391,13 +402,16 @@ def _continue_capped(a, load_model, log):
     if capped:
         model, tokenizer = load_model(a.device)
         if a.card_gib is not None:
-            n_prompt = max(r['n_prompt'] for r in capped)
+            lengths = [r['n_prompt'] + r['n_gen'] for r in capped]                 # bounds for every batch of these rows
+            prefill = max(lengths)
+            row = prefill + a.new_cap - min(r['n_gen'] for r in capped)
+            chunk = prefill_chunk(lengths)
             weights = sum(p.numel() * p.element_size() for p in model.parameters())
             total = a.card_gib * 2 ** 30
-            fits = [b for b in range(1, a.batch_size + 1) if cont_batch_fits(b, n_prompt, a.new_cap, total, weights)]
+            fits = [b for b in range(1, a.batch_size + 1) if cont_batch_fits(b, prefill, row, chunk, total, weights)]
             if a.batch_size not in fits:
-                raise SystemExit(f'--batch-size {a.batch_size} does not fit {a.card_gib} GiB at n_prompt {n_prompt} + new_cap '
-                                 f'{a.new_cap}; largest batch that fits: {max(fits, default=0)}')
+                raise SystemExit(f'--batch-size {a.batch_size} does not fit {a.card_gib} GiB at prefill {prefill}, row {row}, '
+                                 f'chunk {chunk}; largest batch that fits: {max(fits, default=0)}')
         continue_rows(model, tokenizer, capped, lambda r: np.load(Path(a.out) / r['tok']), new_cap=a.new_cap,
                       batch_size=a.batch_size, out=a.out, card=a.card, log=log)
     return 0
