@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A q8_0 / q4_0 quantise-dequantise (2026-12-03), branch `pr/50-quant`
+
+**Goal:** plan D's quantised KV for E2, E3, E6, E7 (#50).
+
+**Shipped:** `phase1a/quant.py`: `qdq` / `qdq_` in 32-value blocks with one fp16 scale, bitwise equal to gguf-py 0.19.0 on random, zero, tie, large, tiny and bf16 inputs; refuses non-finite input.
+
+**Validation:** red (import) then green; review on the implementer's branch with fixes applied; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A harness scaffold (2026-12-03), branch `feat/50-scaffold`
 
 **Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
