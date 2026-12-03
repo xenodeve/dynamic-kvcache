@@ -7,17 +7,20 @@ from pathlib import Path
 import pytest
 
 from phase1a import report
-from phase1a.constants import MIN_GATE, g1_miss_budget
-from phase1a.schema import ARMS
+from phase1a.constants import MIN_GATE, STOP_EXIT, g1_miss_budget
+from phase1a.data import hash_order
+from phase1a.schema import ARMS, validate_census
 
 PLAN = Path(__file__).resolve().parents[2] / 'docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md'
 BUILD = '4B bf16 · HF transformers · 5060 Ti'
+RANK = {q: r for r, q in enumerate(hash_order([str(i) for i in range(1000)]))}   # one hash order for every fixture id
 
 
 def rep(i, *, kl=None, misses=(3.0, 3.0), stratum='gate', half='heldout', pool='olympiadbench', l_bin='16-20K',
-        build=BUILD, commit='abc123', w_recent=1024):
+        build=BUILD, commit='abc123', w_recent=1024, rank=None):
     kl = dict.fromkeys(ARMS, 1.0) | (kl or {})
-    return dict(pool=pool, id=str(i), half=half, stratum=stratum, window_start=16388, window_end=16900, l_bin=l_bin,
+    return dict(pool=pool, id=str(i), half=half, rank=RANK[str(i)] if rank is None else rank, stratum=stratum,
+                window_start=16388, window_end=16900, l_bin=l_bin,
                 w_recent=w_recent, kl_mean=kl, kl_p99=dict.fromkeys(ARMS, 2.0), misses_mean={'E6': misses[0], 'E7': misses[1]},
                 harness_commit=commit, build=build, card='5060 Ti', invariants={'partition': True})
 
@@ -308,15 +311,79 @@ def test_the_re_read_must_be_another_pool():
         report.build_report(gate_rows(lower=dict(E6=25)), gate_rows())
 
 
+def write_replay(d, rows):
+    """The replay layout: one <pool>-<id>.json summary per question."""
+    d.mkdir()
+    for r in rows:
+        (d / f"{r['pool']}-{r['id']}.json").write_text(json.dumps(r), encoding='utf-8')
+    return d
+
+
+def census_for(rows):
+    """A held-out census whose gate set is exactly these rows."""
+    crows = [dict(pool=r['pool'], id=r['id'], half=r['half'], rank=r['rank'], stratum='gate', window_start=r['window_start'],
+                  window_end=r['window_end'], l_bin=r['l_bin'], ngram8_ratio=0.9, exercised_1024=True, exercised_512=True)
+             for r in rows]
+    return validate_census(dict(rows=crows, w_recent=1024, decision='keep-1024', r=0.5, r_prime=None,
+                                gate_ids=[r['id'] for r in rows], reason='r x 332 >= 40'))
+
+
+def test_rank_must_follow_the_hash_order_and_be_distinct():
+    rows = gate_rows()
+    a, b = sorted(rows, key=lambda r: r['rank'])[:2]
+    a['rank'], b['rank'] = b['rank'], a['rank']                          # ranks no longer increase in hash order
+    with pytest.raises(ValueError):
+        report.build_report(rows)
+    rows = gate_rows()
+    rows[1]['rank'] = rows[0]['rank']
+    with pytest.raises(ValueError):
+        report.build_report(rows)
+
+
+def test_the_gate_rows_read_are_exactly_the_census_gate_set():
+    rows = gate_rows()
+    assert report.build_report(rows, census=census_for(rows))['main']['n'] == MIN_GATE
+    with pytest.raises(ValueError):                                      # a gate row the census does not name
+        report.build_report(rows, census=census_for(rows[1:]))
+    with pytest.raises(ValueError):                                      # a census gate id with no replay row
+        report.build_report(rows[1:], census=census_for(rows))
+    other = census_for(rows)
+    other['rows'][0]['rank'] += 1000                                     # same ids, another rank
+    with pytest.raises(ValueError):
+        report.build_report(rows, census=other)
+
+
+def test_cli_reads_the_census_file(tmp_path):
+    rows = gate_rows()
+    (tmp_path / 'census.json').write_text(json.dumps(census_for(rows[1:])), encoding='utf-8')
+    with pytest.raises(ValueError):
+        report.main(['--replay', str(write_replay(tmp_path / 'replay', rows)), '--census', str(tmp_path / 'census.json'),
+                     '--out', str(tmp_path / 'report')])
+
+
+def test_load_reads_one_pool_id_json_per_question(tmp_path):
+    rows = gate_rows(3)
+    d = write_replay(tmp_path / 'replay', rows)
+    assert sorted(r['id'] for r in report.load(d)) == ['0', '1', '2']
+    (d / 'olympiadbench-9.json').write_text(json.dumps(rows[0]), encoding='utf-8')   # name and content disagree
+    with pytest.raises(ValueError):
+        report.load(d)
+
+
+def test_cli_stops_with_stop_exit_when_the_gates_are_not_read(tmp_path):
+    out = tmp_path / 'report'
+    with pytest.raises(SystemExit) as e:
+        report.main(['--replay', str(write_replay(tmp_path / 'replay', gate_rows(MIN_GATE - 1))), '--out', str(out)])
+    assert e.value.code == STOP_EXIT
+    assert 'gates not read' in json.loads((out / 'report.json').read_text(encoding='utf-8'))['route']['note']
+    assert 'gates not read' in (out / 'report.md').read_text(encoding='utf-8')
+
+
 def test_cli_writes_json_and_markdown(tmp_path):
-    main, rr = tmp_path / 'replay', tmp_path / 'replay-reread'
-    main.mkdir()
-    rr.mkdir()
     rows = gate_rows(lower=dict(E6=25))                                  # E6 inconclusive -> the re-read
     rows += [rep(100 + i, stratum='capped', l_bin='>32K') for i in range(2)]
-    (main / 'olympiadbench-heldout.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
-    rrows = gate_rows(pool='aime')
-    (rr / 'aime-heldout.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rrows), encoding='utf-8')
+    main = write_replay(tmp_path / 'replay', rows)
+    rr = write_replay(tmp_path / 'replay-reread', gate_rows(pool='aime'))
     out = tmp_path / 'report'
     report.main(['--replay', str(main), '--reread', str(rr), '--out', str(out)])
     rj = json.loads((out / 'report.json').read_text(encoding='utf-8'))
