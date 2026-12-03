@@ -491,9 +491,19 @@ def test_the_census_reports_how_many_continued_rows_still_hit_the_cont_cap(tmp_p
     """#91 follow-up: the census log says how many rows were continued and how many of them still hit CONT_CAP."""
     recs, capped = capped_dev(tmp_path)
     c, = write_cont(tmp_path / 'cont-dev' / 'gen', [capped])               # write_cont leaves it at the cap: 'length'
-    assert census.cont_counts(census.merged_records([tmp_path / 'gen-dev' / 'gen', tmp_path / 'cont-dev' / 'gen'],
-                                                    'olympiadbench', 'dev')) == dict(continued=1, at_cont_cap=1, loops=0)
-    assert census.cont_counts(recs) == dict(continued=0, at_cont_cap=0, loops=0)
+    merged = census.merged_records([tmp_path / 'gen-dev' / 'gen', tmp_path / 'cont-dev' / 'gen'], 'olympiadbench', 'dev')
+    assert census.cont_counts(merged) == dict(continued=1, at_cont_cap=1, cont_looped=0, loops=0)
+    assert census.cont_counts(recs) == dict(continued=0, at_cont_cap=0, cont_looped=0, loops=0)
     assert census.main(['--gen', str(tmp_path / 'gen-dev' / 'gen'), '--cont', str(tmp_path / 'cont-dev' / 'gen'),
                         '--pool', 'olympiadbench', '--half', 'dev', '--out', str(tmp_path / 'c')]) == 0
     assert f'continuation: 1 rows continued to {CONT_CAP}; 1 still at {CONT_CAP}' in capsys.readouterr().out
+
+
+def test_a_row_that_loops_during_continuation_is_not_a_loop_left_at_cap_nor_at_the_cont_cap(tmp_path):
+    """#91 review: `loops` counts first-pass loop rows only (left at CAP, not continued); a continued row that loops is
+    counted apart, and `at_cont_cap` holds continued rows that hit CONT_CAP without a loop."""
+    first = rec('capped', 'a', tok='gen-dev/gen/tok/olympiadbench-a.npy', repeat_cycle=True, loop_at=N_PROMPT + 100)
+    looped = rec('capped', 'b', n_gen=CONT_CAP, repeat_cycle=True, loop_at=N_PROMPT + 40_000,
+                 tok=f'cont-dev/gen/tok/olympiadbench-b.c{CONT_CAP}.npy')
+    at_cap = rec('capped', 'c', n_gen=CONT_CAP, tok=f'cont-dev/gen/tok/olympiadbench-c.c{CONT_CAP}.npy')
+    assert census.cont_counts([first, looped, at_cap]) == dict(continued=2, at_cont_cap=1, cont_looped=1, loops=1)

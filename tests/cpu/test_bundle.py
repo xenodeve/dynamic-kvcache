@@ -1027,3 +1027,27 @@ def test_the_smoke_records_the_nvidia_smi_peak_of_the_largest_t_replay_alone():
     smoke = _branch('smoke')
     assert 'long-vram.txt' in smoke
     assert smoke.index('n0=$(wc -l < $O/vram.csv)') < smoke.index('run $O/replay-long.log') < smoke.index('long-vram.txt')
+
+
+L4_LONG = 'replay olympiadbench-x T=45327 steps=512 arms=7 seconds=371.0 peak_gb={a} reserved_gb={r}'
+
+
+@pytest.mark.parametrize('alloc, reserved, smi, ok', [
+    (19.83, 21.0, 22528, True),                      # every bound met exactly
+    (19.84, 20.0, 21000, False), (19.0, 21.01, 21000, False), (19.0, 20.0, 22529, False),
+    (19.0, 20.0, None, False)])                      # no nvidia-smi sample over the replay: fail closed
+def test_the_l4_long_replay_passes_only_under_all_three_bounds(alloc, reserved, smi, ok):
+    """#91 review: the L4 smoke fails closed at T 45,327: allocated <= 19.83 GiB, reserved <= 21.0 GiB, nvidia-smi over
+    that replay <= 22,528 MiB; the message prints all three values."""
+    vram = f"replay-long nvidia-smi peak: {'' if smi is None else smi} MiB"
+    got, msg = B.long_peak_check(L4_LONG.format(a=alloc, r=reserved), vram)
+    assert got is ok
+    assert f'allocated {alloc}' in msg and f'reserved {reserved}' in msg and 'nvidia-smi' in msg
+
+
+def test_the_l4_smoke_stops_on_the_long_peak_check():
+    smoke = _branch('smoke')
+    i = smoke.index('long-vram.txt')
+    check = smoke.index('long-peak', i)
+    assert 'if [ "$CARD" = L4 ]' in smoke[i:check + 200]
+    assert '> $O/STOP; exit 3' in smoke[check:check + 300]
