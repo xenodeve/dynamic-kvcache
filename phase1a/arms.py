@@ -78,8 +78,8 @@ def _dense(q, k, v, scaling):
 class ArmAttention:
     """The attention function for one arm over one window; holds the per-question precompute and the step logs."""
 
-    def __init__(self, arm, pre: Prefill, inv, *, t_end, P, sink, w_recent, M):
-        self.arm, self.inv, self.P, self.sink, self.w, self.M = arm, inv, P, sink, w_recent, M
+    def __init__(self, arm, pre: Prefill, inv, *, t_end, P, sink, w_recent, M, check=True):
+        self.arm, self.inv, self.P, self.sink, self.w, self.M, self.check = arm, inv, P, sink, w_recent, M, check
         self.res = Result(logits=torch.empty(0))
         self.prev, self.box, self.summ, self.shadow = {}, {}, {}, {}
         ids, _ = pages.layout(t_end, w_recent, P, sink)
@@ -126,7 +126,7 @@ class ArmAttention:
 
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
-        ids, tail = pages.layout(T, self.w, self.P, self.sink)
+        ids, tail = pages.layout(T, self.w, self.P, self.sink, device=k.device)
         n = len(ids)
         if self.arm.select == 'oracle':
             _, w = _dense(q, k, v, scaling)
@@ -138,15 +138,15 @@ class ArmAttention:
             u = bound.bound(q.float(), box, self.inv)
             sel = pages.top_m(bound.page_score(u, k.shape[0], self.arm.agg), self.M)
         ks, vs = (s[:, :n] for s in self.summ[layer])
-        em = pages.exact_mask(T, ids, sel, tail, self.P, self.sink)
+        exact = pages.exact_index(T, ids, sel, tail, self.P, self.sink)
         cold = foveated.cold_mask(ids, sel)
-        out, rho = foveated.sparse_attention(q, k, v, em, ks, vs, cold, scaling, self.P, ids=ids)
+        out, rho = foveated.sparse_attention(q, k, v, exact, ks, vs, cold, scaling, self.P, ids=ids, check=self.check)
         chosen = ids[sel]
         prev = self.prev.get(layer)
-        self.res.misses.setdefault(layer, []).append(None if prev is None else pages.misses(chosen, prev))
+        self.res.misses.setdefault(layer, []).append(None if prev is None else pages.misses_reuse(chosen, prev)[0])
         self.prev[layer] = chosen
-        self.res.selected.setdefault(layer, []).append(chosen.tolist())
-        self.res.rho.setdefault(layer, []).append(float(rho.max()))
+        self.res.selected.setdefault(layer, []).append(chosen)
+        self.res.rho.setdefault(layer, []).append(rho.amax())
         return out
 
 
@@ -166,11 +166,11 @@ def prefill(model, tokens, t0) -> Prefill:
     return Prefill(cache, k_pre, v, t0)
 
 
-def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN) -> Result:
+def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True) -> Result:
     """Teacher-forced decode on a copy of the prefill cache: step i feeds the input at position t0 + i, so the window is
     input positions [t0, t0 + steps) (plan D: t0 = window_start); logits[i] is the prediction after position t0 + i."""
     inv = rope.inv_freq(model.config)
-    att = ArmAttention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M)
+    att = ArmAttention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M, check=check)
     name = register_attention(att)
     old = model.config._attn_implementation
     model.config._attn_implementation = name
@@ -183,8 +183,12 @@ def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_re
                 out.append(o.logits[0, -1].float())
     finally:
         model.config._attn_implementation = old
-    att.res.logits = torch.stack(out)
-    return att.res
+    res = att.res
+    res.logits = torch.stack(out)
+    res.selected = {ly: [s.tolist() for s in v] for ly, v in res.selected.items()}       # to the host once, at the end
+    res.misses = {ly: [None if m is None else int(m) for m in v] for ly, v in res.misses.items()}
+    res.rho = {ly: [float(r) for r in v] for ly, v in res.rho.items()}
+    return res
 
 
 def replay(model, tokens, t0, steps, arm, **kw) -> Result:
