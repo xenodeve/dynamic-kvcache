@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A pages and Foveated Summary (2026-12-03), branch `pr/50-pages`
+
+**Goal:** plan D's page layout, Oracle, cold pages under the Strict Partition Invariant, and plan F's selection metrics (#50).
+
+**Shipped:** `phase1a/pages.py` (layout, top-M, Oracle, misses and reuse, Mass Recall, granularity) and `phase1a/foveated.py` (summaries, sparse attention with one softmax over exact tokens and cold summaries, S1), sync-free and device-following.
+
+**Validation:** red then green in two rounds; all pages selected equals dense; partition perturbation tests; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A harness scaffold (2026-12-03), branch `feat/50-scaffold`
 
 **Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
