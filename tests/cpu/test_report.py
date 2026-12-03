@@ -435,3 +435,101 @@ def test_the_cli_writes_the_report_with_an_unread_re_read_census(tmp_path):
     rep_ = report.main(['--replay', str(main_dir), '--reread-census', str(cen), '--out', str(tmp_path / 'out')])
     assert rep_['route']['reading'] == 'main, re-read unread'
     assert (tmp_path / 'out' / 'report.md').exists()
+
+
+# --- the exploratory development reading (#84): read before held-out is bought ------------------------------------------
+
+def dev_rows(e3_lower, e4_lower, ties=0, **kw):
+    """Development gate rows: E3 below E4 on e3_lower questions, E4 below E3 on e4_lower, equal on ties."""
+    n = e3_lower + e4_lower + ties
+    return [rep(i, half='dev', kl=dict(E3=1.0, E4=1.5 if i < e3_lower else 0.5 if i < e3_lower + e4_lower else 1.0), **kw)
+            for i in range(n)]
+
+
+def test_exploratory_dev_stops_when_e3_leads_under_the_mirrored_rule():
+    x = report.exploratory_dev(dev_rows(26, 14))
+    assert x['label'] == 'exploratory, not a gate' and x['n'] == 40
+    m, f = x['mirrored'], x['forward']
+    assert (m['wins'], m['losses'], m['ties'], m['n_eff']) == (26, 14, 0, 40)
+    assert m['p'] == pytest.approx(sum(math.comb(40, k) for k in range(26, 41)) / 2 ** 40)
+    assert m['p'] == pytest.approx(0.0403, abs=1e-4) and m['outcome'] == 'pass'
+    assert (f['wins'], f['losses'], f['ties']) == (14, 26, 0)
+    assert f['p'] == pytest.approx(sum(math.comb(40, k) for k in range(14, 41)) / 2 ** 40)
+    assert x['outcome'] == 'stop' and x['next'] == 'held-out is not bought; the result goes back to #41'
+
+
+@pytest.mark.parametrize('e3, e4, ties', [
+    (14, 26, 0),        # E4 leads: G2's own direction
+    (25, 15, 0),        # E3 ahead by 10 but p = 0.0769: inconclusive, not a stop
+    (21, 20, 0),        # E3 ahead by one: G2's forward rule says 'stop', the mirrored rule does not
+    (3, 0, 0),          # lead 3, p = 0.125
+    (0, 0, 40),         # every question tied
+])
+def test_exploratory_dev_continues_unless_the_mirrored_rule_passes(e3, e4, ties):
+    x = report.exploratory_dev(dev_rows(e3, e4, ties))
+    assert x['outcome'] == 'continue' and x['mirrored']['outcome'] != 'pass'
+    assert x['n'] == e3 + e4 + ties and x['mirrored']['ties'] == ties
+    if (e3, e4) == (21, 20):
+        assert x['forward']['outcome'] == 'stop'
+
+
+def test_exploratory_dev_reads_only_development_gate_rows():
+    rows = dev_rows(26, 14)
+    rows += [rep(100 + i, half='dev', stratum='capped', l_bin='>32K', kl=dict(E4=5.0)) for i in range(5)]
+    rows += [rep(200 + i, half='heldout', kl=dict(E4=5.0)) for i in range(5)]
+    x = report.exploratory_dev(rows)
+    assert x['n'] == 40 and (x['mirrored']['wins'], x['mirrored']['losses']) == (26, 14) and x['outcome'] == 'stop'
+
+
+def test_exploratory_dev_with_no_development_gate_row_continues_with_a_note():
+    x = report.exploratory_dev([rep(100 + i, half='dev', stratum='capped', l_bin='>32K') for i in range(2)])
+    assert x['outcome'] == 'continue' and x['n'] == 0 and x['label'] == 'exploratory, not a gate'
+    assert x['forward'] is None and x['mirrored'] is None and 'no exercised development question' in x['note']
+
+
+def test_exploratory_dev_refuses_rows_that_would_pool():
+    rows = dev_rows(26, 14)
+    rows[-1] = rep(39, half='dev', commit='def456')
+    with pytest.raises(ValueError):
+        report.exploratory_dev(rows)
+
+
+def test_cli_exploratory_dev_stops_with_stop_exit_and_writes_its_files(tmp_path):
+    out = tmp_path / 'dev-read'
+    with pytest.raises(SystemExit) as e:
+        report.main(['--exploratory-dev', '--replay', str(write_replay(tmp_path / 'replay', dev_rows(26, 14))), '--out', str(out)])
+    assert e.value.code == STOP_EXIT
+    x = json.loads((out / 'exploratory.json').read_text(encoding='utf-8'))
+    assert x['outcome'] == 'stop' and x['n'] == 40
+    md = (out / 'exploratory.md').read_text(encoding='utf-8')
+    assert 'exploratory, not a gate' in md and 'goes back to #41' in md
+    assert 'goes back to #41' in (out / 'STOP').read_text(encoding='utf-8')
+
+
+def test_cli_exploratory_dev_continues_with_exit_0_and_no_stop_file(tmp_path):
+    out = tmp_path / 'dev-read'
+    x = report.main(['--exploratory-dev', '--replay', str(write_replay(tmp_path / 'replay', dev_rows(14, 26))), '--out', str(out)])
+    assert x['outcome'] == 'continue'
+    assert (out / 'exploratory.json').exists() and (out / 'exploratory.md').exists() and not (out / 'STOP').exists()
+    assert not (out / 'report.json').exists()
+
+
+def test_the_final_report_carries_the_exploratory_reading_without_changing_the_gates_or_route():
+    rows = gate_rows(lower=dict(E6=25))
+    base = report.build_report(rows)
+    with_dev = report.build_report(rows, dev_rows=dev_rows(14, 26))
+    assert with_dev['exploratory_dev']['outcome'] == 'continue' and with_dev['exploratory_dev']['n'] == 40
+    assert {k: v for k, v in with_dev.items() if k != 'exploratory_dev'} == base
+    md = report.to_markdown(with_dev)
+    assert 'exploratory, not a gate' in md and 'exploratory' not in report.to_markdown(base).lower()
+
+
+def test_cli_dev_replay_adds_the_exploratory_reading_to_the_report(tmp_path):
+    main_dir = write_replay(tmp_path / 'replay', gate_rows())
+    dev_dir = write_replay(tmp_path / 'replay-dev', dev_rows(14, 26))
+    out = tmp_path / 'report'
+    rep_ = report.main(['--replay', str(main_dir), '--dev-replay', str(dev_dir), '--out', str(out)])
+    assert rep_['route']['row'] == 1
+    rj = json.loads((out / 'report.json').read_text(encoding='utf-8'))
+    assert rj['exploratory_dev']['label'] == 'exploratory, not a gate' and rj['route'] == rep_['route']
+    assert 'exploratory, not a gate' in (out / 'report.md').read_text(encoding='utf-8')
