@@ -22,7 +22,8 @@ SELECTORS = ('E6', 'E7')                             # G1 reads the selector's o
 FAILS = frozenset({'stop', 'not passed'})
 UNIFORM = ('pool', 'build', 'card', 'harness_commit', 'w_recent')
 SHARED = ('build', 'harness_commit', 'w_recent')     # C5 / slice 7: the re-read runs at the main reading's W_recent and commit
-NOT_PASSED = 'not passed: no Phase 0 PRD follows, and the result goes back to #41 (plan G2)'
+G2_NEXT = 'no Phase 0 PRD follows, and the result goes back to #41'
+NOT_PASSED = f'not passed: {G2_NEXT} (plan G2)'
 G1_BUDGET = round(g1_miss_budget(), 2)               # plan G: "<= 5.05"
 BIN_NAMES = tuple(name for _, _, name in L_BINS)
 PCT_METHOD = 'linear'                                # numpy.percentile
@@ -145,8 +146,19 @@ def _table(o, g1_outcomes):
     return 3, None
 
 
+def _read_by_table(o):
+    """The gates _table reads: E4; E6 when E4 passes; E7 when E6 then fails."""
+    if o['E4'] != 'pass':
+        return ('E4',)
+    return ('E4', 'E6') if o['E6'] not in FAILS else ('E4', 'E6', 'E7')
+
+
 def _row(row, carrier, g1_outcomes, reading, outcomes, note):
     meaning, nxt = ROWS[row] if row else (None, None)
+    # Plan G2: "A second inconclusive counts as **not passed**: no Phase 0 PRD follows, and the result goes back to #41."
+    # So a gate the route reads that ends not passed replaces the row's Next (row 2's Phase 0 PRD included).
+    if row and any(outcomes[a] == 'not passed' for a in _read_by_table(outcomes)):
+        nxt = G2_NEXT
     return dict(row=row, meaning=meaning, next=nxt, carrier=carrier, g1=g1_outcomes[carrier] if carrier else None,
                 reading=reading, outcomes=outcomes, note=note)
 
