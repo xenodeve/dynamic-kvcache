@@ -133,9 +133,7 @@ class ArmAttention:
             mass = pages.page_mass(w.reshape(q.shape[0], T), ids, self.P)
             sel = pages.oracle(mass, self.M)
         else:
-            b = self.box[layer]
-            box = bound.Boxes(b.kmin[:, :n], b.kmax[:, :n], b.r[:, :n], b.pos_mid[:n], b.slack)
-            u = bound.bound(q.float(), box, self.inv)
+            u = bound.bound(q.float(), self.box[layer].first(n), self.inv)
             sel = pages.top_m(bound.page_score(u, k.shape[0], self.arm.agg), self.M)
         ks, vs = (s[:, :n] for s in self.summ[layer])
         exact = pages.exact_index(T, ids, sel, tail, self.P, self.sink)
