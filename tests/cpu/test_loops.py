@@ -59,8 +59,9 @@ def test_first_loop_checks_every_16_tokens():
 
 def test_first_loop_after_a_non_cyclic_prefix():
     gen = list(range(100, 200)) + [1, 2, 3] * 40
-    # the cycle has 20 rounds once 60 tokens of it are in: index 159; next check at 175
-    assert first_loop(gen) == 175
+    # 20 rounds of period 3 are in at index 159, itself a check (the 160th token); one token earlier is not
+    assert first_loop(gen) == 159
+    assert first_loop(gen[:159]) is None
 
 
 def test_first_loop_none_without_a_cycle():
