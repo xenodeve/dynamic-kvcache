@@ -603,3 +603,10 @@ def test_the_smoke_fails_on_any_allocator_oom_retry():
     import pathlib
     vm = pathlib.Path(__file__).resolve().parents[2] / 'colab' / 'vm.sh'
     assert 'memory allocation failed with OOM' in vm.read_text(encoding='utf-8')
+
+
+def test_setup_does_not_build_causal_conv1d():
+    # run-dev-1: the source build ran into its 900 s timeout; the kernel set stays the torch fallback, fixed per run
+    import pathlib
+    vm = pathlib.Path(__file__).resolve().parents[2] / 'colab' / 'vm.sh'
+    assert 'install --no-deps --no-build-isolation causal-conv1d' not in vm.read_text(encoding='utf-8')

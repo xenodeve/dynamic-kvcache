@@ -73,7 +73,7 @@ amended in the bundle PR (the maintainer's commit).
 - **Build label:** `4B bf16 · HF transformers · L4`. It is never pooled with the 5060 Ti or any other card.
 - **Weights:** `Qwen/Qwen3.5-4B` @ `851bf6e8`, bf16. The sha256 of every downloaded file is written to `setup/model.sha`.
 - **Software:** `transformers` 5.14.1 and the VM's own CUDA torch, whose version is checked unchanged after pip.
-- **Optional kernels:** `flash-linear-attention` with `fla-core`, and `causal-conv1d`, if they install. A resumed session
+- **Optional kernels:** `flash-linear-attention` with `fla-core`, if they install; `causal-conv1d` is not built (#78), so the DeltaNet fast path is off (the torch fallback, fixed for the run). A resumed session
   must load the same ones as gen-dev did. `setup/assert.log` records
   whether the DeltaNet fast path is ON or OFF, and that is part of the environment.
 - **Harness:** the commit in `MANIFEST.json`, checked file by file on the VM. Slice 6 and the re-read refuse any commit
@@ -169,7 +169,7 @@ smoke วัดเวลาต่อ step ของ generation (fit เป็น
 - **Build label:** `4B bf16 · HF transformers · L4` ไม่รวมกับ 5060 Ti หรือการ์ดอื่นเด็ดขาด
 - **Weights:** `Qwen/Qwen3.5-4B` @ `851bf6e8` แบบ bf16 sha256 ของทุกไฟล์ที่ดาวน์โหลดบันทึกใน `setup/model.sha`
 - **Software:** `transformers` 5.14.1 กับ CUDA torch ของ VM เอง ซึ่งตรวจว่าเวอร์ชันไม่เปลี่ยนหลัง pip
-- **Kernel เสริม:** `flash-linear-attention` กับ `fla-core` และ `causal-conv1d` ถ้าติดตั้งได้ session ที่ resume ต้องโหลดชุดเดียวกับที่ gen-dev ใช้ `setup/assert.log` บันทึกว่า fast path ของ DeltaNet เปิด (ON) หรือปิด (OFF) และนับเป็นส่วนหนึ่งของ environment
+- **Kernel เสริม:** `flash-linear-attention` กับ `fla-core` ถ้าติดตั้งได้ ส่วน `causal-conv1d` ไม่ได้ build (#78) fast path ของ DeltaNet จึงปิด (torch fallback ตายตัวตลอดการรัน) session ที่ resume ต้องโหลดชุดเดียวกับที่ gen-dev ใช้ `setup/assert.log` บันทึกว่า fast path ของ DeltaNet เปิด (ON) หรือปิด (OFF) และนับเป็นส่วนหนึ่งของ environment
 - **Harness:** commit ใน `MANIFEST.json` ตรวจทีละไฟล์บน VM slice 6 และการอ่านซ้ำไม่ยอมรันบน commit อื่นนอกจากที่ slice 5 บันทึกไว้
 - ไม่มี exe ของ engine เพราะ Phase -1A ไม่ใช้ Strata
 

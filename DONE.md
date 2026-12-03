@@ -6,6 +6,16 @@
 
 ---
 
+## DeltaNet kernel set fixed on the torch fallback (2026-12-03), branch `fix/kernel-set`
+
+**Goal:** #78: run-dev-1's causal-conv1d source build ran into its 900 s timeout (no wheel for torch 2.14.1+cu130 / Python 3.13).
+
+**Shipped:** setup no longer builds causal-conv1d; the DeltaNet fast path stays off for the whole run, so every session loads the same kernels; README and pre-run report say so.
+
+**Validation:** a vm.sh test (red, then green); ruff, pytest, check-docs; `bash -n colab/vm.sh`.
+
+---
+
 ## Generation OOM fix after run-dev-1 (2026-12-03), branch `fix/gen-oom`
 
 **Goal:** #76: run-dev-1 ran out of CUDA memory in gen-dev batch 1 at T ≈ 25K (6.03 CU, nothing saved).

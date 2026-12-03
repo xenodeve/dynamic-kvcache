@@ -87,7 +87,9 @@ setup)
   # optional DeltaNet kernels (generation speed depends on them); --no-deps so neither can replace the VM's CUDA torch
   timeout 900 pip -q install --no-deps flash-linear-attention fla-core einops > $O/pip-fla.log 2>&1 \
     && echo "pip: flash-linear-attention + fla-core installed" || echo "pip: flash-linear-attention / fla-core NOT installed (tail $O/pip-fla.log)"
-  timeout 900 pip -q install --no-deps --no-build-isolation causal-conv1d > $O/pip-cc.log 2>&1 && echo "pip: causal-conv1d installed" || echo "pip: causal-conv1d NOT installed (tail $O/pip-cc.log)"
+  # causal-conv1d is not installed (#78): no wheel exists for this torch / CUDA 13 / Python 3.13, its source build ran into
+  # the 900 s timeout on run-dev-1, and a build that only sometimes finishes would change the kernel set between sessions.
+  # The DeltaNet fast path therefore stays off: the torch fallback, fixed for the whole run (kernels.txt checks it).
   ta=$(python3 -c "import torch; print(torch.__version__)")
   [ "$tb" = "$ta" ] || { echo "pip replaced torch ($tb -> $ta): stop"; exit 1; }
   echo "torch $ta kept"
