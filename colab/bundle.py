@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,11 @@ def check_manifest(man, pkg):
     return lines, all(x.startswith('MATCH ') for x in lines)
 
 
+def card_matches(name, card):
+    """The plan's card is one whole part of nvidia-smi's name: L4 is `NVIDIA L4`, never `NVIDIA L40S`."""
+    return card in re.split(r'[\s-]+', name.strip())
+
+
 def stage_cmd(name):
     """CR stripped first: a Windows checkout may hand the driver CRLF."""
     return f"tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh {name}"
@@ -99,39 +105,27 @@ def stage_cmd(name):
 # --- resume -------------------------------------------------------------------------------------------------------------
 
 def resume_plan(plan, pulled, local):
-    """A copy of `plan` for the next session: each pulled pack of a resumable stage (the final pack over the partial one)
-    uploaded as /content/resume-<stage>.tar.gz, which setup restores into OUT; the pulls go to `local`."""
-    pulled = Path(pulled)
+    """A copy of `plan` for the next session. `pulled`: every earlier session's pull folder, oldest first. Per resumable
+    stage, the newest final pack (a finished stage), else the newest partial pack (a cut one), is uploaded as
+    /content/resume-<stage>.tar.gz, which setup restores into OUT; the new pulls go to `local`."""
+    folders = [Path(d) for d in reversed(list(pulled))]           # newest first
+
+    def newest(name):
+        return next((d / name for d in folders if (d / name).is_file() and (d / name).stat().st_size), None)
+
     new = json.loads(json.dumps(plan))
     new['local'] = str(local)
     for stage in RESUMABLE:
-        for f in (pulled / f'{stage}.tar.gz', pulled / f'{stage}.partial.tar.gz'):
-            if f.is_file() and f.stat().st_size:
-                new['uploads'].append([str(f), f'/content/resume-{stage}.tar.gz'])
-                break
+        f = newest(f'{stage}.tar.gz') or newest(f'{stage}.partial.tar.gz')
+        if f is not None:
+            new['uploads'].append([str(f), f'/content/resume-{stage}.tar.gz'])
     return new
 
 
-def repair_jsonl(path):
-    """A pack taken while a stage runs may end inside the last line: drop that line (its batch is regenerated, the seed is
-    set per batch); any other bad line is an error. Returns the number of lines dropped."""
-    path = Path(path)
-    lines = path.read_text(encoding='utf-8').split('\n')
-    if lines and lines[-1] == '':
-        lines.pop()
-    for i, line in enumerate(lines):
-        try:
-            json.loads(line)
-        except ValueError:
-            if i != len(lines) - 1:
-                raise ValueError(f'{path}: line {i + 1} is not JSON') from None
-            path.write_text(''.join(x + '\n' for x in lines[:-1]), encoding='utf-8')
-            return 1
-    return 0
-
-
 def restore(packs, out):
-    """Unpack each resume pack into OUT (its arcnames are `<stage>/...`), then repair every jsonl in it."""
+    """Unpack each resume pack into OUT (its arcnames are `<stage>/...`). A pack taken while a stage ran may end inside a
+    jsonl's last line: generate.read_records drops that line (its batch is generated again)."""
+    from phase1a.generate import read_records
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     log = []
@@ -140,7 +134,8 @@ def restore(packs, out):
             t.extractall(out, filter='data')
         log.append(f'restored {Path(p).name}')
     for j in sorted(out.rglob('*.jsonl')):
-        if repair_jsonl(j):
+        before = sum(1 for line in j.read_text(encoding='utf-8').splitlines() if line)
+        if len(read_records(j)) < before:
             log.append(f'{j}: dropped a torn last line (a pack taken mid-write)')
     return log
 
@@ -305,7 +300,9 @@ def fits(proj, left, fit):
     session resumes it from its outputs. Either way the plan is never trimmed: a stage cut writes no .ok."""
     if left is None:
         return True, 'no session limit known (not under the driver): not checked'
-    take = proj if fit == 'all' else proj[:1]
+    take = proj if fit == 'all' else [p for p in proj if p['minutes'] > 0][:1]      # the next stage not yet finished
+    if not take:
+        return True, 'nothing left to run'
     need = sum(p['minutes'] if fit == 'all' else p.get('unit', p['minutes']) for p in take)
     names = ', '.join(p['stage'] for p in take) + ('' if fit == 'all' else ' (one unit)')
     if not need <= left:
@@ -331,15 +328,6 @@ def reread_needed(rep):
     """Plan G: the re-read runs when the main reading routes to row 6 (not yet read); never when the gates went unread."""
     rt = rep['route']
     return rt['row'] == 6 and rt['reading'] == 'main'
-
-
-def until_gate(dev_census):
-    """C4.5's stop predicate for a held-out half, at the W_recent the development census chose."""
-    from phase1a import census
-    if dev_census is None or dev_census['decision'] in census.STOPS or dev_census['w_recent'] is None:
-        raise ValueError(f'no development decision to generate under: {dev_census}')
-    w = dev_census['w_recent']
-    return lambda records: census.heldout_stop(records, w)
 
 
 # --- the smoke's synthetic inputs ---------------------------------------------------------------------------------------
@@ -436,9 +424,12 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p = sub.add_parser('resume-plan', help="PC: the next session's plan, uploading the pulled packs")
     p.add_argument('--plan', required=True)
-    p.add_argument('--pulled', required=True)
+    p.add_argument('--pulled', required=True, nargs='+', help="every earlier session's pull folder, oldest first")
     p.add_argument('--local', required=True)
     p.add_argument('--write', required=True)
+    p = sub.add_parser('card-match', help='VM: exit 0 when the plan card is a whole part of the GPU name')
+    p.add_argument('name')
+    p.add_argument('card')
     p = sub.add_parser('unpack', help='VM: the flat upload into the package dir, then the manifest check')
     p.add_argument('--flat', default='/content')
     p.add_argument('--pkg', required=True)
@@ -468,6 +459,10 @@ def main(argv=None):
         new = resume_plan(json.loads(Path(a.plan).read_text(encoding='utf-8')), a.pulled, a.local)
         Path(a.write).write_text(json.dumps(new, indent=1) + '\n', encoding='utf-8')
         print('\n'.join(f'upload {r}' for _, r in new['uploads'] if 'resume-' in r) or 'no pack to resume from')
+    elif a.cmd == 'card-match':
+        ok = card_matches(a.name, a.card)
+        print(f"the card '{a.name}' {'is' if ok else 'is not'} the plan's {a.card}")
+        return 0 if ok else 1
     elif a.cmd == 'unpack':
         man = json.loads((Path(a.flat) / 'MANIFEST.json').read_text(encoding='utf-8'))
         unpack(a.flat, a.pkg, man)

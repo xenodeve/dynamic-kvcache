@@ -3,7 +3,7 @@ held-out stop predicate (generate.main has neither). `python3 -m colab.preflight
 
 - assert: the split counts on the real datasets, a clean load (replay.load_model, the loader every replay uses), the
   `</think>` id, which DeltaNet kernels transformers runs, and a short greedy generate through them.
-- gen: generate.generate_rows with a cap and / or C4.5's stop predicate, timing every decode step.
+- gen: generate.main (the generation CLI) with a cap and a timed model, logging the decode step times.
 - tf: teacher-forced E1 (arms.prefill + arms.decode) against batched greedy `generate` on a WINDOW-token prefix.
 - long: a capped trace at the largest T the run will see; the prefill's peak memory under logits_to_keep=1, the cache per
   row, and whether the batch fits the card at full length.
@@ -182,31 +182,46 @@ def cmd_assert(a):
     return 0
 
 
-def cmd_gen(a):
-    from phase1a import schema
-    _check_version()
-    rows = generate.load_pool(a.pool, a.half)
-    if a.limit:
-        rows = rows[:a.limit]
-    stop = None
-    if a.until:
-        from colab.bundle import until_gate
-        stop = until_gate(schema.validate_census(json.loads(Path(a.until).read_text(encoding='utf-8'))))
-    tok, model = _tokenizer(a.model), TimedModel(load(a.model))
+def gen(argv, *, load, loader=None, cap=CAP, timing=None, log=print):
+    """generate.main itself (the CLI every generation stage runs) with `cap` and a timed model; `load(device)` gives
+    (model, tokenizer). Appends `gen batch= rows= steps= seconds= a= b=` to `timing` from the longest batch's steps."""
+    ap = argparse.ArgumentParser(add_help=False)
+    for k in ('--out', '--pool', '--half', '--batch-size'):
+        ap.add_argument(k)
+    known, _ = ap.parse_known_args(argv)
+    box = {}
+
+    def load_model(device):
+        model, tok = load(device)
+        box['model'] = TimedModel(model)
+        return box['model'], tok
+
     t0 = time.perf_counter()
-    recs = generate.generate_rows(model, tok, rows, pool=a.pool, half=a.half, out=a.out, batch_size=a.batch_size,
-                                  card=a.card, cap=a.cap, stop=stop)
-    if model.batches and a.timing:
+    rc = generate.main(argv, load_model=load_model, cap=cap, log=log, **({} if loader is None else dict(loader=loader)))
+    model = box.get('model')
+    if timing and model is not None and model.batches:
         last = max(model.batches, key=len)
-        aa, bb = fit_steps(last[1:])
-        line = (f'gen batch={a.batch_size} rows={len(recs)} steps={len(last)} seconds={time.perf_counter() - t0:.1f} '
+        aa, bb = fit_steps(last[1:]) if len(last) > 2 else (float(np.mean(last)), 0.0)
+        rows = len(generate.read_records(Path(known.out) / 'gen' / f'{known.pool}-{known.half}.jsonl'))
+        line = (f'gen batch={known.batch_size} rows={rows} steps={len(last)} seconds={time.perf_counter() - t0:.1f} '
                 f'a={aa:.6g} b={bb:.6g}')
-        print(line)
-        with open(a.timing, 'a', encoding='utf-8') as f:
-            f.write(line + '\n')
-    if stop is not None:                              # the census of this half decides; below the minimum it stops
-        print(f'{a.pool}-{a.half}: {len(recs)} rows; gate minimum {"reached" if stop(recs) else "NOT reached (the half ended)"}')
-    return 0
+        log(line)
+        with open(timing, 'a', encoding='utf-8') as f:
+            print(line, file=f)
+    return rc
+
+
+def cmd_gen(a, rest):
+    _check_version()
+    return gen(rest, load=lambda device: (load(a.model, device), _tokenizer(a.model)), cap=a.cap, timing=a.timing)
+
+
+def longest_dev_prompt(tokenizer, loader=None):
+    """The development half's longest prompt (the smoke's synthetic trace at the largest T stays on development rows)."""
+    rows = generate.load_pool('olympiadbench', 'dev', **({} if loader is None else dict(loader=loader)))
+    lens = {q: generate.prompt_ids(tokenizer, text) for q, text in rows}
+    qid = max(lens, key=lambda q: len(lens[q]))
+    return qid, lens[qid]
 
 
 def cmd_tf(a):
@@ -221,22 +236,19 @@ def cmd_tf(a):
 
 
 def cmd_long(a):
-    """The longest prompt of the primary pool plus CAP tokens: a gen record + census for the replay CLI, then the prefill
+    """The development half's longest prompt plus CAP tokens: a gen record + census for the replay CLI, then the prefill
     check at that T."""
     from colab import bundle
     from phase1a import census, schema
     tok = _tokenizer(a.model)
     model = load(a.model)
-    qs = [q for half in ('dev', 'heldout') for q in generate.load_pool('olympiadbench', half)]
-    lens = {q: generate.prompt_ids(tok, text) for q, text in qs}
-    qid = max(lens, key=lambda q: len(lens[q]))
+    qid, prompt = longest_dev_prompt(tok)
     eos = generate.eos_ids(tok, model)
-    # half 'dev' whatever the id's half: the tokens are random, and the replay is fail-closed only on development rows
     base = dict(pool='olympiadbench', id=qid, half='dev', rank=0, n_prompt=0, n_gen=0, finish_kind='length', think_end=None,
                 repeat_cycle=False, loop_at=None, batch=0, batch_size=1, seed=0, card=a.card, build='smoke: synthetic',
                 seconds=0.0, tok=f'gen/tok/olympiadbench-{qid}.npy', hf_rev=HF_REV, dataset_rev='smoke',
                 transformers=TRANSFORMERS, think_id=0)
-    rec, toks = bundle.long_record(base, lens[qid], generate.think_id(tok), eos, model.config.vocab_size)
+    rec, toks = bundle.long_record(base, prompt, generate.think_id(tok), eos, model.config.vocab_size)
     gen = Path(a.out) / 'gen'
     (gen / 'tok').mkdir(parents=True, exist_ok=True)
     np.save(gen / 'tok' / f'olympiadbench-{qid}.npy', toks)
@@ -287,16 +299,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('assert')
     p.add_argument('--model', required=True)
-    p = sub.add_parser('gen')
+    p = sub.add_parser('gen', help='generate.main with a cap and a timed model; the arguments after -- go to it')
     p.add_argument('--model', required=True)
-    p.add_argument('--pool', required=True, choices=sorted(SPLIT_COUNTS))
-    p.add_argument('--half', required=True, choices=('dev', 'heldout'))
-    p.add_argument('--out', required=True)
-    p.add_argument('--batch-size', type=int, required=True)
-    p.add_argument('--card', required=True)
     p.add_argument('--cap', type=int, default=CAP)
-    p.add_argument('--limit', type=int)
-    p.add_argument('--until', help="the development census: generate until its W_recent's gate minimum is exercised")
     p.add_argument('--timing')
     p = sub.add_parser('tf')
     p.add_argument('--model', required=True)
@@ -312,8 +317,12 @@ def main(argv=None):
     p.add_argument('--pool', default='olympiadbench')
     p.add_argument('--half', default='dev')
     p.add_argument('--out', required=True)
-    a = ap.parse_args(argv)
-    return {'assert': cmd_assert, 'gen': cmd_gen, 'tf': cmd_tf, 'long': cmd_long, 'smoke-census': cmd_smoke_census}[a.cmd](a)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    rest = argv[argv.index('--') + 1:] if '--' in argv else []
+    a = ap.parse_args(argv[:argv.index('--')] if '--' in argv else argv)
+    if a.cmd == 'gen':
+        return cmd_gen(a, rest)
+    return {'assert': cmd_assert, 'tf': cmd_tf, 'long': cmd_long, 'smoke-census': cmd_smoke_census}[a.cmd](a)
 
 
 if __name__ == '__main__':

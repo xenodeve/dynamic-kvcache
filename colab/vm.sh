@@ -69,7 +69,8 @@ preflight)   # the card, the machine, the harness: the cheapest stop of all
   python3 -c "import sys, torch; print('python', sys.version.split()[0], 'torch', torch.__version__, 'cuda', torch.version.cuda, torch.cuda.is_available())" | tee $O/torch.txt
   grep -qa "True$" $O/torch.txt || { echo "torch sees no CUDA: stop"; exit 1; }
   name=$(head -1 $O/gpu.txt | cut -d, -f1)
-  case "$name" in *"$CARD"*) ;; *) echo "the card is '$name'; this plan is for $CARD (its batch size and budgets): stop"; exit 1 ;; esac
+  python3 $P/colab-bundle.py card-match "$name" "$CARD" \
+    || { echo "this plan is for $CARD (its batch size and budgets), a whole part of the GPU name: stop"; exit 1; }
   disk=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
   [ "$disk" -ge 40 ] || { echo "disk ${disk} GB < 40 (the checkpoint 9.3 GB, pip, datasets, outputs): stop"; exit 1; }
   # the harness: unpacked from the flat upload and checked against the manifest (a MISMATCH is fatal: the run records a commit)
@@ -83,7 +84,8 @@ setup)
   tb=$(python3 -c "import torch; print(torch.__version__)")
   pip -q install "transformers==$TF" datasets > $O/pip.log 2>&1 || { echo "pip failed"; tail -20 $O/pip.log; exit 1; }
   # optional DeltaNet kernels (generation speed depends on them); --no-deps so neither can replace the VM's CUDA torch
-  timeout 900 pip -q install --no-deps flash-linear-attention einops > $O/pip-fla.log 2>&1 && echo "pip: flash-linear-attention installed" || echo "pip: flash-linear-attention NOT installed (tail $O/pip-fla.log)"
+  timeout 900 pip -q install --no-deps flash-linear-attention fla-core einops > $O/pip-fla.log 2>&1 \
+    && echo "pip: flash-linear-attention + fla-core installed" || echo "pip: flash-linear-attention / fla-core NOT installed (tail $O/pip-fla.log)"
   timeout 900 pip -q install --no-deps --no-build-isolation causal-conv1d > $O/pip-cc.log 2>&1 && echo "pip: causal-conv1d installed" || echo "pip: causal-conv1d NOT installed (tail $O/pip-cc.log)"
   ta=$(python3 -c "import torch; print(torch.__version__)")
   [ "$tb" = "$ta" ] || { echo "pip replaced torch ($tb -> $ta): stop"; exit 1; }
@@ -103,7 +105,7 @@ PY
   if ! run_assert=$($PF assert --model "$(model)" 2>&1); then
     echo "$run_assert" | tail -20
     echo "the assertions failed with the optional kernels; removing them and trying once more on the torch fallback"
-    pip -q uninstall -y flash-linear-attention causal-conv1d > /dev/null 2>&1
+    pip -q uninstall -y flash-linear-attention fla-core causal-conv1d > /dev/null 2>&1
     run $O/assert.log $PF assert --model "$(model)"
   else
     echo "$run_assert" | tee $O/assert.log
@@ -113,15 +115,15 @@ PY
   prev=$(cat $OUT/gen-dev/kernels.txt 2>/dev/null || true)
   [ -z "$prev" ] || [ "$prev" = "$k" ] || { echo "kernels differ from the earlier session's ($prev): stop"; exit 1; }
   echo "$k" > $W/kernels.txt
-  pip list 2>/dev/null | grep -aiE "^(torch|transformers|datasets|flash-linear-attention|causal-conv1d|triton|numpy) " | tee $O/versions.txt
+  pip list 2>/dev/null | grep -aiE "^(torch|transformers|datasets|flash-linear-attention|fla-core|causal-conv1d|triton|numpy) " | tee $O/versions.txt
   df -h /content | tail -1; echo "setup: $(( $(date +%s) - t0 )) s"
   ok ;;
 smoke)   # every path, non-vacuous, on real questions with a short cap, plus the largest T; writes timing.txt
   need setup; rm -f $O/smoke.ok $TIMING; vram_on
   M=$(model); WINDOW=$(const WINDOW); MIN_GATE=$(const MIN_GATE)
-  # 1. generation: the first BATCH development rows, one batch at the run's batch size, the real generate_rows, each step timed
-  run $O/gen.log $PF gen --model "$M" --pool olympiadbench --half dev --limit $BATCH --out $O --batch-size $BATCH --card $CARD \
-    --cap $SMOKE_CAP --timing $TIMING
+  # 1. generation: the first BATCH development rows, one batch at the run's batch size, generate.main itself, each step timed
+  run $O/gen.log $PF gen --model "$M" --cap $SMOKE_CAP --timing $TIMING -- --pool olympiadbench --half dev --limit $BATCH \
+    --out $O --batch-size $BATCH --card $CARD
   # 2. the census logic on them (capped rows whose window selects; refuses a vacuous smoke)
   run $O/census.log $PF smoke-census --gen $O/gen --out $O/census/olympiadbench-dev.json
   # 3. the replay CLI, all 7 arms, fail-closed (development), on two of those windows
@@ -152,7 +154,7 @@ gen-dev)   # C4.1: the first DEV_CENSUS development rows in hash order, through 
   gate gen-dev
   cp $W/kernels.txt $O/kernels.txt                 # setup compares every later session's kernels with these
   N=$(const DEV_CENSUS)
-  run $O/gen.log $PF gen --model "$(model)" --pool olympiadbench --half dev --limit $N --out $O --batch-size $BATCH --card $CARD
+  run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half dev --limit $N --out $O --batch-size $BATCH --card $CARD
   n=$(grep -ac . $O/gen/olympiadbench-dev.jsonl); [ "$n" = "$N" ] || { echo "$n records, want $N"; exit 1; }
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
@@ -163,8 +165,8 @@ census-dev)   # C4: keep 1,024, fall back to 512, or stop (exit 3) before held-o
 gen-heldout)   # C4.5: hash order until MIN_GATE are exercised at the chosen W_recent, or the half ends
   need census-dev; restored; rm -f $O/gen-heldout.ok; vram_on
   gate gen-heldout
-  run $O/gen.log $PF gen --model "$(model)" --pool olympiadbench --half heldout --out $O --batch-size $BATCH --card $CARD \
-    --until $OUT/census-dev/census/olympiadbench-dev.json
+  run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half heldout --until-exercised $(const MIN_GATE) \
+    --census-dev $OUT/census-dev/census/olympiadbench-dev.json --out $O --batch-size $BATCH --card $CARD
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 census-heldout)   # the gate set: the prefix through the MIN_GATE-th exercised row; below it, stop (exit 3)
@@ -174,6 +176,9 @@ census-heldout)   # the gate set: the prefix through the MIN_GATE-th exercised r
   ok ;;
 replay-dev)   # slice 5: every arm on the exercised development questions, fail-closed; records the harness commit
   need census-heldout; restored; rm -f $O/replay-dev.ok; vram_on
+  if [ "${FRESH_REPLAY:-0}" = 1 ]; then   # a fixed-commit rerun after a fail-closed stop (README): slice 5 starts over
+    echo "FRESH_REPLAY=1: removing $O/replay, $O/COMMIT and $O/STOP"; rm -rf "${O:?}/replay" "${O:?}/COMMIT" "${O:?}/STOP"
+  fi
   gate replay-dev
   # the commit is recorded once: a resumed slice 5 must continue at the commit it started at
   if [ -f $O/COMMIT ]; then same_commit; else echo $COMMIT > $O/COMMIT; fi
@@ -206,14 +211,24 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
   same_commit; vram_on
   gate reread
   C=$OUT/census-dev/census/olympiadbench-dev.json
-  run $O/gen.log $PF gen --model "$(model)" --pool aime --half heldout --out $O --batch-size $BATCH --card $CARD --until $C
+  run $O/gen.log $PF gen --model "$(model)" -- --pool aime --half heldout --until-exercised $(const MIN_GATE) --census-dev $C \
+    --out $O --batch-size $BATCH --card $CARD
   mkdir -p $O/census; cp $C $O/census/
-  # below MIN_GATE exercised the census decides 'unread' and exits 3: the re-read is unread and counts as not passed (G)
-  run $O/census.log $CENSUS --gen $O/gen --pool aime --half heldout --out $O/census
-  run $O/replay.log $REPLAY --model "$(model)" --gen $O/gen --census $O/census/aime-heldout.json --out $O/replay --card $CARD \
-    --commit $COMMIT --strata gate,capped
-  run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
-    --reread $O/replay --reread-census $O/census/aime-heldout.json --out $O/report
+  # below MIN_GATE exercised the census decides 'unread' and exits 3: the re-read is unread, counts as not passed (G), and
+  # the final report is written from that census alone, with no replay
+  $CENSUS --gen $O/gen --pool aime --half heldout --out $O/census 2>&1 | tee -a $O/census.log; rc=${PIPESTATUS[0]}
+  RC=$O/census/aime-heldout.json
+  if [ "$rc" = 3 ] && grep -aq '"decision": "unread"' $RC; then
+    echo "the re-read is unread (fewer than $(const MIN_GATE) exercised): it counts as not passed; reporting without a replay"
+    run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
+      --reread-census $RC --out $O/report
+  else
+    [ "$rc" = 0 ] || { echo "reread: the census failed (exit $rc)"; exit 1; }
+    run $O/replay.log $REPLAY --model "$(model)" --gen $O/gen --census $RC --out $O/replay --card $CARD --commit $COMMIT \
+      --strata gate,capped
+    run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
+      --reread $O/replay --reread-census $RC --out $O/report
+  fi
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 *) echo "unknown stage $STAGE"; exit 2 ;;
