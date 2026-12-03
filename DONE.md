@@ -6,6 +6,16 @@
 
 ---
 
+## Ledger idea row: active async NVMe tier (2026-12-03), branch `docs/41-nvme-idea-row`
+
+**Goal:** record #41 Turn 19's relayed Phase 2 idea in the same turn (`research.md` §9), scoped by Turn 20.
+
+**Shipped:** one idea row in the ledger beside the RFC's NVMe pre-staging row: the new parts only (I/O backend, write-once flush, conditional Axis 2 cold postings), its reach (paused sessions and few slots, not `-np` 13) and its assumed figures.
+
+**Validation:** `sh scripts/check-docs.sh`; the figures recomputed with `python -I`; review on the head that merges (see the PR).
+
+---
+
 ## RFC v3.0: core / engine / candidates, bytes per step, DC-Centering cut (2026-12-03), branch `docs/60-rfc-v3`
 
 **Goal:** land #41 Turns 14-17 (both sides [CONVERGED]; the developer authorised the direction in [DEV] 7361933001) as #60.
