@@ -80,11 +80,12 @@ def test_sign_test_rejects_non_finite_and_unpaired(a, b):
 # --- G1 ----------------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('med, outcome', [
-    (5.05, 'pass'), (5.06, 'fail'), (g1_miss_budget(), 'pass'), (math.nextafter(g1_miss_budget(), 9.0), 'fail'),
+    (5.05, 'pass'), (math.nextafter(5.05, 9.0), 'fail'), (g1_miss_budget(), 'fail'), (5.06, 'fail'),
 ])
-def test_g1_edge_is_the_plan_budget(med, outcome):
+def test_g1_edge_is_the_plan_budget_of_5_05(med, outcome):
+    # plan G: "the median across the gate set <= 5.05", the formula (5.054...) rounded to two places
     g = report.g1([med - 1.0, med, med + 1.0])
-    assert g['median'] == med and g['outcome'] == outcome and g['budget'] == g1_miss_budget()
+    assert g['median'] == med and g['outcome'] == outcome and g['budget'] == round(g1_miss_budget(), 2) == 5.05
 
 
 def test_g1_reports_the_p90():
@@ -184,11 +185,31 @@ def test_the_re_read_is_read_alone_and_a_second_inconclusive_is_not_passed(rr, r
     assert all(v != 'inconclusive' for v in r['outcomes'].values())
 
 
-def test_an_unread_re_read_is_not_passed_on_every_gate():
-    r = report.route(reading('pass', 'inconclusive', 'pass'), reading(read=False))
-    assert r['row'] == 5 and r['reading'] == 'reread'
-    assert r['outcomes'] == dict.fromkeys(('E4', 'E6', 'E7'), 'not passed')
-    assert 'unread' in r['note']
+@pytest.mark.parametrize('main, row, carrier, outcomes', [
+    (('pass', 'inconclusive', 'pass', 'fail', 'pass'), 2, 'E7', ('pass', 'not passed', 'pass')),
+    (('pass', 'stop', 'inconclusive', 'pass', 'pass'), 3, None, ('pass', 'stop', 'not passed')),
+    (('pass', 'inconclusive', 'stop', 'pass', 'pass'), 3, None, ('pass', 'not passed', 'stop')),
+    (('inconclusive', 'pass', 'pass', 'pass', 'pass'), 5, None, ('not passed', 'pass', 'pass')),
+])
+def test_an_unread_re_read_turns_only_the_main_inconclusive_gates_into_not_passed(main, row, carrier, outcomes):
+    # plan G: "not passed (a second inconclusive, or an unread re-read)"; only an inconclusive gate is re-read
+    r = report.route(reading(*main), reading(read=False))
+    assert (r['row'], r['carrier'], r['reading']) == (row, carrier, 'main, re-read unread')
+    assert r['outcomes'] == dict(zip(('E4', 'E6', 'E7'), outcomes, strict=True))
+    if carrier:
+        assert r['g1'] == reading(*main)['g1'][carrier]                 # the main reading's G1
+    assert 'unread' in r['note'] and 'no Phase 0 PRD follows, and the result goes back to #41' in r['note']
+
+
+def test_a_second_inconclusive_carries_the_g2_consequence():
+    r = report.route(reading('pass', 'inconclusive', 'pass'), reading('pass', 'inconclusive', 'stop'))
+    assert r['row'] == 3 and 'no Phase 0 PRD follows, and the result goes back to #41' in r['note']
+    assert any('no Phase 0 PRD follows, and the result goes back to #41' in n for n in report.NOTES)
+
+
+def test_an_unread_re_read_is_reported_beside_the_main_reading():
+    out = report.build_report(gate_rows(lower=dict(E6=25)), gate_rows(MIN_GATE - 1, pool='aime'))
+    assert out['route']['reading'] == 'main, re-read unread' and out['reread']['n'] == MIN_GATE - 1
 
 
 def test_the_re_read_never_routes_to_a_third_reading():
@@ -248,6 +269,17 @@ def test_a_re_read_that_is_not_read_is_not_reported(main_rows):
     assert {c['pool'] for c in out['cells']} == {'olympiadbench'}
     md = report.to_markdown(out)
     assert 'aime' not in md and 'Re-read (read alone)' not in md
+
+
+@pytest.mark.parametrize('bad', [dict(w_recent=512), dict(commit='def456'), dict(build='4B bf16 · HF transformers · L4')])
+def test_the_re_read_matches_the_main_reading_in_w_recent_commit_and_build(bad):
+    # plan C5: the re-read runs at the W_recent chosen above; slice 7: at slice 5's harness commit
+    with pytest.raises(ValueError):
+        report.build_report(gate_rows(lower=dict(E6=25)), gate_rows(pool='aime', **bad))
+
+
+def test_notes_say_gates_are_read_even_when_invariants_are_false():
+    assert any('invariants' in n and 'fail-closed' in n for n in report.NOTES)
 
 
 def test_the_re_read_must_be_another_pool():
