@@ -111,6 +111,19 @@ def test_p1_bound_equals_qk_rotated_by_transformers():
     assert rot.abs().max() < 1e-4 and unrot.abs().max() < 1e-4
 
 
+def test_a_bf16_query_is_rotated_in_the_boxes_fp32():
+    """The replay's q is bf16; rope.rotate casts cos / sin to x.dtype, so un-rotating a bf16 q would round the trig."""
+    cfg = CFGS['4b-dims']
+    inv = rope.inv_freq(cfg)
+    k_pre, starts, q = _draw(torch.Generator().manual_seed(7), cfg, P, 8, 0.3)
+    box = bound.boxes(k_pre, starts, inv)
+    qb = q.bfloat16()
+    assert torch.equal(bound.bound(qb, box, inv), bound.bound(qb.float(), box, inv))
+    k_post = bound.rotate_pages(k_pre, starts, inv)
+    for got, want in zip(bound.tightness(qb, k_post, box, inv), bound.tightness(qb.float(), k_post, box, inv), strict=True):
+        assert torch.equal(got, want)
+
+
 def test_rotate_pages_matches_rope_rotate_at_absolute_positions():
     cfg = tiny_config()
     inv = rope.inv_freq(cfg)
