@@ -201,6 +201,27 @@ def test_an_unread_re_read_turns_only_the_main_inconclusive_gates_into_not_passe
     assert 'unread' in r['note'] and 'no Phase 0 PRD follows, and the result goes back to #41' in r['note']
 
 
+G2_NEXT = 'no Phase 0 PRD follows, and the result goes back to #41'
+
+
+@pytest.mark.parametrize('main, rr, row, overridden', [
+    # unread re-read: a gate the route reads ends not passed -> G2's Next, the row's Meaning kept
+    (('pass', 'inconclusive', 'pass', 'pass', 'pass'), None, 2, True),     # E6 not passed, E7 carries: no Phase 0 PRD
+    (('pass', 'stop', 'inconclusive', 'pass', 'pass'), None, 3, True),
+    (('inconclusive', 'pass', 'pass', 'pass', 'pass'), None, 5, True),
+    # read re-read
+    (('pass', 'inconclusive', 'pass', 'pass', 'pass'), ('pass', 'inconclusive', 'pass', 'pass', 'pass'), 2, True),
+    (('pass', 'inconclusive', 'pass', 'pass', 'pass'), ('inconclusive', 'pass', 'pass', 'pass', 'pass'), 5, True),
+    (('pass', 'inconclusive', 'pass', 'pass', 'pass'), ('pass', 'pass', 'inconclusive', 'pass', 'pass'), 1, False),  # E7 unread
+    (('pass', 'inconclusive', 'pass', 'pass', 'pass'), ('pass', 'stop', 'stop', 'pass', 'pass'), 3, False),
+])
+def test_a_not_passed_gate_the_route_reads_overrides_next_with_g2(main, rr, row, overridden):
+    r = report.route(reading(*main), reading(*rr) if rr else reading(read=False))
+    assert r['row'] == row and r['meaning'] == report.ROWS[row][0]
+    assert r['next'] == (G2_NEXT if overridden else report.ROWS[row][1])
+    assert G2_NEXT in PLAN.read_text(encoding='utf-8')
+
+
 def test_a_second_inconclusive_carries_the_g2_consequence():
     r = report.route(reading('pass', 'inconclusive', 'pass'), reading('pass', 'inconclusive', 'stop'))
     assert r['row'] == 3 and 'no Phase 0 PRD follows, and the result goes back to #41' in r['note']
