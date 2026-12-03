@@ -10,7 +10,7 @@ confirms it and code encodes it, or when the developer decides it ahead of code 
 
 | # | Title | Area | Status |
 |---|-------|------|--------|
-| [0001](0001-engine-strata-xeno-qwen35-4b.md) | Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU | Engine | Accepted — **impl pending** (P1-P3 hold at the pin since 2026-12-03) |
+| [0001](0001-engine-strata-xeno-qwen35-4b.md) | Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU | Engine | Accepted — **impl pending** (P1-P3 hold at the pin since 2026-12-03; P1 on positions 8,192-16,383; P3 dense-4B re-run at the pin pending) |
 | [0002](0002-phase-1a-bf16-traces-and-evidence-order.md) | Phase -1A runs on HF bf16 traces; other Phase -1 items wait for a measured gap | Research plan | Accepted — **impl pending** (Phase -1A PRD) |
 
 ## Conventions
