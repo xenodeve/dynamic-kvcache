@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from phase1a.constants import ALPHA, L_BINS, MIN_GATE, SIGN_LEAD, g1_miss_budget
+from phase1a.constants import ALPHA, BW_DDR5, L_BINS, MIN_GATE, SIGN_LEAD, T_STEP, g1_miss_budget
 from phase1a.schema import ARMS, validate_replay
 
 COMPARATOR = 'E3'
@@ -46,7 +46,7 @@ NOTES = (
     'questions of that mean; "kl_p99 median" is the median across questions of each question\'s per-token p99.',
     f'Medians are numpy.median; p90 and p99 are numpy.percentile, method "{PCT_METHOD}".',
     f'G1 budget = BW * T_budget / (np * L_full * page_bytes) = {g1_miss_budget()!r} misses per step per layer (plan G '
-    'rounds it to 5.05), from assumed inputs: 60 GB/s DDR5 and a 12.2 ms step.',
+    f'rounds it to 5.05), from assumed inputs: {BW_DDR5 / 1e9:g} GB/s DDR5 and a {T_STEP * 1e3:g} ms step.',
 )
 
 
@@ -146,8 +146,8 @@ def route(main, reread=None):
     """The routing row. The re-read is read alone, its inconclusive is not passed, and an unread re-read is not passed on
     every gate; there is no third reading."""
     if not main['read']:
-        return _row(None, None, None, 'main', None,
-                    f'gates not read: {main["n"]} held-out gate questions, fewer than {MIN_GATE}')
+        note = f'gates not read: {main["n"]} held-out gate questions, fewer than {MIN_GATE}'
+        return _row(None, None, None, 'main', None, note + ('; re-read supplied but not read' if reread is not None else ''))
     row, carrier = _table(main['outcomes'], main['g1'])
     if row != 6:
         note = 're-read supplied but not read: the main reading is conclusive' if reread is not None else ''
@@ -186,9 +186,15 @@ def cells(rows):
 
 
 def build_report(main_rows, reread_rows=None):
+    """The re-read's reading and cells are reported only when the route reads it."""
     main = read_gates(main_rows)
     rr = read_gates(reread_rows) if reread_rows is not None else None
-    return dict(main=main, reread=rr, route=route(main, rr),
+    if rr is not None and rr['meta']['pool'] == main['meta']['pool']:
+        raise ValueError(f'the re-read pool is the main pool ({main["meta"]["pool"]}): never pooled')
+    rt = route(main, rr)
+    if rt['reading'] == 'main':
+        rr, reread_rows = None, None
+    return dict(main=main, reread=rr, route=rt,
                 cells=cells(main_rows) + (cells(reread_rows) if reread_rows is not None else []), notes=list(NOTES))
 
 
