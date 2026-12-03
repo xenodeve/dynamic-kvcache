@@ -5,7 +5,8 @@ The RFC's Hybrid RoPE-Invariant Bound with exact rotation slack (master-plan.md,
 ‖(R(δ)−I)k_pair‖ ≤ 2 sin(|δθ|/2)‖k_pair‖. So
     U = Σ_d max(q_mid_d·K_min_d, q_mid_d·K_max_d) + Σ_j 2 sin(min(α_j, π)/2)·‖q_mid_pair_j‖·r_{p,j},   α_j = max|δ|·θ_j.
 Pairs follow rope.py's rotate_half layout (dim j with dim j + half). Boxes come from exact pre-RoPE keys (plan I).
-Exact in real arithmetic; in fp32 the angles fl(pos·θ) round, so near CAP a slack-tight case can sit ~1e-4 relative short.
+Exact in real arithmetic. The angles fl(pos·θ) are fp32, as in the model, so near CAP a slack-tight q·k can exceed U by
+up to ~4e-4·‖q‖·‖k‖ (derived; 1.4e-4 seen) on a pair the slack leaves unsaturated (tests/cpu/test_bound.py, REL).
 """
 import math
 from typing import NamedTuple
@@ -45,6 +46,7 @@ def rotate_pages(k_pre: torch.Tensor, starts: torch.Tensor, inv: torch.Tensor) -
 def _mid(q: torch.Tensor, box: Boxes, inv: torch.Tensor) -> torch.Tensor:
     """q [n_q, D] post-RoPE at its position, into each page's mid frame: [n_kv, g, n_pages, D]."""
     n_kv, n_pages, d = box.kmin.shape
+    q = q.to(box.kmin.dtype)                       # rotate casts cos / sin to x.dtype: un-rotate a bf16 q in fp32
     q_mid = rope.rotate(q[:, None].expand(-1, n_pages, -1), -box.pos_mid, inv)
     return q_mid.view(n_kv, q.shape[0] // n_kv, n_pages, d)            # query head h reads KV head h // g
 
@@ -72,7 +74,7 @@ def tightness(q: torch.Tensor, k_post: torch.Tensor, box: Boxes, inv: torch.Tens
     k_post [n_kv, n_pages, P, D] are the keys the scores are taken against (bf16 prefill keys, plan I)."""
     r = 2 * inv.numel()
     n_kv = k_post.shape[0]
-    qg = q.view(n_kv, q.shape[0] // n_kv, -1)
+    qg = q.to(k_post.dtype).view(n_kv, q.shape[0] // n_kv, -1)
     true_rot = torch.einsum('kgd,knpd->kgnp', qg[..., :r], k_post[..., :r]).amax(-1).flatten(0, 1)
     true_unrot = torch.einsum('kgd,knpd->kgnp', qg[..., r:], k_post[..., r:]).amax(-1).flatten(0, 1)
     u_rot, u_unrot = bound_parts(q, box, inv)

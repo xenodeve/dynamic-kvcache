@@ -9,8 +9,10 @@ from phase1a import bound, rope
 from phase1a.constants import CAP, HEAD_DIM, N_KV_HEADS, N_Q_HEADS, P_DIAG, P
 from phase1a.tiny import tiny_config, tiny_model
 
-# fp32 angles: fl(pos_i·θ) − fl(pos_mid·θ) is not exactly δ·θ at positions near CAP, and the dot products round.
-REL = 1e-4
+# fp32 angles: the score turns by fl(pos_i·θ) − fl(pos_mid·θ), off δ·θ by up to eps·CAP·θ, and θ < π / (P // 2) on a pair
+# the slack leaves unsaturated; so a slack-tight q·k can exceed U by ~3.9e-4·‖q‖·‖k‖ near CAP. REL doubles it (an
+# attained-slack sweep to position 32,000 at the 4B dims reached 1.4e-4).
+REL = 2 * torch.finfo(torch.float32).eps * CAP * math.pi / (P // 2)
 
 CFGS = {
     'tiny': tiny_config(),
