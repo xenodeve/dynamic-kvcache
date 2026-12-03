@@ -30,4 +30,8 @@ def tiny_model(seed=0, attn='eager', dtype=torch.float32, **over):
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.05)
-    return model.to(dtype)
+    model = model.to(dtype)
+    for name, buf in model.named_buffers():          # .to(bf16) would round the RoPE frequencies; from_pretrained keeps them fp32
+        if name.endswith('inv_freq'):
+            buf.data = buf.data.float()
+    return model

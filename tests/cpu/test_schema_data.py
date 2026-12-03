@@ -21,7 +21,7 @@ def test_gen_record_round_trips_through_json():
     assert schema.validate_gen(json.loads(json.dumps(r))) == r
 
 
-@pytest.mark.parametrize('bad', [dict(finish_kind='eos'), dict(half='test'), dict(think_end='12')])
+@pytest.mark.parametrize('bad', [dict(finish_kind='eos'), dict(half='test'), dict(think_end='12'), dict(finish_kind=['stop'])])
 def test_gen_record_rejects_bad_values(bad):
     with pytest.raises(ValueError):
         schema.validate_gen(gen_record(**bad))

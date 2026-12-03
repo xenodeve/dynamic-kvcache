@@ -7,6 +7,7 @@ import torch
 def inv_freq(cfg) -> torch.Tensor:
     """float32 [rotary_dim // 2], as Qwen3_5TextRotaryEmbedding.compute_default_rope_parameters."""
     p = cfg.rope_parameters
+    assert p['rope_type'] == 'default', p['rope_type']   # no attention_scaling: Qwen3.5-4B is default RoPE
     dim = int(cfg.head_dim * p.get('partial_rotary_factor', 1.0))
     return 1.0 / (p['rope_theta'] ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
 
@@ -17,7 +18,8 @@ def angles(pos: torch.Tensor, inv: torch.Tensor) -> torch.Tensor:
 
 
 def rotate(x: torch.Tensor, pos: torch.Tensor, inv: torch.Tensor) -> torch.Tensor:
-    """Rotate x [..., n_pos, head_dim] by its positions pos [n_pos] (negative positions un-rotate)."""
+    """Rotate x [..., n_pos, head_dim] by its positions pos [n_pos]. Negative positions un-rotate, but only up to rounding
+    (fp32 ~1e-7, bf16 ~1 ulp): exact pre-RoPE keys must be captured before RoPE, never recovered by un-rotating."""
     half = inv.numel()
     a = angles(pos, inv)
     cos, sin = torch.cos(a).to(x.dtype), torch.sin(a).to(x.dtype)

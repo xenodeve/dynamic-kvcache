@@ -50,7 +50,7 @@ def _check(rec, spec, what):
     for k, t in spec.items():
         v = rec[k]
         if isinstance(t, frozenset):
-            ok = v in t and not isinstance(v, bool)
+            ok = isinstance(v, (str, int, type(None))) and not isinstance(v, bool) and v in t
         else:
             ok = isinstance(v, t) and not (isinstance(v, bool) and bool not in t)
         if not ok:
