@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -467,3 +468,24 @@ def test_cache_bytes_counts_kv_and_recurrent_state():
     n_full = TINY['layer_types'].count('full_attention')
     kv = n_full * 2 * TINY['num_key_value_heads'] * 80 * TINY['head_dim'] * 4
     assert PF.cache_bytes(cache) > kv                     # the recurrent and conv states come on top
+
+
+def test_fit_steps_never_projects_a_falling_step_time():
+    a, b = PF.fit_steps([0.04 - 1e-6 * i for i in range(1_000)])
+    assert b == 0.0 and a == pytest.approx(0.04 - 1e-6 * 999 / 2)
+
+
+def _budget(tmp_path, stage, session_s, budget_min, fit='stage'):
+    (tmp_path / 't.txt').write_text(TIMING)
+    (tmp_path / 'plan.json').write_text(json.dumps(dict(session_s=session_s, stages=[dict(name=stage, budget_min=budget_min)])))
+    (tmp_path / 'start').write_text(str(int(time.time())))
+    return B.main(['budget', '--timing', str(tmp_path / 't.txt'), '--out', str(tmp_path / 'out'), '--batch', '8', '--fit', fit,
+                   '--stages', stage, '--plan', str(tmp_path / 'plan.json'), '--start', str(tmp_path / 'start')])
+
+
+def test_budget_cli_stops_with_3_when_a_unit_does_not_fit_the_session_or_the_stage_budget(tmp_path, capsys):
+    batch_min = B.gen_minutes(1, 8, 0.03, 0.0)                   # one batch to the cap at a = 30 ms: 16.4 min
+    assert _budget(tmp_path, 'gen-dev', 3_600 * 10, 600) == 0
+    assert _budget(tmp_path, 'gen-dev', (batch_min + B.MARGIN_MIN - 1) * 60, 600) == 3
+    assert _budget(tmp_path, 'gen-dev', 3_600 * 10, batch_min - 1) == 3
+    assert 'DOES NOT FIT' in capsys.readouterr().out

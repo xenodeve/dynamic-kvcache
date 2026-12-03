@@ -407,14 +407,14 @@ def fake_summaries(n, outcome, commit, card):
 
 # --- the command line ---------------------------------------------------------------------------------------------------
 
-def _cmd_budget(a):
+def _cmd_budget(a, plan=VM_PLAN, start=VM_START):
     t = parse_timing(Path(a.timing).read_text(encoding='utf-8'))
     if not t['gen'] or not t['replay']:
         raise SystemExit(f'{a.timing}: no measured generation or replay time; refusing to project')
     stages = a.stages.split(',') if a.stages else None
     proj = [p for p in project(a.out, t, a.batch) if stages is None or p['stage'] in stages]
-    left = remaining_minutes()
-    if stages and len(stages) == 1 and (cap := stage_budget(stages[0])) is not None:
+    left = remaining_minutes(plan, start)
+    if stages and len(stages) == 1 and (cap := stage_budget(stages[0], plan)) is not None:
         left = cap if left is None else min(left, cap)    # the runner cuts the stage at its budget_min
     for p in project(a.out, t, a.batch):
         n = p.get('rows', p.get('questions'))
@@ -451,6 +451,8 @@ def main(argv=None):
     p.add_argument('--batch', type=int, required=True)
     p.add_argument('--fit', choices=('all', 'stage'), required=True)
     p.add_argument('--stages', help='only these stages (a long stage checks itself at its start)')
+    p.add_argument('--plan', default=VM_PLAN, help="the runner's plan (session_s, budget_min)")
+    p.add_argument('--start', default=VM_START, help="the first stage's start marker")
     p = sub.add_parser('reread-needed', help='VM: exit 0 when report.json routes to the re-read, 1 when not')
     p.add_argument('report')
     p = sub.add_parser('fake-summaries', help='VM smoke: write n fake held-out summaries for the report path')
@@ -478,7 +480,7 @@ def main(argv=None):
         packs = sorted(Path(a.flat).glob('resume-*.tar.gz'))
         print('\n'.join(restore(packs, a.out)) if packs else 'no resume pack: a fresh session')
     elif a.cmd == 'budget':
-        return _cmd_budget(a)
+        return _cmd_budget(a, a.plan, a.start)
     elif a.cmd == 'reread-needed':
         rep = json.loads(Path(a.report).read_text(encoding='utf-8'))
         need = reread_needed(rep)

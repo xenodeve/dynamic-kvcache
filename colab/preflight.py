@@ -94,6 +94,8 @@ def fit_steps(step_s):
     """Least squares a + b k over the step index k: decode steps grow with the context they attend."""
     k = np.arange(len(step_s), dtype=np.float64)
     b, a = np.polyfit(k, np.asarray(step_s, dtype=np.float64), 1)
+    if b < 0:                                        # extrapolated far past the measured steps, a negative slope under-projects
+        return float(np.mean(step_s)), 0.0
     return float(a), float(b)
 
 
@@ -229,11 +231,11 @@ def cmd_long(a):
     lens = {q: generate.prompt_ids(tok, text) for q, text in qs}
     qid = max(lens, key=lambda q: len(lens[q]))
     eos = generate.eos_ids(tok, model)
-    base = dict(pool='olympiadbench', id=qid, half='dev' if qid in dict(generate.load_pool('olympiadbench', 'dev')) else
-                'heldout', rank=0, n_prompt=0, n_gen=0, finish_kind='length', think_end=None, repeat_cycle=False,
-                loop_at=None, batch=0, batch_size=1, seed=0, card=a.card, build='smoke: synthetic', seconds=0.0,
-                tok=f'gen/tok/olympiadbench-{qid}.npy', hf_rev=HF_REV, dataset_rev='smoke', transformers=TRANSFORMERS,
-                think_id=0)
+    # half 'dev' whatever the id's half: the tokens are random, and the replay is fail-closed only on development rows
+    base = dict(pool='olympiadbench', id=qid, half='dev', rank=0, n_prompt=0, n_gen=0, finish_kind='length', think_end=None,
+                repeat_cycle=False, loop_at=None, batch=0, batch_size=1, seed=0, card=a.card, build='smoke: synthetic',
+                seconds=0.0, tok=f'gen/tok/olympiadbench-{qid}.npy', hf_rev=HF_REV, dataset_rev='smoke',
+                transformers=TRANSFORMERS, think_id=0)
     rec, toks = bundle.long_record(base, lens[qid], generate.think_id(tok), eos, model.config.vocab_size)
     gen = Path(a.out) / 'gen'
     (gen / 'tok').mkdir(parents=True, exist_ok=True)

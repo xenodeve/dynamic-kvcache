@@ -2,9 +2,9 @@
  "session": "dkv-p1a-dev",
  "gpu": "L4",
  "max_minutes": 700,
- "max_cu": 27.2,
+ "max_cu": 31.9,
  "poll_s": 120,
- "rate_guess": 2.33,
+ "rate_guess": 2.73,
  "local": "C:/Strata-exp/dkv-p1a/run-dev-1",
  "new_wait_total_s": 5400,
  "uploads": [
@@ -113,7 +113,7 @@
    "name": "setup",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh setup",
    "out": "/content/dkv-out/setup",
-   "budget_min": 30,
+   "budget_min": 60,
    "env": {
     "CARD": "L4",
     "BATCH": "8",
@@ -125,7 +125,7 @@
    "name": "smoke",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh smoke",
    "out": "/content/dkv-out/smoke",
-   "budget_min": 45,
+   "budget_min": 120,
    "env": {
     "CARD": "L4",
     "BATCH": "8",

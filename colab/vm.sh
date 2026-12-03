@@ -28,7 +28,7 @@ case $STAGE in preflight|setup) ;; *) export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLIN
 CARD=${CARD:?the plan sets CARD}; BATCH=${BATCH:?the plan sets BATCH}; FIT=${FIT:?the plan sets FIT (all or stage)}
 SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712, so the smoke's windows select (checked there)
 BUNDLE="python3 -m colab.bundle"; PF="python3 -m colab.preflight"
-GEN="python3 -m phase1a.generate"; CENSUS="python3 -m phase1a.census"; REPLAY="python3 -m phase1a.replay"
+CENSUS="python3 -m phase1a.census"; REPLAY="python3 -m phase1a.replay"
 REPORT="python3 -m phase1a.report"
 TIMING=$OUT/smoke/timing.txt                   # measured this session; budget and every gate read it
 MODEL_FILE=$W/model-path.txt                   # the pinned snapshot's folder, written by setup
@@ -55,6 +55,7 @@ run() {
 gate() { run $O/budget.log $BUNDLE budget --timing $TIMING --out $OUT --batch $BATCH --fit stage --stages $1; }
 same_commit() {   # slice 6 and the re-read run at slice 5's recorded harness commit (plan section I, research.md §3)
   local rec; rec=$(cat $OUT/replay-dev/COMMIT 2>/dev/null) || { echo "MISSING: $OUT/replay-dev/COMMIT"; exit 1; }
+  [ -n "$rec" ] || { echo "MISSING: an empty $OUT/replay-dev/COMMIT"; exit 1; }
   [ "$rec" = "$COMMIT" ] || { echo "slice 5 ran at $rec, this upload is $COMMIT: refusing (a frozen set is read once)"; exit 1; }
   echo "harness commit $COMMIT: MATCH slice 5's"
 }
@@ -107,6 +108,11 @@ PY
   else
     echo "$run_assert" | tee $O/assert.log
   fi
+  # which DeltaNet kernels ran is part of the environment: a resumed session must load the same ones
+  k=$(grep -a "^DeltaNet kernels" $O/assert.log)
+  prev=$(cat $OUT/gen-dev/kernels.txt 2>/dev/null || true)
+  [ -z "$prev" ] || [ "$prev" = "$k" ] || { echo "kernels differ from the earlier session's ($prev): stop"; exit 1; }
+  echo "$k" > $W/kernels.txt
   pip list 2>/dev/null | grep -aiE "^(torch|transformers|datasets|flash-linear-attention|causal-conv1d|triton|numpy) " | tee $O/versions.txt
   df -h /content | tail -1; echo "setup: $(( $(date +%s) - t0 )) s"
   ok ;;
@@ -141,11 +147,12 @@ budget)   # the remaining stages from this session's times; FIT=all: all of them
   need smoke; rm -f $O/budget.ok
   run $O/budget.log $BUNDLE budget --timing $TIMING --out $OUT --batch $BATCH --fit $FIT
   ok ;;
-gen-dev)   # C4.1: the first DEV_CENSUS development rows in hash order, the generate CLI as is
+gen-dev)   # C4.1: the first DEV_CENSUS development rows in hash order, through the smoke-tested load and generate_rows path
   need budget; restored; rm -f $O/gen-dev.ok; vram_on
   gate gen-dev
+  cp $W/kernels.txt $O/kernels.txt                 # setup compares every later session's kernels with these
   N=$(const DEV_CENSUS)
-  run $O/gen.log $GEN --pool olympiadbench --half dev --limit $N --out $O --batch-size $BATCH --card $CARD
+  run $O/gen.log $PF gen --model "$(model)" --pool olympiadbench --half dev --limit $N --out $O --batch-size $BATCH --card $CARD
   n=$(grep -ac . $O/gen/olympiadbench-dev.jsonl); [ "$n" = "$N" ] || { echo "$n records, want $N"; exit 1; }
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
@@ -168,7 +175,8 @@ census-heldout)   # the gate set: the prefix through the MIN_GATE-th exercised r
 replay-dev)   # slice 5: every arm on the exercised development questions, fail-closed; records the harness commit
   need census-heldout; restored; rm -f $O/replay-dev.ok; vram_on
   gate replay-dev
-  echo $COMMIT > $O/COMMIT
+  # the commit is recorded once: a resumed slice 5 must continue at the commit it started at
+  if [ -f $O/COMMIT ]; then same_commit; else echo $COMMIT > $O/COMMIT; fi
   C=$OUT/census-dev/census/olympiadbench-dev.json
   run $O/replay.log $REPLAY --model "$(model)" --gen $OUT/gen-dev/gen --census $C --out $O/replay --card $CARD --commit $COMMIT \
     --strata gate

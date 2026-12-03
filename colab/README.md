@@ -30,7 +30,7 @@ A stage runs only when the stage before it wrote its `.ok`. A deliberate stop ex
 | setup | Restores any resume packs. Installs `transformers` at `constants.TRANSFORMERS` and `datasets` without touching the VM's torch, and tries `flash-linear-attention` and `causal-conv1d`. Downloads the pinned snapshot into `HF_HOME`, outside `$OUT`, with shas. Then the assertions: split counts, a clean load, the `</think>` id, and a generate through the installed kernels. A broken kernel is removed and the assertions run again. |
 | smoke | Every path, on real questions. One batch of development rows at `SMOKE_CAP` 4,096, timed per step. Then the census logic, the replay CLI over all 7 arms on two windows that select, and a synthetic capped trace at the largest T (prompt + 32,768): prefill peak under `logits_to_keep=1`, the batch at full length, all 7 arms. Then teacher-forced E1 against batched greedy `generate` on 512 steps, and the report and re-read gate on fake summaries. Writes `timing.txt`. |
 | budget | Projects every remaining stage from `timing.txt`. `FIT=all`: all of it must fit the session. `FIT=stage`: the next stage's first unit must fit. |
-| gen-dev | The first 100 development rows (`python -m phase1a.generate`). |
+| gen-dev | The first 100 development rows, through the same load and `generate_rows` path the smoke ran (`colab/preflight.py gen`). |
 | census-dev | C4: keep 1,024, fall back to 512, or stop. |
 | gen-heldout | Held-out rows in hash order until 40 are exercised, or the half ends (`colab/preflight.py gen --until`). |
 | census-heldout | The gate set. Below 40 exercised, stop. |
@@ -44,10 +44,12 @@ question, so a stage cut at the session's end loses at most one batch or one que
 
 ## Budget
 
-**Card: L4.** The cost rule picks it: 2.33 CU/h against the A100-40GB's 8.16. Both rates are measured in mip-research, on
-the llama.cpp+MIP build, not this one. The A100 is cheaper only if its batched throughput here is more than 8.16 / 2.33 =
-3.5 times the L4's. That is not measured. `max_minutes` 700 (a notebook runs at most 12 hours), `max_cu` 27.2 = 2.33 × 700 /
-60, batch size 8.
+**Card: L4.** The cost rule picks it.
+- **L4 rate:** 2.73 CU/h, the `colab usage` rate in DKV's own P1 and P2 driver logs (2026-12-03).
+- **A100-40GB rate:** 8.16 CU/h, measured in mip-research on 2026-11-26 on another build.
+- **The break-even:** the A100 is cheaper only if its batched throughput here is more than 8.16 / 2.73 = 3.0 times the
+  L4's. That is not measured.
+- **Plan settings:** `max_minutes` 700 (a notebook runs at most 12 hours), `max_cu` 31.9 = 2.73 × 700 / 60, batch size 8.
 
 **Batch size 8** is derived, not measured. The cache is 32,768 B per token (8 full-attention layers × K, V × 4 KV heads ×
 256 × 2 B), so about 1.1 GB per row at prompt + 32,768. With about 9 GB of weights, 8 rows plus one layer's copy during
@@ -73,13 +75,21 @@ The smoke measures the real numbers, and the budget and each stage's gate use th
 | replay-dev, r = 0.30 | 100 × 0.30 + 2 = 32 questions × 215 s | 115 |
 | replay-heldout, r = 0.30 | 40 + 0.30 × 134 = 81 questions × 215 s | 290 |
 | preflight, setup, smoke, budget, censuses, report | 2 + 25 + 30 + 1 + 4 + 3 | 65 |
-| **the run at r = 0.30, no re-read** | 65 + 315 + 411 + 115 + 290 | **1,196 (19.9 h), 46 CU** |
-| the run at r = 0.12, no re-read | 65 + 315 + 1,016 + (14 × 3.6 = 50) + (140 × 3.6 = 502) | 1,948 (32.5 h), 76 CU |
-| the re-read, if read (r = 0.30 stands in for AIME) | 411 + 290 | +701 (11.7 h), +27 CU |
+| **the run at r = 0.30, no re-read** | 65 + 315 + 411 + 115 + 290 | **1,196 (19.9 h); × 2.73 / 60 = 54 CU** |
+| the run at r = 0.12, no re-read | 65 + 315 + 1,016 + (14 × 3.6 = 50) + (140 × 3.6 = 502) | 1,948 (32.5 h), 89 CU |
+| the re-read, if read (r = 0.30 stands in for AIME) | 411 + 290 | +701 (11.7 h), +32 CU |
 
-**The whole run does not fit one Colab session on any card at these figures.** The L4 needs about 20 hours. The A100 fits
-12 hours only if it is about 2× faster per step at twice the batch, which is not measured, and it would cost about 85 CU
-against about 51 on the L4. So `plan.json` sets `FIT=stage` and the run continues across sessions: about three L4 sessions,
-including about 60 minutes of setup and smoke each, so about 1,316 minutes and 51 CU at r = 0.30. `FIT=all` gives the
-single-session behaviour: the budget stage stops unless everything left fits. `plan-dev.json` (through slice 5) is also
-about 15 hours at r = 0.30. It is the first session's natural stopping point, not a session that fits.
+**The whole run does not fit one 12-hour L4 session at these figures.** It needs about 20 hours. Whether an A100 fits
+one session is unknown: it would need to be about 2× faster per step at twice the batch, and nothing on the A100 is
+measured for this build. So the developer's request for one session and the cost rule pull apart, and **the choice
+between several L4 sessions and one A100 session is the maintainer's**:
+- **`plan.json` as committed:** L4, `FIT=stage`, and the run continues across sessions. That is about three sessions,
+  with about 60 minutes of setup and smoke each: about 1,316 minutes and 60 CU at r = 0.30.
+- **`FIT=all`:** the single-session switch. The budget stage stops unless everything left fits.
+  **Before census-dev it cannot pass.** Until the development census exists, the projection uses the ceilings: all 332
+  held-out rows, and every development and held-out row replayed at the largest T. So `FIT=all` is useful only on a
+  resumed session, after census-dev.
+- **`plan-dev.json` (through slice 5):** also about 15 hours at r = 0.30. It is the first session's natural stopping point,
+  not a session that fits.
+
+Check the unit balance before launch (`research.md` §4).

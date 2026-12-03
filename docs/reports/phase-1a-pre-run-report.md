@@ -41,14 +41,16 @@ arm, on the same question, the same card and the same commit. It is not an accur
 - 60 ms per replayed arm step (assumed);
 - the exercised and capped rates of 0.30 are placeholders.
 
-At those figures the run without the re-read is about 1,196 minutes (19.9 h) and 46 CU. It is about 1,948 minutes and 76
-CU at the C4 floor r = 0.12. A re-read adds about 701 minutes and 27 CU. **It does not fit one Colab session.** The bundle
-runs it across about three L4 sessions, with `FIT=stage` and resume from the pulled packs: about 1,316 minutes and 51 CU.
+At those figures and 2.73 CU/h, the run without the re-read is about 1,196 minutes (19.9 h) and 54 CU. It is about 1,948
+minutes and 89 CU at the C4 floor r = 0.12. A re-read adds about 701 minutes and 32 CU. **It does not fit one 12-hour L4
+session.** Whether an A100 fits one session is not measured. The committed plan runs on about three L4 sessions, with
+`FIT=stage` and resume from the pulled packs: about 1,316 minutes and 60 CU. Choosing between that and a single A100
+session is the maintainer's decision. The unit balance is checked before launch.
 The smoke measures the generation step time (fitted a + b·step) and the replay seconds at two values of T. Each long
 stage projects itself from those numbers before it starts.
 
-**6. Cards.** One Colab **L4** (24 GB, sm_89), picked by the cost rule: 2.33 CU/h against the A100-40GB's 8.16, both
-measured in mip-research on another build. Everything runs on it, one GPU job at a time: generation at batch 8, then the
+**6. Cards.** One Colab **L4** (24 GB, sm_89), picked by the cost rule: 2.73 CU/h (DKV's own P1/P2 driver logs) against the A100-40GB's
+8.16 (mip-research, another build). Everything runs on it, one GPU job at a time: generation at batch 8, then the
 census on the CPU, then the replay, one question and one arm at a time. On Colab there is no shared engine lock
 (`research.md` §6 covers this PC's two cards). The VM's card runs nothing else. **This departs from the plan's "the
 replay stays on the 5060 Ti":** generation and replay share the L4, and the card is in the build label. The plan line is
@@ -136,10 +138,10 @@ Generation:
 - 60 ms ต่อ step ของแต่ละ arm ตอน replay (สมมุติ)
 - rate ของข้อ exercised และข้อ capped ที่ 0.30 เป็นค่าใส่ไว้เฉยๆ ไม่ใช่ค่าประมาณ
 
-ที่ตัวเลขเหล่านี้ งานทั้งหมดไม่นับการอ่านซ้ำราว 1,196 นาที (19.9 ชม.) 46 CU ถ้า r อยู่ที่พื้นของ C4 คือ 0.12 จะราว 1,948 นาที 76 CU การอ่านซ้ำเพิ่มอีกราว 701 นาที 27 CU **ไม่พอใน Colab session เดียว** bundle จึงรันข้ามราวสาม session ของ L4 ด้วย `FIT=stage` และ resume จาก pack ที่ดึงกลับมา รวมราว 1,316 นาที 51 CU
+ที่ตัวเลขเหล่านี้และอัตรา 2.73 CU/ชม. งานทั้งหมดไม่นับการอ่านซ้ำราว 1,196 นาที (19.9 ชม.) 54 CU ถ้า r อยู่ที่พื้นของ C4 คือ 0.12 จะราว 1,948 นาที 89 CU การอ่านซ้ำเพิ่มอีกราว 701 นาที 32 CU **ไม่พอใน L4 session เดียวที่ยาว 12 ชั่วโมง** ส่วน A100 จะพอใน session เดียวหรือไม่ยังไม่ได้วัด แผนที่ commit ไว้รันราวสาม session ของ L4 ด้วย `FIT=stage` และ resume จาก pack ที่ดึงกลับมา รวมราว 1,316 นาที 60 CU จะเลือกแบบนี้หรือ A100 session เดียวเป็นการตัดสินใจของ maintainer และต้องตรวจยอด unit ก่อนเปิด
 smoke วัดเวลาต่อ step ของ generation (fit เป็น a + b·step) และวินาทีของ replay ที่ T สองค่า stage ยาวทุก stage ประมาณเวลาของตัวเองจากค่านี้ก่อนเริ่ม
 
-**6. การ์ด** Colab **L4** หนึ่งใบ (24 GB, sm_89) เลือกตามกฎค่าใช้จ่าย: 2.33 CU/ชม. เทียบกับ 8.16 ของ A100-40GB ทั้งสองค่าวัดใน mip-research บน build อื่น ทุกอย่างรันบนการ์ดนี้ ทีละงาน GPU: generation ที่ batch 8 แล้ว census บน CPU แล้ว replay ทีละโจทย์ทีละ arm บน Colab ไม่มี engine lock ร่วม (`research.md` §6 ใช้กับการ์ดสองใบของเครื่องนี้) การ์ดของ VM ไม่ได้รันอย่างอื่น **ข้อนี้ต่างจากแผนที่ว่า "replay อยู่บน 5060 Ti":** generation กับ replay ใช้ L4 ร่วมกัน และชื่อการ์ดอยู่ใน build label ส่วนบรรทัดนั้นของแผนจะแก้ใน PR ของ bundle
+**6. การ์ด** Colab **L4** หนึ่งใบ (24 GB, sm_89) เลือกตามกฎค่าใช้จ่าย: 2.73 CU/ชม. (จาก driver log ของ P1/P2 ของ DKV เอง) เทียบกับ 8.16 ของ A100-40GB (วัดใน mip-research บน build อื่น) ทุกอย่างรันบนการ์ดนี้ ทีละงาน GPU: generation ที่ batch 8 แล้ว census บน CPU แล้ว replay ทีละโจทย์ทีละ arm บน Colab ไม่มี engine lock ร่วม (`research.md` §6 ใช้กับการ์ดสองใบของเครื่องนี้) การ์ดของ VM ไม่ได้รันอย่างอื่น **ข้อนี้ต่างจากแผนที่ว่า "replay อยู่บน 5060 Ti":** generation กับ replay ใช้ L4 ร่วมกัน และชื่อการ์ดอยู่ใน build label ส่วนบรรทัดนั้นของแผนจะแก้ใน PR ของ bundle
 
 **7. Engine และ build**
 - **Build label:** `4B bf16 · HF transformers · L4` ไม่รวมกับ 5060 Ti หรือการ์ดอื่นเด็ดขาด
