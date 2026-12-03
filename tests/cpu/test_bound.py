@@ -200,6 +200,23 @@ def test_attained_slack_sweep_stays_within_the_fp32_angle_tolerance(page):
             assert ((s - u).abs() <= tol).all(), (j, start, float((s - u).max() / tol))
 
 
+def test_first_n_boxes_bound_the_first_n_pages():
+    """The eligible set grows over the window; callers take box.first(n) rather than rebuilding boxes."""
+    cfg = CFGS['4b-dims']
+    inv = rope.inv_freq(cfg)
+    k_pre, starts, q = _draw(torch.Generator().manual_seed(11), cfg, P, 9, 0.3)
+    box = bound.boxes(k_pre, starts, inv)
+    u = bound.bound(q, box, inv)
+    for n in (1, 4, 9):
+        sub = box.first(n)
+        assert torch.allclose(bound.bound(q, sub, inv), u[:, :n], rtol=1e-6, atol=1e-5)
+        assert torch.equal(sub.slack, box.slack) and torch.equal(sub.pos_mid, starts[:n] + P // 2)
+        k_post = bound.rotate_pages(k_pre[:, :n], starts[:n], inv)
+        fresh = bound.boxes(k_pre[:, :n], starts[:n], inv)
+        for got, w in zip(bound.tightness(q, k_post, sub, inv), bound.tightness(q, k_post, fresh, inv), strict=True):
+            assert torch.allclose(got, w, rtol=1e-6, atol=1e-4)
+
+
 def test_rotate_pages_matches_rope_rotate_at_absolute_positions():
     cfg = tiny_config()
     inv = rope.inv_freq(cfg)
