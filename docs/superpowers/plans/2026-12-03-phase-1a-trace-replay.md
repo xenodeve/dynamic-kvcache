@@ -387,3 +387,15 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   13,632 in `< 16K` (`phase1a/constants.py`).
 - **`verify`** also runs `ruff` (`sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q
   tests/cpu`), a superset of slice 2's line.
+- **Axis 1's rotary pairs take the tighter of two exact bounds:** box + rotation slack, or the radial term ‖q_pair‖·r
+  (the RFC's Hybrid bound). Both bound the same pair term, so the min is exact; it changes E5-E7's selector from the
+  slack-only form of D. Boxes and the query's mid-frame rotation are fp32 (`phase1a/bound.py`).
+- **Every arm attends in fp32** in the decode steps (dense arms included), so E1-E7 share one arithmetic path; the
+  quantised arms attend over an fp32 shadow of the dequantised KV, never re-rounded to bf16.
+- **G1's mean misses exclude each layer's first window step:** the buffer B = M holds no previous selection there.
+- **G1 is compared against 5.05** as G states, not the unrounded 5.054 of the formula.
+- **An unread re-read** turns into "not passed" only the gates that were inconclusive on the main pool; conclusive main
+  outcomes stand. Whenever a gate the route reads ends "not passed", the route's Next is G2's "no Phase 0 PRD follows,
+  and the result goes back to #41", over the row's own Next.
+- **The `repeat_cycle` rule is MIP's `exact_cycle` alone** (20 rounds for a period ≤ 512, 8 for a longer one, up to
+  4,096, checked every 16 tokens); MIP's masked counting test is not part of C2.
