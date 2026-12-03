@@ -398,3 +398,40 @@ def test_cli_fails_on_an_empty_replay_directory(tmp_path):
     (tmp_path / 'replay').mkdir()
     with pytest.raises(ValueError):
         report.main(['--replay', str(tmp_path / 'replay'), '--out', str(tmp_path / 'report')])
+
+
+# --- an unread re-read with no replay rows (the census alone) ------------------------------------------------------------
+
+def unread_census(k=MIN_GATE - 3, pool='aime'):
+    rows = [dict(pool=pool, id=str(i), half='heldout', rank=i, stratum='gate' if i < k else 'short', window_start=None,
+                 window_end=None, l_bin=None, ngram8_ratio=None, exercised_1024=i < k, exercised_512=i < k) for i in range(185)]
+    for r in rows[:k]:
+        r.update(window_start=16388, window_end=16900, l_bin='16-20K', ngram8_ratio=0.9)
+    return validate_census(dict(rows=rows, w_recent=1024, decision='unread', r=0.3, r_prime=None, gate_ids=[],
+                                reason=f'the re-read pool ended with {k} < {MIN_GATE} exercised; counts as not passed'))
+
+
+def test_an_unread_re_read_census_alone_reaches_the_final_report():
+    out = report.build_report(gate_rows(lower=dict(E6=25)), None, reread_census=unread_census())
+    rt = out['route']
+    assert rt['reading'] == 'main, re-read unread' and rt['outcomes']['E6'] == 'not passed'
+    assert out['reread']['n'] == MIN_GATE - 3 and not out['reread']['read']
+    assert 'unread' in report.to_markdown(out)
+
+
+def test_only_an_unread_census_stands_in_for_re_read_rows():
+    with pytest.raises(ValueError, match='unread'):
+        report.build_report(gate_rows(lower=dict(E6=25)), None,
+                            reread_census=unread_census() | dict(decision='keep-1024', gate_ids=['0']))
+
+
+def test_the_cli_writes_the_report_with_an_unread_re_read_census(tmp_path):
+    main_dir = tmp_path / 'replay'
+    main_dir.mkdir()
+    for r in gate_rows(lower=dict(E6=25)):
+        (main_dir / f"{r['pool']}-{r['id']}.json").write_text(json.dumps(r), encoding='utf-8')
+    cen = tmp_path / 'aime-heldout.json'
+    cen.write_text(json.dumps(unread_census()), encoding='utf-8')
+    rep_ = report.main(['--replay', str(main_dir), '--reread-census', str(cen), '--out', str(tmp_path / 'out')])
+    assert rep_['route']['reading'] == 'main, re-read unread'
+    assert (tmp_path / 'out' / 'report.md').exists()
