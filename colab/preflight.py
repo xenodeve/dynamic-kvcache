@@ -294,9 +294,8 @@ def cmd_long(a):
 def cmd_smoke_census(a):
     from colab import bundle
     from phase1a import census
-    gen = Path(a.gen)
-    recs = census.read_gen(gen, a.pool, a.half)
-    cen = bundle.smoke_census(recs, lambda r: np.load(gen / 'tok' / Path(r['tok']).name))
+    recs = census.merged_records([a.gen], a.pool, a.half)              # each tok the file's path: replay loads it
+    cen = bundle.smoke_census(recs, lambda r: np.load(r['tok']))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(cen), encoding='utf-8')
     for r in cen['rows']:

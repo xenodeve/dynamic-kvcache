@@ -131,13 +131,13 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
   # 2. the census logic on them (capped rows whose window selects; refuses a vacuous smoke)
   run $O/census.log $PF smoke-census --gen $O/gen --out $O/census/olympiadbench-dev.json
   # 3. the replay CLI, all 7 arms, fail-closed (development), on two of those windows
-  run $O/replay.log $REPLAY --model "$M" --gen $O/gen --census $O/census/olympiadbench-dev.json --out $O/replay --card $CARD \
+  run $O/replay.log $REPLAY --model "$M" --census $O/census/olympiadbench-dev.json --out $O/replay --card $CARD \
     --commit $COMMIT --strata capped --limit 2
   # 4. the largest T: the prefill's peak under logits_to_keep=1, the batch at full length, then all 7 arms at that T
   run $O/long.log $PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH
   # #76: any allocator OOM retry in a smoke log means the batch only fits through retries (run-dev-1 had them from T 2.6K)
   if grep -aq 'memory allocation failed with OOM' $O/*.log; then echo "STOP: the allocator retried on OOM in the smoke" > $O/STOP; exit 3; fi
-  run $O/replay-long.log $REPLAY --model "$M" --gen $O/long/gen --census $O/long/census.json --out $O/long/replay --card $CARD \
+  run $O/replay-long.log $REPLAY --model "$M" --census $O/long/census.json --out $O/long/replay --card $CARD \
     --commit $COMMIT --strata capped
   grep -ah "^replay " $O/replay.log $O/replay-long.log >> $TIMING
   # 5. calibration: teacher-forced E1 against batched greedy generate on two real questions, a WINDOW-token prefix
@@ -179,10 +179,10 @@ replay-dev)   # slice 5: every arm on the exercised development questions, fail-
   # the commit is recorded once: a resumed slice 5 must continue at the commit it started at
   if [ -f $O/COMMIT ]; then same_commit; else echo $COMMIT > $O/COMMIT; fi
   C=$OUT/census-dev/census/olympiadbench-dev.json
-  run $O/replay.log $REPLAY --model "$(model)" --gen $OUT/gen-dev/gen --census $C --out $O/replay --card $CARD --commit $COMMIT \
+  run $O/replay.log $REPLAY --model "$(model)" --census $C --out $O/replay --card $CARD --commit $COMMIT \
     --strata gate
   # slice 6 also replays the capped stratum, at the largest T: a few development capped rows run that path first
-  run $O/replay.log $REPLAY --model "$(model)" --gen $OUT/gen-dev/gen --census $C --out $O/replay --card $CARD --commit $COMMIT \
+  run $O/replay.log $REPLAY --model "$(model)" --census $C --out $O/replay --card $CARD --commit $COMMIT \
     --strata capped --limit $(python3 -c "from colab.bundle import DEV_CAPPED; print(DEV_CAPPED)")
   echo "slice 5 ends: harness commit $COMMIT recorded for slice 6"; echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
@@ -207,8 +207,8 @@ replay-heldout)   # slice 6: the gate set and the capped stratum, once, at slice
   need census-heldout replay-dev dev-read; restored; rm -f $O/replay-heldout.ok; vram_on
   same_commit
   gate replay-heldout
-  run $O/replay.log $REPLAY --model "$(model)" --gen $OUT/gen-heldout/gen \
-    --census $OUT/census-heldout/census/olympiadbench-heldout.json --out $O/replay --card $CARD --commit $COMMIT --strata gate,capped
+  run $O/replay.log $REPLAY --model "$(model)" --census $OUT/census-heldout/census/olympiadbench-heldout.json --out $O/replay \
+    --card $CARD --commit $COMMIT --strata gate,capped
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 report)   # slice 7: G1-G3 and the route
@@ -237,7 +237,7 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
       --reread-census $RC --dev-replay $OUT/replay-dev/replay --out $O/report
   else
     [ "$rc" = 0 ] || { echo "reread: the census failed (exit $rc)"; exit 1; }
-    run $O/replay.log $REPLAY --model "$(model)" --gen $O/gen --census $RC --out $O/replay --card $CARD --commit $COMMIT \
+    run $O/replay.log $REPLAY --model "$(model)" --census $RC --out $O/replay --card $CARD --commit $COMMIT \
       --strata gate,capped
     run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
       --reread $O/replay --reread-census $RC --dev-replay $OUT/replay-dev/replay --out $O/report

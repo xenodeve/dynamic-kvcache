@@ -398,7 +398,8 @@ def test_merged_records_without_a_continuation_are_the_first_pass(tmp_path):
 def test_merged_records_refuse_a_continued_id_the_first_pass_lacks(tmp_path):
     recs, capped = capped_dev(tmp_path)
     cgen = tmp_path / 'cont-dev' / 'gen'
-    write_cont(cgen, [capped, dict(capped, id=ids_of('dev', DEV_CENSUS + 1)[-1])])
+    stranger = next(q for q in ids_of('dev', DEV_CENSUS + 1) if q not in {r['id'] for r in recs})
+    write_cont(cgen, [capped, dict(capped, id=stranger)])
     with pytest.raises(ValueError, match='no first-pass record'):
         census.merged_records([tmp_path / 'gen-dev' / 'gen', cgen], 'olympiadbench', 'dev')
 

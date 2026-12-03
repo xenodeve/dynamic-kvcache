@@ -177,8 +177,7 @@ def load_model(path, device):
 def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     a.add_argument('--model', required=True)
-    a.add_argument('--gen', required=True, help='OUT/gen (the jsonl records and tok/)')
-    a.add_argument('--census', required=True, help='census/<pool>-<half>.json')
+    a.add_argument('--census', required=True, help="census/<pool>-<half>.json; each row's `tok` is the file replayed")
     a.add_argument('--out', required=True)
     a.add_argument('--card', required=True)
     a.add_argument('--commit', required=True, help='the harness commit (recorded; slice 6 must equal slice 5)')
@@ -193,10 +192,8 @@ def main(argv=None):
         gate = set(cen['gate_ids'])
         rows = [r for r in rows if r['stratum'] != 'gate' or r['id'] in gate]
     rows = rows[:args.limit] if args.limit else rows
-    gen = pathlib.Path(args.gen)
-
-    def tokens_of(row):
-        return torch.from_numpy(np.load(gen / 'tok' / f"{row['pool']}-{row['id']}.npy").astype(np.int64)).to(args.device)
+    def tokens_of(row):                                  # #91: the file the census read, a continuation's included
+        return torch.from_numpy(np.load(row['tok']).astype(np.int64)).to(args.device)
 
     model = load_model(args.model, args.device)
     from phase1a.constants import BUILD_LABEL

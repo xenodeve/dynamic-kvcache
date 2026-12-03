@@ -29,6 +29,7 @@ CENSUS_ROW = {
     'pool': POOLS, 'id': _STR, 'half': HALVES, 'rank': _INT,
     'stratum': frozenset({'gate', 'capped', 'loop', 'short', 'other'}), 'window_start': _opt(_INT), 'window_end': _opt(_INT),
     'l_bin': _opt(_STR), 'ngram8_ratio': _opt(_FLOAT), 'exercised_1024': _BOOL, 'exercised_512': _BOOL,
+    'tok': _STR,                                      # #91: the token file the census read; replay loads exactly it
 }
 CENSUS = {
     'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop', 'unread'}),
