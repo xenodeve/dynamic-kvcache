@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A generation and the repeat_cycle port (2026-12-03), branch `pr/51-generate`
+
+**Goal:** plan B's batched HF generation with records and resume, and C2's loop rule (#51).
+
+**Shipped:** `phase1a/loops.py` (MIP's `exact_cycle`, every 16 tokens) and `phase1a/generate.py` and its CLI: pinned pools and split counts, the prompt, left-padded batches with the seed before every batch, records with `think_id`, torn-line resume, the held-out stop at the Nth exercised row.
+
+**Validation:** four red commits then green; padded batch equals unbatched greedy on the tiny model; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A q8_0 / q4_0 quantise-dequantise (2026-12-03), branch `pr/50-quant`
 
 **Goal:** plan D's quantised KV for E2, E3, E6, E7 (#50).
