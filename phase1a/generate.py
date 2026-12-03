@@ -60,6 +60,7 @@ HF_SAMPLING = {k: v for k, v in SAMPLING.items() if k != 'presence_penalty'}   #
 PREFILL_CHUNK = 4_096
 KV_TOKEN_BYTES = 2 * L_FULL * N_KV_HEADS * HEAD_DIM * 2   # K and V of every full-attention layer, bf16: 32 KiB per token
 REPEAT_TOKEN_BYTES = 2 * N_Q_HEADS * HEAD_DIM * 2         # repeat_kv's K and V copies to every query head, bf16: 16 KiB
+PREFILL_FIXED_BYTES = 2 ** 30                            # per row: the chunk's activations and the DeltaNet torch fallback
 
 
 def _hf_load(repo, split, revision):
@@ -327,6 +328,7 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos[0]
     log(f'continue {pool}/{half}: {len(rows)} capped rows to new_cap={new_cap}, batch_size={batch_size}, {len(done)} done, '
         f'eos={eos}, card={card}')
+    cuda_peak_gib()                                                   # each batch's peak is its own
     for i, batch in enumerate(batches):
         if all(r['id'] in done for r in batch):
             continue
@@ -359,8 +361,19 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
                 transformers=transformers.__version__, think_id=think))
             _append(jsonl, rec)
             done[r['id']] = rec
-        log(f'continuation batch {i}: {len(batch)} rows, {seconds:.1f} s, {len(done)} records')
+        peak = cuda_peak_gib()
+        log(f'continuation batch {i}: {len(batch)} rows, {seconds:.1f} s, {len(done)} records'
+            + ('' if peak is None else f', peak_allocated={peak:.2f} GiB'))
     return [done[r['id']] for r in rows]
+
+
+def cuda_peak_gib():
+    """The CUDA allocator's peak since the last reset, in GiB, then reset; None off CUDA."""
+    if not torch.cuda.is_available():
+        return None
+    peak = torch.cuda.max_memory_allocated() / 2 ** 30
+    torch.cuda.reset_peak_memory_stats()
+    return peak
 
 
 def prefill_chunk(lengths):
@@ -370,12 +383,12 @@ def prefill_chunk(lengths):
 
 def cont_batch_fits(batch, prefill_tokens, row_tokens, chunk, total_bytes, weights_bytes):
     """The weights plus, per row, the full-attention KV at `row_tokens` (the padded width + max_new_tokens) and the chunked
-    prefill's transient at `prefill_tokens`: repeat_kv's K and V copies to every query head and the chunk's bool mask, fit in
-    `total_bytes`. Derived (#48 review), not measured. The prefill and decode peaks are summed, which is conservative; the
-    Gated DeltaNet states and allocator slack are not counted. Risk not counted: if SDPA falls back to the math kernel for a
-    bool mask at HEAD_DIM 256, the scores are N_Q_HEADS x chunk x T per row, several GiB. The first L4 continuation batch's
-    peak is the measurement; lowering PREFILL_CHUNK is the lever."""
-    per_row = KV_TOKEN_BYTES * row_tokens + (REPEAT_TOKEN_BYTES + chunk) * prefill_tokens
+    prefill's transient at `prefill_tokens` (repeat_kv's K and V copies to every query head, the chunk's bool mask and its
+    bf16 bias) plus PREFILL_FIXED_BYTES, fit in `total_bytes`. Derived (#48 review), not measured; the prefill and decode
+    peaks are summed. The Gated DeltaNet recurrent states and allocator slack are not counted. Risk not counted: if SDPA
+    falls back to the math kernel for a bool mask at HEAD_DIM 256, the scores are N_Q_HEADS x chunk x T per row, several
+    GiB. The first L4 continuation batch's logged peak is the measurement; lowering PREFILL_CHUNK is the lever."""
+    per_row = KV_TOKEN_BYTES * row_tokens + (REPEAT_TOKEN_BYTES + 3 * chunk) * prefill_tokens + PREFILL_FIXED_BYTES
     return weights_bytes + batch * per_row <= total_bytes
 
 
