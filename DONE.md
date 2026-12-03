@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A gates, routing and report (2026-12-03), branch `pr/55-report`
+
+**Goal:** plan G's gates G1-G3, the routing table with precedence and the re-read, and slice 7's report (#55).
+
+**Shipped:** `phase1a/report.py` and its CLI: the paired sign test, G1 at 5.05, every routing row with E6-before-E7 precedence, the re-read (unread turns only inconclusive gates into not passed), G2's Next on a not-passed gate, results by stratum and L bin with denominators.
+
+**Validation:** five red commits then green; a table test for every routing row; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A harness scaffold (2026-12-03), branch `feat/50-scaffold`
 
 **Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
