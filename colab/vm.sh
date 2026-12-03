@@ -141,13 +141,13 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
   # 1. generation: the first BATCH development rows, one batch at the run's batch size, generate.main itself, each step timed
   run $O/gen.log $PF gen --model "$M" --cap $SMOKE_CAP --timing $TIMING -- --pool olympiadbench --half dev --limit $BATCH \
     --out $O --batch-size $BATCH --card $CARD
-  # 2. #91: their capped non-loop rows continued 64 tokens past SMOKE_CAP, the cont stages' command (--src, CONT_BATCH,
-  #    --card-gib, the model loaded by repo name offline), into $O/cont
-  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $O --out $O/cont --new-cap $((SMOKE_CAP + 64)) \
+  # 2. #91: their capped non-loop rows continued 64 tokens past SMOKE_CAP, the cont stages' command ($PF gen's checked load
+  #    of the snapshot, --src, CONT_BATCH, --card-gib), into $O/cont
+  run $O/cont.log $PF gen --model "$M" -- --continue-capped --src $O --out $O/cont --new-cap $((SMOKE_CAP + 64)) \
     --pool olympiadbench --half dev --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib)
   # 3. the census logic on the merged records (capped rows whose window selects; refuses a vacuous smoke, or a census that
   #    holds no continued row)
-  run $O/census.log $PF smoke-census --gen $O/gen --cont $O/cont/gen --out $O/census/olympiadbench-dev.json
+  run $O/census.log $PF smoke-census --gen $O/gen --cont $O/cont/gen --cont-cap $((SMOKE_CAP + 64)) --out $O/census/olympiadbench-dev.json
   # 4. the replay CLI, all 7 arms, fail-closed (development), on two of those windows (the continued token files)
   run $O/replay.log $REPLAY --model "$M" --census $O/census/olympiadbench-dev.json --out $O/replay --card $CARD \
     --commit $COMMIT --strata capped --limit 2
@@ -189,7 +189,7 @@ cont-dev)   # #91: development's capped non-loop rows on to CONT_CAP with CONT_S
   need gen-dev; restored; rm -f $O/cont-dev.ok; vram_on
   gate cont-dev
   kernels_rec
-  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $OUT/gen-dev --out $O --new-cap $(const CONT_CAP) \
+  run $O/cont.log $PF gen --model "$(model)" -- --continue-capped --src $OUT/gen-dev --out $O --new-cap $(const CONT_CAP) \
     --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib) --pool olympiadbench --half dev
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
@@ -209,7 +209,7 @@ cont-heldout)   # #91: held-out's capped non-loop rows on to CONT_CAP with CONT_
   need gen-heldout; restored; rm -f $O/cont-heldout.ok; vram_on
   gate cont-heldout
   kernels_rec
-  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $OUT/gen-heldout --out $O --new-cap $(const CONT_CAP) \
+  run $O/cont.log $PF gen --model "$(model)" -- --continue-capped --src $OUT/gen-heldout --out $O --new-cap $(const CONT_CAP) \
     --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib) --pool olympiadbench --half heldout
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
@@ -267,7 +267,7 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
   run $O/gen.log $PF gen --model "$(model)" -- --pool aime --half heldout --until-exercised $(const MIN_GATE) --census-dev $C \
     --out $O --batch-size $BATCH --card $CARD
   # #91: its capped non-loop rows continued to CONT_CAP before its census, at this card's CONT_BATCH
-  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $O --out $O/cont --new-cap $(const CONT_CAP) \
+  run $O/cont.log $PF gen --model "$(model)" -- --continue-capped --src $O --out $O/cont --new-cap $(const CONT_CAP) \
     --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib) --pool aime --half heldout
   mkdir -p $O/census; cp $C $O/census/
   # below MIN_GATE exercised the census decides 'unread' and exits 3: the re-read is unread, counts as not passed (G), and

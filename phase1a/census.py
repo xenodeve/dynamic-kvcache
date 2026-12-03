@@ -11,6 +11,7 @@ import numpy as np
 
 from phase1a import data, schema
 from phase1a.constants import (
+    CONT_CAP,
     DEV_CENSUS,
     MIN_GATE,
     SPLIT_COUNTS,
@@ -218,14 +219,18 @@ def _open_capped(rec):
     return rec['finish_kind'] == 'length' and not rec['repeat_cycle']
 
 
-def merged_records(gen_dirs, pool, half):
-    """#91: the first pass in gen_dirs[0], each continued record (`<pool>-<half>.c<N>.jsonl` in any of gen_dirs) in place
-    of its first-pass record by id; every `tok` is its token file's path. Refuses two continuation files for the half, a
-    continued id the first pass lacks or holds as anything but a capped non-loop row, and, once a continuation file exists,
-    a capped non-loop row it did not continue. A dir that does not exist holds no continuation (a cont stage with no row)."""
+def merged_records(gen_dirs, pool, half, cont_cap=CONT_CAP):
+    """#91: the first pass in gen_dirs[0], each continued record (`<pool>-<half>.c<N>.jsonl` in a continuation dir,
+    gen_dirs[1:]; never beside the first pass) in place of its first-pass record by id; every `tok` is its token file's
+    path. Refuses a continuation file whose N is not `cont_cap`, two continuation files for the half, a continued id the
+    first pass lacks or holds as anything but a capped non-loop row, and, once a continuation file exists, a capped non-loop
+    row it did not continue. A dir that does not exist holds no continuation (a cont stage with no row)."""
     dirs = [Path(d) for d in gen_dirs]
     first = _located(dirs[0], read_gen(dirs[0], pool, half))
-    found = {p.resolve(): p for d in dirs if d.is_dir() for p in d.glob(f'{pool}-{half}.c*.jsonl')}
+    found = {p.resolve(): p for d in dirs[1:] if d.is_dir() for p in d.glob(f'{pool}-{half}.c*.jsonl')}
+    other = sorted(str(p) for p in found.values() if p.name != f'{pool}-{half}.c{cont_cap}.jsonl')
+    if other:
+        raise ValueError(f'{pool}-{half}: continuation files not at the pinned cap {cont_cap}: {other}')
     if len(found) > 1:
         raise ValueError(f'{pool}-{half}: {len(found)} continuation files, one at most: {sorted(map(str, found.values()))}')
     if not found:
@@ -253,6 +258,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m phase1a.census', description=__doc__.splitlines()[0])
     ap.add_argument('--gen', required=True, help='OUT/gen: <pool>-<half>.jsonl and tok/<pool>-<id>.npy')
     ap.add_argument('--cont', default=None, help="the continuation stage's OUT/gen (#91); absent or missing: none")
+    ap.add_argument('--cont-cap', type=int, default=CONT_CAP, help='the merged cap; another N is refused')
     ap.add_argument('--pool', required=True, choices=sorted(SPLIT_COUNTS))
     ap.add_argument('--half', required=True, choices=sorted(schema.HALVES))
     ap.add_argument('--out', required=True, help=f'OUT/census; a held-out census reads {PRIMARY_POOL}-dev.json here')
@@ -261,7 +267,7 @@ def main(argv=None):
     dev = None
     if a.half == 'heldout':
         dev = schema.validate_census(json.loads((Path(a.out) / f'{PRIMARY_POOL}-dev.json').read_text(encoding='utf-8')))
-    recs = merged_records([gen] + ([a.cont] if a.cont else []), a.pool, a.half)
+    recs = merged_records([gen] + ([a.cont] if a.cont else []), a.pool, a.half, a.cont_cap)
     for r in recs:
         if (r['pool'], r['half']) != (a.pool, a.half):
             raise ValueError(f"{r['id']}: a {r['pool']}-{r['half']} record in {a.pool}-{a.half}.jsonl")

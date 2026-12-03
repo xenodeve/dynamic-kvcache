@@ -110,7 +110,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -122,7 +122,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    },
    "setup": true
@@ -135,7 +135,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -147,7 +147,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -159,7 +159,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -171,7 +171,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -183,7 +183,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -195,7 +195,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -207,7 +207,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "CONT_BATCH": "4",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   }

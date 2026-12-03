@@ -307,7 +307,7 @@ def cmd_smoke_census(a):
     from colab import bundle
     from phase1a import census
     first = {r['tok'] for r in census.merged_records([a.gen], a.pool, a.half)}
-    recs = census.merged_records([a.gen] + ([a.cont] if a.cont else []), a.pool, a.half)
+    recs = census.merged_records([a.gen] + ([a.cont] if a.cont else []), a.pool, a.half, a.cont_cap)
     cen = bundle.smoke_census(recs, lambda r: np.load(r['tok']))
     if a.cont and all(r['tok'] in first for r in cen['rows']):
         raise SystemExit(f'smoke: no continued row from {a.cont} in the census; the continuation path would be vacuous')
@@ -341,6 +341,7 @@ def main(argv=None):
     p = sub.add_parser('smoke-census')
     p.add_argument('--gen', required=True)
     p.add_argument('--cont', default=None, help="the smoke continuation's gen dir (#91)")
+    p.add_argument('--cont-cap', type=int, default=CONT_CAP, help="the smoke continuation's own short cap")
     p.add_argument('--pool', default='olympiadbench')
     p.add_argument('--half', default='dev')
     p.add_argument('--out', required=True)

@@ -7,24 +7,31 @@ The pre-run report (`research.md` §5) is [phase-1a-pre-run-report.md](../docs/r
 **Two cards (#91).** Generation runs on an A100 80 GB at batch 40, both halves in one session (`plan-a100.json`). Each
 half's capped non-loop rows are continued to `CONT_CAP` 44,032 with their own seed (`CONT_SEED`) before its census. The
 replay, the development reading, the report and the re-read run on an L4 (`plan-l4.json`), resumed from the A100's packs.
-Records keep their generation card. The old single-L4 plans (`plan.json`, `plan-dev.json`) are removed.
+Records keep their generation card. The old single-L4 plans (`plan.json`, `plan-dev.json`) are removed. An L4 smoke
+alone (`plan-l4-smoke.json`) runs before any A100 time is spent.
 
 ## Launch
+
+In this order: the L4 smoke, then the A100 plan, then the L4 plan.
 
 ```sh
 # 1. stage the harness at HEAD, flat, with MANIFEST.json (refuses uncommitted changes under phase1a/ or colab/)
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
-# 2. the A100 session: preflight, setup, smoke, budget, then gen / cont / census for both halves. The 80 GB card needs
+# 2. the L4 smoke alone (preflight, setup, smoke). Read its long-trace replay peak, `peak_gb` in smoke/replay-long.log at
+#    T 45,327, against 0.9 x 22.03 = 19.83 GiB (the CONT_CAP derivation extrapolated it from two points, #91). Over it:
+#    stop, and nothing is bought on the A100
+python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-l4-smoke.json
+# 3. only then the A100 session: preflight, setup, smoke, budget, then gen / cont / census for both halves. The 80 GB card needs
 #    `--high-mem`, which the driver does not pass: run it through the colab80 stand-in (docs/agents/colab.md §2.x), with
 #    USERPROFILE set to the account's folder. Preflight also refuses a card under MIN_MIB 70,000 MiB
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-a100.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
-# 3. the L4 session, resumed from the A100 pulls: its setup restores the gen, cont and census packs
+# 4. then the L4 session, resumed from the A100 pulls: its setup restores the gen, cont and census packs
 uv run python colab/bundle.py resume-plan --plan colab/plan-l4.json \
   --pulled C:/Strata-exp/dkv-p1a/run-a100-1 \
   --local C:/Strata-exp/dkv-p1a/run-l4-1 --write C:/Strata-exp/dkv-p1a/plan-run-l4-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-l4-1.json
-# 4. a session that stopped or was cut: the next one on the same card uploads every earlier pull and resumes. --pulled
+# 5. a session that stopped or was cut: the next one on the same card uploads every earlier pull and resumes. --pulled
 #    takes every earlier session's pull folder, oldest first (the A100's included); per stage the newest final pack wins,
 #    else the newest partial one
 uv run python colab/bundle.py resume-plan --plan colab/plan-l4.json \
@@ -72,7 +79,7 @@ writes `$OUT/<stage>/STOP`.
 |---|---|---|---|
 | preflight | both | | Checks the card against the plan's `CARD`, and its `memory.total` against the plan's `MIN_MIB` when set (an A100 40 GB passes `card-match A100`). Checks the disk and CUDA. Unpacks the harness and checks it against the manifest (MATCH / MISMATCH / MISSING, a mismatch is fatal). |
 | setup | both | preflight | Restores any resume packs. Installs `transformers` at `constants.TRANSFORMERS` and `datasets` without touching the VM's torch, and tries `flash-linear-attention` with `fla-core`. It does not build `causal-conv1d` (#78), so the DeltaNet fast path is off: the torch fallback, fixed for the run. The kernel line must match every earlier session's on the same card. Downloads the pinned snapshot into `HF_HOME`, outside `$OUT`, with shas. Then the assertions: split counts, a clean load, the `</think>` id, and a generate through the installed kernels. A broken kernel is removed and the assertions run again. |
-| smoke | both | setup | Every path, on real questions. One batch of BATCH development rows at `SMOKE_CAP` 4,096, timed per step. Their capped non-loop rows continued to `SMOKE_CAP` + 64 with the cont stages' own command (`--src`, `CONT_BATCH`, `--card-gib`). The census logic on the merged records, which must hold a continued row. The replay CLI over all 7 arms on two windows that select. A synthetic capped trace at the largest replay T (the longest development prompt + `CONT_CAP`): prefill peak under `logits_to_keep=1` at that T, the first pass's batch decoded at its full length (prompt + `CAP`), all 7 arms at the largest T. Then teacher-forced E1 against batched greedy `generate` on 512 steps. Tolerance: top-1 must agree at every step where `generate`'s own top-1 / top-2 logit gap is over 1.0, and at least half the steps must have such a gap (a plan call: bf16 kernels differ between the two paths; a wrong position, a leaked pad or a wrong cache moves top-1 on most steps). Then the report and re-read gate on fake summaries. Writes `timing.txt`. |
+| smoke | both | setup | Every path, on real questions. One batch of BATCH development rows at `SMOKE_CAP` 4,096, timed per step. Their capped non-loop rows continued to `SMOKE_CAP` + 64 with the cont stages' own command (`$PF gen --model <snapshot>`, the checked load; `--src`, `CONT_BATCH`, `--card-gib`). The census logic on the merged records at that short cap (`--cont-cap`), which must hold a continued row. The replay CLI over all 7 arms on two windows that select. A synthetic capped trace at the longest development prompt + `CONT_CAP` = 1,295 + 44,032 = T 45,327 (the run's largest T is 45,359, an AIME held-out prompt of 1,327 in the re-read): prefill peak under `logits_to_keep=1` at that T, the first pass's batch decoded at its full length (prompt + `CAP`), all 7 arms at T 45,327. Then teacher-forced E1 against batched greedy `generate` on 512 steps. Tolerance: top-1 must agree at every step where `generate`'s own top-1 / top-2 logit gap is over 1.0, and at least half the steps must have such a gap (a plan call: bf16 kernels differ between the two paths; a wrong position, a leaked pad or a wrong cache moves top-1 on most steps). Then the report and re-read gate on fake summaries. Writes `timing.txt`. |
 | budget | both | smoke | Projects the plan's remaining stages from `timing.txt`. `FIT=all`: all of it must fit the session. `FIT=stage`: one unit (a batch, or one question at its largest T) of the next unfinished stage must fit. |
 | gen-dev | A100 | budget | The first 100 development rows: `python -m phase1a.generate`'s `main`, run through `colab/preflight.py gen` (the smoke's path, with a clean load and a step timer). |
 | cont-dev | A100 | gen-dev | #91: the capped non-loop rows of gen-dev continued to `CONT_CAP` 44,032 with `CONT_SEED`, `CONT_BATCH` rows at a time, into its own folder (`--src $OUT/gen-dev`). Loop rows stay at 32,768. No such row is a pass. |
@@ -84,7 +91,7 @@ writes `$OUT/<stage>/STOP`.
 | dev-read | L4 | replay-dev | #84: G2's sign test on the exercised development questions, E4 against E3, labelled "exploratory, not a gate", with its n. Mirrored rule: when E3 is lower on at least 2 more questions than E4 with one-sided p < 0.05, it writes `STOP` and exits 3. Held-out is then not replayed, and the result goes back to #41. Otherwise (E4 leads, or no lead either way) the run continues. No exercised development question: it continues, and says so. CPU only. |
 | replay-heldout | L4 | census-heldout, replay-dev, dev-read | Slice 6: the gate set and the capped stratum, once, at slice 5's commit. |
 | report | L4 | replay-heldout | Slice 7: G1-G3 and the route. The exploratory development reading is carried beside them; it changes no gate and not the route. |
-| reread | L4 | report | Runs only when the report routes to row 6. The AIME held-out half until 40 exercised, at the L4's batch 8; its capped non-loop rows continued to `CONT_CAP` at the L4's `CONT_BATCH` 4; its census, replay and report, read alone. Below 40 the census decides `unread`: no replay, and the report is written from that census, as not passed. |
+| reread | L4 | report | Runs only when the report routes to row 6. The AIME held-out half until 40 exercised, at the L4's batch 8; its capped non-loop rows continued to `CONT_CAP` at the L4's `CONT_BATCH` 3; its census, replay and report, read alone. Below 40 the census decides `unread`: no replay, and the report is written from that census, as not passed. |
 
 Each long stage checks its own projection at its start. Generation and continuation resume batch by batch and the replay
 question by question, so a stage cut at the session's end loses at most one batch or one question.
@@ -101,7 +108,12 @@ rounded up. setup 60 and smoke 120 are headroom, as before. The inputs:
   prefill of about 33K tokens per row is not counted.
 - **L4 step:** 65.9 ms + 3.376 µs × T per step at batch 8, with T taken as the step index (the prompt, at most 1,327
   tokens, adds at most 4.5 ms).
-- **Replay (L4):** about 330 s per question at T 4K and 360 s at T 34K, linear in T: 371 s at the largest T, 45,359.
+- **Replay (L4):** about 330 s per question at T 4K and 360 s at T 34K, linear in T: 371 s at T 45,359.
+- **The largest T, two numbers.** The smoke's long trace measures T 45,327: the longest olympiadbench development prompt,
+  1,295, plus `CONT_CAP` 44,032. The largest T in the run is 45,359: the longest AIME held-out prompt, 1,327, plus
+  44,032, reached only in the re-read. The smoke does not measure those last 32 tokens.
+- **The L4's `CONT_BATCH` 3.** At 4, the derived peak (`generate.cont_batch_fits`) is 21.01 of the card's 22.49 GiB, with
+  the Gated DeltaNet state and allocator slack not counted: 4 sits at the limit, so the plans use 3.
 - **Rates from 16 rows (L4 batches 1-2, #91):** 6 of 16 exercised (r = 0.375); 4 of 16 capped (3 loops, 1 genuine). The
   continuation counts use 4 / 16, loops included, as a ceiling on the capped non-loop share. The capped stratum replayed
   after the continuation uses the genuine 1 / 16. Both come from 16 rows.
@@ -126,7 +138,7 @@ rounded up. setup 60 and smoke 120 are headroom, as before. The inputs:
 gen-heldout is 332 rows, 9 batches, 617 min: the session does not hold both halves, and FIT=stage carries gen-heldout
 into a second A100 session.
 
-**plan-l4.json** (BATCH 8, CONT_BATCH 4):
+**plan-l4.json** (BATCH 8, CONT_BATCH 3):
 
 | Stage | Arithmetic | Projected min | `budget_min` |
 |---|---|---|---|
@@ -138,5 +150,9 @@ into a second A100 session.
 | **the session, no re-read** | 58 + 240.4 + 3 + 283.3 + 3 | **588 (9.8 h)**; × 2.73 / 60 = 27 CU | |
 
 `max_minutes` 700 and `max_cu` 31.9 = 2.73 × 700 / 60. The re-read, if it is read, needs sessions of its own.
+
+**plan-l4-smoke.json** (plan-l4's env; preflight, setup and smoke only): `budget_min` 5, 60 and 120 as above, about
+2 + 25 + 30 = 57 minutes expected. `max_minutes` 200 holds the three budgets with the margin; `max_cu` 9.11 =
+2.73 × 200 / 60.
 
 Check the unit balance before launch (`research.md` §4).
