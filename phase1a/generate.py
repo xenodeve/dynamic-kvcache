@@ -38,6 +38,7 @@ from phase1a.constants import (
 )
 from phase1a.data import half_of, hash_order
 from phase1a.loops import first_loop
+from phase1a.replay_attn import GQA, gqa_attention_used
 from phase1a.schema import HALVES, validate_census, validate_gen
 
 POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD}
@@ -119,9 +120,55 @@ def batch_generate(model, prompts, gc):
     for i, p in enumerate(prompts):
         ids[i, width - len(p):] = torch.tensor(p)
         mask[i, width - len(p):] = 1
-    with torch.no_grad():
+    with torch.no_grad(), gqa_attention_used(model):
         out = model.generate(input_ids=ids.to(model.device), attention_mask=mask.to(model.device), generation_config=gc)
     return [row[width:].tolist() for row in out.cpu()]
+
+
+def _repeat_rows(cache, batch):
+    """Repeat a one-row cache to `batch` rows, every layer kind: full-attention K / V and the Gated DeltaNet conv and
+    recurrent states (transformers' batch_repeat_interleave does not cover the linear-attention layers)."""
+    def rep(x):
+        if torch.is_tensor(x) and x.dim() and x.shape[0] == 1:
+            return x.repeat_interleave(batch, 0)
+        if isinstance(x, dict):
+            return {k: rep(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [rep(v) for v in x]
+        return x
+    for layer in cache.layers:
+        for name, value in vars(layer).items():
+            setattr(layer, name, rep(value))
+
+
+def decode_peak(model, *, batch, length, steps, device):
+    """#76's smoke probe: the real memory peak of batch-`batch` decoding at context `length`. One row is prefilled to
+    `length - 1` tokens, its cache repeated to `batch` rows, and `steps` single tokens are decoded under a padding mask
+    (one pad position, so the masked path generation takes is the one measured), with the generation attention."""
+    g = torch.Generator().manual_seed(SEED)
+    vocab = model.config.vocab_size
+    ids = torch.randint(1, vocab, (1, length - 1), generator=g).to(device)
+    if device != 'cpu' and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+    with torch.no_grad(), gqa_attention_used(model):
+        out = model(ids, use_cache=True, logits_to_keep=1)
+        cache = out.past_key_values
+        _repeat_rows(cache, batch)
+        mask = torch.ones(batch, length - 1, dtype=torch.long, device=device)
+        mask[0, 0] = 0
+        t0 = time.time()
+        for _ in range(steps):
+            mask = torch.cat([mask, torch.ones(batch, 1, dtype=torch.long, device=device)], 1)
+            tok = torch.randint(1, vocab, (batch, 1), generator=g).to(device)
+            model(tok, past_key_values=cache, attention_mask=mask, use_cache=True, logits_to_keep=1)
+        if device != 'cpu' and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        dt = (time.time() - t0) / max(steps, 1)
+    cuda = device != 'cpu' and torch.cuda.is_available()
+    return {'batch': batch, 'length': length, 'steps': steps, 'attention': GQA, 'step_s': dt,
+            'peak_allocated': torch.cuda.max_memory_allocated() if cuda else 0,
+            'peak_reserved': torch.cuda.max_memory_reserved() if cuda else 0}
 
 
 def trim(gen, eos):
