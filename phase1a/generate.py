@@ -1,0 +1,271 @@
+"""Plan A, B, C2 and section I's generation calls: load a pool's half, generate each answer once, record it (slice 3, #51).
+
+One answer = `gen/tok/<pool>-<id>.npy` (int32, prompt + generated, padding stripped), then one line in
+`gen/<pool>-<half>.jsonl` (phase1a.schema.GEN). The npy is written first, so a line always means its tokens exist.
+Batches are fixed slices of the hash order; the seed is set before every batch, so a rerun on the same card and batch size
+reproduces them, and a resume regenerates only batches with a missing id.
+
+    python -m phase1a.generate --pool olympiadbench --half dev --limit 100 --out OUT --batch-size N --card L4
+    python -m phase1a.generate --pool olympiadbench --half heldout --until-exercised 40 --census-dev CENSUS \\
+        --out OUT --batch-size N --card L4
+"""
+import argparse
+import json
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import torch
+import transformers
+from transformers import GenerationConfig
+
+from phase1a.census import exercised
+from phase1a.constants import (
+    BUILD_LABEL,
+    CAP,
+    HF_REPO,
+    HF_REV,
+    PRIMARY,
+    PROMPT_SUFFIX,
+    REREAD,
+    REREAD_MIN_PROBLEM,
+    SAMPLING,
+    SEED,
+    SPLIT_COUNTS,
+    STOP_EXIT,
+    TRANSFORMERS,
+)
+from phase1a.data import half_of, hash_order
+from phase1a.loops import first_loop
+from phase1a.schema import HALVES, validate_census, validate_gen
+
+POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD}
+QUESTION_FIELD = {'olympiadbench': 'question', 'aime': 'Question'}   # read at the repos' main, 2026-12-03
+THINK_CLOSE = '</think>'
+HF_SAMPLING = {k: v for k, v in SAMPLING.items() if k != 'presence_penalty'}   # HF generate has no presence_penalty
+
+
+def _hf_load(repo, split, revision):
+    import datasets
+    return datasets.load_dataset(repo, revision=revision, split=split)
+
+
+def load_pool(pool, half, loader=_hf_load):
+    """(id, question) of one half, in hash order. The split counts are asserted against SPLIT_COUNTS."""
+    repo, split, rev, id_field = POOL_SPEC[pool]
+    rows = list(loader(repo, split, rev))
+    if pool == 'aime':
+        rows = [r for r in rows if int(r['Problem Number']) >= REREAD_MIN_PROBLEM]
+    questions = {str(r[id_field]): r[QUESTION_FIELD[pool]] for r in rows}
+    if len(questions) != len(rows):
+        raise ValueError(f'{pool}: duplicate ids')
+    n = Counter(half_of(q) for q in questions)
+    if (n['dev'], n['heldout']) != SPLIT_COUNTS[pool]:
+        raise ValueError(f"{pool}: split {n['dev']}/{n['heldout']} is not {SPLIT_COUNTS[pool]}")
+    return [(q, questions[q]) for q in hash_order(q for q in questions if half_of(q) == half)]
+
+
+def think_id(tokenizer):
+    t = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+    if t is None or t == getattr(tokenizer, 'unk_token_id', None):
+        raise ValueError(f'the tokenizer has no {THINK_CLOSE} id')
+    return int(t)
+
+
+def prompt_ids(tokenizer, question):
+    """Plan B: the chat template, thinking on, no system prompt; the suffix after a blank line."""
+    enc = tokenizer.apply_chat_template([{'role': 'user', 'content': question + '\n\n' + PROMPT_SUFFIX}],
+                                        add_generation_prompt=True, enable_thinking=True, tokenize=True)
+    ids = [int(t) for t in enc['input_ids']]
+    if think_id(tokenizer) in ids:
+        raise ValueError(f'the prompt already holds {THINK_CLOSE}: thinking is not on')
+    return ids
+
+
+def eos_ids(tokenizer, model):
+    """The tokenizer's EOS, then the generation config's (the checkpoint has no generation_config.json)."""
+    out = []
+    for e in (tokenizer.eos_token_id, model.generation_config.eos_token_id):
+        for t in e if isinstance(e, (list, tuple)) else [e]:
+            if t is not None and int(t) not in out:
+                out.append(int(t))
+    if not out:
+        raise ValueError('no EOS id')
+    return out
+
+
+def sampling_config(cap=CAP, pad=None, eos=None):
+    return GenerationConfig(do_sample=True, max_new_tokens=cap, pad_token_id=pad, eos_token_id=eos, **HF_SAMPLING)
+
+
+def sampling_header(gc):
+    """Review focus 5: generate must not silently run greedy. Asserts the effective config, returns the log header."""
+    want = dict(do_sample=True, **HF_SAMPLING)
+    for k, v in want.items():
+        if getattr(gc, k) != v:
+            raise AssertionError(f'sampling: {k}={getattr(gc, k)!r}, want {v!r}')
+    if SAMPLING['presence_penalty'] != 0.0:
+        raise AssertionError('presence_penalty: HF generate has none, so only 0.0 is honoured')
+    shown = ' '.join(f'{k}={v}' for k, v in SAMPLING.items())
+    return f'sampling: do_sample=True {shown} seed={SEED} (set before every batch) max_new_tokens={gc.max_new_tokens}'
+
+
+def batch_generate(model, prompts, gc):
+    """Left-padded batched `generate` (pad and EOS ids from `gc`); returns each row's generated ids, right-padded after EOS."""
+    width = max(len(p) for p in prompts)
+    ids = torch.full((len(prompts), width), gc.pad_token_id, dtype=torch.long)
+    mask = torch.zeros_like(ids)
+    for i, p in enumerate(prompts):
+        ids[i, width - len(p):] = torch.tensor(p)
+        mask[i, width - len(p):] = 1
+    with torch.no_grad():
+        out = model.generate(input_ids=ids.to(model.device), attention_mask=mask.to(model.device), generation_config=gc)
+    return [row[width:].tolist() for row in out.cpu()]
+
+
+def trim(gen, eos):
+    """Cut after the first EOS id (padding may share an EOS id, so never strip by value). 'stop' iff an EOS ends it."""
+    gen = [int(t) for t in gen]
+    for i, t in enumerate(gen):
+        if t in eos:
+            return gen[:i + 1], 'stop'
+    return gen, 'length'
+
+
+def think_end(seq, think_id):
+    """The absolute index of the first `</think>`, prompt included, or None."""
+    hits = np.flatnonzero(np.asarray(seq) == think_id)
+    return int(hits[0]) if hits.size else None
+
+
+def read_records(path):
+    """The jsonl's records. A trailing line that does not parse (torn by a crash) is dropped from the file; its row has no
+    record, so its batch is generated again and its npy overwritten. A bad line anywhere else raises."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text(encoding='utf-8').splitlines() if line]
+    records = []
+    for i, line in enumerate(lines, 1):
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            if i < len(lines):
+                raise ValueError(f'{path}: line {i} does not parse') from None
+            path.write_text(''.join(f'{good}\n' for good in lines[:-1]), encoding='utf-8')
+    return records
+
+
+def _append(path, rec):
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(rec) + '\n')
+
+
+def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, cap=CAP, stop=None, log=print):
+    """Generate `rows` ((id, question) in hash order; rank = index) in fixed batches. `stop(records)` sees every record of
+    the half so far, resumed ones included, before the first batch and after each; True ends the run. Returns the records."""
+    out = Path(out)
+    (out / 'gen' / 'tok').mkdir(parents=True, exist_ok=True)
+    jsonl = out / 'gen' / f'{pool}-{half}.jsonl'
+    records = read_records(jsonl)
+    done = {r['id']: r for r in records}
+    fresh = f'start a fresh output directory, or resume with the card and batch size of {jsonl}'
+    if any(r['card'] != card for r in records):
+        raise ValueError(f'resume: {jsonl} was generated on another card; {fresh}')
+    for b in range(0, len(rows), batch_size):                         # batch composition must match what was generated
+        batch = rows[b:b + batch_size]
+        for j, (qid, _) in enumerate(batch):
+            r = done.get(qid)
+            if r and (r['rank'], r['batch'], r['batch_size']) != (b + j, b // batch_size, len(batch)):
+                raise ValueError(f'resume: {qid} was generated in another batch (batch size or limit changed); {fresh}')
+    eos, think = eos_ids(tokenizer, model), think_id(tokenizer)
+    gc = sampling_config(cap, tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos[0], eos)
+    log(sampling_header(gc))
+    log(f'{pool}/{half}: {len(rows)} rows, batch_size={batch_size}, {len(done)} done, eos={eos}, card={card}')
+    if stop and stop(records):
+        return records
+    for b in range(0, len(rows), batch_size):
+        batch = rows[b:b + batch_size]
+        if all(q in done for q, _ in batch):
+            continue
+        prompts = [prompt_ids(tokenizer, text) for _, text in batch]
+        torch.manual_seed(SEED)
+        t0 = time.perf_counter()
+        gens = batch_generate(model, prompts, gc)
+        seconds = time.perf_counter() - t0
+        for j, ((qid, _), prompt, raw) in enumerate(zip(batch, prompts, gens, strict=True)):
+            if qid in done:
+                continue
+            gen, kind = trim(raw, set(eos))
+            seq = np.asarray(prompt + gen, dtype=np.int32)
+            tok = f'gen/tok/{pool}-{qid}.npy'
+            np.save(out / tok, seq)
+            loop = first_loop(gen)
+            rec = validate_gen(dict(
+                pool=pool, id=qid, half=half, rank=b + j, n_prompt=len(prompt), n_gen=len(gen), finish_kind=kind,
+                think_end=think_end(seq, think), repeat_cycle=loop is not None,
+                loop_at=None if loop is None else len(prompt) + loop, batch=b // batch_size, batch_size=len(batch), seed=SEED,
+                card=card, build=f'{BUILD_LABEL} · {card}', seconds=float(seconds), tok=tok, hf_rev=HF_REV,
+                dataset_rev=POOL_SPEC[pool][2], transformers=transformers.__version__, think_id=think))
+            _append(jsonl, rec)
+            records.append(rec)
+            done[qid] = rec
+        log(f'batch {b // batch_size}: {len(batch)} rows, {seconds:.1f} s, {len(records)} records')
+        if stop and stop(records):
+            break
+    return records
+
+
+def until_exercised(n, w_recent):
+    """Plan C4.5: stop after the batch in which the n-th exercised row appears."""
+    return lambda records: sum(exercised(r, w_recent) for r in records) >= n
+
+
+def _load_model(device):
+    if transformers.__version__ != TRANSFORMERS:
+        raise SystemExit(f'transformers {transformers.__version__}, want {TRANSFORMERS}')
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(HF_REPO, revision=HF_REV)
+    model = AutoModelForCausalLM.from_pretrained(HF_REPO, revision=HF_REV, dtype=torch.bfloat16).to(device).eval()
+    return model, tokenizer
+
+
+def main(argv=None, load_model=_load_model, loader=_hf_load, cap=CAP, log=print):
+    """Returns the exit code: 0 when the rows (or the half) are done or the stop held, STOP_EXIT when the census stopped."""
+    ap = argparse.ArgumentParser(prog='python -m phase1a.generate')
+    ap.add_argument('--pool', required=True, choices=sorted(POOL_SPEC))
+    ap.add_argument('--half', required=True, choices=sorted(HALVES))
+    ap.add_argument('--limit', type=int, default=None, help='the first N rows of the half in hash order')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--batch-size', type=int, required=True)
+    ap.add_argument('--card', required=True, help='the generation card, recorded in the build label')
+    ap.add_argument('--device', default='cuda')
+    ap.add_argument('--until-exercised', type=int, default=None, metavar='N',
+                    help='stop after the batch holding the N-th exercised row (plan C4.5); needs --census-dev')
+    ap.add_argument('--census-dev', default=None, metavar='PATH', help='the development census: its w_recent decides C1')
+    a = ap.parse_args(argv)
+    if (a.until_exercised is None) != (a.census_dev is None):
+        ap.error('--until-exercised and --census-dev go together')
+    stop = None
+    if a.until_exercised is not None:
+        census = validate_census(json.loads(Path(a.census_dev).read_text(encoding='utf-8')))
+        if census['w_recent'] is None:
+            log(f"stop: the development census decided {census['decision']!r} ({census['reason']}); nothing generated")
+            return STOP_EXIT
+        stop = until_exercised(a.until_exercised, census['w_recent'])
+    model, tokenizer = load_model(a.device)
+    rows = load_pool(a.pool, a.half, loader=loader)[:a.limit]
+    records = generate_rows(model, tokenizer, rows, pool=a.pool, half=a.half, out=a.out, batch_size=a.batch_size,
+                            card=a.card, cap=cap, stop=stop, log=log)
+    if stop is not None:
+        n = sum(exercised(r, census['w_recent']) for r in records)
+        if n >= a.until_exercised:
+            log(f"done: {n} exercised at w_recent={census['w_recent']} in {len(records)} rows")
+        else:
+            log(f"half exhausted: {n} of {a.until_exercised} exercised at w_recent={census['w_recent']} in {len(records)} rows")
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
