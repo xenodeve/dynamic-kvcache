@@ -2,8 +2,9 @@
 
 The RFC's Hybrid RoPE-Invariant Bound with exact rotation slack (master-plan.md, item 1 of the selection list). With
 δ_i = pos_i − pos_mid, q·R(pos_i)k_i = q_mid·R(δ_i)k_i where q_mid = R(−pos_mid)q, and per rotary pair
-‖(R(δ)−I)k_pair‖ ≤ 2 sin(|δθ|/2)‖k_pair‖. So
-    U = Σ_d max(q_mid_d·K_min_d, q_mid_d·K_max_d) + Σ_j 2 sin(min(α_j, π)/2)·‖q_mid_pair_j‖·r_{p,j},   α_j = max|δ|·θ_j.
+‖(R(δ)−I)k_pair‖ ≤ 2 sin(|δθ|/2)‖k_pair‖; and by Cauchy-Schwarz a pair's term is at most ‖q_pair‖·r_{p,j} at any angle.
+Per rotary pair j, with box_j = Σ_{d∈pair j} max(q_mid_d·K_min_d, q_mid_d·K_max_d) and α_j = max|δ|·θ_j, the Hybrid bound is
+    U = Σ_j min(box_j + 2 sin(min(α_j, π)/2)·‖q_mid_pair_j‖·r_{p,j},  ‖q_mid_pair_j‖·r_{p,j})  +  Σ_{d unrotated} box_d.
 Pairs follow rope.py's rotate_half layout (dim j with dim j + half). Boxes come from exact pre-RoPE keys (plan I).
 Exact in real arithmetic. The angles fl(pos·θ) are fp32, as in the model, so near CAP a slack-tight q·k can exceed U by
 up to ~4e-4·‖q‖·‖k‖ (derived; 1.4e-4 seen) on a pair the slack leaves unsaturated (tests/cpu/test_bound.py, REL).
@@ -52,13 +53,14 @@ def _mid(q: torch.Tensor, box: Boxes, inv: torch.Tensor) -> torch.Tensor:
 
 
 def bound_parts(q: torch.Tensor, box: Boxes, inv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """(rotary, unrotated) parts of U, each [n_q, n_pages]; the rotary part carries the slack."""
+    """(rotary, unrotated) parts of U, each [n_q, n_pages]; the rotary part is the per-pair Hybrid min."""
     half = inv.numel()
     q_mid = _mid(q, box, inv)
     lo, hi = box.kmin[:, None], box.kmax[:, None]
     per_dim = torch.maximum(q_mid * lo, q_mid * hi)
-    slack = (box.slack * _pair_norm(q_mid, half) * box.r[:, None]).sum(-1)
-    rot = per_dim[..., :2 * half].sum(-1) + slack
+    radial = _pair_norm(q_mid, half) * box.r[:, None]                  # [n_kv, g, n_pages, half]
+    box_slack = per_dim[..., :half] + per_dim[..., half:2 * half] + box.slack * radial
+    rot = torch.minimum(box_slack, radial).sum(-1)
     unrot = per_dim[..., 2 * half:].sum(-1)
     return rot.flatten(0, 1), unrot.flatten(0, 1)
 
