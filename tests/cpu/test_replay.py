@@ -54,3 +54,12 @@ def test_a_failed_invariant_on_development_stops_before_the_next_question(model,
         replay.run(model, [_row(240, 264)], lambda r: toks, tmp_path, w_recent=1024, card='cpu', commit='abc', build='tiny',
                    small=SMALL)
     assert (tmp_path / 'STOP').exists()
+
+
+def test_pass1_logs_and_the_window_token_ids_go_into_the_arrays(model):
+    tok = torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(6))
+    _, arr = replay.run_question(model, tok, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small={**SMALL, 'sink': 64, 'P': 16}, pass1=replay.pass1_factory(model, steps=24,
+                                                                                                    m_curve=(2, 3), p_diag=(16,)))
+    assert any(k.startswith('p1_') for k in arr)
+    assert np.array_equal(arr['token_ids'], tok[240:264].numpy())
