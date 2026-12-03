@@ -28,6 +28,11 @@ class Boxes(NamedTuple):
     sin: torch.Tensor
     slack: torch.Tensor     # [half]                   2 sin(min(α_j, π) / 2)
 
+    def first(self, n: int) -> 'Boxes':
+        """Pages [0, n): the eligible set grows over the window. Per-pair fields stay as they are."""
+        return Boxes(self.rot_min[:, :n], self.rot_max[:, :n], self.unrot[:, :n], self.r[:, :n], self.pos_mid[:n],
+                     self.cos[:n], self.sin[:n], self.slack)
+
 
 def _pair_norm(x: torch.Tensor, half: int) -> torch.Tensor:
     return torch.sqrt(x[..., :half] ** 2 + x[..., half:2 * half] ** 2)
