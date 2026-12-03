@@ -196,6 +196,9 @@ def test_the_continued_record(model, tmp_path, monkeypatch):
     (dict(n_gen=20), 'new_cap'),
     (dict(half='heldout'), 'one pool and half'),
     (dict(n_prompt=2), 'tokens'),
+    (dict(hf_rev='other'), 'generated at'),
+    (dict(think_id=THINK_CLOSE + 1), 'generated at'),
+    (dict(id='0'), 'one each'),
 ])
 def test_refuses_what_it_cannot_continue(model, tmp_path, bad, match):
     good = rec('0', 0, 3, 4)
@@ -303,7 +306,12 @@ def test_cli_continues_the_capped_rows_and_leaves_the_originals(model, tmp_path)
     assert [(r['batch'], r['batch_size']) for r in c] == [(0, 2), (0, 2)]
 
 
-@pytest.mark.parametrize('args', [['--continue-capped'], ['--new-cap', '9'],
+def test_cli_without_source_records_stops(model, tmp_path):
+    with pytest.raises(SystemExit, match='no generation records'):
+        cli(model, tmp_path, '--continue-capped', '--new-cap', '9')
+
+
+@pytest.mark.parametrize('args', [['--continue-capped'],['--new-cap', '9'],
                                   ['--continue-capped', '--new-cap', '9', '--until-exercised', '4', '--census-dev', 'x']])
 def test_cli_continue_flags_go_together(model, tmp_path, args):
     with pytest.raises(SystemExit) as e:
