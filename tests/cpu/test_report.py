@@ -241,6 +241,20 @@ def test_report_validates_every_row():
         report.build_report(rows)
 
 
+@pytest.mark.parametrize('main_rows', [gate_rows(), gate_rows(MIN_GATE - 1)])    # conclusive main; main not read
+def test_a_re_read_that_is_not_read_is_not_reported(main_rows):
+    out = report.build_report(main_rows, gate_rows(pool='aime', lower=dict(E4=0)))
+    assert out['reread'] is None and out['route']['reading'] == 'main' and 're-read' in out['route']['note']
+    assert {c['pool'] for c in out['cells']} == {'olympiadbench'}
+    md = report.to_markdown(out)
+    assert 'aime' not in md and 'Re-read (read alone)' not in md
+
+
+def test_the_re_read_must_be_another_pool():
+    with pytest.raises(ValueError):
+        report.build_report(gate_rows(lower=dict(E6=25)), gate_rows())
+
+
 def test_cli_writes_json_and_markdown(tmp_path):
     main, rr = tmp_path / 'replay', tmp_path / 'replay-reread'
     main.mkdir()
