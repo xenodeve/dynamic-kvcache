@@ -38,10 +38,13 @@ reference.
 
 ## Global constraints
 
-- **Build label:** `4B bf16 · HF transformers · 5060 Ti`. Never pooled with any other build (`docs/agents/research.md` §7).
-- **No GPU work** without the shared lock: `engine_lock.py acquire --owner dkv-<tag> --gpu N --pid <pid>
+- **Build label:** `4B bf16 · HF transformers · <card>`: the card the run used, recorded per answer and per replay
+  (`phase1a/constants.py` `BUILD_LABEL`). Never pooled across cards or with any other build (`docs/agents/research.md` §7).
+  Amended for the Colab bundle (section I, #48): the plan named the 5060 Ti before the run moved to Colab.
+- **No GPU work on this PC** without the shared lock: `engine_lock.py acquire --owner dkv-<tag> --gpu N --pid <pid>
   --need-bytes-of <model file>`, then `release --owner dkv-<tag> --gpu N` on exit, with `nvidia-smi` and `tasklist` checked
-  first (`research.md` §6). Torch sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+  first (`research.md` §6). Torch sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The Colab bundle runs on a Colab VM, which has
+  no shared lock; one GPU job runs at a time there (`colab/vm.sh`).
 - **Smoke run first:** 1-2 questions, about 5 minutes; read the log. The nine-item test report goes to the advisor and
   #48 before every full run (`research.md` §4, §5).
 - **No trace data is read before #45 closes:** not the census, not a log. Generation may run earlier.
@@ -53,8 +56,9 @@ reference.
 - **Cost (an estimate, not measured):** up to 432 answers (100 development + up to 332 held-out), plus up to 185 if the
   re-read runs, at the 32,768 cap and ~30 ms per token (#41 Turn 6's unmeasured figure): a ceiling of about 118 hours
   of one shared card, 169 with the re-read. The levers are batched generation, and generation on Colab by the cost rule
-  (`research.md` §4); a generation card other than the 5060 Ti is recorded in the text's own label. The replay stays on
-  the 5060 Ti. The smoke run measures the real rate.
+  (`research.md` §4); the card is recorded in each text's label. Generation and the replay run in the same Colab
+  bundle (`colab/`, section I), projected in `colab/README.md`; every input of that projection is unmeasured until the
+  smoke stage measures the real rates.
 - **Engine state, for the optional W4A8 check only:** the DKV engine baseline is **pinned** at Strata-xeno
   `dkv/p23-integration` `7a6400b01` (Strata-xeno#347 c7361464639; the check ran on card 0). P1 holds there on positions 8,192-16,383 since 2026-12-03
   (Strata-xeno#297 c7364140238; ledger Track 3b). Phase -1A does not use the engine.
