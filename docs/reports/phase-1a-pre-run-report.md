@@ -72,8 +72,8 @@ amended in the bundle PR (the maintainer's commit).
 **Amended (#91, advisor, 2026-12-04):**
 - **Generation moves to a Colab A100 80 GB** at batch 40, with both halves in one session (`colab/plan-a100.json`). The plan's preflight refuses a card under 70,000 MiB.
 - **The replay stays on an L4** (`colab/plan-l4.json`), resuming from the A100's packs. Records keep their generation card, and the replay summaries carry the L4.
-- **Capped rows that are not loops are continued to `CONT_CAP` = 44,032** generated tokens before each census. The continuation has its own seed, `CONT_SEED`, and runs at `CONT_BATCH` 16 on the A100 and 4 on the L4.
-- **Why 44,032 (derived):** it is the L4 replay limit with a 10% margin, T 45,481, less the longest prompt, 1,327. The L4 smoke replays at that T first.
+- **Capped rows that are not loops are continued to `CONT_CAP` = 44,032** generated tokens before each census. The continuation has its own seed, `CONT_SEED`, and runs at `CONT_BATCH` 16 on the A100 and 3 on the L4.
+- **Why 44,032 (derived):** it is the L4 replay limit with a 10% margin, T 45,481, less the longest prompt, 1,327. A separate L4 smoke session (`colab/plan-l4-smoke.json`) runs before any A100 time and replays at T 45,327, the longest olympiadbench prompt; its peak must stay under 0.9 × 22.03 GiB.
 - **Budgets:** the earlier 2.73 CU/h arithmetic above stands for the L4 stages only. The per-stage `budget_min` of both plans is derived in `colab/README.md`. The A100 80 GB rate is unmeasured; 9.6 CU/h is the 40 GB card's measured rate.
 
 **7. Engine and build.**
@@ -177,8 +177,8 @@ smoke วัดเวลาต่อ step ของ generation (fit เป็น
 **แก้ไข (#91, advisor, 2026-12-04):**
 - **ย้ายการ generate ไปที่ Colab A100 80 GB** ที่ batch 40 ทั้งสองครึ่งใน session เดียว (`colab/plan-a100.json`) preflight ของแผนนี้ปฏิเสธการ์ดที่หน่วยความจำต่ำกว่า 70,000 MiB
 - **replay ยังอยู่บน L4** (`colab/plan-l4.json`) โดย resume จาก pack ของ A100 record เก็บการ์ดที่ใช้ generate ไว้ ส่วนสรุปผล replay เก็บว่าเป็น L4
-- **แถวที่ติดเพดานและไม่วนถูกสร้างต่อจนถึง `CONT_CAP` = 44,032** token ก่อน census ของแต่ละครึ่ง การสร้างต่อใช้ seed ของตัวเอง (`CONT_SEED`) ที่ `CONT_BATCH` 16 บน A100 และ 4 บน L4
-- **ทำไมเป็น 44,032 (คำนวณ):** คือขีดจำกัด replay ของ L4 ที่เผื่อ margin 10% (T 45,481) ลบ prompt ที่ยาวที่สุด (1,327) smoke บน L4 จะ replay ที่ T นี้ก่อน
+- **แถวที่ติดเพดานและไม่วนถูกสร้างต่อจนถึง `CONT_CAP` = 44,032** token ก่อน census ของแต่ละครึ่ง การสร้างต่อใช้ seed ของตัวเอง (`CONT_SEED`) ที่ `CONT_BATCH` 16 บน A100 และ 3 บน L4
+- **ทำไมเป็น 44,032 (คำนวณ):** คือขีดจำกัด replay ของ L4 ที่เผื่อ margin 10% (T 45,481) ลบ prompt ที่ยาวที่สุด (1,327) session smoke บน L4 แยกต่างหาก (`colab/plan-l4-smoke.json`) รันก่อนใช้เวลา A100 ใดๆ และ replay ที่ T 45,327 (prompt ที่ยาวที่สุดของ olympiadbench) โดย peak ต้องไม่เกิน 0.9 × 22.03 GiB
 - **งบเวลา:** ตัวเลขที่อัตรา 2.73 CU/ชม. ข้างบนยังใช้ได้เฉพาะ stage บน L4 ส่วน `budget_min` รายตัวของทั้งสองแผนคำนวณไว้ใน `colab/README.md` อัตราของ A100 80 GB ยังไม่ได้วัด ค่า 9.6 CU/ชม. เป็นค่าที่วัดได้ของการ์ด 40 GB
 
 **7. Engine และ build**

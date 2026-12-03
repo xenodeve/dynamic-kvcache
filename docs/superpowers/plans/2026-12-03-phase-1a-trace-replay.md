@@ -411,7 +411,8 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   generated (the allocator setting also applies to the replay). The smoke decides batch size from the measured decode peak
   at full batch near the cap, not an estimate, and stops on any allocator OOM retry.
 - **The premise is read on development before held-out is bought (#84, advisor-directed, before any trace data):** the
-  bundle runs gen-dev, census-dev, **replay-dev** (slice 5), then **dev-read**, and only then gen-heldout,
+  (amended by #91 below: dev-read now gates the held-out replay, not its generation) bundle runs gen-dev, census-dev,
+  **replay-dev** (slice 5), then **dev-read**, and only then gen-heldout,
   census-heldout, replay-heldout, the report and the re-read. `dev-read` reads G2 on the exercised development questions
   (E4 against E3, the same paired sign test), labelled "exploratory, not a gate", with its n. If E3 leads under the
   mirrored rule (E3 lower on at least 2 more questions, one-sided p < 0.05), the run stops: held-out is not bought and the

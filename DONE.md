@@ -16,11 +16,11 @@
 - **Census and replay:** the census merges continued records, and its rows carry `tok`, so replay loads that file.
 - **vm.sh:** new `cont-dev` / `cont-heldout` stages and the new stage needs (gen-heldout needs census-dev; replay-heldout needs dev-read). Kernels are compared per card, and preflight has a memory floor.
 - **Budget:** counts only the plan's stages, and `.ok` stages count 0.
-- **Plans:** `colab/plan-a100.json` and `colab/plan-l4.json` replace `plan.json` and `plan-dev.json`.
+- **Plans:** `colab/plan-l4-smoke.json` (run first), `colab/plan-a100.json` and `colab/plan-l4.json` replace `plan.json` and `plan-dev.json`.
 - **Smoke:** a non-vacuous continuation, and a long trace at the longest prompt + `CONT_CAP`.
 - **Docs:** plan section I and the pre-run report amended.
 
-**Validation:** red then green (three red commits); ruff, pytest (518), check-docs.
+**Validation:** red then green (three red commits); ruff, pytest (526), check-docs; independent review (no blocking, five should-fixes applied).
 
 ---
 
