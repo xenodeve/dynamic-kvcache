@@ -56,8 +56,8 @@ reference.
   (`research.md` §4); a generation card other than the 5060 Ti is recorded in the text's own label. The replay stays on
   the 5060 Ti. The smoke run measures the real rate.
 - **Engine state, for the optional W4A8 check only:** the DKV engine baseline is **pinned** at Strata-xeno
-  `dkv/p23-integration` `7a6400b01` (Strata-xeno#347 c7361464639; the check ran on card 0). P1 is still open there (HF
-  above 8K not run; ledger Track 3b). Phase -1A does not use the engine.
+  `dkv/p23-integration` `7a6400b01` (Strata-xeno#347 c7361464639; the check ran on card 0). P1 holds there since 2026-12-03
+  (Strata-xeno#297 c7364140238; ledger Track 3b). Phase -1A does not use the engine.
 
 ## Review focus
 
