@@ -155,7 +155,8 @@ def test_the_development_reading_comes_before_held_out_is_bought():
 def test_dev_read_runs_the_exploratory_cli_and_the_reports_carry_it():
     assert '--exploratory-dev --replay $OUT/replay-dev/replay --out $O' in _branch('dev-read')
     for stage in ('report', 'reread'):
-        calls = [ln for ln in _branch(stage).splitlines() if '$REPORT' in ln]
+        joined = re.sub(r'\\\r?\n\s*', ' ', _branch(stage))                     # a call's continuation lines, one line
+        calls = [ln for ln in joined.splitlines() if '$REPORT' in ln]
         assert calls and all('--dev-replay $OUT/replay-dev/replay' in ln for ln in calls), stage
 
 

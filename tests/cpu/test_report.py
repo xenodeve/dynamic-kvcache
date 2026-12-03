@@ -496,8 +496,9 @@ def test_exploratory_dev_refuses_rows_that_would_pool():
 
 def test_cli_exploratory_dev_stops_with_stop_exit_and_writes_its_files(tmp_path):
     out = tmp_path / 'dev-read'
+    replay = write_replay(tmp_path / 'replay', dev_rows(26, 14))
     with pytest.raises(SystemExit) as e:
-        report.main(['--exploratory-dev', '--replay', str(write_replay(tmp_path / 'replay', dev_rows(26, 14))), '--out', str(out)])
+        report.main(['--exploratory-dev', '--replay', str(replay), '--out', str(out)])
     assert e.value.code == STOP_EXIT
     x = json.loads((out / 'exploratory.json').read_text(encoding='utf-8'))
     assert x['outcome'] == 'stop' and x['n'] == 40
@@ -508,7 +509,8 @@ def test_cli_exploratory_dev_stops_with_stop_exit_and_writes_its_files(tmp_path)
 
 def test_cli_exploratory_dev_continues_with_exit_0_and_no_stop_file(tmp_path):
     out = tmp_path / 'dev-read'
-    x = report.main(['--exploratory-dev', '--replay', str(write_replay(tmp_path / 'replay', dev_rows(14, 26))), '--out', str(out)])
+    replay = write_replay(tmp_path / 'replay', dev_rows(14, 26))
+    x = report.main(['--exploratory-dev', '--replay', str(replay), '--out', str(out)])
     assert x['outcome'] == 'continue'
     assert (out / 'exploratory.json').exists() and (out / 'exploratory.md').exists() and not (out / 'STOP').exists()
     assert not (out / 'report.json').exists()
