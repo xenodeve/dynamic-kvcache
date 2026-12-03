@@ -22,7 +22,9 @@ uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
 #      peak_gb (allocated, smoke/replay-long.log)             <= 19.83 GiB  (0.9 x 22.03)
 #      reserved_gb (reserved, the same line)                  <= 21.0 GiB   (>= 1 GiB under torch's 22.03: context, growth)
 #      nvidia-smi peak over that replay (smoke/long-vram.txt) <= 22,528 MiB (the card shows 23,034)
-#    Any one over: stop, nothing is bought on the A100, and CONT_CAP is re-derived from this third measured point
+#    The smoke checks this itself on CARD=L4 (`bundle.py long-peak`): any one over, or a value missing, writes
+#    smoke/STOP with the three values and exits 3, so the session ends red. Then nothing is bought on the A100, and
+#    CONT_CAP is re-derived from this third measured point
 #    (with generation's ~1.6 GiB reserved-over-allocated gap the reserved rule binds first, at CONT_CAP 41,984)
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-l4-smoke.json
 # 3. only then the A100 session: preflight, setup, smoke, budget, then gen / cont / census for both halves. The 80 GB card needs
@@ -125,7 +127,8 @@ rounded up. setup 60 and smoke 120 are headroom, as before. The inputs:
   run-a801a's driver log (account a) the usage rate read 2.73 with only the L4 running, then 15.83 CU/h once the 80 GB VM
   opened beside it, so 15.83 − 2.73 = 13.1. (The 40 GB card's 9.6 CU/h, docs/agents/colab.md §2.x, is not this card's.)
 - **The census reports the continuation:** each census log has a line `continuation: K rows continued to 44032; M still
-  at 44032 (finish 'length'); L loop rows left at CAP`, so the rows that still hit `CONT_CAP` are counted per half.
+  at 44032 (finish 'length', no loop); J looped during the continuation; L first-pass loop rows left at CAP`. A row that
+  loops during the continuation is counted in J only; L counts loop rows from the first pass, which were never continued.
 
 **plan-a100.json** (BATCH 40, CONT_BATCH 16, MIN_MIB 70,000):
 

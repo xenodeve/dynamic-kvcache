@@ -161,6 +161,10 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
     --commit $COMMIT --strata capped
   echo "replay-long nvidia-smi peak: $(tail -n +$((n0 + 1)) $O/vram.csv | cut -d, -f2 | tr -dc '0-9\n' | sort -n | tail -1) MiB" \
     | tee $O/long-vram.txt
+  if [ "$CARD" = L4 ]; then   # #91: CONT_CAP was extrapolated to this T; the smoke fails closed when it does not fit
+    msg=$($BUNDLE long-peak --log $O/replay-long.log --vram $O/long-vram.txt) || { echo "$msg"; echo "STOP: $msg" > $O/STOP; exit 3; }
+    echo "$msg"
+  fi
   grep -ah "^replay " $O/replay.log $O/replay-long.log >> $TIMING
   # 6. calibration: teacher-forced E1 against batched greedy generate on two real questions, a WINDOW-token prefix
   run $O/tf.log $PF tf --model "$M" --rows 2 --steps $WINDOW

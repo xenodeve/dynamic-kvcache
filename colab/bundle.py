@@ -394,6 +394,23 @@ def kernels_check(line, out, card):
     return not bad, bad or [f'kernels: MATCH {len(prev)} earlier {card} record(s)']
 
 
+L4_LONG_ALLOC_GIB, L4_LONG_RESERVED_GIB, L4_LONG_SMI_MIB = 19.83, 21.0, 22_528   # #91: the L4 smoke's pass rule at T 45,327
+
+
+def long_peak_check(log_text, vram_text):
+    """#91: the L4 smoke's largest-T replay passes only when allocated <= 19.83 GiB (0.9 x 22.03), reserved <= 21.0 GiB and
+    the nvidia-smi peak over that replay <= 22,528 MiB; a value missing from either file fails closed. (ok, message)."""
+    lines = [x.split() for x in log_text.splitlines() if x.startswith('replay ')]
+    kv = dict(f.split('=', 1) for f in (lines[-1] if lines else []) if '=' in f)
+    smi = re.search(r'peak: (\d+) MiB', vram_text)
+    alloc, reserved = kv.get('peak_gb'), kv.get('reserved_gb')
+    got = (f"allocated {alloc} GiB (<= {L4_LONG_ALLOC_GIB}), reserved {reserved} GiB (<= {L4_LONG_RESERVED_GIB}), "
+           f"nvidia-smi {smi.group(1) if smi else None} MiB (<= {L4_LONG_SMI_MIB})")
+    ok = (alloc is not None and reserved is not None and smi is not None and float(alloc) <= L4_LONG_ALLOC_GIB
+          and float(reserved) <= L4_LONG_RESERVED_GIB and int(smi.group(1)) <= L4_LONG_SMI_MIB)
+    return ok, f"long replay {'PASS' if ok else 'FAIL'}: {got}"
+
+
 def batch_fits(batch, total, weights, row):
     """Weights plus each row's cache at full length, plus one layer's cache again (DynamicCache concatenates per layer)."""
     from phase1a.constants import L_FULL
@@ -517,6 +534,9 @@ def main(argv=None):
     p.add_argument('--line', required=True)
     p.add_argument('--out', default=OUT)
     p.add_argument('--card', required=True)
+    p = sub.add_parser('long-peak', help="VM, L4 smoke: exit 0 when the largest-T replay's three peaks are under the bounds")
+    p.add_argument('--log', required=True, help='smoke/replay-long.log')
+    p.add_argument('--vram', required=True, help='smoke/long-vram.txt')
     p = sub.add_parser('unpack', help='VM: the flat upload into the package dir, then the manifest check')
     p.add_argument('--flat', default='/content')
     p.add_argument('--pkg', required=True)
@@ -561,6 +581,11 @@ def main(argv=None):
     elif a.cmd == 'kernels':
         ok, lines = kernels_check(a.line, a.out, a.card)
         print('\n'.join(lines))
+        return 0 if ok else 1
+    elif a.cmd == 'long-peak':
+        ok, msg = long_peak_check(Path(a.log).read_text(encoding='utf-8', errors='replace'),
+                                  Path(a.vram).read_text(encoding='utf-8', errors='replace'))
+        print(msg)
         return 0 if ok else 1
     elif a.cmd == 'unpack':
         man = json.loads((Path(a.flat) / 'MANIFEST.json').read_text(encoding='utf-8'))
