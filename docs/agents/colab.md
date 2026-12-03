@@ -570,4 +570,5 @@ developer" (section 1.1).
   no VM was assigned. Every other command passes through unchanged.
 - **Race it** like any VM (section 2, #80): one driver per account with CU to cover the plan, the first 80 GB VM wins, the
   rest are killed and any second VM stopped; then `colab usage` on every account.
-- **H100 is also 80 GB** and is a separate `--gpu H100` request; its rate is not measured here.
+- **H100: not an option for these accounts** (developer, 2026-12-04). The CLI lists `--gpu H100`, but that is the CLI's
+  list, not what these accounts are given; it was never requested or checked here.
