@@ -418,3 +418,15 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   result goes back to #41. C4's held-out rule is unchanged (which rows and how many depend on length, finish kind and
   loops only); the reading can only cancel the purchase as a whole, and the generation code and seed do not change.
   G1-G3 on held-out are unchanged. The plan gives no blinding reason for the old order.
+- **Generation on an A100 80 GB, replay on an L4, capped non-loop rows continued (#91, advisor-directed, before any trace
+  data):** the A100 session runs gen-dev, cont-dev, census-dev, gen-heldout, cont-heldout and census-heldout at batch 40.
+  The L4 session resumes from its packs and runs replay-dev, dev-read, replay-heldout, the report and the re-read.
+  gen-heldout needs census-dev only. #84's dev-read now gates the held-out *replay*, not the held-out generation.
+  - **Continuation:** before each census, the first-pass rows that hit `CAP` without a loop are continued to `CONT_CAP` =
+    44,032, the L4 replay limit with a 10% margin less the longest prompt. A continued record supersedes its first-pass
+    record in the census and the replay.
+  - **Seed and batch:** the continuation's seed is `CONT_SEED`, its own stream, and it runs in fixed batches of
+    `CONT_BATCH`. Loop rows stay at `CAP`.
+  - **Held-out stop:** gen-heldout's stop counts exercised rows on first-pass records only, so continuation can only make
+    it over-generate.
+  - **Unchanged:** C1-C5, D and G are unchanged. C3's capped stratum is now "capped at `CONT_CAP`" for continued rows.

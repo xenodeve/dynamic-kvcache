@@ -69,6 +69,13 @@ census on the CPU, then the replay, one question and one arm at a time. On Colab
 replay stays on the 5060 Ti":** generation and replay share the L4, and the card is in the build label. The plan line is
 amended in the bundle PR (the maintainer's commit).
 
+**Amended (#91, advisor, 2026-12-04):**
+- **Generation moves to a Colab A100 80 GB** at batch 40, with both halves in one session (`colab/plan-a100.json`). The plan's preflight refuses a card under 70,000 MiB.
+- **The replay stays on an L4** (`colab/plan-l4.json`), resuming from the A100's packs. Records keep their generation card, and the replay summaries carry the L4.
+- **Capped rows that are not loops are continued to `CONT_CAP` = 44,032** generated tokens before each census. The continuation has its own seed, `CONT_SEED`, and runs at `CONT_BATCH` 16 on the A100 and 4 on the L4.
+- **Why 44,032 (derived):** it is the L4 replay limit with a 10% margin, T 45,481, less the longest prompt, 1,327. The L4 smoke replays at that T first.
+- **Budgets:** the earlier 2.73 CU/h arithmetic above stands for the L4 stages only. The per-stage `budget_min` of both plans is derived in `colab/README.md`. The A100 80 GB rate is unmeasured; 9.6 CU/h is the 40 GB card's measured rate.
+
 **7. Engine and build.**
 - **Build label:** `4B bf16 · HF transformers · L4`. It is never pooled with the 5060 Ti or any other card.
 - **Weights:** `Qwen/Qwen3.5-4B` @ `851bf6e8`, bf16. The sha256 of every downloaded file is written to `setup/model.sha`.
@@ -166,6 +173,13 @@ smoke วัดเวลาต่อ step ของ generation (fit เป็น
 ทั้งสองข้อเป็นการตัดสินใจของแผนที่ไม่มีแหล่งอ้างอิง
 
 **6. การ์ด** Colab **L4** หนึ่งใบ (24 GB, sm_89) เลือกตามกฎค่าใช้จ่าย: 2.73 CU/ชม. (จาก driver log ของ P1/P2 ของ DKV เอง) เทียบกับ 8.16 ของ A100-40GB (วัดใน mip-research บน build อื่น) ทุกอย่างรันบนการ์ดนี้ ทีละงาน GPU: generation ที่ batch 8 แล้ว census บน CPU แล้ว replay ทีละโจทย์ทีละ arm บน Colab ไม่มี engine lock ร่วม (`research.md` §6 ใช้กับการ์ดสองใบของเครื่องนี้) การ์ดของ VM ไม่ได้รันอย่างอื่น **ข้อนี้ต่างจากแผนที่ว่า "replay อยู่บน 5060 Ti":** generation กับ replay ใช้ L4 ร่วมกัน และชื่อการ์ดอยู่ใน build label ส่วนบรรทัดนั้นของแผนแก้ใน PR ของ bundle (commit ของ maintainer)
+
+**แก้ไข (#91, advisor, 2026-12-04):**
+- **ย้ายการ generate ไปที่ Colab A100 80 GB** ที่ batch 40 ทั้งสองครึ่งใน session เดียว (`colab/plan-a100.json`) preflight ของแผนนี้ปฏิเสธการ์ดที่หน่วยความจำต่ำกว่า 70,000 MiB
+- **replay ยังอยู่บน L4** (`colab/plan-l4.json`) โดย resume จาก pack ของ A100 record เก็บการ์ดที่ใช้ generate ไว้ ส่วนสรุปผล replay เก็บว่าเป็น L4
+- **แถวที่ติดเพดานและไม่วนถูกสร้างต่อจนถึง `CONT_CAP` = 44,032** token ก่อน census ของแต่ละครึ่ง การสร้างต่อใช้ seed ของตัวเอง (`CONT_SEED`) ที่ `CONT_BATCH` 16 บน A100 และ 4 บน L4
+- **ทำไมเป็น 44,032 (คำนวณ):** คือขีดจำกัด replay ของ L4 ที่เผื่อ margin 10% (T 45,481) ลบ prompt ที่ยาวที่สุด (1,327) smoke บน L4 จะ replay ที่ T นี้ก่อน
+- **งบเวลา:** ตัวเลขที่อัตรา 2.73 CU/ชม. ข้างบนยังใช้ได้เฉพาะ stage บน L4 ส่วน `budget_min` รายตัวของทั้งสองแผนคำนวณไว้ใน `colab/README.md` อัตราของ A100 80 GB ยังไม่ได้วัด ค่า 9.6 CU/ชม. เป็นค่าที่วัดได้ของการ์ด 40 GB
 
 **7. Engine และ build**
 - **Build label:** `4B bf16 · HF transformers · L4` ไม่รวมกับ 5060 Ti หรือการ์ดอื่นเด็ดขาด
