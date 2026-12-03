@@ -43,6 +43,7 @@ def greedy(monkeypatch):
     monkeypatch.setattr(G, 'sampling_config', lambda cap=CAP, pad=None, eos=None: GenerationConfig(
         do_sample=False, max_new_tokens=cap, pad_token_id=pad, eos_token_id=eos))
     monkeypatch.setattr(G, 'sampling_header', lambda gc: 'greedy')
+    monkeypatch.setattr(G, 'PREFILL_CHUNK', 1)                 # the continuation prefills in the smallest safe chunks
 
 
 def first(model, out, qrows, cap, batch_size=3, tok=None):
@@ -128,6 +129,59 @@ def test_eos_and_think_in_the_continuation(model, tmp_path, greedy):
     assert c['finish_kind'] == 'stop' and c['n_gen'] == e_at + 1 - n
     assert c['think_end'] == t_at and c['think_id'] == think
     assert toks(tmp_path / 'a', [c])[0] == seq[:e_at + 1]
+
+
+# --- chunked prefill: one chunk must reach a real token of every row ---
+
+def test_prefill_chunk_must_exceed_the_longest_left_pad(model):
+    prompts = [G.prompt_ids(Tok(), q) for _, q in QS]
+    pad = max(map(len, prompts)) - min(map(len, prompts))
+    gc = GenerationConfig(do_sample=False, max_new_tokens=12, pad_token_id=PAD, eos_token_id=[EOS])
+    ref = G.batch_generate(model, prompts, gc)
+    gc.prefill_chunk_size = pad
+    with pytest.raises(ValueError, match='prefill_chunk_size'):
+        G.batch_generate(model, prompts, gc)
+    for chunk in (pad + 1, pad + 7):
+        gc.prefill_chunk_size = chunk
+        assert G.batch_generate(model, prompts, gc) == ref
+
+
+@pytest.mark.parametrize('floor,want', [(None, 4_096), (1, 'pad + 1')])
+def test_the_continuation_prefills_in_chunks(model, tmp_path, monkeypatch, floor, want):
+    a = first(model, tmp_path, QS, cap=4)
+    if floor is not None:
+        monkeypatch.setattr(G, 'PREFILL_CHUNK', floor)
+    seen, real = [], G.batch_generate
+
+    def spy(m, prompts, gc):
+        seen.append((max(map(len, prompts)) - min(map(len, prompts)), gc.prefill_chunk_size))
+        return real(m, prompts, gc)
+
+    monkeypatch.setattr(G, 'batch_generate', spy)
+    cont(model, tmp_path, a, new_cap=8)
+    (pad, chunk), = seen
+    assert pad > 0 and chunk == (pad + 1 if want == 'pad + 1' else want)
+
+
+def test_the_first_pass_does_not_chunk(model, tmp_path, monkeypatch):
+    seen, real = [], G.batch_generate
+    monkeypatch.setattr(G, 'batch_generate', lambda m, p, gc: (seen.append(gc.prefill_chunk_size), real(m, p, gc))[1])
+    first(model, tmp_path, QS, cap=4)
+    assert seen == [None]
+
+
+# --- memory: the batch must fit the card ---
+
+GIB = 2 ** 30
+
+
+def test_cont_batch_fits_an_l4():
+    total, weights = 22.03 * GIB, 7.83 * GIB
+    assert G.cont_batch_fits(4, 1_000, 65_536, total, weights)
+    assert not G.cont_batch_fits(8, 1_000, 65_536, total, weights)
+    per_row = 32 * 1024 * (1_000 + 65_536) + GIB / 4
+    assert G.cont_batch_fits(1, 1_000, 65_536, weights + per_row, weights)
+    assert not G.cont_batch_fits(1, 1_000, 65_536, weights + per_row - 1, weights)
 
 
 # --- the cut to new_cap comes before the EOS search (constructed generate output) ---
@@ -311,7 +365,18 @@ def test_cli_without_source_records_stops(model, tmp_path):
         cli(model, tmp_path, '--continue-capped', '--new-cap', '9')
 
 
-@pytest.mark.parametrize('args', [['--continue-capped'],['--new-cap', '9'],
+def test_cli_refuses_a_batch_that_does_not_fit_the_card(model, tmp_path, monkeypatch):
+    out = tmp_path / 'out'
+    first(model, out, QS, cap=4)
+    calls = count_generate(monkeypatch)
+    with pytest.raises(SystemExit, match='largest batch that fits: 1'):
+        cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', '0.4')
+    assert calls == [] and not (out / 'gen' / 'olympiadbench-dev.c9.jsonl').exists()
+    code, _ = cli(model, out, '--continue-capped', '--new-cap', '9', '--card-gib', '0.6')
+    assert code == 0 and calls == [2, 1]
+
+
+@pytest.mark.parametrize('args', [['--continue-capped'], ['--new-cap', '9'], ['--card-gib', '22'],
                                   ['--continue-capped', '--new-cap', '9', '--until-exercised', '4', '--census-dev', 'x']])
 def test_cli_continue_flags_go_together(model, tmp_path, args):
     with pytest.raises(SystemExit) as e:
