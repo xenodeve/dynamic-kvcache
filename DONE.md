@@ -6,6 +6,19 @@
 
 ---
 
+## RFC v3.0: core / engine / candidates, bytes per step, DC-Centering cut (2026-12-03), branch `docs/60-rfc-v3`
+
+**Goal:** land #41 Turns 14-17 (both sides [CONVERGED]; the developer authorised the direction in [DEV] 7361933001) as #60.
+
+**Shipped:**
+- RFC §2 opens with the v3.0 grouping: (A) what Phase -1A tests, (B) engine mechanics, (C) candidates with the number that admits each; every mechanism is tagged where it stands (a departure from Turn 16's "moves blocks", stated in #60). A bytes-per-step table, each figure with its tier, no total. The Non-Goal keeps a derived 76 ms.
+- Channel DC-Centering cut: ERRATA `DKV-11`; RFC and glossary copies; DKV-10 cites pinned to `c4ec2fd`.
+- Plan citations re-pointed (+49 lines; each checked to hit the same RFC text). README, PRODUCT and glossary summaries; ledger idea rows updated, one added (micro-span, relayed).
+
+**Validation:** `sh scripts/check-docs.sh`; a word-level diff of `master-plan.md` removes only DC-Centering text and version strings; code-review and scrutinize on the reviewed head named in the PR.
+
+---
+
 ## DKV-10 scope corrected to one query head (2026-12-03), branch `docs/41-dkv10-per-head`
 
 **Goal:** DKV-10 as merged in #58 said centering keeps the page order on unrotated dims. That holds per query head only; the RFC's **GQA Group Score** (`Score_group`) takes a max over a group's heads, whose shifts `q_h·μ` differ, so the order can change there too.
