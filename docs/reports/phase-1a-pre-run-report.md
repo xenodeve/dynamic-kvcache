@@ -96,7 +96,7 @@ amended in the bundle PR (the maintainer's commit).
   development reading (`dev-read`, E4 against E3, not a gate) now runs before held-out is bought and can stop the run;
   the held-out gates remain the decisive test.
 - Slice 5 runs every arm on development questions first and fails closed on any harness invariant, with held-out unread.
-  No gate is read on development.
+  No gate is read on development; the exploratory `dev-read` (#84) is not a gate.
 - Every number carries its build label, its stratum and its count of distinct questions.
 
 **9. Every flag of every arm.**

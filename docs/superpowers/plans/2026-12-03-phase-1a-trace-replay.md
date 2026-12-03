@@ -337,10 +337,10 @@ Smoke run first. **Blocked by:** slice 2.
 
 **Slice 5 — every arm end to end on development questions.**
 - **What runs:** Pass 1 with every log in F, E2-E7, and the selection curves over `M` and `P`, all on the exercised development questions.
-- **What it is for:** finding and fixing harness bugs here, where reading is allowed. No gate is read on development.
+- **What it is for:** finding and fixing harness bugs here, where reading is allowed. No gate is read on development. The exploratory development reading (`dev-read`, section I, #84) is not a gate.
 - **The slice ends** by recording the harness commit that slice 6 must use.
 
-**Blocked by:** slice 4.
+**Blocked by:** slice 4's development census (since #84 it runs before held-out generation; section I).
 
 **Slice 6 — the held-out replay, once.** Pass 1 and E2-E7 over the held-out gate set and the capped stratum, at slice 5's recorded harness commit. A bug found after this run is reported, not fixed and re-read (`research.md` §3). **Blocked by:** slice 5.
 
