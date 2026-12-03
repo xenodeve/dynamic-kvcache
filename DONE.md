@@ -16,6 +16,26 @@
 
 ---
 
+## Phase -1A census, C4 rule and gate set (2026-12-03), branch `pr/52-census`
+
+**Goal:** plan C's census: strata, windows, the C4 ordered rule, the held-out gate-set prefix, C5 (#52).
+
+**Shipped:** `phase1a/census.py` and its CLI: `exercised`, strata, window placement checked on the tokens (`</think>` id), 8-gram ratio, the C4 decision, the gate set up to the 40th exercised row, 'unread' for C5.
+
+**Validation:** red then green in two rounds; table tests at the C4 thresholds; ruff, pytest, check-docs from a clean worktree.
+
+---
+
+## Phase -1A pages and Foveated Summary (2026-12-03), branch `pr/50-pages`
+
+**Goal:** plan D's page layout, Oracle, cold pages under the Strict Partition Invariant, and plan F's selection metrics (#50).
+
+**Shipped:** `phase1a/pages.py` (layout, top-M, Oracle, misses and reuse, Mass Recall, granularity) and `phase1a/foveated.py` (summaries, sparse attention with one softmax over exact tokens and cold summaries, S1), sync-free and device-following.
+
+**Validation:** red then green in two rounds; all pages selected equals dense; partition perturbation tests; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A Axis 1 box bound (2026-12-03), branch `pr/50-bound`
 
 **Goal:** plan D's Axis 1 selector and plan F's bound tightness and aggregations (#50).
