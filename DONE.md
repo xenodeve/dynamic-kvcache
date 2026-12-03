@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A gates, routing and report (2026-12-03), branch `pr/55-report`
+
+**Goal:** plan G's gates G1-G3, the routing table with precedence and the re-read, and slice 7's report (#55).
+
+**Shipped:** `phase1a/report.py` and its CLI: the paired sign test, G1 at 5.05, every routing row with E6-before-E7 precedence, the re-read (unread turns only inconclusive gates into not passed), G2's Next on a not-passed gate, results by stratum and L bin with denominators.
+
+**Validation:** five red commits then green; a table test for every routing row; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A census, C4 rule and gate set (2026-12-03), branch `pr/52-census`
 
 **Goal:** plan C's census: strata, windows, the C4 ordered rule, the held-out gate-set prefix, C5 (#52).
