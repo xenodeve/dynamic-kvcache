@@ -1,11 +1,10 @@
 """llama.cpp `q8_0` / `q4_0` KV, quantised then dequantised (plan D): blocks of QK values along the last dim, one fp16
-scale per block, arithmetic in fp32. Reference: gguf-py 0.19.0's Q8_0 / Q4_0 `quantize_blocks` / `dequantize_blocks`
-(bit-exact with ggml-quants.c's `quantize_row_*_ref`); tests/cpu/test_quant.py pins the match bit for bit. Pure torch, so
-it runs on any device; gguf is a dev dependency only."""
+scale per block, arithmetic in fp32. Reference: gguf-py 0.19.0's Q8_0 / Q4_0 `quantize_blocks` / `dequantize_blocks`;
+tests/cpu/test_quant.py pins the match bit for bit. Pure torch, so it runs on any device; gguf is a dev dependency only."""
 import torch
 
 KINDS = ('q8_0', 'q4_0')
-QK = 32   # QK8_0 == QK4_0 (ggml-common.h); a format constant, pinned against gguf.GGML_QUANT_SIZES in the tests
+QK = 32   # the block size of both kinds; a format constant, pinned against gguf.GGML_QUANT_SIZES in the tests
 
 
 def _inv(d: torch.Tensor) -> torch.Tensor:
