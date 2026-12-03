@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A Colab bundle and the nine-item pre-run report (2026-12-03), branch `pr/48-colab-bundle`
+
+**Goal:** run every Phase -1A measurement through MIP's session driver, gated and resumable (#48; slices 3-7).
+
+**Shipped:** `colab/` (vm.sh stages preflight, setup, smoke, budget, gen-dev, census-dev, gen-heldout, census-heldout, replay-dev (fail-closed), replay-heldout, report, reread; `plan.json`, `plan-dev.json`, bundle.py and preflight.py), the unread re-read report path in `phase1a/report.py`, and `docs/reports/phase-1a-pre-run-report.md`; the plan's Global constraints amended for the Colab run.
+
+**Validation:** red then green in four rounds; an independent review with its blocking findings fixed; nothing launched; ruff on phase1a, tests and colab, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A Pass 1 logs and the replay driver (2026-12-03), branch `pr/53-replay`
 
 **Goal:** plan F's Pass 1 logs and slices 5 / 6's per-question replay through E1-E7 (#53, #54).

@@ -240,11 +240,27 @@ def cells(rows):
     return out
 
 
+def unread_reading(census):
+    """C5: a re-read pool whose half ended below MIN_GATE exercised has no replay; its census stands in for the rows."""
+    validate_census(census)
+    if census['decision'] != 'unread':
+        raise ValueError(f"a re-read census without replay rows must be 'unread', not {census['decision']!r}")
+    pool = {r['pool'] for r in census['rows']}
+    n = sum(r['stratum'] == 'gate' for r in census['rows'])
+    return dict(meta=dict(pool=pool.pop() if len(pool) == 1 else None, build=None, card=None, harness_commit=None,
+                          w_recent=census['w_recent'], invariants_false=[], unread=census['reason']),
+                n=n, read=False, outcomes=None, sign=None, g1=None, g1_detail=None)
+
+
 def build_report(main_rows, reread_rows=None, census=None, reread_census=None):
-    """The re-read's reading and cells are reported only when the route reads it."""
+    """The re-read's reading and cells are reported only when the route reads it. An unread re-read census with no rows
+    stands in for the re-read (counted as not passed by `route`), and no shared-row check applies to it."""
     main = read_gates(main_rows, census)
-    rr = read_gates(reread_rows, reread_census) if reread_rows is not None else None
-    if rr is not None:
+    if reread_rows is None and reread_census is not None:
+        rr = unread_reading(reread_census)
+    else:
+        rr = read_gates(reread_rows, reread_census) if reread_rows is not None else None
+    if rr is not None and not rr['meta'].get('unread'):
         m, r = main['meta'], rr['meta']
         if r['pool'] == m['pool']:
             raise ValueError(f'the re-read pool is the main pool ({m["pool"]}): never pooled')
@@ -264,6 +280,8 @@ def _f(x):
 
 def _reading_md(name, r):
     m = r['meta']
+    if m.get('unread'):
+        return [f'## {name}: {m["pool"]}', '', f'Unread: {m["unread"]} ({r["n"]} exercised; no replay).', '']
     lines = [f'## {name}: {m["pool"]}', '',
              f'Build **{m["build"]}** · harness `{m["harness_commit"]}` · W_recent {m["w_recent"]} · '
              f'held-out gate set n = {r["n"]} distinct questions', '']
@@ -334,7 +352,7 @@ def main(argv=None):
     ap.add_argument('--replay', required=True, help='the main replay summaries')
     ap.add_argument('--reread', help="the re-read pool's replay summaries (read alone)")
     ap.add_argument('--census', help='the held-out census whose gate set the main gate rows must be')
-    ap.add_argument('--reread-census', help="the re-read pool's held-out census")
+    ap.add_argument('--reread-census', help="the re-read pool's held-out census; alone, when it decided 'unread'")
     ap.add_argument('--out', required=True)
     a = ap.parse_args(argv)
     rep = build_report(load(a.replay), load(a.reread) if a.reread else None, _census(a.census), _census(a.reread_census))

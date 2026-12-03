@@ -1,0 +1,206 @@
+{
+ "session": "dkv-p1a-dev",
+ "gpu": "L4",
+ "max_minutes": 700,
+ "max_cu": 31.9,
+ "poll_s": 120,
+ "rate_guess": 2.73,
+ "local": "C:/Strata-exp/dkv-p1a/run-dev-1",
+ "new_wait_total_s": 5400,
+ "uploads": [
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-__init__.py",
+   "/content/p1a-__init__.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-arms.py",
+   "/content/p1a-arms.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-bound.py",
+   "/content/p1a-bound.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-census.py",
+   "/content/p1a-census.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-constants.py",
+   "/content/p1a-constants.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-data.py",
+   "/content/p1a-data.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-foveated.py",
+   "/content/p1a-foveated.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-generate.py",
+   "/content/p1a-generate.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-loops.py",
+   "/content/p1a-loops.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-pages.py",
+   "/content/p1a-pages.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-pass1.py",
+   "/content/p1a-pass1.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-quant.py",
+   "/content/p1a-quant.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-replay.py",
+   "/content/p1a-replay.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-replay_attn.py",
+   "/content/p1a-replay_attn.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-report.py",
+   "/content/p1a-report.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-rope.py",
+   "/content/p1a-rope.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-schema.py",
+   "/content/p1a-schema.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-tiny.py",
+   "/content/p1a-tiny.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-__init__.py",
+   "/content/colab-__init__.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-bundle.py",
+   "/content/colab-bundle.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-preflight.py",
+   "/content/colab-preflight.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-vm.sh",
+   "/content/colab-vm.sh"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/MANIFEST.json",
+   "/content/MANIFEST.json"
+  ]
+ ],
+ "stages": [
+  {
+   "name": "preflight",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh preflight",
+   "out": "/content/dkv-out/preflight",
+   "budget_min": 5,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "setup",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh setup",
+   "out": "/content/dkv-out/setup",
+   "budget_min": 60,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   },
+   "setup": true
+  },
+  {
+   "name": "smoke",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh smoke",
+   "out": "/content/dkv-out/smoke",
+   "budget_min": 120,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "budget",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh budget",
+   "out": "/content/dkv-out/budget",
+   "budget_min": 3,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "gen-dev",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-dev",
+   "out": "/content/dkv-out/gen-dev",
+   "budget_min": 394,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "census-dev",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-dev",
+   "out": "/content/dkv-out/census-dev",
+   "budget_min": 5,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "gen-heldout",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-heldout",
+   "out": "/content/dkv-out/gen-heldout",
+   "budget_min": 514,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "census-heldout",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-heldout",
+   "out": "/content/dkv-out/census-heldout",
+   "budget_min": 5,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  },
+  {
+   "name": "replay-dev",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh replay-dev",
+   "out": "/content/dkv-out/replay-dev",
+   "budget_min": 144,
+   "env": {
+    "CARD": "L4",
+    "BATCH": "8",
+    "FIT": "stage"
+   }
+  }
+ ]
+}
