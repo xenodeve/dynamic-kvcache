@@ -73,7 +73,7 @@ def misses_reuse(sel: torch.Tensor, prev: torch.Tensor) -> tuple[torch.Tensor, t
     """0-d (misses |sel \\ prev|, Temporal Page Reuse |sel & prev| / |sel|) against the buffer B = M holding the previous
     step's selection; |sel| = M whenever at least M pages are eligible. The caller decides the first step, which has no
     previous selection."""
-    hits = torch.isin(sel, prev).sum()
+    hits = torch.isin(sel, prev, assume_unique=True).sum()   # selections hold distinct columns
     return sel.numel() - hits, hits / sel.numel()
 
 
