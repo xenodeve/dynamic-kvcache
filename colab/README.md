@@ -15,8 +15,10 @@ Records keep their generation card. The old single-L4 plans (`plan.json`, `plan-
 # 1. stage the harness at HEAD, flat, with MANIFEST.json (refuses uncommitted changes under phase1a/ or colab/)
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
 # 2. the A100 session: preflight, setup, smoke, budget, then gen / cont / census for both halves. The 80 GB card needs
-#    `--high-mem` (docs/agents/colab.md §2.x); preflight also refuses a card under MIN_MIB 70,000 MiB
-python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-a100.json
+#    `--high-mem`, which the driver does not pass: run it through the colab80 stand-in (docs/agents/colab.md §2.x), with
+#    USERPROFILE set to the account's folder. Preflight also refuses a card under MIN_MIB 70,000 MiB
+python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-a100.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 # 3. the L4 session, resumed from the A100 pulls: its setup restores the gen, cont and census packs
 uv run python colab/bundle.py resume-plan --plan colab/plan-l4.json \
   --pulled C:/Strata-exp/dkv-p1a/run-a100-1 \
