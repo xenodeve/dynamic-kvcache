@@ -271,3 +271,30 @@ def test_stop_sees_resumed_records(model, tmp_path, monkeypatch):
     calls = count_generate(monkeypatch)
     recs = run(model, tmp_path, rows(8), stop=lambda r: len(r) >= 4)
     assert calls == [] and len(recs) == 4
+
+
+def test_sampling_reaches_generate(model, tmp_path, monkeypatch):
+    a = run(model, tmp_path / 'a', rows(4))
+    monkeypatch.setattr(G, 'SEED', SEED + 1)
+    b = run(model, tmp_path / 'b', rows(4))
+    assert any(np.load(tmp_path / 'a' / x['tok']).tolist() != np.load(tmp_path / 'b' / y['tok']).tolist()
+               for x, y in zip(a, b, strict=True))
+
+
+@pytest.mark.parametrize('missing', [None, 99])
+def test_a_missing_think_token_raises(model, tmp_path, missing):
+    tok = FakeTokenizer()
+    tok.unk_token_id = 99
+    tok.convert_tokens_to_ids = lambda t: missing
+    with pytest.raises(ValueError, match='</think>'):
+        G.generate_rows(model, tok, rows(1), pool='olympiadbench', half='dev', out=tmp_path, batch_size=1, card='CPU',
+                        cap=4, log=lambda *_: None)
+
+
+@pytest.mark.parametrize('over', [dict(batch_size=1), dict(card='L4')])
+def test_resume_refuses_another_batch_size_or_card(model, tmp_path, over):
+    run(model, tmp_path, rows(2))
+    kw = dict(batch_size=2, card='CPU') | over
+    with pytest.raises(ValueError, match='resume'):
+        G.generate_rows(model, FakeTokenizer(), rows(4), pool='olympiadbench', half='dev', out=tmp_path, cap=8,
+                        log=lambda *_: None, **kw)
