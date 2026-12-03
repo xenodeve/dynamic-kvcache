@@ -36,6 +36,11 @@ def register_attention(fn):
     return name
 
 
+def unregister_attention(name):
+    from transformers import AttentionInterface
+    AttentionInterface._global_mapping.pop(name, None)
+
+
 register_attention.reference = reference_attention
 
 

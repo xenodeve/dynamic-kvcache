@@ -25,7 +25,7 @@ from phase1a.constants import SINK, W_RECENT
 from phase1a.constants import M as M_PLAN
 from phase1a.constants import P as P_PLAN
 from phase1a.quant import qdq
-from phase1a.replay_attn import capture_pre_rope_keys, register_attention
+from phase1a.replay_attn import capture_pre_rope_keys, register_attention, unregister_attention
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,10 @@ class Result:
 
 
 def _sdpa(query, key, value, scaling):
-    """Causal attention for a prefill block (fp32 softmax inside SDPA's math on CPU; the GPU's fused path on CUDA)."""
+    """Causal attention for a whole-sequence prefill (the only use: SDPA's is_causal is top-left aligned, so a chunk on a
+    non-empty cache would be wrong and is refused)."""
+    if query.shape[-2] != key.shape[-2]:
+        raise ValueError('a chunked prefill is not supported by this path: query and key lengths differ')
     rep = query.shape[1] // key.shape[1]
     return F.scaled_dot_product_attention(query, key.repeat_interleave(rep, 1), value.repeat_interleave(rep, 1),
                                           is_causal=True, scale=scaling)
@@ -78,11 +81,13 @@ def _dense(q, k, v, scaling):
 class ArmAttention:
     """The attention function for one arm over one window; holds the per-question precompute and the step logs."""
 
-    def __init__(self, arm, pre: Prefill, inv, *, t_end, P, sink, w_recent, M, check=True):
+    def __init__(self, arm, pre: Prefill, inv, *, t_end, P, sink, w_recent, M, check=True, keep_kv=False):
         self.arm, self.inv, self.P, self.sink, self.w, self.M, self.check = arm, inv, P, sink, w_recent, M, check
+        self.keep_kv = keep_kv
         self.res = Result(logits=torch.empty(0))
         self.prev, self.box, self.summ, self.shadow = {}, {}, {}, {}
-        ids, _ = pages.layout(t_end, w_recent, P, sink)
+        dev = next(iter(pre.k_pre.values())).device if pre.k_pre else None
+        ids, _ = pages.layout(t_end, w_recent, P, sink, device=dev)
         if len(ids) and (int(ids[-1]) + 1) * P > pre.t0:
             raise ValueError('an eligible page reaches past the prefill: the window is longer than W_recent')
         self.ids_all = ids
@@ -117,7 +122,8 @@ class ArmAttention:
         layer = module.layer_idx
         q = query[0, :, 0]
         k, v = self._kv(layer, key, value)
-        self.res.kv[layer] = (k, v)
+        if self.keep_kv:
+            self.res.kv[layer] = (k, v)
         if self.arm.select == 'dense':
             out, _ = _dense(q, k, v, scaling)
         else:
@@ -158,17 +164,20 @@ def prefill(model, tokens, t0) -> Prefill:
             out = model(tokens[None, :t0], use_cache=True, logits_to_keep=1)
     finally:
         model.config._attn_implementation = old
+        unregister_attention(name)
     cache = out.past_key_values
     k_pre = {layer: kp[0].float() for layer, kp in pre.items()}
     v = {layer: cache.layers[layer].values[0].float() for layer in k_pre}
     return Prefill(cache, k_pre, v, t0)
 
 
-def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True) -> Result:
+def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True,
+           keep_kv=False) -> Result:
     """Teacher-forced decode on a copy of the prefill cache: step i feeds the input at position t0 + i, so the window is
     input positions [t0, t0 + steps) (plan D: t0 = window_start); logits[i] is the prediction after position t0 + i."""
     inv = rope.inv_freq(model.config)
-    att = ArmAttention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M, check=check)
+    att = ArmAttention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M, check=check,
+                       keep_kv=keep_kv)
     name = register_attention(att)
     old = model.config._attn_implementation
     model.config._attn_implementation = name
@@ -181,6 +190,8 @@ def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_re
                 out.append(o.logits[0, -1].float())
     finally:
         model.config._attn_implementation = old
+        unregister_attention(name)
+        del cache
     res = att.res
     res.logits = torch.stack(out)
     res.selected = {ly: [s.tolist() for s in v] for ly, v in res.selected.items()}       # to the host once, at the end
