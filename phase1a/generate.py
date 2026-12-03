@@ -62,12 +62,19 @@ def load_pool(pool, half, loader=_hf_load):
     return [(q, questions[q]) for q in hash_order(q for q in questions if half_of(q) == half)]
 
 
+def think_id(tokenizer):
+    t = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+    if t is None or t == getattr(tokenizer, 'unk_token_id', None):
+        raise ValueError(f'the tokenizer has no {THINK_CLOSE} id')
+    return int(t)
+
+
 def prompt_ids(tokenizer, question):
     """Plan B: the chat template, thinking on, no system prompt; the suffix after a blank line."""
     enc = tokenizer.apply_chat_template([{'role': 'user', 'content': question + '\n\n' + PROMPT_SUFFIX}],
                                         add_generation_prompt=True, enable_thinking=True, tokenize=True)
     ids = [int(t) for t in enc['input_ids']]
-    if tokenizer.convert_tokens_to_ids(THINK_CLOSE) in ids:
+    if think_id(tokenizer) in ids:
         raise ValueError(f'the prompt already holds {THINK_CLOSE}: thinking is not on')
     return ids
 
@@ -147,8 +154,9 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
     jsonl = out / 'gen' / f'{pool}-{half}.jsonl'
     records = read_records(jsonl)
     done = {r['id'] for r in records}
-    gc, eos = sampling_config(cap), eos_ids(tokenizer, model)
-    think_id = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+    if any((r['batch_size'], r['card']) != (batch_size, card) for r in records):
+        raise ValueError(f'resume: {jsonl} was generated with another batch size or card')
+    gc, eos, think = sampling_config(cap), eos_ids(tokenizer, model), think_id(tokenizer)
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos[0]
     log(sampling_header(gc))
     log(f'{pool}/{half}: {len(rows)} rows, batch_size={batch_size}, {len(done)} done, eos={eos}, card={card}')
@@ -173,7 +181,7 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
             loop = first_loop(gen)
             rec = validate_gen(dict(
                 pool=pool, id=qid, half=half, rank=b + j, n_prompt=len(prompt), n_gen=len(gen), finish_kind=kind,
-                think_end=think_end(seq, think_id), repeat_cycle=loop is not None,
+                think_end=think_end(seq, think), repeat_cycle=loop is not None,
                 loop_at=None if loop is None else len(prompt) + loop, batch=b // batch_size, batch_size=batch_size, seed=SEED,
                 card=card, build=f'{BUILD_LABEL} · {card}', seconds=float(seconds), tok=tok, hf_rev=HF_REV,
                 dataset_rev=POOL_SPEC[pool][2], transformers=transformers.__version__))
