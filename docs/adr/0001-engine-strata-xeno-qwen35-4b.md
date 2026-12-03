@@ -1,6 +1,6 @@
 # ADR 0001 — Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU
 
-- **Status:** Accepted (2026-12-02) — impl pending; Phase 0/1 gated on P1-P3 below (ledger Track 3b)
+- **Status:** Accepted (2026-12-02) — impl pending; Phase 0/1 gated on P1-P3 below (ledger Track 3b). **2026-12-03:** P1-P3 hold at the pin `dkv/p23-integration` `7a6400b01` (#347 c7361464639): P1 as HF fp32 parity on positions 8,192-16,383, both prompt paths, closed by its registered successor P1′ under a pooled rule after the first run failed by one row (Strata-xeno#297 c7364140238, rule c7363204562); P3 dense-4B gate re-run at the pin: pending (ledger Track 3b)
 - **Area:** Engine
 - **Related:** `docs/master-plan.md` §1 (engine left open); xenodeve/Strata-xeno#297 (Qwen3.5-4B port); xenodeve/Strata-xeno#298 (NVFP4 on Strata-xeno, 35B)
 
@@ -62,7 +62,7 @@ Facts read on 2026-12-02 (no code was run for this ADR):
 
 - **Positive:** the tiering design starts from an existing mechanism in an engine we own; every phase is planned
   for one GPU.
-- **Negative / limits:** DKV's Phase 0/1 is blocked until P1-P3 hold. Results on Strata are not a `llama-server`
+- **Negative / limits:** DKV's Phase 0/1 is blocked until P1-P3 hold (they hold at the pin since 2026-12-03; see Status). Results on Strata are not a `llama-server`
   result for MIP (the README's parity/build-label requirement still applies). RFC §3's figures are stated for
   `q8_0` / FP16 KV and must be re-derived for the KV format actually used with NVFP4 weights.
 - **Open when written (not decided here):** which weights the Phase -1 Q/K traces come from (HF bf16 vs the NVFP4

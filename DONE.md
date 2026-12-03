@@ -6,6 +6,16 @@
 
 ---
 
+## Engine preconditions met: P1 by P1′ (2026-12-03), branch `docs/41-p1-met`
+
+**Goal:** record that the engine preconditions P1-P3 hold at the pin `7a6400b01` (P1 on positions 8,192-16,383; the P3 dense-4B gate re-run at the pin pending); #348 stays 🟡.
+
+**Shipped:** ledger Track 3b P1 ✅ and the HF-above-8K row ✅; #348 back to 🟡 (logits-level correctness not met); two 🔴 rows (HF parity beyond 16K; the batched path's 1.25× KL and near-tie misses) (Strata-xeno#297 c7364140238, rule c7363204562; the first run's one-row batched failure, c7363107202, kept); dated notes in ADR 0001 (Status, Consequences) and the ADR index; the Phase -1A plan's engine-state line.
+
+**Validation:** the three Strata-xeno comments read (results and band); `sh scripts/check-docs.sh`; review on the head that merges (see the PR).
+
+---
+
 ## Ledger idea row: active async NVMe tier (2026-12-03), branch `docs/41-nvme-idea-row`
 
 **Goal:** record #41 Turn 19's relayed Phase 2 idea in the same turn (`research.md` §9), scoped by Turn 20.
