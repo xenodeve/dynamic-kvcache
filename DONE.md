@@ -6,6 +6,24 @@
 
 ---
 
+## A100 generation, L4 replay, capped non-loop rows continued (2026-12-04), branch `feat/a100-gen`
+
+**Goal:** #91 (advisor-directed): generate both halves on a Colab A100 80 GB at batch 40, replay on an L4, and continue capped non-loop rows to the L4 replay limit with their own seed.
+
+**Shipped:**
+- **Constants:** `CONT_CAP` 44,032 and `CONT_SEED` 20,261,204.
+- **Continuation:** non-loop rows only, with `--src`.
+- **Census and replay:** the census merges continued records, and its rows carry `tok`, so replay loads that file.
+- **vm.sh:** new `cont-dev` / `cont-heldout` stages and the new stage needs (gen-heldout needs census-dev; replay-heldout needs dev-read). Kernels are compared per card, and preflight has a memory floor.
+- **Budget:** counts only the plan's stages, and `.ok` stages count 0.
+- **Plans:** `colab/plan-l4-smoke.json` (run first), `colab/plan-a100.json` and `colab/plan-l4.json` replace `plan.json` and `plan-dev.json`.
+- **Smoke:** a non-vacuous continuation, and a long trace at the longest prompt + `CONT_CAP`.
+- **Docs:** plan section I and the pre-run report amended.
+
+**Validation:** red then green (three red commits); ruff, pytest (526), check-docs; independent review (no blocking, five should-fixes applied).
+
+---
+
 ## Capped-row continuation to a raised cap (2026-12-04), branch `feat/cap-continue`
 
 **Goal:** #86 (the 32,768 cap is under review in #48): a tool that continues a half's capped ('length') rows to a raised cap, without changing `CAP`.

@@ -8,12 +8,14 @@ reproduces them, and a resume regenerates only batches with a missing id.
     python -m phase1a.generate --pool olympiadbench --half dev --limit 100 --out OUT --batch-size N --card L4
     python -m phase1a.generate --pool olympiadbench --half heldout --until-exercised 40 --census-dev CENSUS \\
         --out OUT --batch-size N --card L4
-    python -m phase1a.generate --continue-capped --new-cap N --pool olympiadbench --half dev --out OUT --batch-size B --card L4
+    python -m phase1a.generate --continue-capped --new-cap N --pool olympiadbench --half dev [--src SRC] --out OUT \\
+        --batch-size B --card L4
 
-The last generates the half's capped ('length') rows on to a raised cap (#48): new records in `gen/<pool>-<half>.c<N>.jsonl`,
-tokens in `gen/tok/<pool>-<id>.c<N>.npy`; the cap-32,768 records and npy files are only read. Its batches are the capped
-rows in rank order, so a resume after the source file grew (more capped rows) changes the last partial batch: the resume
-stops with an error and does not regroup. `--card-gib G` refuses a batch size whose derived peak does not fit (#48 review).
+The last generates the half's capped ('length') rows that did not loop on to a raised cap (#48, #91), with CONT_SEED: new
+records in `OUT/gen/<pool>-<half>.c<N>.jsonl`, tokens in `OUT/gen/tok/<pool>-<id>.c<N>.npy`; the first-pass records and npy
+files under SRC (default OUT) are only read. Its batches are the capped rows in rank order, so a resume after the source
+file grew (more capped rows) changes the last partial batch: the resume stops with an error and does not regroup.
+`--card-gib G` refuses a batch size whose derived peak does not fit (#48 review).
 """
 import argparse
 import json
@@ -30,6 +32,7 @@ from phase1a.census import exercised
 from phase1a.constants import (
     BUILD_LABEL,
     CAP,
+    CONT_SEED,
     HEAD_DIM,
     HF_REPO,
     HF_REV,
@@ -116,7 +119,7 @@ def sampling_config(cap=CAP, pad=None, eos=None):
     return GenerationConfig(do_sample=True, max_new_tokens=cap, pad_token_id=pad, eos_token_id=eos, **HF_SAMPLING)
 
 
-def sampling_header(gc):
+def sampling_header(gc, seed=SEED):
     """Review focus 5: generate must not silently run greedy. Asserts the effective config, returns the log header."""
     want = dict(do_sample=True, **HF_SAMPLING)
     for k, v in want.items():
@@ -125,7 +128,7 @@ def sampling_header(gc):
     if SAMPLING['presence_penalty'] != 0.0:
         raise AssertionError('presence_penalty: HF generate has none, so only 0.0 is honoured')
     shown = ' '.join(f'{k}={v}' for k, v in SAMPLING.items())
-    return f'sampling: do_sample=True {shown} seed={SEED} (set before every batch) max_new_tokens={gc.max_new_tokens}'
+    return f'sampling: do_sample=True {shown} seed={seed} (set before every batch) max_new_tokens={gc.max_new_tokens}'
 
 
 def batch_generate(model, prompts, gc):
@@ -291,13 +294,13 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
 
 
 def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, out, card, log=print):
-    """Generate capped ('length') records on to `new_cap` generated tokens (#48). Rows in rank order, fixed batches of
-    `batch_size`; each row's full stored sequence (`tokens_of(record)`: prompt + generated) is its left-padded prompt in
-    `batch_generate`, with the same sampling, max_new_tokens = new_cap - the batch's smallest n_gen, and the seed set before
-    every batch. The prefill runs in chunks of max(PREFILL_CHUNK, the longest left pad + 1). Each row is cut to `new_cap`
-    generated tokens before its EOS is looked for. One new record per row in `gen/<pool>-<half>.c<new_cap>.jsonl`, its
-    tokens first in `gen/tok/<pool>-<id>.c<new_cap>.npy`; the input records and their tokens are only read.
-    A resume regenerates only batches with a missing id. Returns the records in rank order."""
+    """Generate capped ('length') records that did not loop on to `new_cap` generated tokens (#48, #91). Rows in rank
+    order, fixed batches of `batch_size`; each row's full stored sequence (`tokens_of(record)`: prompt + generated) is its
+    left-padded prompt in `batch_generate`, with the same sampling, max_new_tokens = new_cap - the batch's smallest n_gen,
+    and CONT_SEED set before every batch. The prefill runs in chunks of max(PREFILL_CHUNK, the longest left pad + 1). Each
+    row is cut to `new_cap` generated tokens before its EOS is looked for. One new record per row in
+    `gen/<pool>-<half>.c<new_cap>.jsonl`, its tokens first in `gen/tok/<pool>-<id>.c<new_cap>.npy`; the input records and
+    their tokens are only read. A resume regenerates only batches with a missing id. Returns the records in rank order."""
     rows = sorted(records, key=lambda r: r['rank'])
     if not rows:
         return []
@@ -305,6 +308,8 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
     for r in rows:
         if r['finish_kind'] != 'length':
             raise ValueError(f"continue: {r['id']} finished {r['finish_kind']!r}; only 'length' rows are continued")
+        if r['repeat_cycle']:
+            raise ValueError(f"continue: {r['id']} is a loop; it stays at the first cap (#91)")
         if r['n_gen'] >= new_cap:
             raise ValueError(f"continue: {r['id']} has {r['n_gen']} generated tokens, not fewer than new_cap {new_cap}")
         if (r['hf_rev'], r['think_id']) != (HF_REV, think):
@@ -339,8 +344,8 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
         gc = sampling_config(new_cap - min(r['n_gen'] for r in batch), pad, eos)
         gc.prefill_chunk_size = prefill_chunk([len(q) for q in seqs])
         log(f"continuation batch {i}: ids {[r['id'] for r in batch]} n_gen {[r['n_gen'] for r in batch]} "
-            f'prefill_chunk_size={gc.prefill_chunk_size}; ' + sampling_header(gc))
-        torch.manual_seed(SEED)
+            f'prefill_chunk_size={gc.prefill_chunk_size}; ' + sampling_header(gc, CONT_SEED))
+        torch.manual_seed(CONT_SEED)
         t0 = time.perf_counter()
         news = batch_generate(model, seqs, gc)
         seconds = time.perf_counter() - t0
@@ -356,7 +361,7 @@ def continue_rows(model, tokenizer, records, tokens_of, *, new_cap, batch_size, 
             rec = validate_gen(dict(
                 pool=pool, id=r['id'], half=half, rank=r['rank'], n_prompt=n, n_gen=len(gen), finish_kind=kind,
                 think_end=think_end(full, think), repeat_cycle=loop is not None, loop_at=None if loop is None else n + loop,
-                batch=i, batch_size=len(batch), seed=SEED, card=card, build=f'{BUILD_LABEL} · {card}',
+                batch=i, batch_size=len(batch), seed=CONT_SEED, card=card, build=f'{BUILD_LABEL} · {card}',
                 seconds=float(seconds), tok=tok, hf_rev=HF_REV, dataset_rev=POOL_SPEC[pool][2],
                 transformers=transformers.__version__, think_id=think))
             _append(jsonl, rec)
@@ -407,11 +412,13 @@ def _load_model(device):
 
 
 def _continue_capped(a, load_model, log):
-    src = Path(a.out) / 'gen' / f'{a.pool}-{a.half}.jsonl'
+    root = Path(a.src or a.out)                                         # the first pass's records and tokens, only read
+    src = root / 'gen' / f'{a.pool}-{a.half}.jsonl'
     if not src.exists():
         raise SystemExit(f'{src}: no generation records')
-    capped = [r for r in map(validate_gen, read_records(src, repair=False)) if r['finish_kind'] == 'length']
-    log(f'{src}: {len(capped)} capped rows')
+    capped = [r for r in map(validate_gen, read_records(src, repair=False))
+              if r['finish_kind'] == 'length' and not r['repeat_cycle']]   # #91: a loop row stays at the first cap
+    log(f'{src}: {len(capped)} capped rows that did not loop')
     if capped:
         model, tokenizer = load_model(a.device)
         if a.card_gib is not None:
@@ -425,7 +432,7 @@ def _continue_capped(a, load_model, log):
             if a.batch_size not in fits:
                 raise SystemExit(f'--batch-size {a.batch_size} does not fit {a.card_gib} GiB at prefill {prefill}, row {row}, '
                                  f'chunk {chunk}; largest batch that fits: {max(fits, default=0)}')
-        continue_rows(model, tokenizer, capped, lambda r: np.load(Path(a.out) / r['tok']), new_cap=a.new_cap,
+        continue_rows(model, tokenizer, capped, lambda r: np.load(root / r['tok']), new_cap=a.new_cap,
                       batch_size=a.batch_size, out=a.out, card=a.card, log=log)
     return 0
 
@@ -444,10 +451,12 @@ def main(argv=None, load_model=_load_model, loader=_hf_load, cap=CAP, log=print)
                     help='stop after the batch holding the N-th exercised row (plan C4.5); needs --census-dev')
     ap.add_argument('--census-dev', default=None, metavar='PATH', help='the development census: its w_recent decides C1')
     ap.add_argument('--continue-capped', action='store_true',
-                    help="generate the half's 'length' rows in OUT/gen/<pool>-<half>.jsonl on to --new-cap (#48)")
+                    help="generate the half's non-loop 'length' rows in SRC/gen/<pool>-<half>.jsonl on to --new-cap (#48, #91)")
     ap.add_argument('--new-cap', type=int, default=None, metavar='N', help='the raised cap, in generated tokens')
     ap.add_argument('--card-gib', type=float, default=None, metavar='G',
                     help='the card memory: refuse a --continue-capped batch size whose derived peak does not fit')
+    ap.add_argument('--src', default=None, metavar='DIR',
+                    help='--continue-capped: the first-pass output dir (DIR/gen/...), read only; default --out')
     a = ap.parse_args(argv)
     if (a.until_exercised is None) != (a.census_dev is None):
         ap.error('--until-exercised and --census-dev go together')
@@ -457,6 +466,8 @@ def main(argv=None, load_model=_load_model, loader=_hf_load, cap=CAP, log=print)
         ap.error('--continue-capped takes no --limit or --until-exercised')
     if a.card_gib is not None and not a.continue_capped:
         ap.error('--card-gib goes with --continue-capped')
+    if a.src is not None and not a.continue_capped:
+        ap.error('--src goes with --continue-capped')
     if a.continue_capped:
         return _continue_capped(a, load_model, log)
     stop = None

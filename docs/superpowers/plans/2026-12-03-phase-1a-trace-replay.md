@@ -411,10 +411,23 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   generated (the allocator setting also applies to the replay). The smoke decides batch size from the measured decode peak
   at full batch near the cap, not an estimate, and stops on any allocator OOM retry.
 - **The premise is read on development before held-out is bought (#84, advisor-directed, before any trace data):** the
-  bundle runs gen-dev, census-dev, **replay-dev** (slice 5), then **dev-read**, and only then gen-heldout,
+  (amended by #91 below: dev-read now gates the held-out replay, not its generation) bundle runs gen-dev, census-dev,
+  **replay-dev** (slice 5), then **dev-read**, and only then gen-heldout,
   census-heldout, replay-heldout, the report and the re-read. `dev-read` reads G2 on the exercised development questions
   (E4 against E3, the same paired sign test), labelled "exploratory, not a gate", with its n. If E3 leads under the
   mirrored rule (E3 lower on at least 2 more questions, one-sided p < 0.05), the run stops: held-out is not bought and the
   result goes back to #41. C4's held-out rule is unchanged (which rows and how many depend on length, finish kind and
   loops only); the reading can only cancel the purchase as a whole, and the generation code and seed do not change.
   G1-G3 on held-out are unchanged. The plan gives no blinding reason for the old order.
+- **Generation on an A100 80 GB, replay on an L4, capped non-loop rows continued (#91, advisor-directed, before any trace
+  data):** the A100 session runs gen-dev, cont-dev, census-dev, gen-heldout, cont-heldout and census-heldout at batch 40.
+  The L4 session resumes from its packs and runs replay-dev, dev-read, replay-heldout, the report and the re-read.
+  gen-heldout needs census-dev only. #84's dev-read now gates the held-out *replay*, not the held-out generation.
+  - **Continuation:** before each census, the first-pass rows that hit `CAP` without a loop are continued to `CONT_CAP` =
+    44,032, the L4 replay limit with a 10% margin less the longest prompt. A continued record supersedes its first-pass
+    record in the census and the replay.
+  - **Seed and batch:** the continuation's seed is `CONT_SEED`, its own stream, and it runs in fixed batches of
+    `CONT_BATCH`. Loop rows stay at `CAP`.
+  - **Held-out stop:** gen-heldout's stop counts exercised rows on first-pass records only, so continuation can only make
+    it over-generate.
+  - **Unchanged:** C1-C5, D and G are unchanged. C3's capped stratum is now "capped at `CONT_CAP`" for continued rows.

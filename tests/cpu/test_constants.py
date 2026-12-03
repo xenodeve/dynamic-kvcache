@@ -35,3 +35,9 @@ def test_fixed_values():
 def test_installed_transformers_is_the_pinned_one():
     from importlib.metadata import version
     assert version('transformers') == C.TRANSFORMERS
+
+
+def test_the_continuation_cap_and_seed_are_their_own():
+    # #91: the L4 replay limit less the longest prompt, rounded down to 1,024s; its own seed, CAP and SEED unchanged
+    assert (C.CONT_CAP, C.CONT_SEED) == (43 * 1_024, 20_261_204)
+    assert C.CONT_CAP > C.CAP and C.CONT_SEED != C.SEED

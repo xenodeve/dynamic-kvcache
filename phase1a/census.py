@@ -11,6 +11,7 @@ import numpy as np
 
 from phase1a import data, schema
 from phase1a.constants import (
+    CONT_CAP,
     DEV_CENSUS,
     MIN_GATE,
     SPLIT_COUNTS,
@@ -156,7 +157,7 @@ def census_row(rec, tokens, w_recent):
         pool=rec['pool'], id=rec['id'], half=rec['half'], rank=rec['rank'], stratum=stratum(rec, w_recent),
         window_start=start, window_end=end, l_bin=l_bin(end) if win else None,
         ngram8_ratio=ngram8_ratio(tokens[start:end]) if win else None,
-        exercised_1024=exercised(rec, W_RECENT), exercised_512=exercised(rec, W_RECENT_FALLBACK)))
+        exercised_1024=exercised(rec, W_RECENT), exercised_512=exercised(rec, W_RECENT_FALLBACK), tok=rec['tok']))
 
 
 def build_census(records, tokens_of, dev=None):
@@ -201,15 +202,74 @@ def write_census(cen, out_dir, pool, half):
     return path
 
 
+def _read_jsonl(path):
+    return [schema.validate_gen(json.loads(x)) for x in Path(path).read_text(encoding='utf-8').splitlines() if x.strip()]
+
+
 def read_gen(gen_dir, pool, half):
-    gen = Path(gen_dir)
-    lines = (gen / f'{pool}-{half}.jsonl').read_text(encoding='utf-8').splitlines()
-    return [schema.validate_gen(json.loads(x)) for x in lines if x.strip()]
+    return _read_jsonl(Path(gen_dir) / f'{pool}-{half}.jsonl')
+
+
+def _located(gen_dir, recs):
+    """Each record's `tok` (relative to its stage folder, the gen dir's parent) as the token file's path."""
+    return [dict(r, tok=(Path(gen_dir).parent / r['tok']).as_posix()) for r in recs]
+
+
+def _open_capped(rec):
+    return rec['finish_kind'] == 'length' and not rec['repeat_cycle']
+
+
+def cont_counts(recs, cont_cap=CONT_CAP):
+    """#91: the merged records' continued rows (their token file is a `.c<cont_cap>.npy`); of those, how many hit
+    `cont_cap` without a loop and how many looped during the continuation; and the first-pass loop rows left capped at CAP
+    (never continued)."""
+    cont = [r for r in recs if r['tok'].endswith(f'.c{cont_cap}.npy')]
+    first = [r for r in recs if not r['tok'].endswith(f'.c{cont_cap}.npy')]
+    return dict(continued=len(cont), at_cont_cap=sum(r['finish_kind'] == 'length' and not r['repeat_cycle'] for r in cont),
+                cont_looped=sum(r['repeat_cycle'] for r in cont),
+                loops=sum(r['finish_kind'] == 'length' and r['repeat_cycle'] for r in first))
+
+
+def merged_records(gen_dirs, pool, half, cont_cap=CONT_CAP):
+    """#91: the first pass in gen_dirs[0], each continued record (`<pool>-<half>.c<N>.jsonl` in a continuation dir,
+    gen_dirs[1:]; never beside the first pass) in place of its first-pass record by id; every `tok` is its token file's
+    path. Refuses a continuation file whose N is not `cont_cap`, two continuation files for the half, a continued id the
+    first pass lacks or holds as anything but a capped non-loop row, and, once a continuation file exists, a capped non-loop
+    row it did not continue. A dir that does not exist holds no continuation (a cont stage with no row)."""
+    dirs = [Path(d) for d in gen_dirs]
+    first = _located(dirs[0], read_gen(dirs[0], pool, half))
+    found = {p.resolve(): p for d in dirs[1:] if d.is_dir() for p in d.glob(f'{pool}-{half}.c*.jsonl')}
+    other = sorted(str(p) for p in found.values() if p.name != f'{pool}-{half}.c{cont_cap}.jsonl')
+    if other:
+        raise ValueError(f'{pool}-{half}: continuation files not at the pinned cap {cont_cap}: {other}')
+    if len(found) > 1:
+        raise ValueError(f'{pool}-{half}: {len(found)} continuation files, one at most: {sorted(map(str, found.values()))}')
+    if not found:
+        return first
+    path, = found.values()
+    recs = _located(path.parent, _read_jsonl(path))
+    cont = {r['id']: r for r in recs}
+    if len(cont) < len(recs):
+        raise ValueError(f'{path}: an id continued twice')
+    by_id = {r['id']: r for r in first}
+    for qid, c in cont.items():
+        o = by_id.get(qid)
+        if o is None:
+            raise ValueError(f'{path}: {qid} has no first-pass record')
+        same = (c['pool'], c['half'], c['rank'], c['n_prompt']) == (o['pool'], o['half'], o['rank'], o['n_prompt'])
+        if not (same and _open_capped(o)):
+            raise ValueError(f'{path}: {qid} does not continue its first-pass record (a capped non-loop row of the half)')
+    left = [r['id'] for r in first if _open_capped(r) and r['id'] not in cont]
+    if left:
+        raise ValueError(f'{path}: capped non-loop rows not continued: {left[:5]} ({len(left)}); the continuation is unfinished')
+    return [cont.get(r['id'], r) for r in first]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m phase1a.census', description=__doc__.splitlines()[0])
     ap.add_argument('--gen', required=True, help='OUT/gen: <pool>-<half>.jsonl and tok/<pool>-<id>.npy')
+    ap.add_argument('--cont', default=None, help="the continuation stage's OUT/gen (#91); absent or missing: none")
+    ap.add_argument('--cont-cap', type=int, default=CONT_CAP, help='the merged cap; another N is refused')
     ap.add_argument('--pool', required=True, choices=sorted(SPLIT_COUNTS))
     ap.add_argument('--half', required=True, choices=sorted(schema.HALVES))
     ap.add_argument('--out', required=True, help=f'OUT/census; a held-out census reads {PRIMARY_POOL}-dev.json here')
@@ -218,11 +278,15 @@ def main(argv=None):
     dev = None
     if a.half == 'heldout':
         dev = schema.validate_census(json.loads((Path(a.out) / f'{PRIMARY_POOL}-dev.json').read_text(encoding='utf-8')))
-    recs = read_gen(gen, a.pool, a.half)
+    recs = merged_records([gen] + ([a.cont] if a.cont else []), a.pool, a.half, a.cont_cap)
     for r in recs:
         if (r['pool'], r['half']) != (a.pool, a.half):
             raise ValueError(f"{r['id']}: a {r['pool']}-{r['half']} record in {a.pool}-{a.half}.jsonl")
-    cen = build_census(recs, lambda r: np.load(gen / 'tok' / Path(r['tok']).name), dev)
+    n = cont_counts(recs, a.cont_cap)
+    print(f"continuation: {n['continued']} rows continued to {a.cont_cap}; {n['at_cont_cap']} still at {a.cont_cap} "
+          f"(finish 'length', no loop); {n['cont_looped']} looped during the continuation; "
+          f"{n['loops']} first-pass loop rows left at CAP")
+    cen = build_census(recs, lambda r: np.load(r['tok']), dev)
     path = write_census(cen, a.out, a.pool, a.half)
     print(f"{path}: {cen['decision']} (w_recent {cen['w_recent']}); {cen['reason']}")
     if cen['decision'] in STOPS:

@@ -157,9 +157,11 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             raise Stop(f'{stem}: invariants failed: {bad}')
         np.savez_compressed(out / f'{stem}.npz', **arr)
         write_json_atomic(out / f'{stem}.json', summary)
-        peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+        cuda = torch.cuda.is_available()
+        peak = torch.cuda.max_memory_allocated() / 2**30 if cuda else 0.0
+        reserved = torch.cuda.max_memory_reserved() / 2**30 if cuda else 0.0      # #91: the L4 smoke's pass rule reads both
         print(f"replay {stem} T={row['window_end']} steps={arr['kl'].shape[1]} arms=7 seconds={time.time() - t0:.1f} "
-              f"peak_gb={peak:.2f}", flush=True)
+              f"peak_gb={peak:.2f} reserved_gb={reserved:.2f}", flush=True)
         done.append(row['id'])
     return done
 
@@ -177,8 +179,7 @@ def load_model(path, device):
 def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     a.add_argument('--model', required=True)
-    a.add_argument('--gen', required=True, help='OUT/gen (the jsonl records and tok/)')
-    a.add_argument('--census', required=True, help='census/<pool>-<half>.json')
+    a.add_argument('--census', required=True, help="census/<pool>-<half>.json; each row's `tok` is the file replayed")
     a.add_argument('--out', required=True)
     a.add_argument('--card', required=True)
     a.add_argument('--commit', required=True, help='the harness commit (recorded; slice 6 must equal slice 5)')
@@ -193,10 +194,8 @@ def main(argv=None):
         gate = set(cen['gate_ids'])
         rows = [r for r in rows if r['stratum'] != 'gate' or r['id'] in gate]
     rows = rows[:args.limit] if args.limit else rows
-    gen = pathlib.Path(args.gen)
-
-    def tokens_of(row):
-        return torch.from_numpy(np.load(gen / 'tok' / f"{row['pool']}-{row['id']}.npy").astype(np.int64)).to(args.device)
+    def tokens_of(row):                                  # #91: the file the census read, a continuation's included
+        return torch.from_numpy(np.load(row['tok']).astype(np.int64)).to(args.device)
 
     model = load_model(args.model, args.device)
     from phase1a.constants import BUILD_LABEL

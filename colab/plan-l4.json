@@ -1,11 +1,11 @@
 {
- "session": "dkv-p1a",
+ "session": "dkv-p1a-l4",
  "gpu": "L4",
  "max_minutes": 700,
  "max_cu": 31.9,
  "poll_s": 120,
  "rate_guess": 2.73,
- "local": "C:/Strata-exp/dkv-p1a/run-1",
+ "local": "C:/Strata-exp/dkv-p1a/run-l4-1",
  "new_wait_total_s": 5400,
  "uploads": [
   [
@@ -110,6 +110,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -121,6 +122,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    },
    "setup": true
@@ -133,6 +135,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -144,28 +147,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "FIT": "stage"
-   }
-  },
-  {
-   "name": "gen-dev",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-dev",
-   "out": "/content/dkv-out/gen-dev",
-   "budget_min": 394,
-   "env": {
-    "CARD": "L4",
-    "BATCH": "8",
-    "FIT": "stage"
-   }
-  },
-  {
-   "name": "census-dev",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-dev",
-   "out": "/content/dkv-out/census-dev",
-   "budget_min": 5,
-   "env": {
-    "CARD": "L4",
-    "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -173,10 +155,11 @@
    "name": "replay-dev",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh replay-dev",
    "out": "/content/dkv-out/replay-dev",
-   "budget_min": 144,
+   "budget_min": 301,
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -188,28 +171,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
-    "FIT": "stage"
-   }
-  },
-  {
-   "name": "gen-heldout",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-heldout",
-   "out": "/content/dkv-out/gen-heldout",
-   "budget_min": 514,
-   "env": {
-    "CARD": "L4",
-    "BATCH": "8",
-    "FIT": "stage"
-   }
-  },
-  {
-   "name": "census-heldout",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-heldout",
-   "out": "/content/dkv-out/census-heldout",
-   "budget_min": 5,
-   "env": {
-    "CARD": "L4",
-    "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -217,10 +179,11 @@
    "name": "replay-heldout",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh replay-heldout",
    "out": "/content/dkv-out/replay-heldout",
-   "budget_min": 362,
+   "budget_min": 355,
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -232,6 +195,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   },
@@ -243,6 +207,7 @@
    "env": {
     "CARD": "L4",
     "BATCH": "8",
+    "CONT_BATCH": "3",
     "FIT": "stage"
    }
   }

@@ -29,6 +29,8 @@ SLOTS = M * P * N_KV_HEADS                           # F: 8,192 (token, KV head)
 # Generation (fixed, plan B)
 CAP = 32_768
 SEED = 20_261_203
+CONT_CAP = 44_032                                    # #91: capped non-loop rows continued to here (L4 replay limit, derived)
+CONT_SEED = 20_261_204                               # #91: the continuation's own seed, set before every continuation batch
 SAMPLING = dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0)
 PROMPT_SUFFIX = r'Please reason step by step, and put your final answer within \boxed{}.'
 LOOP_ROUNDS, LOOP_ROUNDS_LONG, LOOP_LONG_PERIOD, LOOP_LONGEST = 20, 8, 512, 4_096

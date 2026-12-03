@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import GenerationConfig
 
+from phase1a import constants as C
 from phase1a import generate as G
 from phase1a.constants import BUILD_LABEL, CAP, HF_REV, PRIMARY, SEED
 from phase1a.schema import validate_gen
@@ -42,7 +43,7 @@ def greedy(monkeypatch):
     """Both passes run greedy, so a split run can be compared token for token with a direct one."""
     monkeypatch.setattr(G, 'sampling_config', lambda cap=CAP, pad=None, eos=None: GenerationConfig(
         do_sample=False, max_new_tokens=cap, pad_token_id=pad, eos_token_id=eos))
-    monkeypatch.setattr(G, 'sampling_header', lambda gc: 'greedy')
+    monkeypatch.setattr(G, 'sampling_header', lambda gc, seed=SEED: 'greedy')
     monkeypatch.setattr(G, 'PREFILL_CHUNK', 1)                 # the continuation prefills in the smallest safe chunks
 
 
@@ -278,7 +279,7 @@ def test_the_continued_record(model, tmp_path, monkeypatch):
         assert r['n_prompt'] + r['n_gen'] == len(seq)
         assert loops[j] == seq.tolist()[r['n_prompt']:]                 # the full generated tokens, not the continuation
         assert r['repeat_cycle'] is True and r['loop_at'] == r['n_prompt'] + 4
-        assert (r['batch'], r['batch_size'], r['seed']) == (j // 2, 2 if j < 2 else 1, SEED)
+        assert (r['batch'], r['batch_size'], r['seed']) == (j // 2, 2 if j < 2 else 1, C.CONT_SEED)   # #91: its own seed
         assert (r['card'], r['build'], r['hf_rev'], r['dataset_rev']) == ('CPU', f'{BUILD_LABEL} · CPU', HF_REV, PRIMARY[2])
         assert r['think_id'] == THINK_CLOSE and r['think_end'] == G.think_end(seq, THINK_CLOSE)
 
@@ -291,6 +292,7 @@ def test_the_continued_record(model, tmp_path, monkeypatch):
     (dict(hf_rev='other'), 'generated at'),
     (dict(think_id=THINK_CLOSE + 1), 'generated at'),
     (dict(id='0'), 'one each'),
+    (dict(repeat_cycle=True, loop_at=5), 'loop'),                # #91: a loop row stays at the first cap
 ])
 def test_refuses_what_it_cannot_continue(model, tmp_path, bad, match):
     good = rec('0', 0, 3, 4)
@@ -321,8 +323,8 @@ def test_seed_is_set_before_every_continuation_batch(model, tmp_path, monkeypatc
     monkeypatch.setattr(torch, 'manual_seed', lambda s: (events.append(('seed', s)), real_seed(s))[1])
     monkeypatch.setattr(G, 'batch_generate', lambda m, p, gc: (events.append(('gen', len(p))), real_gen(m, p, gc))[1])
     c1 = cont(model, tmp_path / 'a', a, new_cap=10, batch_size=2, log=logs.append)
-    assert events == [('seed', SEED), ('gen', 2), ('seed', SEED), ('gen', 1)]
-    assert any(f'seed={SEED}' in line and 'continuation batch' in line for line in logs)
+    assert events == [('seed', C.CONT_SEED), ('gen', 2), ('seed', C.CONT_SEED), ('gen', 1)]   # #91: not the first pass's
+    assert any(f'seed={C.CONT_SEED}' in line and 'continuation batch' in line for line in logs)
     assert any("['0', '1']" in line for line in logs) and any("['2']" in line for line in logs)   # batch composition
     monkeypatch.undo()
     torch.manual_seed(123)                                     # the seed is set inside, whatever the global state was
@@ -426,4 +428,30 @@ def test_cli_refuses_a_batch_that_does_not_fit_the_card(model, tmp_path, monkeyp
 def test_cli_continue_flags_go_together(model, tmp_path, args):
     with pytest.raises(SystemExit) as e:
         cli(model, tmp_path, *args)
+    assert e.value.code == 2
+
+
+def test_cli_continues_only_capped_non_loop_rows_from_src_into_out(model, tmp_path):
+    """#91: --src DIR is read (records and tokens), --out written; a loop row stays at the first cap."""
+    src, out = tmp_path / 'gen-dev', tmp_path / 'cont-dev'
+    a = first(model, src, QS, cap=4)
+    assert all(r['finish_kind'] == 'length' for r in a)
+    path = src / 'gen' / 'olympiadbench-dev.jsonl'
+    lines = path.read_text(encoding='utf-8').splitlines()
+    lines[0] = json.dumps(json.loads(lines[0]) | {'repeat_cycle': True, 'loop_at': a[0]['n_prompt'] + 1})
+    path.write_text(''.join(line + chr(10) for line in lines), encoding='utf-8')
+    before = digest(src)
+    code, logs = cli(model, out, '--continue-capped', '--new-cap', '9', '--src', str(src))
+    assert code == 0 and digest(src) == before                                  # the source is only read
+    c = read_jsonl(out / 'gen' / 'olympiadbench-dev.c9.jsonl')
+    assert [r['id'] for r in c] == ['1', '2'] and all(r['seed'] == C.CONT_SEED for r in c)
+    for r, o in zip(c, a[1:], strict=True):
+        assert np.load(out / r['tok']).tolist()[:o['n_prompt'] + o['n_gen']] == np.load(src / o['tok']).tolist()
+    assert not (out / 'gen' / 'olympiadbench-dev.jsonl').exists()
+    assert any('2 capped rows' in line for line in logs)
+
+
+def test_cli_src_goes_with_continue_capped(model, tmp_path):
+    with pytest.raises(SystemExit) as e:
+        cli(model, tmp_path, '--src', str(tmp_path))
     assert e.value.code == 2

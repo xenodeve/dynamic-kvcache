@@ -23,8 +23,8 @@ VM_PLAN, VM_START = '/content/plan.json', '/content/stages/preflight.start'
 MARGIN_MIN = 10                    # the driver keeps 5 for its pulls and stop (session_driver.MARGIN_MIN); 5 for the stage's end
 DEV_CAPPED = 2                     # capped dev rows replayed in slice 5: slice 6's capped path (the largest T) runs on dev first
 REPORT_MIN = 3
-RESUMABLE = ('gen-dev', 'census-dev', 'replay-dev', 'dev-read', 'gen-heldout', 'census-heldout', 'replay-heldout', 'report',
-             'reread')                     # in stage order (#84: development is replayed and read before held-out is bought)
+RESUMABLE = ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev', 'dev-read',
+             'replay-heldout', 'report', 'reread')   # in stage order (#91: both halves generated, then replayed on another card)
 MEM_FRACTION = 0.9                 # of the card's memory: allocator slack and activations (a stated margin, not measured)
 
 
@@ -165,14 +165,25 @@ def _cap():
     return CAP
 
 
+def steps_seconds(a, b, lo, hi):
+    """Steps k in [lo, hi), step k taking a + b k seconds."""
+    return a * (hi - lo) + b * (hi * (hi - 1) - lo * (lo - 1)) / 2
+
+
 def batch_seconds(a, b, cap=None):
     """One batch runs as long as its longest row: the ceiling is every batch to the cap, step k taking a + b k seconds."""
-    cap = _cap() if cap is None else cap
-    return a * cap + b * cap * (cap - 1) / 2
+    return steps_seconds(a, b, 0, _cap() if cap is None else cap)
 
 
 def gen_minutes(rows, batch, a, b, cap=None):
     return math.ceil(max(rows, 0) / batch) * batch_seconds(a, b, cap) / 60
+
+
+def cont_minutes(rows, cont_batch, a, b):
+    """#91: a continuation batch runs every row from CAP to CONT_CAP (the ceiling: a row that capped at CAP), at the
+    generation's measured step time; the ~CAP-token prefill of each batch is not counted."""
+    from phase1a.constants import CAP, CONT_CAP
+    return math.ceil(max(rows, 0) / cont_batch) * steps_seconds(a, b, CAP, CONT_CAP) / 60
 
 
 def replay_seconds(points, T):
@@ -185,17 +196,33 @@ def replay_seconds(points, T):
     return s0 + (s1 - s0) * (T - t0) / (t1 - t0)
 
 
-def _jsonl_ids(path):
+def _records(path):
+    """A jsonl's parsed lines (a torn one skipped); none when the file is absent."""
     p = Path(path)
     if not p.exists():
-        return set()
-    ids = set()
+        return []
+    out = []
     for line in p.read_text(encoding='utf-8').splitlines():
         try:
-            ids.add(json.loads(line)['id'])
-        except (ValueError, KeyError):
+            out.append(json.loads(line))
+        except ValueError:
             pass
-    return ids
+    return out
+
+
+def _jsonl_ids(path):
+    return {r['id'] for r in _records(path) if 'id' in r}
+
+
+def _cont_rows(gen_jsonl, cont_jsonl, expect):
+    """#91: the capped non-loop rows still to continue: the first pass's, plus every row of the `expect` not yet generated
+    (the census-free ceiling: any of them may cap), less those already continued."""
+    recs = _records(gen_jsonl)
+    capped = sum(r.get('finish_kind') == 'length' and not r.get('repeat_cycle') for r in recs)
+    left, done = max(expect - len(recs), 0), len(_jsonl_ids(cont_jsonl))
+    how = (f'{capped} capped non-loop of {len(recs)} generated rows' + (f' + ceiling: {left} not generated yet' if left else '')
+           + f'; {done} continued')
+    return max(capped + left - done, 0), how
 
 
 def _json(path):
@@ -216,26 +243,45 @@ def _need(cen, n_half):
     return min(n_half, math.ceil(MIN_GATE / r)), f'expected: {MIN_GATE} / r {r:.3f}, at most the half'
 
 
-def project(out, timing, batch, t_max=None):
+def project(out, timing, batch, *, cont_batch, t_max=None, stages=None):
     """Minutes for each remaining stage from the measured times, in stage order (`fits` takes the first unfinished one).
     Counts are known when their files exist, else the ceiling (a whole half, every development row), and every line says
-    which."""
-    from phase1a.constants import CAP, DEV_CENSUS, MIN_GATE, SPLIT_COUNTS
+    which. A stage whose `<stage>.ok` exists counts 0 (finished, this session or restored); `stages` (the plan's) keeps only
+    those (#91: one card's plan resumes from another card's packs)."""
+    from phase1a.constants import CAP, CONT_CAP, DEV_CENSUS, MIN_GATE, SPLIT_COUNTS
     out = Path(out)
     g = timing['gen'][-1] if timing['gen'] else None
     reps = timing['replay']
     t_max = t_max or max((r['T'] for r in reps), default=CAP)
     rs = (lambda T: replay_seconds(reps, T)) if reps else (lambda T: math.nan)
     gm = (lambda rows: gen_minutes(rows, batch, g['a'], g['b'])) if g else (lambda rows: math.nan)
+    cm = (lambda rows: cont_minutes(rows, cont_batch, g['a'], g['b'])) if g else (lambda rows: math.nan)
     pool, aime = 'olympiadbench', 'aime'
     cdev = _json(out / 'census-dev' / 'census' / f'{pool}-dev.json')
     cheld = _json(out / 'census-heldout' / 'census' / f'{pool}-heldout.json')
     proj = []
 
-    done = len(_jsonl_ids(out / 'gen-dev' / 'gen' / f'{pool}-dev.jsonl'))
+    def gen_jsonl(stage, p, half):
+        return out / stage / 'gen' / f'{p}-{half}.jsonl'
+
+    def cont(stage, gen, conts, expect):            # one batch from CAP to CONT_CAP: a continuation resumes batch by batch
+        rows, how = _cont_rows(gen, conts, expect)
+        proj.append(dict(stage=stage, rows=rows, minutes=cm(rows), unit=cm(1),
+                         how=f'{how}; CAP to CONT_CAP at batch {cont_batch}, at the generation step time'))
+
+    done = len(_jsonl_ids(gen_jsonl('gen-dev', pool, 'dev')))
     unit = gm(1)                                      # one batch: generation resumes batch by batch
     proj.append(dict(stage='gen-dev', rows=DEV_CENSUS - done, minutes=gm(DEV_CENSUS - done), unit=unit,
                      how=f'known: {DEV_CENSUS} rows, {done} done'))
+    cont('cont-dev', gen_jsonl('gen-dev', pool, 'dev'), out / 'cont-dev' / 'gen' / f'{pool}-dev.c{CONT_CAP}.jsonl', DEV_CENSUS)
+
+    need, how = _need(cdev, SPLIT_COUNTS[pool][1])
+    done = len(_jsonl_ids(gen_jsonl('gen-heldout', pool, 'heldout')))
+    proj.append(dict(stage='gen-heldout', rows=max(need - done, 0), minutes=gm(need - done), unit=unit,
+                     how=f'{how}; {done} done'))
+    cont('cont-heldout', gen_jsonl('gen-heldout', pool, 'heldout'),
+         out / 'cont-heldout' / 'gen' / f'{pool}-heldout.c{CONT_CAP}.jsonl', need)
+
     if cdev:
         ts = [r['window_end'] for r in cdev['rows'] if r['stratum'] == 'gate']
         ts += [r['window_end'] for r in cdev['rows'] if r['stratum'] == 'capped'][:DEV_CAPPED]
@@ -245,13 +291,7 @@ def project(out, timing, batch, t_max=None):
     done = len(list((out / 'replay-dev' / 'replay').glob('*.json')))
     proj.append(dict(stage='replay-dev', questions=len(ts), minutes=sum(rs(t) for t in ts[done:]) / 60,
                      unit=rs(max(ts, default=t_max)) / 60, how=how))
-    m = 0 if (out / 'dev-read' / 'dev-read.ok').exists() else REPORT_MIN
-    proj.append(dict(stage='dev-read', minutes=m, unit=m, how='fixed: CPU only' + ('; done' if not m else '')))
-
-    need, how = _need(cdev, SPLIT_COUNTS[pool][1])
-    done = len(_jsonl_ids(out / 'gen-heldout' / 'gen' / f'{pool}-heldout.jsonl'))
-    proj.append(dict(stage='gen-heldout', rows=max(need - done, 0), minutes=gm(need - done), unit=unit,
-                     how=f'{how}; {done} done'))
+    proj.append(dict(stage='dev-read', minutes=REPORT_MIN, unit=REPORT_MIN, how='fixed: CPU only'))
 
     if cheld:
         ts = [r['window_end'] for r in cheld['rows'] if r['stratum'] in ('gate', 'capped')]
@@ -271,10 +311,15 @@ def project(out, timing, batch, t_max=None):
     need, how = _need(cdev, SPLIT_COUNTS[aime][1])
     n = MIN_GATE + (math.ceil(sum(r['stratum'] == 'capped' for r in cdev['rows']) / max(len(cdev['rows']), 1) * need)
                     if cdev else SPLIT_COUNTS[aime][1])
-    proj.append(dict(stage='reread', rows=need, questions=n, minutes=gm(need) + n * rs(t_max) / 60, conditional=True, unit=unit,
-                     how=f'only if the report is inconclusive; generation {how}; replay {n} questions at T {t_max} '
-                         '(the primary pool rate stands in for the AIME rate: unmeasured)'))
-    return proj
+    rc, how_c = _cont_rows(out / 'reread' / 'gen' / f'{aime}-heldout.jsonl',
+                           out / 'reread' / 'cont' / 'gen' / f'{aime}-heldout.c{CONT_CAP}.jsonl', need)
+    proj.append(dict(stage='reread', rows=need, questions=n, minutes=gm(need) + cm(rc) + n * rs(t_max) / 60, conditional=True,
+                     unit=unit, how=f'only if the report is inconclusive; generation {how}; continuation {how_c}; replay {n} '
+                                    f'questions at T {t_max} (the primary pool rate stands in for the AIME rate: unmeasured)'))
+    for p in proj:
+        if (out / p['stage'] / f"{p['stage']}.ok").exists():
+            p.update(minutes=0, how=p['how'] + '; done (its .ok)')
+    return [p for p in proj if stages is None or p['stage'] in stages]
 
 
 def remaining_minutes(plan=VM_PLAN, start=VM_START, now=None, margin=MARGIN_MIN):
@@ -287,6 +332,14 @@ def remaining_minutes(plan=VM_PLAN, start=VM_START, now=None, margin=MARGIN_MIN)
         return None
     now = time.time() if now is None else now
     return (t0 + session_s - now) / 60 - margin
+
+
+def plan_stages(plan=VM_PLAN):
+    """The runner's plan's stage names (#91: the budget counts only this plan's), or None when there is no plan."""
+    try:
+        return [s['name'] for s in json.loads(Path(plan).read_text(encoding='utf-8'))['stages']]
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
 
 
 def stage_budget(name, plan=VM_PLAN):
@@ -324,6 +377,38 @@ def decode_fits(peak_reserved, total):
     """#76: the smoke's verdict, from the measured decode peak at full batch and length (reserved bytes, so the allocator's
     fragmentation counts), against the same fraction of the card the estimate uses."""
     return peak_reserved <= MEM_FRACTION * total
+
+
+def mem_ok(gpu_line, min_mib):
+    """#91: nvidia-smi's `name, memory.total, compute_cap` line holds at least the plan's floor in MiB (an A100 40 GB passes
+    card-match A100; the plan needs 80 GB)."""
+    return int(re.sub(r'\D', '', gpu_line.split(',')[1])) >= int(min_mib)
+
+
+def kernels_check(line, out, card):
+    """#91: this session's DeltaNet kernel line against every earlier session's on the same card (`<stage>/kernels-<card>.txt`,
+    written by the first stage that ran on it); another card's sessions are not compared. (ok, lines)."""
+    prev = sorted(Path(out).glob(f'*/kernels-{card}.txt'))
+    bad = [f'MISMATCH {p}: {p.read_text(encoding="utf-8").strip()}' for p in prev
+           if p.read_text(encoding='utf-8').strip() != line.strip()]
+    return not bad, bad or [f'kernels: MATCH {len(prev)} earlier {card} record(s)']
+
+
+L4_LONG_ALLOC_GIB, L4_LONG_RESERVED_GIB, L4_LONG_SMI_MIB = 19.83, 21.0, 22_528   # #91: the L4 smoke's pass rule at T 45,327
+
+
+def long_peak_check(log_text, vram_text):
+    """#91: the L4 smoke's largest-T replay passes only when allocated <= 19.83 GiB (0.9 x 22.03), reserved <= 21.0 GiB and
+    the nvidia-smi peak over that replay <= 22,528 MiB; a value missing from either file fails closed. (ok, message)."""
+    lines = [x.split() for x in log_text.splitlines() if x.startswith('replay ')]
+    kv = dict(f.split('=', 1) for f in (lines[-1] if lines else []) if '=' in f)
+    smi = re.search(r'peak: (\d+) MiB', vram_text)
+    alloc, reserved = kv.get('peak_gb'), kv.get('reserved_gb')
+    got = (f"allocated {alloc} GiB (<= {L4_LONG_ALLOC_GIB}), reserved {reserved} GiB (<= {L4_LONG_RESERVED_GIB}), "
+           f"nvidia-smi {smi.group(1) if smi else None} MiB (<= {L4_LONG_SMI_MIB})")
+    ok = (alloc is not None and reserved is not None and smi is not None and float(alloc) <= L4_LONG_ALLOC_GIB
+          and float(reserved) <= L4_LONG_RESERVED_GIB and int(smi.group(1)) <= L4_LONG_SMI_MIB)
+    return ok, f"long replay {'PASS' if ok else 'FAIL'}: {got}"
 
 
 def batch_fits(batch, total, weights, row):
@@ -365,19 +450,20 @@ def smoke_census(records, tokens_of):
                                        gate_ids=[], reason='smoke: synthetic census of the short generations (not C4)'))
 
 
-def long_record(base, prompt, think_id, eos, vocab, seed=0):
-    """A capped trace at the largest T: a real prompt plus CAP random tokens, none of them `</think>` or an EOS."""
+def long_record(base, prompt, think_id, eos, vocab, seed=0, cap=None):
+    """A capped trace at the largest T: a real prompt plus `cap` (default CAP) random tokens, none of them `</think>` or an
+    EOS."""
     import numpy as np
 
     from phase1a import schema
-    from phase1a.constants import CAP
+    cap = _cap() if cap is None else cap
     rng = np.random.default_rng(seed)
     bad = np.asarray([think_id, *eos])
-    gen = rng.integers(0, vocab, CAP)
+    gen = rng.integers(0, vocab, cap)
     while (hit := np.isin(gen, bad)).any():
         gen[hit] = rng.integers(0, vocab, int(hit.sum()))
     toks = np.concatenate([np.asarray(prompt), gen]).astype(np.int32)
-    rec = dict(base, n_prompt=len(prompt), n_gen=CAP, finish_kind='length', think_end=None, repeat_cycle=False, loop_at=None,
+    rec = dict(base, n_prompt=len(prompt), n_gen=cap, finish_kind='length', think_end=None, repeat_cycle=False, loop_at=None,
                think_id=int(think_id))
     return schema.validate_gen(rec), toks
 
@@ -409,12 +495,13 @@ def _cmd_budget(a, plan=VM_PLAN, start=VM_START):
     t = parse_timing(Path(a.timing).read_text(encoding='utf-8'))
     if not t['gen'] or not t['replay']:
         raise SystemExit(f'{a.timing}: no measured generation or replay time; refusing to project')
+    allp = project(a.out, t, a.batch, cont_batch=a.cont_batch, stages=plan_stages(plan))   # this plan's stages only (#91)
     stages = a.stages.split(',') if a.stages else None
-    proj = [p for p in project(a.out, t, a.batch) if stages is None or p['stage'] in stages]
+    proj = [p for p in allp if stages is None or p['stage'] in stages]
     left = remaining_minutes(plan, start)
     if stages and len(stages) == 1 and (cap := stage_budget(stages[0], plan)) is not None:
         left = cap if left is None else min(left, cap)    # the runner cuts the stage at its budget_min
-    for p in project(a.out, t, a.batch):
+    for p in allp:
         n = p.get('rows', p.get('questions'))
         print(f"projection {p['stage']}: {p['minutes']:.0f} min" + (f' ({n})' if n is not None else '') + f"; {p['how']}")
     g = t['gen'][-1]
@@ -440,6 +527,16 @@ def main(argv=None):
     p = sub.add_parser('card-match', help='VM: exit 0 when the plan card is a whole part of the GPU name')
     p.add_argument('name')
     p.add_argument('card')
+    p = sub.add_parser('mem-floor', help="VM: exit 0 when nvidia-smi's memory.total is at least the plan's MIN_MIB (or none)")
+    p.add_argument('gpu_line', help='nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader')
+    p.add_argument('min_mib', help="the plan's MIN_MIB; empty: no floor")
+    p = sub.add_parser('kernels', help="VM: exit 0 when the DeltaNet kernels match every earlier session's on this card")
+    p.add_argument('--line', required=True)
+    p.add_argument('--out', default=OUT)
+    p.add_argument('--card', required=True)
+    p = sub.add_parser('long-peak', help="VM, L4 smoke: exit 0 when the largest-T replay's three peaks are under the bounds")
+    p.add_argument('--log', required=True, help='smoke/replay-long.log')
+    p.add_argument('--vram', required=True, help='smoke/long-vram.txt')
     p = sub.add_parser('unpack', help='VM: the flat upload into the package dir, then the manifest check')
     p.add_argument('--flat', default='/content')
     p.add_argument('--pkg', required=True)
@@ -450,6 +547,7 @@ def main(argv=None):
     p.add_argument('--timing', required=True)
     p.add_argument('--out', default=OUT)
     p.add_argument('--batch', type=int, required=True)
+    p.add_argument('--cont-batch', type=int, required=True, help="the plan's CONT_BATCH (#91)")
     p.add_argument('--fit', choices=('all', 'stage'), required=True)
     p.add_argument('--stages', help='only these stages (a long stage checks itself at its start)')
     p.add_argument('--plan', default=VM_PLAN, help="the runner's plan (session_s, budget_min)")
@@ -472,6 +570,22 @@ def main(argv=None):
     elif a.cmd == 'card-match':
         ok = card_matches(a.name, a.card)
         print(f"the card '{a.name}' {'is' if ok else 'is not'} the plan's {a.card}")
+        return 0 if ok else 1
+    elif a.cmd == 'mem-floor':
+        if not a.min_mib:
+            print('no memory floor in this plan')
+            return 0
+        ok = mem_ok(a.gpu_line, a.min_mib)
+        print(f"memory.total of '{a.gpu_line}' {'meets' if ok else 'is below'} the plan's floor {a.min_mib} MiB")
+        return 0 if ok else 1
+    elif a.cmd == 'kernels':
+        ok, lines = kernels_check(a.line, a.out, a.card)
+        print('\n'.join(lines))
+        return 0 if ok else 1
+    elif a.cmd == 'long-peak':
+        ok, msg = long_peak_check(Path(a.log).read_text(encoding='utf-8', errors='replace'),
+                                  Path(a.vram).read_text(encoding='utf-8', errors='replace'))
+        print(msg)
         return 0 if ok else 1
     elif a.cmd == 'unpack':
         man = json.loads((Path(a.flat) / 'MANIFEST.json').read_text(encoding='utf-8'))
