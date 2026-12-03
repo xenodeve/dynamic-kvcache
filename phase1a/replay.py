@@ -10,7 +10,8 @@ S2 statistics (logit margin, p1, p1 - p2); for E6 / E7 their own selections and 
   selected_E6 / selected_E7 [steps, layers, M]   page ids, ascending; layers ascending
   misses_E6 / misses_E7 [steps, layers]          -1 at the first step
   rho_E5..E7 [steps, layers]                     S1 rho_coarse (max over query heads)
-  plus Pass 1's arrays (prefixed `p1_`) when a Pass 1 logger is given.
+  token_ids [steps]                              the window's input token ids
+  plus Pass 1's arrays (prefixed `p1_`, phase1a/pass1.py) when a Pass 1 logger is given.
 
 Development is fail-closed (plan section I): a failed harness invariant writes OUT/STOP and raises `Stop`, so the
 session stops with held-out unread. Invariants never compare E4-E7 KL with anything.
@@ -24,7 +25,7 @@ import time
 import numpy as np
 import torch
 
-from phase1a import arms, schema
+from phase1a import arms, pass1, rope, schema
 from phase1a.constants import SINK, STOP_EXIT, WINDOW, M, P
 
 SPARSE = ('E5', 'E6', 'E7')
@@ -83,7 +84,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(results['E1'].logits.double(), -1)
     kl, flip = zip(*(_kl_flip(lp1, results[n].logits) for n in OTHERS), strict=True)
     kl, flip = torch.stack(kl), torch.stack(flip)
-    arr = {'kl': kl.numpy(), 'top1_flip': flip.numpy()}
+    arr = {'kl': kl.numpy(), 'top1_flip': flip.numpy(), 'token_ids': tokens[ws:ws + steps].cpu().numpy()}
     s2 = [_s2(results[n].logits) for n in SPARSE]
     for i, key in enumerate(('s2_margin', 's2_p1', 's2_gap')):
         arr[key] = torch.stack([x[i] for x in s2]).numpy()
@@ -102,6 +103,17 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    misses_mean=misses, harness_commit=commit, build=build, card=card,
                    invariants=_invariants(results, kl, steps, kw['M']))
     return schema.validate_replay(summary), arr
+
+
+def pass1_factory(model, steps=WINDOW, **extra):
+    """Pass 1's logger (phase1a/pass1.py) for E1, built per question from its prefill."""
+    cfg = model.config
+    inv = rope.inv_freq(cfg)
+
+    def make(pre, kw):
+        return pass1.Pass1Log(pre, inv, t_end=pre.t0 + steps, n_kv=cfg.num_key_value_heads, scale=cfg.head_dim ** -0.5,
+                              **kw, **extra)
+    return make
 
 
 def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, pass1=None, fail_closed=True):
@@ -167,7 +179,8 @@ def main(argv=None):
     from phase1a.constants import BUILD_LABEL
     try:
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
-            build=f'{BUILD_LABEL} · {args.card}', fail_closed=rows[0]['half'] == 'dev' if rows else True)
+            build=f'{BUILD_LABEL} · {args.card}', pass1=pass1_factory(model),
+            fail_closed=rows[0]['half'] == 'dev' if rows else True)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e
