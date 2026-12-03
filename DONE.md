@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A arms E1-E7 behind the attention seam (2026-12-03), branch `pr/50-arms`
+
+**Goal:** plan E's arms on transformers' Qwen3.5 through a registered attention function (#50).
+
+**Shipped:** `phase1a/replay_attn.py` (the seam: a registered attention function, unregistered after use, and a k_norm hook for the exact pre-RoPE keys) and `phase1a/arms.py` (one SDPA prefill, then per arm a teacher-forced decode of the window on a cache copy: dense, Oracle or Axis 1 selection with Foveated Summaries, q8_0 / q4_0 KV in an fp32 shadow, the Strict Partition check on).
+
+**Validation:** red then green in three rounds; a decode step equals the dense prefill position; every page selected equals dense; review by an independent sub-agent with its memory, device and registry findings fixed; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A generation and the repeat_cycle port (2026-12-03), branch `pr/51-generate`
 
 **Goal:** plan B's batched HF generation with records and resume, and C2's loop rule (#51).
