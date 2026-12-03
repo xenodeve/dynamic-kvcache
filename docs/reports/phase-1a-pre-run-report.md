@@ -46,21 +46,35 @@ minutes and 89 CU at the C4 floor r = 0.12. A re-read adds about 701 minutes and
 session.** Whether an A100 fits one session is not measured. The committed plan runs on about three L4 sessions, with
 `FIT=stage` and resume from the pulled packs: about 1,316 minutes and 60 CU. Choosing between that and a single A100
 session is the maintainer's decision. The unit balance is checked before launch.
-The smoke measures the generation step time (fitted a + b·step) and the replay seconds at two values of T. Each long
-stage projects itself from those numbers before it starts.
+The smoke measures the generation step time (fitted a + b·step) and the replay seconds at two values of T. The growth term
+b is fitted on the smoke's 4,096 steps and **extrapolated to 32,768**, eight times past what it measured; a negative fit is
+clamped to 0. Each long stage projects itself from those numbers before it starts. Each long stage's `budget_min` is the
+unmeasured projection × 1.25: gen-dev 394, gen-heldout 514, replay-dev 144, replay-heldout 362. The re-read's is capped at
+690, the session less its margin, so that one is the session length, not an estimate.
+
+**The smoke run (`research.md` §4) is automated in the session.** It is the first stage after setup, on 8 real
+development rows, and it stops the session at the first path that fails. The operator reads, in the pulled
+`smoke.tar.gz`: `timing.txt`, `long.log` (prefill peak, cache per row, whether the batch fits), `tf.log`, the replay lines
+with their peak memory and invariants, and then `budget/budget.log`.
+- **The teacher-forcing tolerance:** top-1 must agree at every step where `generate`'s own top-1 / top-2 logit gap is
+  over 1.0.
+- **The vacuity check:** at least half the steps must have a gap over 1.0, or the check is vacuous and fails.
+
+Both are plan calls with no source.
 
 **6. Cards.** One Colab **L4** (24 GB, sm_89), picked by the cost rule: 2.73 CU/h (DKV's own P1/P2 driver logs) against the A100-40GB's
 8.16 (mip-research, another build). Everything runs on it, one GPU job at a time: generation at batch 8, then the
 census on the CPU, then the replay, one question and one arm at a time. On Colab there is no shared engine lock
 (`research.md` §6 covers this PC's two cards). The VM's card runs nothing else. **This departs from the plan's "the
 replay stays on the 5060 Ti":** generation and replay share the L4, and the card is in the build label. The plan line is
-amended in the bundle PR.
+amended in the bundle PR (the maintainer's commit).
 
 **7. Engine and build.**
 - **Build label:** `4B bf16 · HF transformers · L4`. It is never pooled with the 5060 Ti or any other card.
 - **Weights:** `Qwen/Qwen3.5-4B` @ `851bf6e8`, bf16. The sha256 of every downloaded file is written to `setup/model.sha`.
 - **Software:** `transformers` 5.14.1 and the VM's own CUDA torch, whose version is checked unchanged after pip.
-- **Optional kernels:** `flash-linear-attention` and `causal-conv1d`, if they install. `setup/assert.log` records
+- **Optional kernels:** `flash-linear-attention` with `fla-core`, and `causal-conv1d`, if they install. A resumed session
+  must load the same ones as gen-dev did. `setup/assert.log` records
   whether the DeltaNet fast path is ON or OFF, and that is part of the environment.
 - **Harness:** the commit in `MANIFEST.json`, checked file by file on the VM. Slice 6 and the re-read refuse any commit
   other than the one slice 5 recorded.
@@ -74,7 +88,9 @@ amended in the bundle PR.
 - **Each result:**
   - pass: the arm leads by at least 2 with one-sided p < 0.05;
   - stop: E3 leads;
-  - inconclusive: anything else, read once more on the re-read pool, where a second inconclusive is not passed.
+  - inconclusive: anything else, read once more on the re-read pool, where a second inconclusive is not passed. **An
+    unread re-read counts as not passed:** when the AIME half ends below 40 exercised, there is no replay, and the report
+    turns the main reading's inconclusive gates into not passed.
   The routing table in plan G maps the outcomes to the Phase 0 PRD, a Phase -1B arm, or the design's stop.
 - **Why:** this is the smallest offline test that can falsify DKV's premise (ADR 0002).
 - Slice 5 runs every arm on development questions first and fails closed on any harness invariant, with held-out unread.
@@ -139,15 +155,21 @@ Generation:
 - rate ของข้อ exercised และข้อ capped ที่ 0.30 เป็นค่าใส่ไว้เฉยๆ ไม่ใช่ค่าประมาณ
 
 ที่ตัวเลขเหล่านี้และอัตรา 2.73 CU/ชม. งานทั้งหมดไม่นับการอ่านซ้ำราว 1,196 นาที (19.9 ชม.) 54 CU ถ้า r อยู่ที่พื้นของ C4 คือ 0.12 จะราว 1,948 นาที 89 CU การอ่านซ้ำเพิ่มอีกราว 701 นาที 32 CU **ไม่พอใน L4 session เดียวที่ยาว 12 ชั่วโมง** ส่วน A100 จะพอใน session เดียวหรือไม่ยังไม่ได้วัด แผนที่ commit ไว้รันราวสาม session ของ L4 ด้วย `FIT=stage` และ resume จาก pack ที่ดึงกลับมา รวมราว 1,316 นาที 60 CU จะเลือกแบบนี้หรือ A100 session เดียวเป็นการตัดสินใจของ maintainer และต้องตรวจยอด unit ก่อนเปิด
-smoke วัดเวลาต่อ step ของ generation (fit เป็น a + b·step) และวินาทีของ replay ที่ T สองค่า stage ยาวทุก stage ประมาณเวลาของตัวเองจากค่านี้ก่อนเริ่ม
+smoke วัดเวลาต่อ step ของ generation (fit เป็น a + b·step) และวินาทีของ replay ที่ T สองค่า ค่า b fit จาก 4,096 step ของ smoke แล้ว**ลากต่อไปถึง 32,768** ซึ่งไกลกว่าช่วงที่วัดแปดเท่า ถ้า fit ได้ค่าติดลบจะปัดเป็น 0 stage ยาวทุก stage ประมาณเวลาของตัวเองจากค่านี้ก่อนเริ่ม `budget_min` ของ stage ยาวแต่ละ stage เท่ากับค่าประมาณที่ยังไม่วัด × 1.25: gen-dev 394, gen-heldout 514, replay-dev 144, replay-heldout 362 ส่วนของการอ่านซ้ำถูกตัดไว้ที่ 690 คือความยาว session หักระยะเผื่อ ค่านั้นจึงเป็นความยาว session ไม่ใช่ค่าประมาณ
 
-**6. การ์ด** Colab **L4** หนึ่งใบ (24 GB, sm_89) เลือกตามกฎค่าใช้จ่าย: 2.73 CU/ชม. (จาก driver log ของ P1/P2 ของ DKV เอง) เทียบกับ 8.16 ของ A100-40GB (วัดใน mip-research บน build อื่น) ทุกอย่างรันบนการ์ดนี้ ทีละงาน GPU: generation ที่ batch 8 แล้ว census บน CPU แล้ว replay ทีละโจทย์ทีละ arm บน Colab ไม่มี engine lock ร่วม (`research.md` §6 ใช้กับการ์ดสองใบของเครื่องนี้) การ์ดของ VM ไม่ได้รันอย่างอื่น **ข้อนี้ต่างจากแผนที่ว่า "replay อยู่บน 5060 Ti":** generation กับ replay ใช้ L4 ร่วมกัน และชื่อการ์ดอยู่ใน build label ส่วนบรรทัดนั้นของแผนจะแก้ใน PR ของ bundle
+**smoke run (`research.md` §4) ทำอัตโนมัติใน session** เป็น stage แรกหลัง setup ใช้ development จริง 8 แถว และหยุด session ทันทีที่เส้นทางใดไม่ผ่าน ผู้ดูแลอ่านใน `smoke.tar.gz` ที่ดึงกลับมา: `timing.txt`, `long.log` (peak ของ prefill, cache ต่อแถว, batch พอหรือไม่), `tf.log`, บรรทัดของ replay พร้อม peak memory และ invariant แล้วจึง `budget/budget.log`
+- **เกณฑ์ของ teacher forcing:** top-1 ต้องตรงกันทุก step ที่ช่องห่างระหว่าง logit อันดับ 1 กับ 2 ของ `generate` เองเกิน 1.0
+- **การตรวจว่าไม่กลวง:** อย่างน้อยครึ่งหนึ่งของ step ต้องมีช่องห่างเกิน 1.0 ไม่อย่างนั้นถือว่าการตรวจกลวงและไม่ผ่าน
+
+ทั้งสองข้อเป็นการตัดสินใจของแผนที่ไม่มีแหล่งอ้างอิง
+
+**6. การ์ด** Colab **L4** หนึ่งใบ (24 GB, sm_89) เลือกตามกฎค่าใช้จ่าย: 2.73 CU/ชม. (จาก driver log ของ P1/P2 ของ DKV เอง) เทียบกับ 8.16 ของ A100-40GB (วัดใน mip-research บน build อื่น) ทุกอย่างรันบนการ์ดนี้ ทีละงาน GPU: generation ที่ batch 8 แล้ว census บน CPU แล้ว replay ทีละโจทย์ทีละ arm บน Colab ไม่มี engine lock ร่วม (`research.md` §6 ใช้กับการ์ดสองใบของเครื่องนี้) การ์ดของ VM ไม่ได้รันอย่างอื่น **ข้อนี้ต่างจากแผนที่ว่า "replay อยู่บน 5060 Ti":** generation กับ replay ใช้ L4 ร่วมกัน และชื่อการ์ดอยู่ใน build label ส่วนบรรทัดนั้นของแผนแก้ใน PR ของ bundle (commit ของ maintainer)
 
 **7. Engine และ build**
 - **Build label:** `4B bf16 · HF transformers · L4` ไม่รวมกับ 5060 Ti หรือการ์ดอื่นเด็ดขาด
 - **Weights:** `Qwen/Qwen3.5-4B` @ `851bf6e8` แบบ bf16 sha256 ของทุกไฟล์ที่ดาวน์โหลดบันทึกใน `setup/model.sha`
 - **Software:** `transformers` 5.14.1 กับ CUDA torch ของ VM เอง ซึ่งตรวจว่าเวอร์ชันไม่เปลี่ยนหลัง pip
-- **Kernel เสริม:** `flash-linear-attention` และ `causal-conv1d` ถ้าติดตั้งได้ `setup/assert.log` บันทึกว่า fast path ของ DeltaNet เปิด (ON) หรือปิด (OFF) และนับเป็นส่วนหนึ่งของ environment
+- **Kernel เสริม:** `flash-linear-attention` กับ `fla-core` และ `causal-conv1d` ถ้าติดตั้งได้ session ที่ resume ต้องโหลดชุดเดียวกับที่ gen-dev ใช้ `setup/assert.log` บันทึกว่า fast path ของ DeltaNet เปิด (ON) หรือปิด (OFF) และนับเป็นส่วนหนึ่งของ environment
 - **Harness:** commit ใน `MANIFEST.json` ตรวจทีละไฟล์บน VM slice 6 และการอ่านซ้ำไม่ยอมรันบน commit อื่นนอกจากที่ slice 5 บันทึกไว้
 - ไม่มี exe ของ engine เพราะ Phase -1A ไม่ใช้ Strata
 
@@ -158,7 +180,7 @@ smoke วัดเวลาต่อ step ของ generation (fit เป็น
 - **ผลแต่ละแบบ:**
   - ผ่าน: arm นำอย่างน้อย 2 และ one-sided p < 0.05
   - หยุด: E3 นำ
-  - ยังสรุปไม่ได้: กรณีอื่นทั้งหมด อ่านอีกครั้งบนชุดอ่านซ้ำ ถ้ายังสรุปไม่ได้เป็นครั้งที่สองถือว่าไม่ผ่าน
+  - ยังสรุปไม่ได้: กรณีอื่นทั้งหมด อ่านอีกครั้งบนชุดอ่านซ้ำ ถ้ายังสรุปไม่ได้เป็นครั้งที่สองถือว่าไม่ผ่าน **การอ่านซ้ำที่อ่านไม่ได้ถือว่าไม่ผ่าน:** ถ้าครึ่ง AIME หมดโดยมีข้อ exercised ไม่ถึง 40 ข้อ จะไม่มี replay และ report จะเปลี่ยน gate ที่ยังสรุปไม่ได้ของการอ่านหลักเป็นไม่ผ่าน
 
   ตารางเส้นทางใน plan G บอกว่าผลแต่ละแบบไปทางไหน: PRD ของ Phase 0, arm ของ Phase -1B หรือหยุดการออกแบบ
 - **ทำไม:** เป็นการทดสอบ offline ที่เล็กที่สุดที่ล้ม premise ของ DKV ได้ (ADR 0002)

@@ -11,14 +11,35 @@ The pre-run report (`research.md` §5) is [phase-1a-pre-run-report.md](../docs/r
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
 # 2. the session (plan-dev.json stops after the development replay)
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan.json
-# 3. a session that stopped or was cut: the next one uploads the pulled packs and resumes from them
-uv run python colab/bundle.py resume-plan --plan colab/plan.json --pulled C:/Strata-exp/dkv-p1a/run-1 \
-  --local C:/Strata-exp/dkv-p1a/run-2 --write C:/Strata-exp/dkv-p1a/plan-run-2.json
-python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-2.json
+# 3. a session that stopped or was cut: the next one uploads the pulled packs and resumes from them. --pulled takes every
+#    earlier session's pull folder, oldest first; per stage the newest final pack wins, else the newest partial one
+uv run python colab/bundle.py resume-plan --plan colab/plan.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-1 C:/Strata-exp/dkv-p1a/run-2 \
+  --local C:/Strata-exp/dkv-p1a/run-3 --write C:/Strata-exp/dkv-p1a/plan-run-3.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-3.json
 ```
 
 The run records the commit in `MANIFEST.json`. The upload is that commit's blobs. Slice 6 refuses any commit other than the
 one slice 5 recorded, so a resumed session must be packed at the same commit.
+
+**Restart after a fail-closed slice 5.** When replay-dev stops on a harness invariant (exit 3, `replay-dev/STOP` and
+`replay-dev/replay/STOP` name the question and the invariant), held-out is still unread. The steps:
+1. Fix the harness and commit.
+2. Pack at the new commit.
+3. Rerun slice 5 from scratch, in either of two ways. Leave `replay-dev`'s pack out of the resume plan (delete its line
+   from the `uploads`). Or set `"FRESH_REPLAY": "1"` in replay-dev's `env`: the stage then removes `replay/`, `COMMIT`
+   and `STOP` before it starts.
+
+Every summary of that slice 5 is then made at the new commit, which slice 6 must use.
+
+**The smoke is the research.md §4 smoke run, automated in the session.** It runs first, on 8 real development rows. It
+stops the session (exit 1, or 3 for a vacuous census) at the first path that fails. The operator reads, in the pulled
+`smoke.tar.gz`:
+- `smoke/timing.txt`: the measured step time, and the replay seconds at the short and the largest T;
+- `smoke/long.log`: the prefill peak, the cache per row, and whether the batch fits;
+- `smoke/tf.log`: the teacher-forcing agreement;
+- `smoke/replay*.log`: each question's line, with its peak memory and its invariants;
+- `budget/budget.log`: the projection.
 
 ## Stages
 
@@ -27,17 +48,17 @@ A stage runs only when the stage before it wrote its `.ok`. A deliberate stop ex
 | Stage | What it does |
 |---|---|
 | preflight | Checks the card against the plan's `CARD`, the disk and CUDA. Unpacks the harness and checks it against the manifest (MATCH / MISMATCH / MISSING, a mismatch is fatal). |
-| setup | Restores any resume packs. Installs `transformers` at `constants.TRANSFORMERS` and `datasets` without touching the VM's torch, and tries `flash-linear-attention` and `causal-conv1d`. Downloads the pinned snapshot into `HF_HOME`, outside `$OUT`, with shas. Then the assertions: split counts, a clean load, the `</think>` id, and a generate through the installed kernels. A broken kernel is removed and the assertions run again. |
-| smoke | Every path, on real questions. One batch of development rows at `SMOKE_CAP` 4,096, timed per step. Then the census logic, the replay CLI over all 7 arms on two windows that select, and a synthetic capped trace at the largest T (prompt + 32,768): prefill peak under `logits_to_keep=1`, the batch at full length, all 7 arms. Then teacher-forced E1 against batched greedy `generate` on 512 steps, and the report and re-read gate on fake summaries. Writes `timing.txt`. |
-| budget | Projects every remaining stage from `timing.txt`. `FIT=all`: all of it must fit the session. `FIT=stage`: the next stage's first unit must fit. |
-| gen-dev | The first 100 development rows, through the same load and `generate_rows` path the smoke ran (`colab/preflight.py gen`). |
+| setup | Restores any resume packs. Installs `transformers` at `constants.TRANSFORMERS` and `datasets` without touching the VM's torch, and tries `flash-linear-attention` with `fla-core`, and `causal-conv1d`. A resumed session must load the same DeltaNet kernels as gen-dev did. Downloads the pinned snapshot into `HF_HOME`, outside `$OUT`, with shas. Then the assertions: split counts, a clean load, the `</think>` id, and a generate through the installed kernels. A broken kernel is removed and the assertions run again. |
+| smoke | Every path, on real questions. One batch of development rows at `SMOKE_CAP` 4,096, timed per step. Then the census logic, the replay CLI over all 7 arms on two windows that select, and a synthetic capped trace at the largest T (prompt + 32,768): prefill peak under `logits_to_keep=1`, the batch at full length, all 7 arms. Then teacher-forced E1 against batched greedy `generate` on 512 steps. Tolerance: top-1 must agree at every step where `generate`'s own top-1 / top-2 logit gap is over 1.0, and at least half the steps must have such a gap (a plan call: bf16 kernels differ between the two paths; a wrong position, a leaked pad or a wrong cache moves top-1 on most steps). Then the report and re-read gate on fake summaries. Writes `timing.txt`. |
+| budget | Projects every remaining stage from `timing.txt`. `FIT=all`: all of it must fit the session. `FIT=stage`: one unit (a batch to the cap, or one question at its largest T) of the next unfinished stage must fit. |
+| gen-dev | The first 100 development rows: `python -m phase1a.generate`'s `main`, run through `colab/preflight.py gen` (the smoke's path, with a clean load and a step timer). |
 | census-dev | C4: keep 1,024, fall back to 512, or stop. |
-| gen-heldout | Held-out rows in hash order until 40 are exercised, or the half ends (`colab/preflight.py gen --until`). |
+| gen-heldout | Held-out rows in hash order until 40 are exercised, or the half ends (generate's `--until-exercised 40 --census-dev`). |
 | census-heldout | The gate set. Below 40 exercised, stop. |
 | replay-dev | Slice 5: every arm on the exercised development questions, plus 2 capped development rows, fail-closed. Records the commit. **plan-dev.json ends here.** |
 | replay-heldout | Slice 6: the gate set and the capped stratum, once, at slice 5's commit. |
 | report | Slice 7: G1-G3 and the route. |
-| reread | Runs only when the report routes to row 6. The AIME held-out half until 40 exercised, its census, replay and report, read alone. |
+| reread | Runs only when the report routes to row 6. The AIME held-out half until 40 exercised, its census, replay and report, read alone. Below 40 the census decides `unread`: no replay, and the report is written from that census, as not passed. |
 
 Each long stage checks its own projection at its start. Generation resumes batch by batch and the replay question by
 question, so a stage cut at the session's end loses at most one batch or one question.
@@ -56,7 +77,11 @@ question, so a stage cut at the session's end loses at most one batch or one que
 `DynamicCache`'s concatenation come to about 19 GB, under 0.9 × 22.5 GB. The smoke checks this with the measured weights
 and cache. Resume refuses a different batch size, so it is fixed per plan.
 
-The smoke measures the real numbers, and the budget and each stage's gate use them. Everything below is **unmeasured**:
+The smoke measures the real numbers, and the budget and each stage's gate use them. The smoke's growth term b is fitted on
+its 4,096 steps and **extrapolated to 32,768**, eight times past what it measured; a negative fit is clamped to 0. Each
+long stage's `budget_min` is the projection below × 1.25: gen-dev 394, gen-heldout 514, replay-dev 144, replay-heldout
+362. The re-read's 876 is capped at the session less the margin, 690, so that one is the session length, not an estimate.
+setup 60 and smoke 120 are headroom. Everything below is **unmeasured**:
 
 - **Step time:** a = 30 ms per decode step, #41 Turn 6's unmeasured figure, taken here for a batch of 8. The growth per step
   of context, b = 8 rows × 32,768 B / 300 GB/s (the L4's spec-sheet bandwidth, assumed) = 0.87 µs.
