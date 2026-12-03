@@ -137,3 +137,14 @@ def test_granularity_defaults_spend_the_plan_budget():
         got = pages.granularity(probs, torch.arange(1, 1 + n))
         for lo, _ in got.values():
             assert (lo == pytest.approx(1.0)) is full
+
+
+def test_misses_reuse_runs_no_unique():
+    # selections hold distinct columns, so isin may assume_unique; aten::_unique syncs host and device on CUDA
+    from torch.profiler import ProfilerActivity, profile
+    sel, prev = torch.arange(M), torch.arange(M // 2, M + M // 2)
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        m, r = pages.misses_reuse(sel, prev)
+    names = {e.key for e in prof.key_averages()}
+    assert 'aten::isin' in names and not any('unique' in n for n in names), sorted(names)
+    assert m.item() == M // 2 and r.item() == 0.5
