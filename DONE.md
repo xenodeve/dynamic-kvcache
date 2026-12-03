@@ -6,6 +6,16 @@
 
 ---
 
+## Phase -1A census, C4 rule and gate set (2026-12-03), branch `pr/52-census`
+
+**Goal:** plan C's census: strata, windows, the C4 ordered rule, the held-out gate-set prefix, C5 (#52).
+
+**Shipped:** `phase1a/census.py` and its CLI: `exercised`, strata, window placement checked on the tokens (`</think>` id), 8-gram ratio, the C4 decision, the gate set up to the 40th exercised row, 'unread' for C5.
+
+**Validation:** red then green in two rounds; table tests at the C4 thresholds; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A harness scaffold (2026-12-03), branch `feat/50-scaffold`
 
 **Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
