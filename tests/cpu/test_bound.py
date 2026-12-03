@@ -9,10 +9,17 @@ from phase1a import bound, rope
 from phase1a.constants import CAP, HEAD_DIM, N_KV_HEADS, N_Q_HEADS, P_DIAG, P
 from phase1a.tiny import tiny_config, tiny_model
 
-# fp32 angles: the score turns by fl(pos_i·θ) − fl(pos_mid·θ), off δ·θ by up to eps·CAP·θ, and θ < π / (P // 2) on a pair
-# the slack leaves unsaturated; so a slack-tight q·k can exceed U by ~3.9e-4·‖q‖·‖k‖ near CAP. REL doubles it (an
-# attained-slack sweep to position 32,000 at the 4B dims reached 1.4e-4).
-REL = 2 * torch.finfo(torch.float32).eps * CAP * math.pi / (P // 2)
+# fp32 angles. The score turns a pair by fl(pos_i·θ) − fl(pos_mid·θ) (t's rounding cancels in q_mid), which is off δ·θ by
+# ε ≤ eps·CAP·θ = eps·CAP·α/(P//2). Past the slack's 2 sin(α/2), that adds at most ε·cos(α/2)·‖q_pair‖·‖k_pair‖, and only on
+# a pair where box + slack is the min with α < π (the radial term ignores angle). So the excess is at most
+# eps·CAP/(P//2) · max_{α≤π} α·cos(α/2) · ‖q‖·‖k‖: 1.37e-4 at P = 64, 2.7e-4 at 32, 5.5e-4 at 16 (P = 1: no slack, and the
+# two roundings are one). The attained-slack sweep below reaches it; REL doubles it for positions past CAP (the prompt).
+_A = torch.linspace(0, math.pi, 100_001, dtype=torch.float64)
+ACOS = float((_A * torch.cos(_A / 2)).max())                                  # 1.1222
+
+
+def rel(page):
+    return 2 * torch.finfo(torch.float32).eps * CAP * ACOS / max(page // 2, 1)
 
 CFGS = {
     'tiny': tiny_config(),
@@ -27,7 +34,23 @@ def _scores(q, k_post, n_kv):
 
 
 def _tol(q, k_post):
-    return REL * q.norm(dim=-1).max() * k_post.norm(dim=-1).max()
+    return rel(k_post.shape[2]) * q.norm(dim=-1).max() * k_post.norm(dim=-1).max()
+
+
+def _reference(q, k_pre, starts, inv):
+    """The Hybrid bound page by page through rope.rotate, as the module docstring writes it; guards the vectorised path."""
+    n_kv, n_pages, page, _ = k_pre.shape
+    half, g = inv.numel(), q.shape[0] // n_kv
+    slack = 2 * torch.sin((page // 2 * inv).clamp(max=math.pi) / 2)
+    out = torch.empty(q.shape[0], n_pages)
+    for n in range(n_pages):
+        qm = rope.rotate(q[:, None], torch.tensor([-(int(starts[n]) + page // 2)]), inv)[:, 0]
+        k = k_pre[:, n].repeat_interleave(g, 0)
+        per = torch.maximum(qm * k.amin(1), qm * k.amax(1))
+        rad = bound._pair_norm(qm, half) * bound._pair_norm(k, half).amax(1)
+        rot = torch.minimum(per[:, :half] + per[:, half:2 * half] + slack * rad, rad).sum(-1)
+        out[:, n] = rot + per[:, 2 * half:].sum(-1)
+    return out
 
 
 def _draw(gen, cfg, page, n_pages, spread):
@@ -50,10 +73,11 @@ def test_no_exact_qk_exceeds_the_bound(name):
     assert (P // 2 * inv > math.pi).any() and (P // 2 * inv < math.pi).any()     # both saturated and partial slack
     gen = torch.Generator().manual_seed(0)
     for draw in range(60):
-        page = (P, *P_DIAG, 1)[draw % 4]
+        page = (*P_DIAG, 1)[draw % 4]
         spread = (1.0, 0.05, 0.0)[draw % 3]
         k_pre, starts, q = _draw(gen, cfg, page, 12, spread)
         u = bound.bound(q, bound.boxes(k_pre, starts, inv), inv)
+        assert torch.allclose(u, _reference(q, k_pre, starts, inv), rtol=1e-5, atol=1e-4 * float(u.abs().max()))
         k_post = bound.rotate_pages(k_pre, starts, inv)
         s = _scores(q, k_post, cfg.num_key_value_heads).amax(-1)
         assert u.shape == s.shape == (cfg.num_attention_heads, 12)
@@ -124,6 +148,55 @@ def test_a_bf16_query_is_rotated_in_the_boxes_fp32():
     k_post = bound.rotate_pages(k_pre, starts, inv)
     for got, want in zip(bound.tightness(qb, k_post, box, inv), bound.tightness(qb.float(), k_post, box, inv), strict=True):
         assert torch.equal(got, want)
+
+
+def test_a_bf16_k_pre_gives_fp32_boxes():
+    """A bf16 k_pre made bf16 boxes, and the query was then un-rotated with bf16 trig."""
+    cfg = CFGS['4b-dims']
+    inv = rope.inv_freq(cfg)
+    k_pre, starts, q = _draw(torch.Generator().manual_seed(9), cfg, P, 8, 0.3)
+    kb = k_pre.bfloat16()
+    box = bound.boxes(kb, starts, inv)
+    assert all(t.dtype == torch.float32 for t in box if t.is_floating_point())
+    assert torch.equal(bound.bound(q, box, inv), bound.bound(q, bound.boxes(kb.float(), starts, inv), inv))
+
+
+def test_tightness_takes_bf16_keys_in_fp32_and_reuses_given_parts():
+    cfg = CFGS['4b-dims']
+    inv = rope.inv_freq(cfg)
+    k_pre, starts, q = _draw(torch.Generator().manual_seed(10), cfg, P, 8, 0.3)
+    box = bound.boxes(k_pre, starts, inv)
+    kb = bound.rotate_pages(k_pre, starts, inv).bfloat16()
+    want = bound.tightness(q, kb.float(), box, inv)
+    for got, w in zip(bound.tightness(q, kb, box, inv), want, strict=True):
+        assert torch.equal(got, w)
+    rot, unrot = bound.bound_parts(q, box, inv)
+    for got, w in zip(bound.tightness(q, kb, box, inv, parts=(rot, unrot)), want, strict=True):
+        assert torch.equal(got, w)
+    got_rot, got_unrot = bound.tightness(q, kb, box, inv, parts=(rot + 1, unrot + 2))     # the given parts are used
+    assert torch.allclose(got_rot - want[0], torch.ones_like(rot)) and torch.allclose(got_unrot - want[1], 2 + 0 * rot)
+
+
+@pytest.mark.parametrize('page', P_DIAG)
+def test_attained_slack_sweep_stays_within_the_fp32_angle_tolerance(page):
+    """Every unsaturated pair at the 4B dims, pages near 0, 16K and CAP, q along the worst rotation: U is attained, and the
+    fp32 angle error stays inside rel(page) (the derivation at the top of this file)."""
+    cfg = CFGS['4b-dims']
+    inv = rope.inv_freq(cfg)
+    half, d, n_kv, n_q = inv.numel(), cfg.head_dim, cfg.num_key_value_heads, cfg.num_attention_heads
+    for j in torch.nonzero(page // 2 * inv < math.pi).flatten().tolist():
+        for start in (0, 16_000 // page * page, (CAP - page) // page * page):
+            k = torch.zeros(d)
+            k[j], k[j + half] = 0.8, -0.6
+            k_pre = k.expand(n_kv, 1, page, d).clone()
+            worst = rope.rotate(k[None], torch.tensor([-(page // 2)]), inv)[0] - k
+            q = rope.rotate(worst.expand(n_q, 1, d), torch.tensor([start + page // 2]), inv)[:, 0]
+            starts = torch.tensor([start])
+            u = bound.bound(q, bound.boxes(k_pre, starts, inv), inv)
+            k_post = bound.rotate_pages(k_pre, starts, inv)
+            s = _scores(q, k_post, n_kv).amax(-1)
+            tol = rel(page) / 2 * q.norm(dim=-1).max() * k_post.norm(dim=-1).max()
+            assert ((s - u).abs() <= tol).all(), (j, start, float((s - u).max() / tol))
 
 
 def test_rotate_pages_matches_rope_rotate_at_absolute_positions():
