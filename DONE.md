@@ -6,6 +6,16 @@
 
 ---
 
+## Generation OOM fix after run-dev-1 (2026-12-03), branch `fix/gen-oom`
+
+**Goal:** #76: run-dev-1 ran out of CUDA memory in gen-dev batch 1 at T ≈ 25K (6.03 CU, nothing saved).
+
+**Shipped:** a GQA decode attention for generation (SDPA on the grouped query view) that never copies K / V to every query head (transformers' SDPA does whenever a padding mask is present); `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` for every Colab stage; `generate.decode_peak`, which the smoke uses to decide on the measured decode peak at batch 8 near the cap, and a smoke stop on any allocator OOM retry; plan section I records the build change.
+
+**Validation:** the crash arithmetic reproduced from the log (15.98 GiB allocated ≈ weights 7.83 + KV at T 25K 6.12 + one 1.53 GiB copy + DeltaNet state 0.38); on CPU, the copy path reproduced and shown gone; the GQA attention equals eager on a left-padded batch; ruff, pytest, check-docs. Not run on a GPU.
+
+---
+
 ## Phase -1A Colab bundle and the nine-item pre-run report (2026-12-03), branch `pr/48-colab-bundle`
 
 **Goal:** run every Phase -1A measurement through MIP's session driver, gated and resumable (#48; slices 3-7).

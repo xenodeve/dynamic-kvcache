@@ -404,3 +404,9 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   and the result goes back to #41", over the row's own Next.
 - **The `repeat_cycle` rule is MIP's `exact_cycle` alone** (20 rounds for a period ≤ 512, 8 for a longer one, up to
   4,096, checked every 16 tokens); MIP's masked counting test is not part of C2.
+- **Generation's attention and allocator (#76, after run-dev-1 ran out of memory in its first batch, before any data):**
+  a decode step attends per KV group without copying K / V out to every query head (`phase1a/replay_attn.py`
+  `gqa_attention`, SDPA on the grouped query view; the prefill keeps transformers' SDPA), and every Colab stage sets
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Both change the generation build, not a band: no answer had been
+  generated (the allocator setting also applies to the replay). The smoke decides batch size from the measured decode peak
+  at full batch near the cap, not an estimate, and stops on any allocator OOM retry.

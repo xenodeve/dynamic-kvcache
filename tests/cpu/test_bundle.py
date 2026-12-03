@@ -585,3 +585,21 @@ def test_gen_stops_with_3_on_a_development_census_that_stopped(tmp_path):
                 load=lambda device: (_ for _ in ()).throw(AssertionError('no model is loaded for a stopped census')),
                 loader=lambda *a: _pool_rows(), cap=6, timing=None)
     assert rc == 3
+
+
+def test_the_decode_fit_is_read_from_the_measured_peak():
+    # #76: the smoke decides on the measured decode peak (reserved, so fragmentation counts), not on an estimate
+    assert B.decode_fits(peak_reserved=17e9, total=23.6e9)
+    assert not B.decode_fits(peak_reserved=22.5e9, total=23.6e9)
+
+
+def test_the_vm_sets_expandable_segments_for_every_stage():
+    import pathlib
+    vm = pathlib.Path(__file__).resolve().parents[2] / 'colab' / 'vm.sh'
+    assert 'export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True' in vm.read_text(encoding='utf-8')
+
+
+def test_the_smoke_fails_on_any_allocator_oom_retry():
+    import pathlib
+    vm = pathlib.Path(__file__).resolve().parents[2] / 'colab' / 'vm.sh'
+    assert 'memory allocation failed with OOM' in vm.read_text(encoding='utf-8')

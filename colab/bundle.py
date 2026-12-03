@@ -316,6 +316,12 @@ def kv_bytes_per_token():
     return L_FULL * 2 * N_KV_HEADS * HEAD_DIM * 2
 
 
+def decode_fits(peak_reserved, total):
+    """#76: the smoke's verdict, from the measured decode peak at full batch and length (reserved bytes, so the allocator's
+    fragmentation counts), against the same fraction of the card the estimate uses."""
+    return peak_reserved <= MEM_FRACTION * total
+
+
 def batch_fits(batch, total, weights, row):
     """Weights plus each row's cache at full length, plus one layer's cache again (DynamicCache concatenates per layer)."""
     from phase1a.constants import L_FULL

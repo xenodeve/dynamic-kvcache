@@ -24,6 +24,7 @@ mkdir -p $W $O; cd $W
 export PYTHONPATH=$PKG${PYTHONPATH:+:$PYTHONPATH}
 export HF_HOME=$W/hf                           # the model and datasets: big, outside $OUT
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # #76: the growing cache fragmented the allocator (4.29 GiB stranded)
 case $STAGE in preflight|setup) ;; *) export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 ;; esac   # setup downloaded everything
 CARD=${CARD:?the plan sets CARD}; BATCH=${BATCH:?the plan sets BATCH}; FIT=${FIT:?the plan sets FIT (all or stage)}
 SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712, so the smoke's windows select (checked there)
@@ -131,6 +132,8 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
     --commit $COMMIT --strata capped --limit 2
   # 4. the largest T: the prefill's peak under logits_to_keep=1, the batch at full length, then all 7 arms at that T
   run $O/long.log $PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH
+  # #76: any allocator OOM retry in a smoke log means the batch only fits through retries (run-dev-1 had them from T 2.6K)
+  if grep -aq 'memory allocation failed with OOM' $O/*.log; then echo "STOP: the allocator retried on OOM in the smoke" > $O/STOP; exit 3; fi
   run $O/replay-long.log $REPLAY --model "$M" --gen $O/long/gen --census $O/long/census.json --out $O/long/replay --card $CARD \
     --commit $COMMIT --strata capped
   grep -ah "^replay " $O/replay.log $O/replay-long.log >> $TIMING

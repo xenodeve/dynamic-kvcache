@@ -12,6 +12,8 @@ import itertools
 
 import torch
 
+GQA = 'dkv_gqa'
+
 _names = itertools.count()
 
 
@@ -34,6 +36,43 @@ def register_attention(fn):
     name = f'dkv_replay_{next(_names)}'
     AttentionInterface.register(name, fn)
     return name
+
+
+def gqa_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kw):
+    """Generation's attention (#76). A decode step (one query) attends per KV group without copying K / V out to every query
+    head: SDPA runs on the grouped query view [B, Hkv, Hq / Hkv, D], so scores are B x Hq x T and K / V are never
+    copied x (Hq / Hkv). transformers' SDPA path copies them (`repeat_kv`) whenever a
+    padding mask is present, which left-padded batches always pass: at batch 8 and T 25K that copy alone is 1.53 GiB per
+    tensor. The prefill (the prompt) keeps transformers' SDPA. The mask is the boolean SDPA mask (True = attend) or None."""
+    if query.shape[-2] != 1:
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
+    import torch.nn.functional as F
+    b, hq, _, d = query.shape
+    hkv, t = key.shape[1], key.shape[2]
+    q = query.view(b, hkv, hq // hkv, d)                      # the group's query heads as its "queries": no K / V copy
+    m = None if attention_mask is None else attention_mask[..., -1:, -t:].reshape(b, 1, 1, t)
+    out = F.scaled_dot_product_attention(q, key, value, attn_mask=m, scale=scaling)   # SDPA's own precision
+    return out.reshape(b, hq, 1, d).transpose(1, 2).contiguous(), None
+
+
+def _register_gqa():
+    from transformers import AttentionInterface, AttentionMaskInterface
+    from transformers.masking_utils import sdpa_mask
+    AttentionInterface.register(GQA, lambda *a, **k: gqa_attention(*a, **k))   # looked up at call time, so tests can spy
+    AttentionMaskInterface.register(GQA, sdpa_mask)
+
+
+@contextlib.contextmanager
+def gqa_attention_used(model):
+    """Run `model` with the GQA decode attention, then restore its implementation."""
+    _register_gqa()
+    old = model.config._attn_implementation
+    model.config._attn_implementation = GQA
+    try:
+        yield model
+    finally:
+        model.config._attn_implementation = old
 
 
 def unregister_attention(name):
