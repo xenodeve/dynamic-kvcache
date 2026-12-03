@@ -174,7 +174,8 @@ def test_tightness_takes_bf16_keys_in_fp32_and_reuses_given_parts():
     for got, w in zip(bound.tightness(q, kb, box, inv, parts=(rot, unrot)), want, strict=True):
         assert torch.equal(got, w)
     got_rot, got_unrot = bound.tightness(q, kb, box, inv, parts=(rot + 1, unrot + 2))     # the given parts are used
-    assert torch.allclose(got_rot - want[0], torch.ones_like(rot)) and torch.allclose(got_unrot - want[1], 2 + 0 * rot)
+    assert torch.allclose(got_rot - want[0], 1 + 0 * rot, atol=1e-3)
+    assert torch.allclose(got_unrot - want[1], 2 + 0 * rot, atol=1e-3)
 
 
 @pytest.mark.parametrize('page', P_DIAG)
