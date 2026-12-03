@@ -179,16 +179,23 @@ def test_the_development_reading_comes_before_held_out_is_replayed():
     assert {'census-heldout', 'replay-dev', 'dev-read'} <= _needs('replay-heldout')
 
 
+def _one_line(text):
+    return re.sub(r' *\\\r?\n\s*', ' ', text)                                  # a call's continuation lines, one line
+
+
 def _joined(stage):
-    return re.sub(r'\\\r?\n\s*', ' ', _branch(stage))                        # a call's continuation lines, one line
+    return _one_line(_branch(stage))
 
 
 @pytest.mark.parametrize('half', ['dev', 'heldout'])
 def test_each_half_is_continued_from_its_gen_stage_into_its_own_folder(half):
     b = _joined(f'cont-{half}')
     assert (f'python3 -m phase1a.generate --continue-capped --src $OUT/gen-{half} --out $O --new-cap $(const CONT_CAP) '
-            '--batch-size $CONT_BATCH --card $CARD --card-gib') in b
-    assert f'--pool olympiadbench --half {half}' in b and 'memory.total' in b and 'ok' in b
+            '--batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib)') in b
+    assert f'--pool olympiadbench --half {half}' in b and 'ok' in b
+    # the card's memory from nvidia-smi, MiB to GiB
+    gib = "card_gib() { nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | awk '{print $1 / 1024}'; }"
+    assert gib in (COLAB / 'vm.sh').read_text(encoding='utf-8')
     c = _joined(f'census-{half}')
     assert f'$CENSUS --gen $OUT/gen-{half}/gen --cont $OUT/cont-{half}/gen ' in c
 
@@ -200,13 +207,12 @@ def test_the_reread_continues_its_capped_rows_before_its_census():
 
 
 def test_replay_reads_the_census_rows_token_files_only():
-    text = (COLAB / 'vm.sh').read_text(encoding='utf-8')
-    calls = [ln for ln in re.sub(r'\\\r?\n\s*', ' ', text).splitlines() if '$REPLAY --' in ln]
+    calls = [ln for ln in _one_line((COLAB / 'vm.sh').read_text(encoding='utf-8')).splitlines() if '$REPLAY --' in ln]
     assert len(calls) >= 6 and not any('--gen' in ln for ln in calls)
 
 
 def test_every_budget_call_passes_the_continuation_batch():
-    text = re.sub(r'\\\r?\n\s*', ' ', (COLAB / 'vm.sh').read_text(encoding='utf-8'))
+    text = _one_line((COLAB / 'vm.sh').read_text(encoding='utf-8'))
     calls = [ln for ln in text.splitlines() if '$BUNDLE budget' in ln]
     assert len(calls) >= 2 and all('--cont-batch $CONT_BATCH' in ln for ln in calls)
     assert 'CONT_BATCH=${CONT_BATCH:?' in text

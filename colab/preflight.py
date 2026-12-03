@@ -5,9 +5,10 @@ held-out stop predicate (generate.main has neither). `python3 -m colab.preflight
   `</think>` id, which DeltaNet kernels transformers runs, and a short greedy generate through them.
 - gen: generate.main (the generation CLI) with a cap and a timed model, logging the decode step times.
 - tf: teacher-forced E1 (arms.prefill + arms.decode) against batched greedy `generate` on a WINDOW-token prefix.
-- long: a capped trace at the largest T the run will see; the prefill's peak memory under logits_to_keep=1, the cache per
-  row, and whether the batch fits the card at full length.
-- smoke-census: the census logic on the smoke's generations (bundle.smoke_census).
+- long: a capped trace at the largest T the run will see (the longest development prompt + CONT_CAP, #91) for the replay;
+  the prefill's peak memory under logits_to_keep=1, the cache per row, and whether the first pass's batch fits the card at
+  its full length (prompt + CAP).
+- smoke-census: the census logic on the smoke's generations, its continuation merged in (bundle.smoke_census).
 """
 import argparse
 import json
@@ -19,7 +20,7 @@ import numpy as np
 import torch
 
 from phase1a import arms, generate, replay
-from phase1a.constants import CAP, HF_REV, SPLIT_COUNTS, TRANSFORMERS, W_RECENT, WINDOW
+from phase1a.constants import CAP, CONT_CAP, HF_REV, SPLIT_COUNTS, TRANSFORMERS, W_RECENT, WINDOW
 from phase1a.replay_attn import gqa_attention_used
 
 DECODE_PEAK_STEPS = 8                                 # #76: decode steps measured at full batch near the cap
@@ -238,11 +239,27 @@ def cmd_tf(a):
     return 0
 
 
-def cmd_long(a):
-    """The development half's longest prompt plus CAP tokens: a gen record + census for the replay CLI, then the prefill
-    check at that T."""
-    from colab import bundle
+def long_files(out, rec, toks):
+    """The synthetic trace as the replay CLI reads it: its npy and gen record under `out/gen`, and `out/census.json` with
+    its one capped row, whose `tok` is the npy's path (merged_records). Returns (row, the census path)."""
     from phase1a import census, schema
+    gen = Path(out) / 'gen'
+    (gen / 'tok').mkdir(parents=True, exist_ok=True)
+    np.save(Path(out) / rec['tok'], toks)
+    (gen / f"{rec['pool']}-{rec['half']}.jsonl").write_text(json.dumps(rec) + '\n', encoding='utf-8')
+    merged, = census.merged_records([gen], rec['pool'], rec['half'])
+    row = census.census_row(merged, toks, W_RECENT)
+    cen = schema.validate_census(dict(rows=[row], w_recent=W_RECENT, decision='keep-1024', r=0.0, r_prime=None, gate_ids=[],
+                                      reason='smoke: one synthetic capped trace at the largest T'))
+    path = Path(out) / 'census.json'
+    path.write_text(json.dumps(cen), encoding='utf-8')
+    return row, path
+
+
+def cmd_long(a):
+    """The development half's longest prompt plus `--cap` tokens (CONT_CAP, #91: the largest replay T): a gen record +
+    census for the replay CLI, then the prefill check at that T, and the first pass's batch at prompt + CAP."""
+    from colab import bundle
     tok = _tokenizer(a.model)
     model = load(a.model)
     qid, prompt = longest_dev_prompt(tok)
@@ -251,17 +268,10 @@ def cmd_long(a):
                 repeat_cycle=False, loop_at=None, batch=0, batch_size=1, seed=0, card=a.card, build='smoke: synthetic',
                 seconds=0.0, tok=f'gen/tok/olympiadbench-{qid}.npy', hf_rev=HF_REV, dataset_rev='smoke',
                 transformers=TRANSFORMERS, think_id=0)
-    rec, toks = bundle.long_record(base, prompt, generate.think_id(tok), eos, model.config.vocab_size)
-    gen = Path(a.out) / 'gen'
-    (gen / 'tok').mkdir(parents=True, exist_ok=True)
-    np.save(gen / 'tok' / f'olympiadbench-{qid}.npy', toks)
-    (gen / f"olympiadbench-{rec['half']}.jsonl").write_text(json.dumps(rec) + '\n', encoding='utf-8')
-    row = census.census_row(rec, toks, W_RECENT)
-    cen = schema.validate_census(dict(rows=[row], w_recent=W_RECENT, decision='keep-1024', r=0.0,
-                                      r_prime=None, gate_ids=[], reason='smoke: one synthetic capped trace at the largest T'))
-    (Path(a.out) / 'census.json').write_text(json.dumps(cen), encoding='utf-8')
-    T = len(toks)
-    print(f'long: {qid}, prompt {rec["n_prompt"]} + {CAP} = T {T}; window [{row["window_start"]}, {row["window_end"]})')
+    rec, toks = bundle.long_record(base, prompt, generate.think_id(tok), eos, model.config.vocab_size, cap=a.cap)
+    row, _ = long_files(a.out, rec, toks)
+    T, T1 = len(toks), len(prompt) + CAP                # the replay's largest T; the first pass's batch at its full length
+    print(f'long: {qid}, prompt {rec["n_prompt"]} + {a.cap} = T {T}; window [{row["window_start"]}, {row["window_end"]})')
     # the prefill (review focus 4): a full-sequence logits tensor would be T x vocab x 2 bytes
     t = torch.from_numpy(toks.astype(np.int64)).to(model.device)
     torch.cuda.reset_peak_memory_stats()
@@ -269,21 +279,21 @@ def cmd_long(a):
     pre = arms.prefill(model, t, row['window_start'])
     peak = torch.cuda.max_memory_allocated() - base_b
     full = row['window_start'] * model.config.vocab_size * 2
-    row_b = cache_bytes(pre.cache) * T / row['window_start']
+    row_b = cache_bytes(pre.cache) * T1 / row['window_start']
     total = torch.cuda.get_device_properties(0).total_memory
     w = weight_bytes(model)
     fit = bundle.batch_fits(a.batch_size, total=total, weights=w, row=row_b)
     print(f'prefill {row["window_start"]} tokens: peak {peak / 2**30:.2f} GiB above the weights ({w / 2**30:.2f} GiB); '
-          f'full logits would be {full / 2**30:.1f} GiB; cache per row at T {T}: {row_b / 2**30:.2f} GiB; batch '
+          f'full logits would be {full / 2**30:.1f} GiB; cache per row at T {T1}: {row_b / 2**30:.2f} GiB; batch '
           f'{a.batch_size} at full length on {total / 2**30:.1f} GiB: {"fits" if fit else "DOES NOT FIT"}')
     if peak >= full:
         raise SystemExit('the prefill peak reaches the full-sequence logits: logits_to_keep=1 is not in effect')
     del pre
     torch.cuda.empty_cache()
     # #76: the estimate above missed the decode-time K/V copies and fragmentation; decide on the measured decode peak
-    dp = generate.decode_peak(model, batch=a.batch_size, length=T, steps=DECODE_PEAK_STEPS, device='cuda')
+    dp = generate.decode_peak(model, batch=a.batch_size, length=T1, steps=DECODE_PEAK_STEPS, device='cuda')
     ok = bundle.decode_fits(dp['peak_reserved'], total)   # fragmentation shows in gen's allocator log, which vm.sh greps
-    print(f"decode at batch {a.batch_size}, T {T} ({dp['attention']}): peak allocated {dp['peak_allocated'] / 2**30:.2f} GiB, "
+    print(f"decode at batch {a.batch_size}, T {T1} ({dp['attention']}): peak allocated {dp['peak_allocated'] / 2**30:.2f} GiB, "
           f"reserved {dp['peak_reserved'] / 2**30:.2f} GiB of {total / 2**30:.1f} GiB, {dp['step_s'] * 1e3:.1f} ms/step: "
           f"{'fits' if ok else 'DOES NOT FIT'} (estimate: {'fits' if fit else 'does not fit'})")
     if not ok:
@@ -292,10 +302,15 @@ def cmd_long(a):
 
 
 def cmd_smoke_census(a):
+    """#91: the continuation merged in (each tok the file's path: replay loads it); with --cont, a census holding no
+    continued row would leave the continuation path vacuous."""
     from colab import bundle
     from phase1a import census
-    recs = census.merged_records([a.gen], a.pool, a.half)              # each tok the file's path: replay loads it
+    first = {r['tok'] for r in census.merged_records([a.gen], a.pool, a.half)}
+    recs = census.merged_records([a.gen] + ([a.cont] if a.cont else []), a.pool, a.half)
     cen = bundle.smoke_census(recs, lambda r: np.load(r['tok']))
+    if a.cont and all(r['tok'] in first for r in cen['rows']):
+        raise SystemExit(f'smoke: no continued row from {a.cont} in the census; the continuation path would be vacuous')
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(cen), encoding='utf-8')
     for r in cen['rows']:
@@ -321,9 +336,11 @@ def main(argv=None):
     p.add_argument('--model', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--card', required=True)
-    p.add_argument('--batch-size', type=int, required=True)
+    p.add_argument('--batch-size', type=int, required=True, help="the first pass's batch, checked at prompt + CAP")
+    p.add_argument('--cap', type=int, default=CONT_CAP, help='the trace: the longest prompt + this many tokens (#91)')
     p = sub.add_parser('smoke-census')
     p.add_argument('--gen', required=True)
+    p.add_argument('--cont', default=None, help="the smoke continuation's gen dir (#91)")
     p.add_argument('--pool', default='olympiadbench')
     p.add_argument('--half', default='dev')
     p.add_argument('--out', required=True)

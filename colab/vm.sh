@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# DKV Phase -1A (#48; slices 3-7) on one Colab card, the VM side, run stage by stage by MIP's driver
-# (mip-research scripts/colab/session_driver.py + vm_stages.py; colab/plan.json, colab/plan-dev.json, colab/README.md).
-#   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | census-dev | replay-dev | dev-read |
-#                        gen-heldout | census-heldout | replay-heldout | report | reread
-# #84: development is replayed and read (dev-read) before held-out is bought; E3 leading E4 there stops the run (exit 3).
+# DKV Phase -1A (#48; slices 3-7) on Colab, the VM side, run stage by stage by MIP's driver
+# (mip-research scripts/colab/session_driver.py + vm_stages.py; colab/plan-a100.json, colab/plan-l4.json, colab/README.md).
+#   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | cont-dev | census-dev | gen-heldout |
+#                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread
+# #91: both halves are generated on an A100 80 GB (plan-a100.json, batch 40); each half's capped non-loop rows are continued
+# to CONT_CAP with their own seed (cont-*) before its census. The replay, the reading and the re-read run on an L4
+# (plan-l4.json) from the A100's packs; records keep their generation card.
+# #84, as #91 leaves it: development is replayed and read (dev-read) before held-out is replayed; E3 leading E4 there stops
+# the run (exit 3). Generating held-out no longer waits for that reading.
 # Plan: docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md (C4, D, E, G and section I's implementation calls).
 # Exit codes: 0 passed; 3 a deliberate stop (a plan stop condition; its reason in $OUT/<stage>/STOP); anything else, 1.
-# Every stage runs only when the one before wrote its .ok (`need`): the runner starts the next stage after a budget cut, so
-# .ok is the only gate. A long stage checks its own projection at its start (`gate`) and stops (3) rather than start a
-# stage it cannot finish; its outputs are written as produced, so the next session resumes them (setup restores the packs).
+# Every stage runs only when the stages it needs wrote their .ok (`need`; this session's, or restored from an earlier
+# session's packs): the runner starts the next stage after a budget cut, so .ok is the only gate. A long stage checks its own
+# projection at its start (`gate`) and stops (3) rather than start a stage it cannot finish; its outputs are written as
+# produced, so the next session resumes them (setup restores the packs).
 # Lessons kept from DKV P1/P2 (C:/Strata-exp/dkv-p1/p1-hf16k2, p2/long-colab2): flat uploads (setup unpacks them); every
 # stage writes only into $OUT/<stage>/ and the model and caches ($W) never into $OUT; LD_LIBRARY_PATH is never
 # overwritten (this bundle adds no library to it); grep -a, never strings; a non-vacuous smoke through every path first;
@@ -28,6 +33,8 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # #76: the growing cache fragmented the allocator (4.29 GiB stranded)
 case $STAGE in preflight|setup) ;; *) export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 ;; esac   # setup downloaded everything
 CARD=${CARD:?the plan sets CARD}; BATCH=${BATCH:?the plan sets BATCH}; FIT=${FIT:?the plan sets FIT (all or stage)}
+CONT_BATCH=${CONT_BATCH:?the plan sets CONT_BATCH (#91: fixed per card)}
+MIN_MIB=${MIN_MIB:-}                           # #91: the plan's memory floor in MiB (an A100 40 GB passes card-match A100)
 SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712, so the smoke's windows select (checked there)
 BUNDLE="python3 -m colab.bundle"; PF="python3 -m colab.preflight"
 CENSUS="python3 -m phase1a.census"; REPLAY="python3 -m phase1a.replay"
@@ -54,13 +61,17 @@ run() {
   echo "$STAGE: failed (exit $rc): $*"; exit 1
 }
 # gate STAGE: this session's measured times against the minutes left (and the stage's own budget_min); 3 when it does not fit
-gate() { run $O/budget.log $BUNDLE budget --timing $TIMING --out $OUT --batch $BATCH --fit stage --stages $1; }
+gate() { run $O/budget.log $BUNDLE budget --timing $TIMING --out $OUT --batch $BATCH --cont-batch $CONT_BATCH --fit stage --stages $1; }
 same_commit() {   # slice 6 and the re-read run at slice 5's recorded harness commit (plan section I, research.md §3)
   local rec; rec=$(cat $OUT/replay-dev/COMMIT 2>/dev/null) || { echo "MISSING: $OUT/replay-dev/COMMIT"; exit 1; }
   [ -n "$rec" ] || { echo "MISSING: an empty $OUT/replay-dev/COMMIT"; exit 1; }
   [ "$rec" = "$COMMIT" ] || { echo "slice 5 ran at $rec, this upload is $COMMIT: refusing (a frozen set is read once)"; exit 1; }
   echo "harness commit $COMMIT: MATCH slice 5's"
 }
+# #91: which DeltaNet kernels ran, recorded per card by each GPU stage's first run; setup compares every later session on
+# this card with these (another card's records are not compared)
+kernels_rec() { [ -f $O/kernels-$CARD.txt ] || cp $W/kernels.txt $O/kernels-$CARD.txt; }
+card_gib() { nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | awk '{print $1 / 1024}'; }   # MiB to GiB
 vram_on() { nvidia-smi --query-gpu=timestamp,memory.used --format=csv,noheader -lms 1000 > $O/vram.csv & SMI=$!; trap 'kill $SMI 2>/dev/null' EXIT; sleep 1; }
 vram_peak() { cut -d, -f2 $O/vram.csv | tr -dc '0-9\n' | sort -n | tail -1; }
 
@@ -73,11 +84,13 @@ preflight)   # the card, the machine, the harness: the cheapest stop of all
   name=$(head -1 $O/gpu.txt | cut -d, -f1)
   python3 $P/colab-bundle.py card-match "$name" "$CARD" \
     || { echo "this plan is for $CARD (its batch size and budgets), a whole part of the GPU name: stop"; exit 1; }
+  python3 $P/colab-bundle.py mem-floor "$(head -1 $O/gpu.txt)" "$MIN_MIB" \
+    || { echo "this plan needs at least $MIN_MIB MiB (its batch sizes): stop"; exit 1; }
   disk=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
   [ "$disk" -ge 40 ] || { echo "disk ${disk} GB < 40 (the checkpoint 9.3 GB, pip, datasets, outputs): stop"; exit 1; }
   # the harness: unpacked from the flat upload and checked against the manifest (a MISMATCH is fatal: the run records a commit)
   python3 $P/colab-bundle.py unpack --flat $P --pkg $PKG | tee $O/manifest.txt; [ "${PIPESTATUS[0]}" = 0 ] || exit 1
-  echo "build label: $(const BUILD_LABEL) · $CARD; harness $COMMIT; batch $BATCH; FIT=$FIT" | tee $O/build.txt
+  echo "build label: $(const BUILD_LABEL) · $CARD; harness $COMMIT; batch $BATCH; cont batch $CONT_BATCH; FIT=$FIT" | tee $O/build.txt
   ok ;;
 setup)
   need preflight; rm -f $O/setup.ok; t0=$(date +%s)
@@ -90,7 +103,7 @@ setup)
     && echo "pip: flash-linear-attention + fla-core installed" || echo "pip: flash-linear-attention / fla-core NOT installed (tail $O/pip-fla.log)"
   # causal-conv1d is not installed (#78): no wheel exists for this torch / CUDA 13 / Python 3.13, its source build ran into
   # the 900 s timeout on run-dev-1, and a build that only sometimes finishes would change the kernel set between sessions.
-  # The DeltaNet fast path therefore stays off: the torch fallback, fixed for the whole run (kernels.txt checks it).
+  # The DeltaNet fast path therefore stays off: the torch fallback, fixed for the whole run (kernels-<card>.txt checks it).
   ta=$(python3 -c "import torch; print(torch.__version__)")
   [ "$tb" = "$ta" ] || { echo "pip replaced torch ($tb -> $ta): stop"; exit 1; }
   echo "torch $ta kept"
@@ -114,10 +127,10 @@ PY
   else
     echo "$run_assert" | tee $O/assert.log
   fi
-  # which DeltaNet kernels ran is part of the environment: a resumed session must load the same ones
+  # which DeltaNet kernels ran is part of the environment: a resumed session on this card must load the same ones (#91:
+  # another card's sessions, the A100's generation for an L4's replay, are not compared)
   k=$(grep -a "^DeltaNet kernels" $O/assert.log)
-  prev=$(cat $OUT/gen-dev/kernels.txt 2>/dev/null || true)
-  [ -z "$prev" ] || [ "$prev" = "$k" ] || { echo "kernels differ from the earlier session's ($prev): stop"; exit 1; }
+  run $O/kernels.log $BUNDLE kernels --line "$k" --out $OUT --card $CARD
   echo "$k" > $W/kernels.txt
   pip list 2>/dev/null | grep -aiE "^(torch|transformers|datasets|flash-linear-attention|fla-core|causal-conv1d|triton|numpy) " | tee $O/versions.txt
   df -h /content | tail -1; echo "setup: $(( $(date +%s) - t0 )) s"
@@ -128,21 +141,27 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
   # 1. generation: the first BATCH development rows, one batch at the run's batch size, generate.main itself, each step timed
   run $O/gen.log $PF gen --model "$M" --cap $SMOKE_CAP --timing $TIMING -- --pool olympiadbench --half dev --limit $BATCH \
     --out $O --batch-size $BATCH --card $CARD
-  # 2. the census logic on them (capped rows whose window selects; refuses a vacuous smoke)
-  run $O/census.log $PF smoke-census --gen $O/gen --out $O/census/olympiadbench-dev.json
-  # 3. the replay CLI, all 7 arms, fail-closed (development), on two of those windows
+  # 2. #91: their capped non-loop rows continued 64 tokens past SMOKE_CAP, the cont stages' command (--src, CONT_BATCH,
+  #    --card-gib, the model loaded by repo name offline), into $O/cont
+  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $O --out $O/cont --new-cap $((SMOKE_CAP + 64)) \
+    --pool olympiadbench --half dev --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib)
+  # 3. the census logic on the merged records (capped rows whose window selects; refuses a vacuous smoke, or a census that
+  #    holds no continued row)
+  run $O/census.log $PF smoke-census --gen $O/gen --cont $O/cont/gen --out $O/census/olympiadbench-dev.json
+  # 4. the replay CLI, all 7 arms, fail-closed (development), on two of those windows (the continued token files)
   run $O/replay.log $REPLAY --model "$M" --census $O/census/olympiadbench-dev.json --out $O/replay --card $CARD \
     --commit $COMMIT --strata capped --limit 2
-  # 4. the largest T: the prefill's peak under logits_to_keep=1, the batch at full length, then all 7 arms at that T
-  run $O/long.log $PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH
+  # 5. the largest T (#91: the longest prompt + CONT_CAP, the replay's): the prefill's peak under logits_to_keep=1, the
+  #    first pass's batch at its full length (prompt + CAP), then all 7 arms at the largest T
+  run $O/long.log $PF long --model "$M" --out $O/long --card $CARD --batch-size $BATCH --cap $(const CONT_CAP)
   # #76: any allocator OOM retry in a smoke log means the batch only fits through retries (run-dev-1 had them from T 2.6K)
   if grep -aq 'memory allocation failed with OOM' $O/*.log; then echo "STOP: the allocator retried on OOM in the smoke" > $O/STOP; exit 3; fi
   run $O/replay-long.log $REPLAY --model "$M" --census $O/long/census.json --out $O/long/replay --card $CARD \
     --commit $COMMIT --strata capped
   grep -ah "^replay " $O/replay.log $O/replay-long.log >> $TIMING
-  # 5. calibration: teacher-forced E1 against batched greedy generate on two real questions, a WINDOW-token prefix
+  # 6. calibration: teacher-forced E1 against batched greedy generate on two real questions, a WINDOW-token prefix
   run $O/tf.log $PF tf --model "$M" --rows 2 --steps $WINDOW
-  # 6. the report on fake summaries, and the re-read gate on its report.json (fakes that pass: not needed)
+  # 7. the report on fake summaries, and the re-read gate on its report.json (fakes that pass: not needed)
   run $O/report.log $BUNDLE fake-summaries --out $O/fake --n $MIN_GATE --commit $COMMIT --card $CARD
   run $O/report.log $REPORT --replay $O/fake --dev-replay $O/replay --out $O/fake-report
   # the dev-read CLI on the smoke's real replay directory (capped rows only: it reads no question, it checks the path)
@@ -153,22 +172,52 @@ smoke)   # every path, non-vacuous, on real questions with a short cap, plus the
   grep -aq "^gen " $TIMING && [ "$(grep -ac '^replay ' $TIMING)" -ge 2 ] || { echo "timing.txt lacks a gen or replay line"; exit 1; }
   echo "peak VRAM (nvidia-smi): $(vram_peak) MiB"
   ok ;;
-budget)   # the remaining stages from this session's times; FIT=all: all of them must fit; FIT=stage: the next one
+budget)   # this plan's remaining stages from this session's times; FIT=all: all of them must fit; FIT=stage: the next one
   need smoke; rm -f $O/budget.ok
-  run $O/budget.log $BUNDLE budget --timing $TIMING --out $OUT --batch $BATCH --fit $FIT
+  run $O/budget.log $BUNDLE budget --timing $TIMING --out $OUT --batch $BATCH --cont-batch $CONT_BATCH --fit $FIT
   ok ;;
 gen-dev)   # C4.1: the first DEV_CENSUS development rows in hash order, through the smoke-tested load and generate_rows path
   need budget; restored; rm -f $O/gen-dev.ok; vram_on
   gate gen-dev
-  cp $W/kernels.txt $O/kernels.txt                 # setup compares every later session's kernels with these
+  kernels_rec
   N=$(const DEV_CENSUS)
   run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half dev --limit $N --out $O --batch-size $BATCH --card $CARD
   n=$(grep -ac . $O/gen/olympiadbench-dev.jsonl); [ "$n" = "$N" ] || { echo "$n records, want $N"; exit 1; }
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-census-dev)   # C4: keep 1,024, fall back to 512, or stop (exit 3) before held-out
-  need gen-dev; restored; rm -f $O/census-dev.ok
-  run $O/census.log $CENSUS --gen $OUT/gen-dev/gen --pool olympiadbench --half dev --out $O/census
+cont-dev)   # #91: development's capped non-loop rows on to CONT_CAP with CONT_SEED, into this folder; none is a pass
+  need gen-dev; restored; rm -f $O/cont-dev.ok; vram_on
+  gate cont-dev
+  kernels_rec
+  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $OUT/gen-dev --out $O --new-cap $(const CONT_CAP) \
+    --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib) --pool olympiadbench --half dev
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+census-dev)   # C4 on the merged records (#91): keep 1,024, fall back to 512, or stop (exit 3) before held-out
+  need cont-dev; restored; rm -f $O/census-dev.ok
+  run $O/census.log $CENSUS --gen $OUT/gen-dev/gen --cont $OUT/cont-dev/gen --pool olympiadbench --half dev --out $O/census
+  ok ;;
+gen-heldout)   # C4.5: hash order until MIN_GATE are exercised at the chosen W_recent, or the half ends
+  need census-dev; restored; rm -f $O/gen-heldout.ok; vram_on
+  gate gen-heldout
+  kernels_rec
+  run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half heldout --until-exercised $(const MIN_GATE) \
+    --census-dev $OUT/census-dev/census/olympiadbench-dev.json --out $O --batch-size $BATCH --card $CARD
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+cont-heldout)   # #91: held-out's capped non-loop rows on to CONT_CAP with CONT_SEED, into this folder; none is a pass
+  need gen-heldout; restored; rm -f $O/cont-heldout.ok; vram_on
+  gate cont-heldout
+  kernels_rec
+  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $OUT/gen-heldout --out $O --new-cap $(const CONT_CAP) \
+    --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib) --pool olympiadbench --half heldout
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+census-heldout)   # the gate set on the merged records: the prefix through the MIN_GATE-th exercised row; below it, stop (3)
+  need cont-heldout; restored; rm -f $O/census-heldout.ok
+  mkdir -p $O/census; cp $OUT/census-dev/census/olympiadbench-dev.json $O/census/   # the CLI reads the decision there
+  run $O/census.log $CENSUS --gen $OUT/gen-heldout/gen --cont $OUT/cont-heldout/gen --pool olympiadbench --half heldout \
+    --out $O/census
   ok ;;
 replay-dev)   # slice 5: every arm on the exercised development questions, fail-closed; records the harness commit
   need census-dev; restored; rm -f $O/replay-dev.ok; vram_on
@@ -176,6 +225,7 @@ replay-dev)   # slice 5: every arm on the exercised development questions, fail-
     echo "FRESH_REPLAY=1: removing $O/replay, $O/COMMIT and $O/STOP"; rm -rf "${O:?}/replay" "${O:?}/COMMIT" "${O:?}/STOP"
   fi
   gate replay-dev
+  kernels_rec
   # the commit is recorded once: a resumed slice 5 must continue at the commit it started at
   if [ -f $O/COMMIT ]; then same_commit; else echo $COMMIT > $O/COMMIT; fi
   C=$OUT/census-dev/census/olympiadbench-dev.json
@@ -187,26 +237,15 @@ replay-dev)   # slice 5: every arm on the exercised development questions, fail-
   echo "slice 5 ends: harness commit $COMMIT recorded for slice 6"; echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 dev-read)   # #84: G2's sign test on the exercised development questions, exploratory, not a gate. E3 leading E4 under the
-  # mirrored rule writes STOP and exits 3: held-out is not bought, and the result goes back to #41. CPU only.
+  # mirrored rule writes STOP and exits 3: held-out is not replayed, and the result goes back to #41. CPU only.
   need replay-dev; restored; rm -f $O/dev-read.ok $O/STOP
   run $O/dev-read.log $REPORT --exploratory-dev --replay $OUT/replay-dev/replay --out $O
-  ok ;;
-gen-heldout)   # C4.5: hash order until MIN_GATE are exercised at the chosen W_recent, or the half ends
-  need dev-read; restored; rm -f $O/gen-heldout.ok; vram_on
-  gate gen-heldout
-  run $O/gen.log $PF gen --model "$(model)" -- --pool olympiadbench --half heldout --until-exercised $(const MIN_GATE) \
-    --census-dev $OUT/census-dev/census/olympiadbench-dev.json --out $O --batch-size $BATCH --card $CARD
-  echo "peak VRAM: $(vram_peak) MiB"
-  ok ;;
-census-heldout)   # the gate set: the prefix through the MIN_GATE-th exercised row; below it, stop (exit 3)
-  need gen-heldout; restored; rm -f $O/census-heldout.ok
-  mkdir -p $O/census; cp $OUT/census-dev/census/olympiadbench-dev.json $O/census/   # the CLI reads the decision there
-  run $O/census.log $CENSUS --gen $OUT/gen-heldout/gen --pool olympiadbench --half heldout --out $O/census
   ok ;;
 replay-heldout)   # slice 6: the gate set and the capped stratum, once, at slice 5's commit
   need census-heldout replay-dev dev-read; restored; rm -f $O/replay-heldout.ok; vram_on
   same_commit
   gate replay-heldout
+  kernels_rec
   run $O/replay.log $REPLAY --model "$(model)" --census $OUT/census-heldout/census/olympiadbench-heldout.json --out $O/replay \
     --card $CARD --commit $COMMIT --strata gate,capped
   echo "peak VRAM: $(vram_peak) MiB"
@@ -223,13 +262,17 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
   [ $rc = 0 ] || { echo "the re-read gate failed (exit $rc)"; exit 1; }
   same_commit; vram_on
   gate reread
+  kernels_rec
   C=$OUT/census-dev/census/olympiadbench-dev.json
   run $O/gen.log $PF gen --model "$(model)" -- --pool aime --half heldout --until-exercised $(const MIN_GATE) --census-dev $C \
     --out $O --batch-size $BATCH --card $CARD
+  # #91: its capped non-loop rows continued to CONT_CAP before its census, at this card's CONT_BATCH
+  run $O/cont.log python3 -m phase1a.generate --continue-capped --src $O --out $O/cont --new-cap $(const CONT_CAP) \
+    --batch-size $CONT_BATCH --card $CARD --card-gib $(card_gib) --pool aime --half heldout
   mkdir -p $O/census; cp $C $O/census/
   # below MIN_GATE exercised the census decides 'unread' and exits 3: the re-read is unread, counts as not passed (G), and
   # the final report is written from that census alone, with no replay
-  $CENSUS --gen $O/gen --pool aime --half heldout --out $O/census 2>&1 | tee -a $O/census.log; rc=${PIPESTATUS[0]}
+  $CENSUS --gen $O/gen --cont $O/cont/gen --pool aime --half heldout --out $O/census 2>&1 | tee -a $O/census.log; rc=${PIPESTATUS[0]}
   RC=$O/census/aime-heldout.json
   if [ "$rc" = 3 ] && grep -aq '"decision": "unread"' $RC; then
     echo "the re-read is unread (fewer than $(const MIN_GATE) exercised): it counts as not passed; reporting without a replay"
