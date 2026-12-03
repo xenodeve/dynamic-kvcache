@@ -198,7 +198,7 @@ def test_every_json_line_validates_and_matches_its_tokens(model, tmp_path):
         assert toks[:r['n_prompt']].tolist() == G.prompt_ids(FakeTokenizer(), rows(5)[rank][1])
         assert PAD not in toks[:r['n_prompt']].tolist()
         assert r['finish_kind'] == ('stop' if toks[-1] == EOS else 'length')
-        assert r['think_end'] == G.think_end(toks, THINK_CLOSE)
+        assert r['think_end'] == G.think_end(toks, THINK_CLOSE) and r['think_id'] == THINK_CLOSE
         assert r['repeat_cycle'] is (r['loop_at'] is not None)
         assert (r['rank'], r['batch'], r['batch_size'], r['seed']) == (rank, rank // 2, 2, SEED)
         assert (r['card'], r['build'], r['hf_rev']) == ('CPU', f'{BUILD_LABEL} · CPU', HF_REV)
