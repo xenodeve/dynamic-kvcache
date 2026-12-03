@@ -23,7 +23,7 @@ GEN = {
     'finish_kind': frozenset({'stop', 'length'}), 'think_end': _opt(_INT), 'repeat_cycle': _BOOL, 'loop_at': _opt(_INT),
     'batch': _INT,
     'batch_size': _INT, 'seed': _INT, 'card': _STR, 'build': _STR, 'seconds': _FLOAT, 'tok': _STR, 'hf_rev': _STR,
-    'dataset_rev': _STR, 'transformers': _STR,
+    'dataset_rev': _STR, 'transformers': _STR, 'think_id': _INT,   # the tokenizer's `</think>` id at HF_REV
 }
 CENSUS_ROW = {
     'pool': POOLS, 'id': _STR, 'half': HALVES, 'rank': _INT,
@@ -31,11 +31,11 @@ CENSUS_ROW = {
     'l_bin': _opt(_STR), 'ngram8_ratio': _opt(_FLOAT), 'exercised_1024': _BOOL, 'exercised_512': _BOOL,
 }
 CENSUS = {
-    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop'}), 'r': _FLOAT,
-    'r_prime': _opt(_FLOAT), 'gate_ids': (list,), 'reason': _STR,
+    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop', 'unread'}),
+    'r': _FLOAT, 'r_prime': _opt(_FLOAT), 'gate_ids': (list,), 'reason': _STR,
 }
 REPLAY = {
-    'pool': POOLS, 'id': _STR, 'half': HALVES, 'stratum': frozenset({'gate', 'capped'}),
+    'pool': POOLS, 'id': _STR, 'half': HALVES, 'rank': _INT, 'stratum': frozenset({'gate', 'capped'}),
     'window_start': _INT, 'window_end': _INT, 'l_bin': _STR, 'w_recent': W_RECENTS, 'kl_mean': (dict,), 'kl_p99': (dict,),
     'misses_mean': (dict,), 'harness_commit': _STR, 'build': _STR, 'card': _STR, 'invariants': (dict,),
 }

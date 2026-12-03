@@ -11,6 +11,7 @@ N_KV_HEADS = 4
 N_Q_HEADS = 16
 HEAD_DIM = 256
 ROTARY_DIMS = 64                                     # partial_rotary_factor 0.25
+ROPE_THETA = 1e7                                     # config.json rope_theta
 
 # Pages and selection (fixed)
 P = 64
@@ -48,7 +49,9 @@ BW_DDR5 = 60e9                                       # assumed (RFC)
 T_STEP = 12.2e-3                                     # assumed (ADR 0001)
 T_BUDGET_FRAC = 0.10
 NP = 13
-PAGE_BYTES_Q8_0 = P * N_KV_HEADS * 2 * (HEAD_DIM // 32) * 34   # 139,264 B
+QK = 32                                              # ggml block: 32 values, one fp16 scale (q8_0: 34 B, q4_0: 18 B)
+PAGE_BYTES_Q8_0 = P * N_KV_HEADS * 2 * (HEAD_DIM // QK) * (QK + 2)   # 139,264 B
+STOP_EXIT = 3                                        # a deliberate stop (a plan stop condition), distinct from a crash
 
 # L bins (fixed, plan C3/H): K = 1,000, so the exercised bound 16,192 sits in 16-20K and the fallback 13,632 in <16K
 L_BINS = ((0, 16_000, '<16K'), (16_000, 20_000, '16-20K'), (20_000, 24_000, '20-24K'),

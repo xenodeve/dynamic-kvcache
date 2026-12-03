@@ -24,6 +24,7 @@ def test_fixed_values():
     assert (C.P, C.M, C.SINK, C.WINDOW, C.CAP, C.SEED) == (64, 32, 64, 512, 32_768, 20_261_203)
     assert C.SAMPLING == dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0)
     assert C.MIN_GATE == 40
+    assert C.STOP_EXIT == 3 and C.QK == 32
     assert C.PROMPT_SUFFIX.endswith(r'within \boxed{}.') and '\x08' not in C.PROMPT_SUFFIX
     # K = 1,000: the exercised bound 16,192 must fall in 16-20K and the fallback bound 13,632 in <16K (plan C3)
     assert C.L_BINS == ((0, 16_000, '<16K'), (16_000, 20_000, '16-20K'), (20_000, 24_000, '20-24K'),

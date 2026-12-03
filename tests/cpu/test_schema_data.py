@@ -11,7 +11,7 @@ def gen_record(**kw):
              think_end=16900, repeat_cycle=False, loop_at=None, batch=0, batch_size=8, seed=20261203, card='L4',
              build='4B bf16 · HF transformers · L4', seconds=812.5, tok='gen/tok/olympiadbench-1606.npy',
              hf_rev='851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a', dataset_rev='4faaf1e6ec17d11a4218a9bf4c049ecaf954dd84',
-             transformers='5.14.1')
+             transformers='5.14.1', think_id=248069)
     r.update(kw)
     return r
 
@@ -42,8 +42,9 @@ def test_census_and_replay_records_validate():
     assert schema.validate_census_row(row) == row
     cen = dict(rows=[row], w_recent=1024, decision='keep-1024', r=0.5, r_prime=None, gate_ids=[], reason='r x 332 >= 40')
     assert schema.validate_census(cen) == cen
+    assert schema.validate_census(dict(cen, decision='unread', w_recent=None))['decision'] == 'unread'
     arms = dict.fromkeys(schema.ARMS, 0.01)
-    rep = dict(pool='olympiadbench', id='1606', half='heldout', stratum='gate', window_start=16388, window_end=16900,
+    rep = dict(pool='olympiadbench', id='1606', half='heldout', rank=3, stratum='gate', window_start=16388, window_end=16900,
                l_bin='16-20K', w_recent=1024, kl_mean=arms, kl_p99=arms, misses_mean={'E6': 3.0, 'E7': 4.0},
                harness_commit='abc123', build='4B bf16 · HF transformers · L4', card='L4', invariants={'partition': True})
     assert schema.validate_replay(rep) == rep
