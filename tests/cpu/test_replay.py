@@ -8,7 +8,7 @@ import torch
 from phase1a import replay, schema
 from phase1a.tiny import tiny_model
 
-SMALL = dict(P=16, sink=16, w_recent=32, M=3, steps=24)
+SMALL = dict(P=16, sink=16, w_recent=32, M=3, steps=24)   # the summary still records the plan's W_recent
 
 
 def _row(ws, we, rank=0, stratum='gate', qid='7'):
@@ -23,7 +23,7 @@ def model():
 
 def test_one_question_yields_a_valid_summary_and_arrays(model):
     tok = torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(4))
-    s, arr = replay.run_question(model, tok, _row(240, 264), w_recent=32, card='cpu', commit='abc', build='tiny',
+    s, arr = replay.run_question(model, tok, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
                                  small=SMALL)
     schema.validate_replay(s)
     assert all(np.isfinite(v) and v >= 0 for v in s['kl_mean'].values())
@@ -37,13 +37,13 @@ def test_one_question_yields_a_valid_summary_and_arrays(model):
 def test_run_writes_one_file_per_question_and_resumes(model, tmp_path):
     toks = {q: torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(i)) for i, q in enumerate('ab')}
     rows = [_row(240, 264, rank=i, qid=q) for i, q in enumerate('ab')]
-    done = replay.run(model, rows, lambda r: toks[r['id']], tmp_path, w_recent=32, card='cpu', commit='abc', build='tiny',
+    done = replay.run(model, rows, lambda r: toks[r['id']], tmp_path, w_recent=1024, card='cpu', commit='abc', build='tiny',
                       small=SMALL)
     assert done == ['a', 'b']
     for q in 'ab':
         schema.validate_replay(json.loads((tmp_path / f'olympiadbench-{q}.json').read_text()))
         assert (tmp_path / f'olympiadbench-{q}.npz').exists()
-    assert replay.run(model, rows, lambda r: toks[r['id']], tmp_path, w_recent=32, card='cpu', commit='abc', build='tiny',
+    assert replay.run(model, rows, lambda r: toks[r['id']], tmp_path, w_recent=1024, card='cpu', commit='abc', build='tiny',
                       small=SMALL) == []
 
 
@@ -51,6 +51,6 @@ def test_a_failed_invariant_on_development_stops_before_the_next_question(model,
     toks = torch.randint(0, 512, (300,), generator=torch.Generator().manual_seed(1))
     monkeypatch.setattr(replay, '_invariants', lambda *a, **k: {'finite': False})
     with pytest.raises(replay.Stop):
-        replay.run(model, [_row(240, 264)], lambda r: toks, tmp_path, w_recent=32, card='cpu', commit='abc', build='tiny',
+        replay.run(model, [_row(240, 264)], lambda r: toks, tmp_path, w_recent=1024, card='cpu', commit='abc', build='tiny',
                    small=SMALL)
     assert (tmp_path / 'STOP').exists()
