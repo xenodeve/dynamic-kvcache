@@ -144,3 +144,18 @@ def test_rejects_bad_input():
     with pytest.raises(ValueError):
         quant.qdq(randn(2, quant.QK), 'q5_0')
 
+
+
+@pytest.mark.parametrize('bad', [float('nan'), float('inf'), float('-inf')])
+@pytest.mark.parametrize('kind', quant.KINDS)
+def test_rejects_non_finite_input(kind, bad):
+    """A diverged arm must not be masked; the reference is undefined there."""
+    for dtype in (torch.float32, torch.bfloat16):
+        x = randn(2, 2 * quant.QK, seed=10).to(dtype)
+        x[1, 5] = bad
+        before = x.clone()
+        with pytest.raises(ValueError):
+            quant.qdq(x, kind)
+        with pytest.raises(ValueError):
+            quant.qdq_(x, kind)
+        assert same_bits(x, before)
