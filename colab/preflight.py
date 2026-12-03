@@ -20,6 +20,9 @@ import torch
 
 from phase1a import arms, generate, replay
 from phase1a.constants import CAP, HF_REV, SPLIT_COUNTS, TRANSFORMERS, W_RECENT, WINDOW
+from phase1a.replay_attn import gqa_attention_used
+
+DECODE_PEAK_STEPS = 8                                 # #76: decode steps measured at full batch near the cap
 
 TF_GAP = 1.0      # tf: top-1 must agree wherever generate's own top-1 / top-2 logit gap exceeds this (a plan call: bf16
 #                   kernels differ between batched generate and E1's fp32 decode, so a near tie may flip; an off-by-one,
@@ -135,7 +138,7 @@ def tf_check(model, prompts, steps=WINDOW, pad=0, gap=TF_GAP, eos=None):
     kw = dict(do_sample=False, max_new_tokens=steps + 1, pad_token_id=pad, output_logits=True, return_dict_in_generate=True)
     if eos is not None:
         kw.update(eos_token_id=list(eos), min_new_tokens=steps + 1)
-    with torch.no_grad():
+    with torch.no_grad(), gqa_attention_used(model):          # calibrate the attention generation uses (#76)
         out = model.generate(input_ids=ids.to(dev), attention_mask=mask.to(dev), **kw)
     logits = torch.stack(out.logits, 1)
     gl, tl = [], []
@@ -278,8 +281,8 @@ def cmd_long(a):
     del pre
     torch.cuda.empty_cache()
     # #76: the estimate above missed the decode-time K/V copies and fragmentation; decide on the measured decode peak
-    dp = generate.decode_peak(model, batch=a.batch_size, length=T, steps=4, device='cuda')
-    ok = bundle.decode_fits(dp['peak_reserved'], total)
+    dp = generate.decode_peak(model, batch=a.batch_size, length=T, steps=DECODE_PEAK_STEPS, device='cuda')
+    ok = bundle.decode_fits(dp['peak_reserved'], total)   # fragmentation shows in gen's allocator log, which vm.sh greps
     print(f"decode at batch {a.batch_size}, T {T} ({dp['attention']}): peak allocated {dp['peak_allocated'] / 2**30:.2f} GiB, "
           f"reserved {dp['peak_reserved'] / 2**30:.2f} GiB of {total / 2**30:.1f} GiB, {dp['step_s'] * 1e3:.1f} ms/step: "
           f"{'fits' if ok else 'DOES NOT FIT'} (estimate: {'fits' if fit else 'does not fit'})")

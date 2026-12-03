@@ -155,8 +155,12 @@ def decode_peak(model, *, batch, length, steps, device):
         out = model(ids, use_cache=True, logits_to_keep=1)
         cache = out.past_key_values
         _repeat_rows(cache, batch)
+        del out
         mask = torch.ones(batch, length - 1, dtype=torch.long, device=device)
         mask[0, 0] = 0
+        if device != 'cpu' and torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()                  # the decode only, not the one-row prefill
         t0 = time.time()
         for _ in range(steps):
             mask = torch.cat([mask, torch.ones(batch, 1, dtype=torch.long, device=device)], 1)
