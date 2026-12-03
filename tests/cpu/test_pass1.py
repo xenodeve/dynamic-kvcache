@@ -25,8 +25,8 @@ def _hand_prefill():
     return arms.Prefill(None, {3: kp}, {3: v}, T0)
 
 
-@pytest.fixture(scope='module')
-def hand():
+def _hand_steps(ws=(None, None)):
+    """Two steps by hand; ws[t], when given, is the softmax weights [n_kv, g, T] handed to step t."""
     pre = _hand_prefill()
     log = pass1.Pass1Log(pre, torch.zeros(1), t_end=T0 + 2, **HAND)
     for t, dim1 in enumerate((3, 4)):                     # step 1: query head 1 turns from B and C to DD
@@ -35,8 +35,13 @@ def hand():
         T = T0 + 1 + t
         k, v = torch.zeros(2, T, D), torch.zeros(2, T, D)
         k[:, :T0], v[:, :T0] = pre.k_pre[3], pre.v[3]
-        log.step(3, q, k, v, 1.0)
+        log.step(3, q, k, v, 1.0, w=ws[t])
     return log
+
+
+@pytest.fixture(scope='module')
+def hand():
+    return _hand_steps()
 
 
 def test_oracle_and_axis1_pick_different_pages_by_hand(hand):
@@ -113,6 +118,66 @@ def test_constructor_rejects_a_p_that_does_not_divide_the_budget():
 def test_constructor_rejects_an_eligible_page_past_the_prefill():
     with pytest.raises(ValueError, match='prefill'):
         pass1.Pass1Log(_hand_prefill(), torch.zeros(1), t_end=T0 + 8, **HAND)
+
+
+def test_step_ranks_with_the_weights_it_is_given_and_summary_skips_nan():
+    w = torch.zeros(2, 1, T0 + 1)
+    w[0, 0, 5] = w[1, 0, 0] = 1.0                         # head 0 on page A; head 1 all on the sink: no eligible mass
+    log = _hand_steps((w, None))
+    a = log.arrays()
+    assert np.isnan(a['oracle_recall'][0, 0]).all()       # head 1's recall is 0 / 0; the dense q would have given 0.5
+    assert a['pooled_mass'][0, 0] == pytest.approx([1.0, 0.0], abs=1e-6)   # head 0's mass, on A, which Axis 1 skips
+    s = log.summary()
+    assert s['nan_oracle_recall'] == 2 and s['nan_pooled_mass'] == 0
+    assert s['oracle_recall_min'] == pytest.approx(1.0)   # step 1 alone
+    assert all(np.isfinite(x) for x in s.values())
+
+
+def test_step_rejects_a_cache_with_no_eligible_page():
+    pre = _hand_prefill()
+    log = pass1.Pass1Log(pre, torch.zeros(1), t_end=T0 + 1, **{**HAND, 'w_recent': 28})   # (32 - 28) // 4 = 1: none
+    k = torch.zeros(2, T0 + 1, D)
+    with pytest.raises(ValueError, match='no eligible page'):
+        log.step(3, torch.zeros(2, D), k, k, 1.0)
+
+
+def test_tightness_bins_a_gap_and_counts_a_negative():
+    # one KV head, one query head; page 1 holds e_2 and e_3 on different tokens, so q = 1.5 (e_2 + e_3) has box bound 3
+    # against an exact max of 1.5: an unrotated gap of 1.5, in bin [1, 10^0.25). A key planted in page 3's post-RoPE copy
+    # (its box stays 0) sits 1.5 above the bound: a negative.
+    kp = torch.zeros(1, T0, D)
+    kp[0, 4, 2] = kp[0, 5, 3] = 1.0
+    pre = arms.Prefill(None, {3: kp}, {3: torch.zeros(1, T0, D)}, T0)
+    log = pass1.Pass1Log(pre, torch.zeros(1), t_end=T0 + 1, **{**HAND, 'n_kv': 1, 'M': 1, 'p_diag': (4,), 'm_curve': (1,)})
+    log.k_post[3][0, 2, 0, 2] = 1.0
+    q = torch.zeros(1, D)
+    q[0, 2] = q[0, 3] = 1.5
+    k = torch.zeros(1, T0 + 1, D)
+    k[:, :T0] = kp
+    log.step(3, q, k, k, 1.0)
+    a = log.arrays()
+    j = int(np.searchsorted(a['tight_edges'], 1.5, side='right')) - 1
+    assert a['tight_edges'][j] == 1.0 and j == 13
+    unrot = np.zeros(len(a['tight_edges']), dtype=np.int64)
+    unrot[0], unrot[j] = 4, 1                             # 6 eligible pages: 4 exact, 1 gap, 1 negative
+    assert a['tight_hist'][0, 1].tolist() == unrot.tolist() and a['tight_neg'][0].tolist() == [0, 1]
+    assert a['tight_hist'][0, 0, 0] == 6 and a['tight_min'][0].tolist() == pytest.approx([0.0, -1.5])
+
+
+def test_e1_hands_the_logger_its_softmax_weights(tiny):
+    model, tokens, pre = tiny
+
+    class Spy:
+        def __init__(self):
+            self.ws = []
+
+        def step(self, layer, q, k, v, scale, w=None):
+            self.ws.append(None if w is None else tuple(w.shape))
+
+    spy = Spy()
+    arms.decode(model, pre, tokens, 2, arms.ARMS['E1'], logger=spy, **SMALL)
+    g = TINY['num_attention_heads'] // TINY['num_key_value_heads']
+    assert spy.ws == [(TINY['num_key_value_heads'], g, TT0 + 1)] * 2 + [(TINY['num_key_value_heads'], g, TT0 + 2)] * 2
 
 
 # The tiny model: sink 64 so every P in P_DIAG divides it. At T = 401-408 the eligible pages are 4-22 (P = 16, 19 pages),
