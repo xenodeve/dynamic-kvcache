@@ -32,7 +32,7 @@ reference.
 - The developer's instruction to brainstorm the plan on #41 without `/grill-me`
   ([comment](https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7360209400)).
 - `docs/adr/0002-phase-1a-bf16-traces-and-evidence-order.md`.
-- RFC line cites are to `docs/master-plan.md` at `2b84825`.
+- RFC line cites are to `docs/master-plan.md` as of RFC v3.0 (re-pointed in #60, cited text unchanged; before #60 they were to `2b84825`).
 
 **Tracking issue:** #48. **Closes:** #45 (the constants table below).
 
