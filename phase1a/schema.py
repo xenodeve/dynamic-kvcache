@@ -1,0 +1,83 @@
+"""The records the slices pass to one another (one owner: change a field here and in every reader together).
+
+Generation record (slice 3 writes; 4-7 read), census (slice 4), replay summary (slices 5/6; slice 7 reads).
+Positions are absolute indices into the full token sequence (prompt included). `think_end` is the index of the
+`</think>` token. The gate-set window is input positions [think_end - 512, think_end); the capped stratum's is [L - 512, L).
+"""
+from phase1a.constants import SPLIT_COUNTS, W_RECENT, W_RECENT_FALLBACK
+
+ARMS = ('E2', 'E3', 'E4', 'E5', 'E6', 'E7')
+POOLS = frozenset(SPLIT_COUNTS)                       # an enum is a frozenset of allowed values; a type spec is a type tuple
+HALVES = frozenset({'dev', 'heldout'})
+W_RECENTS = frozenset({W_RECENT, W_RECENT_FALLBACK})
+
+_INT, _FLOAT, _STR, _BOOL = (int,), (int, float), (str,), (bool,)
+
+
+def _opt(t):
+    return t | {None} if isinstance(t, frozenset) else (*t, type(None))
+
+
+GEN = {
+    'pool': POOLS, 'id': _STR, 'half': HALVES, 'rank': _INT, 'n_prompt': _INT, 'n_gen': _INT,
+    'finish_kind': frozenset({'stop', 'length'}), 'think_end': _opt(_INT), 'repeat_cycle': _BOOL, 'loop_at': _opt(_INT),
+    'batch': _INT,
+    'batch_size': _INT, 'seed': _INT, 'card': _STR, 'build': _STR, 'seconds': _FLOAT, 'tok': _STR, 'hf_rev': _STR,
+    'dataset_rev': _STR, 'transformers': _STR,
+}
+CENSUS_ROW = {
+    'pool': POOLS, 'id': _STR, 'half': HALVES, 'rank': _INT,
+    'stratum': frozenset({'gate', 'capped', 'loop', 'short', 'other'}), 'window_start': _opt(_INT), 'window_end': _opt(_INT),
+    'l_bin': _opt(_STR), 'ngram8_ratio': _opt(_FLOAT), 'exercised_1024': _BOOL, 'exercised_512': _BOOL,
+}
+CENSUS = {
+    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop'}), 'r': _FLOAT,
+    'r_prime': _opt(_FLOAT), 'gate_ids': (list,), 'reason': _STR,
+}
+REPLAY = {
+    'pool': POOLS, 'id': _STR, 'half': HALVES, 'stratum': frozenset({'gate', 'capped'}),
+    'window_start': _INT, 'window_end': _INT, 'l_bin': _STR, 'w_recent': W_RECENTS, 'kl_mean': (dict,), 'kl_p99': (dict,),
+    'misses_mean': (dict,), 'harness_commit': _STR, 'build': _STR, 'card': _STR, 'invariants': (dict,),
+}
+
+
+def _check(rec, spec, what):
+    if not isinstance(rec, dict):
+        raise ValueError(f'{what}: not a dict')
+    missing, extra = set(spec) - set(rec), set(rec) - set(spec)
+    if missing or extra:
+        raise ValueError(f'{what}: missing {sorted(missing)} extra {sorted(extra)}')
+    for k, t in spec.items():
+        v = rec[k]
+        if isinstance(t, frozenset):
+            ok = v in t and not isinstance(v, bool)
+        else:
+            ok = isinstance(v, t) and not (isinstance(v, bool) and bool not in t)
+        if not ok:
+            raise ValueError(f'{what}: {k}={v!r} is not {t}')
+    return rec
+
+
+def validate_gen(rec):
+    return _check(rec, GEN, 'generation record')
+
+
+def validate_census_row(rec):
+    return _check(rec, CENSUS_ROW, 'census row')
+
+
+def validate_census(rec):
+    _check(rec, CENSUS, 'census')
+    for r in rec['rows']:
+        validate_census_row(r)
+    return rec
+
+
+def validate_replay(rec):
+    _check(rec, REPLAY, 'replay summary')
+    for k in ('kl_mean', 'kl_p99'):
+        if set(rec[k]) != set(ARMS):
+            raise ValueError(f'replay summary: {k} keys {sorted(rec[k])} are not {ARMS}')
+    if set(rec['misses_mean']) != {'E6', 'E7'}:
+        raise ValueError('replay summary: misses_mean keys are not E6, E7')
+    return rec

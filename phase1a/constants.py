@@ -29,12 +29,14 @@ SLOTS = M * P * N_KV_HEADS                           # F: 8,192 (token, KV head)
 CAP = 32_768
 SEED = 20_261_203
 SAMPLING = dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0)
-PROMPT_SUFFIX = 'Please reason step by step, and put your final answer within \boxed{}.'
+PROMPT_SUFFIX = r'Please reason step by step, and put your final answer within \boxed{}.'
 LOOP_ROUNDS, LOOP_ROUNDS_LONG, LOOP_LONG_PERIOD, LOOP_LONGEST = 20, 8, 512, 4_096
 
 # Data (fixed, plan A)
 PRIMARY = ('math-ai/olympiadbench', 'test', '4faaf1e6ec17d11a4218a9bf4c049ecaf954dd84', 'id')
 REREAD = ('di-zhang-fdu/AIME_1983_2024', 'train', '3e2cc86390666c5c756622afc0eeb9e6194496bc', 'ID')
+REREAD_MIN_PROBLEM = 10                              # rows with `Problem Number >= 10` (plan A)
+SPLIT_COUNTS = {'olympiadbench': (342, 332), 'aime': (189, 185)}   # (dev, held-out); asserted at preflight
 SALT, ORDER_SALT = 'dkv-p1a/', 'dkv-p1a/order/'
 DEV_CENSUS = 100
 
@@ -46,7 +48,7 @@ BW_DDR5 = 60e9                                       # assumed (RFC)
 T_STEP = 12.2e-3                                     # assumed (ADR 0001)
 T_BUDGET_FRAC = 0.10
 NP = 13
-PAGE_BYTES_Q8_0 = 64 * N_KV_HEADS * 2 * (HEAD_DIM // 32) * 34   # 139,264 B
+PAGE_BYTES_Q8_0 = P * N_KV_HEADS * 2 * (HEAD_DIM // 32) * 34   # 139,264 B
 
 # L bins (fixed, plan C3/H): K = 1,000, so the exercised bound 16,192 sits in 16-20K and the fallback 13,632 in <16K
 L_BINS = ((0, 16_000, '<16K'), (16_000, 20_000, '16-20K'), (20_000, 24_000, '20-24K'),

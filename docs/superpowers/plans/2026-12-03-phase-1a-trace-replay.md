@@ -366,13 +366,15 @@ Added in the amendment PR, not yet put to the external agent (open to objection 
 Implementation calls (#50-#55 and the Colab bundle; made with the advisor while building, open to objection on #48):
 
 - **Generation stays on HF `generate`** (B), batched with left padding. A CPU test pins that a padded batch equals unbatched
-  generation row by row (greedy) on a tiny model, because padding passes through the recurrent layers. The seed is set once
-  per batch, `SEED + batch index`, with a fixed batch size in hash order; batch composition is logged, so a rerun on the same
-  card and batch size reproduces it.
+  generation row by row (greedy) on a tiny model, because padding passes through the recurrent layers. The seed `20261203`
+  (H) is set again before every batch, with a fixed batch size in hash order; batch composition is logged, so a rerun on
+  the same card and batch size reproduces it.
 - **Gate-set membership does not depend on batch size:** the held-out gate set is the hash-order prefix up to and including
   the 40th exercised row; rows generated past it (batch overshoot) are discarded from both strata.
 - **Boxes and summaries come from the exact bf16 prefill keys and values, before RoPE**, for every arm, E6 and E7 included.
-  Eligible pages hold prefill tokens only (the window is 512 < `W_recent`), so they are captured once per question.
+  Eligible pages hold prefill tokens only (the window is 512 ≤ `W_recent`), so they are captured once per question. For
+  E6 and E7 the box therefore bounds the bf16 keys, not the `q8_0` keys they attend with; F's bound tightness is against
+  the bf16 keys.
 - **The partial page before the recent window** (fewer than 64 tokens) is exact, as part of the recent window.
 - **One Colab session** (the developer's request, relayed 2026-12-03): slice 5 becomes a fail-closed stop. Harness
   invariants are checked on development output only (never an E4-E7 KL comparison); any failure stops the session with
@@ -380,3 +382,8 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
   line and records the card in the build label.
 - **A deliberate stop exits non-zero and writes its reason,** distinct from a crash; token ids are stored as produced, so a
   stopped session resumes without regenerating.
+- **Positions are absolute** indices into the full sequence, prompt included; `think_end` is the index of `</think>`
+  (`phase1a/schema.py`). The `L` bins use K = 1,000, so the exercised bound 16,192 sits in 16-20K and the fallback's
+  13,632 in `< 16K` (`phase1a/constants.py`).
+- **`verify`** also runs `ruff` (`sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q
+  tests/cpu`), a superset of slice 2's line.

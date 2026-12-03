@@ -10,7 +10,7 @@
 
 **Goal:** the first code in the repo (#50, slice 2 part 1): Python 3.12 with `uv`, the `phase1a/` package with plan H as code, CPU tests, and `verify` / CI wired.
 
-**Shipped:** `pyproject.toml`, `uv.lock`, `.python-version`, `phase1a/constants.py`, `tests/cpu/test_constants.py`; `.claude/t4.json` `"verify"` and the CI `test` job run ruff and pytest; CLAUDE.md Commands and package-manager line; the implementation calls in plan section I.
+**Shipped:** `pyproject.toml`, `uv.lock`, `.python-version`, `phase1a/constants.py` (plan H), `schema.py` (the records the slices pass on), `data.py` (plan A split and order), `rope.py` (Qwen3.5 text RoPE), `tiny.py` (the tiny test model), with tests; `.claude/t4.json` `"verify"` and the CI `test` job run ruff and pytest; CLAUDE.md Commands and package-manager line; the implementation calls in plan section I.
 
 **Validation:** the constants test red (import error) then green; `uv run ruff check`, `uv run pytest -q tests/cpu`, `sh scripts/check-docs.sh`.
 

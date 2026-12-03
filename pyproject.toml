@@ -8,6 +8,7 @@ dependencies = [
     "torch>=2.6",
     "transformers==5.14.1",   # the version the P1 HF oracle ran on (Strata-xeno#297); pinned so the replay is reproducible
     "safetensors>=0.4",
+    "datasets>=3",            # plan A pools, loaded at their pinned commits on the VM
 ]
 
 [dependency-groups]
@@ -19,6 +20,16 @@ dev = [
 
 [tool.uv]
 package = false
+
+# CI (Linux) takes the CPU torch wheel; Windows' PyPI wheel is already CPU. The Colab VM never uses uv: it keeps its CUDA
+# torch and pip-installs transformers at the pinned version (the bundle's setup stage).
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests/cpu"]

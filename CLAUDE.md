@@ -30,6 +30,9 @@ docs/adr/                 architecture decision records
 docs/reports/             post-mortems, impact register, bug catalog, survey manifest
 docs/superpowers/         design specs and implementation plans
 scripts/check-docs.sh     the docs gate (local verify + CI `docs` job)
+phase1a/                  the Phase -1A trace-replay harness (Python 3.12, uv; plan in docs/superpowers/plans/)
+tests/cpu/                its CPU tests (tiny random-weight Qwen3.5; no GPU, no download)
+pyproject.toml, uv.lock   the harness's dependencies
 .claude/                  T4 hooks (t4.json marker, settings.json, hooks/)
 .githooks/                pre-push guards (enable per clone, below)
 ```
