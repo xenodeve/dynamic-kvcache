@@ -39,7 +39,7 @@ def test_decode_steps_never_copy_kv_to_every_head(monkeypatch):
     m = tiny_model(seed=2)
     with replay_attn.gqa_attention_used(m):
         m.generate(input_ids=ids, attention_mask=mask, max_new_tokens=5, do_sample=False, pad_token_id=0)
-    assert all(shape[2] == ids.shape[1] for shape in calls), calls      # only the prefill (prompt length) may copy
+    assert calls and all(shape[2] == ids.shape[1] for shape in calls), calls   # the prefill copies; no decode step does
 
 
 def test_batch_generate_runs_under_the_gqa_attention(monkeypatch):
@@ -73,3 +73,19 @@ def test_decode_peak_decodes_at_full_batch_with_a_padding_mask(monkeypatch):
     assert r['batch'] == 4 and r['length'] == 300 and r['steps'] == 3
     assert {'peak_allocated', 'peak_reserved', 'step_s'} <= set(r)
     assert masks and all(s is not None and s[0] == 4 and s[-1] >= 300 for s in masks)   # a real mask at full length
+
+
+def test_the_decode_attention_keeps_sdpa_precision_in_bf16():
+    # review of #76: einsum rounded the scores to bf16 (0.021 off fp32); SDPA over the grouped query view keeps its precision
+    from types import SimpleNamespace
+    g = torch.Generator().manual_seed(7)
+    b, hkv, rep, t, d = 2, 2, 4, 300, 32
+    q = torch.randn(b, hkv * rep, 1, d, generator=g).bfloat16()
+    k = torch.randn(b, hkv, t, d, generator=g).bfloat16()
+    v = torch.randn(b, hkv, t, d, generator=g).bfloat16()
+    mask = torch.ones(b, 1, 1, t, dtype=torch.bool)
+    mask[0, ..., :7] = False
+    mod = SimpleNamespace(num_key_value_groups=rep, is_causal=True, training=False)
+    want, _ = S.sdpa_attention_forward(mod, q, k, v, mask, scaling=d ** -0.5)
+    got, _ = replay_attn.gqa_attention(mod, q, k, v, mask, scaling=d ** -0.5)
+    assert torch.allclose(got.float(), want.float(), atol=2e-3), (got.float() - want.float()).abs().max()
