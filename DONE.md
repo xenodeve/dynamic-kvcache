@@ -16,6 +16,16 @@
 
 ---
 
+## Phase -1A Axis 1 box bound (2026-12-03), branch `pr/50-bound`
+
+**Goal:** plan D's Axis 1 selector and plan F's bound tightness and aggregations (#50).
+
+**Shipped:** `phase1a/bound.py`: the Hybrid bound (fp32 box on exact pre-RoPE keys, exact rotation slack, each rotary pair capped by its radial term), group and page scores (`sum`, `max`), the self-normalised diagnostic, tightness, `Boxes.first(n)`.
+
+**Validation:** three red commits then green; property tests that no exact q.k exceeds the bound (P 1-64, positions to the cap), 13 mutants caught in review; ruff, pytest, check-docs from a clean worktree.
+
+---
+
 ## Phase -1A q8_0 / q4_0 quantise-dequantise (2026-12-03), branch `pr/50-quant`
 
 **Goal:** plan D's quantised KV for E2, E3, E6, E7 (#50).
