@@ -86,20 +86,20 @@ def test_cold_mask_is_eligible_minus_selected():
 def test_every_page_selected_equals_dense():
     q, k, v, ids, tail, _, ks, vs = _setup()
     sel = torch.arange(ids.numel())
-    out, rho = foveated.sparse_attention(q, k, v, pages.exact_mask(1_000, ids, sel, tail), ks, vs,
-                                         foveated.cold_mask(ids, sel), SCALE, P, ids=ids)
+    out, rho = foveated.sparse_attention(q, k, v, pages.exact_index(1_000, ids, sel, tail), ks, vs,
+                                         foveated.cold_mask(ids, sel), SCALE, P, ids=ids, check=True)
     assert out.dtype == torch.float32 and out.shape == (N_Q_HEADS, D)
     assert torch.allclose(out, _dense(q, k, v), atol=1e-6, rtol=1e-5)
     assert torch.equal(rho, torch.zeros(N_Q_HEADS))
 
 
 def test_selection_columns_end_to_end_against_hand_ranges():
-    # layout -> scores -> top_m -> exact_mask -> sparse_attention; columns 0 and 4 are pages 1 and 5
+    # layout -> scores -> top_m -> exact_index -> sparse_attention; columns 0 and 4 are pages 1 and 5
     q, k, v, ids, tail, _, ks, vs = _setup()
     scores = torch.zeros(ids.numel())
     scores[0], scores[4] = 2.0, 1.0
     sel = pages.top_m(scores, 2)
-    out, rho = foveated.sparse_attention(q, k, v, pages.exact_mask(1_000, ids, sel, tail), ks, vs,
+    out, rho = foveated.sparse_attention(q, k, v, pages.exact_index(1_000, ids, sel, tail), ks, vs,
                                          foveated.cold_mask(ids, sel), SCALE, P)
     exact_pos = [*range(0, 128), *range(320, 384), *range(832, 1_000)]
     cold_rows = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]            # pages 2-4 and 6-12
@@ -113,7 +113,7 @@ def test_zero_query_closed_form():
     # rho = cold tokens / T and the output is the plain mean of every value
     q, k, v, ids, tail, sel, ks, vs = _setup()
     cold = foveated.cold_mask(ids, sel)
-    out, rho = foveated.sparse_attention(torch.zeros_like(q), k, v, pages.exact_mask(1_000, ids, sel, tail), ks, vs, cold,
+    out, rho = foveated.sparse_attention(torch.zeros_like(q), k, v, pages.exact_index(1_000, ids, sel, tail), ks, vs, cold,
                                          SCALE, P)
     assert torch.allclose(rho, torch.full((N_Q_HEADS,), cold.sum().item() * P / 1_000), atol=1e-6)
     assert torch.allclose(out, repeat_kv(v[None], REP)[0].mean(1), atol=1e-5)
@@ -127,31 +127,82 @@ def test_cold_page_of_equal_keys_counts_as_its_tokens():
     k_pre = k_pre.clone()
     k_pre[..., :2 * INV.numel()] = 0
     q, k, v, ids, tail, sel, ks, vs = _setup(k_pre=k_pre)
-    out, _ = foveated.sparse_attention(q, k, v, pages.exact_mask(T, ids, sel, tail), ks, vs, foveated.cold_mask(ids, sel),
+    out, _ = foveated.sparse_attention(q, k, v, pages.exact_index(T, ids, sel, tail), ks, vs, foveated.cold_mask(ids, sel),
                                        SCALE, P)
     assert torch.allclose(out, _dense(q, k, v), atol=1e-5)
 
 
 def test_partition_selected_summary_is_never_read():
     q, k, v, ids, tail, sel, ks, vs = _setup()
-    exact, cold = pages.exact_mask(1_000, ids, sel, tail), foveated.cold_mask(ids, sel)
-    base = foveated.sparse_attention(q, k, v, exact, ks, vs, cold, SCALE, P, ids=ids)
+    exact, cold = pages.exact_index(1_000, ids, sel, tail), foveated.cold_mask(ids, sel)
+    base = foveated.sparse_attention(q, k, v, exact, ks, vs, cold, SCALE, P, ids=ids, check=True)
     for c in sel.tolist():
         ks2, vs2 = ks.clone(), vs.clone()
         ks2[:, c], vs2[:, c] = float('nan'), float('inf')
-        got = foveated.sparse_attention(q, k, v, exact, ks2, vs2, cold, SCALE, P, ids=ids)
+        got = foveated.sparse_attention(q, k, v, exact, ks2, vs2, cold, SCALE, P, ids=ids, check=True)
         assert torch.equal(got[0], base[0]) and torch.equal(got[1], base[1])
     ks2 = ks.clone()
     ks2[:, 1] += 1.0                                       # column 1 (page 2) is cold
-    got = foveated.sparse_attention(q, k, v, exact, ks2, vs, cold, SCALE, P, ids=ids)
+    got = foveated.sparse_attention(q, k, v, exact, ks2, vs, cold, SCALE, P, ids=ids, check=True)
     assert not torch.allclose(got[0], base[0]) and not torch.allclose(got[1], base[1])
 
 
-def test_partition_check_rejects_a_cold_page_that_is_also_exact():
+def test_partition_check_needs_every_token_counted_exactly_once():
+    # RFC: each eligible page is exactly one of {selected, cold}; with sink and tail, every token counts once
     q, k, v, ids, tail, sel, ks, vs = _setup()
-    exact = pages.exact_mask(1_000, ids, sel, tail)
-    with pytest.raises(ValueError):
-        foveated.sparse_attention(q, k, v, exact, ks, vs, torch.ones(ids.numel(), dtype=torch.bool), SCALE, P, ids=ids)
+    exact, cold = pages.exact_index(1_000, ids, sel, tail), foveated.cold_mask(ids, sel)
+    bad = {
+        'cold and exact': (exact, torch.ones(ids.numel(), dtype=torch.bool)),
+        'neither': (exact, cold & (torch.arange(ids.numel()) != 1)),           # page 2 dropped from both
+        'twice exact': (torch.cat([exact, exact[:1]]), cold),
+        'partly exact': (exact[exact != 64], cold),                            # selected page 1 missing a token
+        'tail missing': (exact[exact < 999], cold),
+    }
+    for name, (e, c) in bad.items():
+        try:
+            foveated.sparse_attention(q, k, v, e, ks, vs, c, SCALE, P, ids=ids, check=True)
+        except ValueError as err:
+            assert 'Strict Partition Invariant' in str(err), name
+        else:
+            pytest.fail(f'{name}: not refused')
+        foveated.sparse_attention(q, k, v, e, ks, vs, c, SCALE, P)                 # the hot path never checks
+    foveated.sparse_attention(q, k, v, exact, ks, vs, cold, SCALE, P, ids=ids, check=True)
+
+
+def test_check_needs_ids():
+    q, k, v, ids, tail, sel, ks, vs = _setup()
+    with pytest.raises(ValueError, match='ids'):
+        foveated.sparse_attention(q, k, v, pages.exact_index(1_000, ids, sel, tail), ks, vs, foveated.cold_mask(ids, sel),
+                                  SCALE, P, check=True)
+
+
+def test_sparse_attention_takes_exact_and_cold_by_keyword():
+    q, k, v, ids, tail, sel, ks, vs = _setup()
+    exact, cold = pages.exact_index(1_000, ids, sel, tail), foveated.cold_mask(ids, sel)
+    a = foveated.sparse_attention(q, k, v, exact, ks, vs, cold, SCALE, P)
+    b = foveated.sparse_attention(q, k, v, exact=exact, ks=ks, vs=vs, cold=cold, scale=SCALE, P=P)
+    assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
+
+
+def test_every_tensor_follows_the_inputs_device():
+    # no CUDA here: the 'meta' device stands in, so a CPU tensor made inside any function would raise or show
+    meta = torch.device('meta')
+    T, w = 1_000, 128
+    ids, tail = pages.layout(T, w, device=meta)
+    assert ids.device == meta and tail == 832
+    scores = torch.empty(ids.numel(), device=meta)
+    sel = pages.top_m(scores, 2)
+    exact, cold = pages.exact_index(T, ids, sel, tail), foveated.cold_mask(ids, sel)
+    assert sel.device == exact.device == cold.device == pages.exact_mask(T, ids, sel, tail).device == meta
+    k_pre, v = torch.empty(N_KV_HEADS, T, D, device=meta), torch.empty(N_KV_HEADS, T, D, device=meta)
+    ks, vs = foveated.summaries(k_pre, v, ids, INV)
+    out, rho = foveated.sparse_attention(torch.empty(N_Q_HEADS, D, device=meta), k_pre, v, exact, ks, vs, cold, SCALE, P)
+    assert ks.device == vs.device == out.device == rho.device == meta
+    probs = torch.empty(N_Q_HEADS, T, device=meta)
+    pm = pages.page_mass(probs, ids)
+    got = [*pages.misses_reuse(sel, sel), *pages.mass_recall(pm, pages.oracle(pm, 2)),
+           *[x for pair in pages.granularity(probs, ids, m=2).values() for x in pair]]
+    assert all(isinstance(x, torch.Tensor) and x.device == meta for x in got)
 
 
 @pytest.mark.parametrize('w', [128, 300])
@@ -175,7 +226,7 @@ def test_page_size_one_sanity():
     ks, vs = foveated.summaries(k_pre, v, ids, INV, P=1)
     assert torch.allclose(ks, k[:, SINK:T - w], atol=1e-6) and torch.equal(vs, v[:, SINK:T - w])
     sel = torch.tensor([], dtype=torch.long)
-    out, rho = foveated.sparse_attention(q, k, v, pages.exact_mask(T, ids, sel, tail, P=1), ks, vs,
-                                         foveated.cold_mask(ids, sel), SCALE, 1, ids=ids)
+    out, rho = foveated.sparse_attention(q, k, v, pages.exact_index(T, ids, sel, tail, P=1), ks, vs,
+                                         foveated.cold_mask(ids, sel), SCALE, 1, ids=ids, check=True)
     assert torch.allclose(out, _dense(q, k, v), atol=1e-5)
     assert (rho > 0).all() and (rho < 1).all()

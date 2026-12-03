@@ -47,8 +47,13 @@ def test_layout_with_page_size_below_the_sink(p):
 
 
 def test_layout_rejects_a_sink_that_is_not_whole_pages():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='sink 64 is not whole pages of 48'):
         pages.layout(5_000, W_RECENT, P=48)
+
+
+def test_layout_rejects_a_cache_shorter_than_the_sink():
+    with pytest.raises(ValueError, match='T 10 < sink 64'):
+        pages.layout(10, W_RECENT)
 
 
 def test_exact_mask_is_sink_selected_pages_and_tail():
@@ -71,15 +76,17 @@ def test_top_m_breaks_ties_by_lower_column():
 
 def test_misses_and_reuse_by_hand():
     sel, prev = torch.tensor([1, 2, 3, 5]), torch.tensor([2, 3, 4, 6])
-    assert pages.misses(sel, prev) == 2
-    assert pages.reuse(sel, prev) == 0.5
-    assert pages.misses(sel, sel) == 0 and pages.reuse(sel, sel) == 1.0
-    assert pages.misses(sel, torch.tensor([], dtype=torch.long)) == 4
+    m, r = pages.misses_reuse(sel, prev)
+    assert isinstance(m, torch.Tensor) and isinstance(r, torch.Tensor)            # moved to the host once per step
+    assert m.item() == 2 and r.item() == 0.5
+    assert [x.item() for x in pages.misses_reuse(sel, sel)] == [0, 1.0]
+    assert pages.misses_reuse(sel, torch.tensor([], dtype=torch.long))[0].item() == 4
 
 
 def test_mass_recall_min_and_p10_by_hand():
     mass = torch.tensor([[4.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]])
     lo, p10 = pages.mass_recall(mass, torch.tensor([0]))
+    assert isinstance(lo, torch.Tensor) and isinstance(p10, torch.Tensor)
     # per head 1.0 and 0.25; p10 is linear interpolation between the two order statistics
     assert lo == 0.25 and p10 == pytest.approx(0.25 + 0.1 * 0.75)
 
@@ -116,7 +123,7 @@ def test_granularity_at_equal_budget():
     probs[0:2, 2] = probs[0:2, 4] = 1.0       # KV head 0: one token in page 1, one in page 2
     probs[2:4, 6] = probs[2:4, 7] = 1.0       # KV head 1: both tokens of page 3
     ids = torch.tensor([1, 2, 3, 4])
-    got = pages.granularity(probs, ids, m=1, P=2, n_kv=2)
+    got = {k: tuple(x.item() for x in v) for k, v in pages.granularity(probs, ids, m=1, P=2, n_kv=2).items()}
     assert got['layer'][0] == 0.0                         # one page for every head: page 3 (mass 4) leaves KV head 0 empty
     assert got['kv_head'] == (0.5, 0.5)                   # KV head 0 picks page 1 (tie, lower), KV head 1 picks page 3
     assert got['token'] == (1.0, 1.0)                     # 2 tokens per KV head
