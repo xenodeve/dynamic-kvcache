@@ -539,7 +539,7 @@ Assumed, not measured:
 | gen-long-118 | ≈ 85 min | 3 × (6 + 19.0) = 75 min + ≤ 10 min tokenizing | 18.6 | 165 | 36.03 |
 | gen-long-72 | ≈ 107 min | 3 × (3.7 + 24,000 × 72 ms = 28.7) = 97 min + ≤ 10 min tokenizing | 23.4 | 165 | 36.03 |
 | census-long | seconds | CPU | 0 | 5 | 1.09 |
-| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load and 64 prefill chunks | 0.9 | 20 | 4.37 |
+| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load, 64 prefill chunks, and the prefill check's two 16,000-token prefills (seconds) | 0.9 | 20 | 4.37 |
 | ablation-long | ≈ 54 min | 18 rows at mean T ≈ 102,500 (9 near 125K, 9 near 80K): (158 + 784) × 4/7 = 538 s a row; 18 × 538 s = 161 min on the L4, ÷ 3 = 54 min | 11.8 | 120 | 26.2 |
 
 Margins and plan totals:
@@ -566,5 +566,16 @@ Per plan. The estimate counts setup at its usual 3 min, plus 1 min for preflight
 - It uses an explicit bottom-right causal mask. Every earlier row (t0 ≤ 45,359) keeps the one-shot prefill.
 - The worst case, SDPA's math kernel at T 131,072, is 8 GiB of scores and 8 GiB of softmax next to the replay's ~41 GiB.
 - `ablation-long-smoke` prints the measured peak.
+- **The prefill check** (`--prefill-check 16000`, `ablation.prefill_check`) runs first in `ablation-long-smoke`. The
+  CPU tests prove the chunked prefill only against the torch fallback for DeltaNet. On the A100 it runs through fla's
+  `chunk_gated_delta_rule` and `causal_conv1d`, so the smoke compares it there with the one-shot prefill, over the
+  first 16,000 tokens of its row (7 chunks of 2,048 and a ragged 1,664).
+  - Gated: max|Δ| / max|ref| of k_pre and of v at the first two full-attention layers (3 and 7), each at most
+    `PREFILL_CHECK_TOL` = 0.15. The derivation is in the constant's comment: the CPU bf16 noise there is at most 0.021,
+    and three broken prefills give 0.73 or more.
+  - Printed, not gated: every full layer and the last logits. Deeper layers carry compounded bf16 rounding, and there
+    the noise and the broken prefills overlap.
+  - The result goes to `ablation-long-smoke/ablation/prefill_check.json`. A failure exits 3 before any replay, so
+    `ablation-long` does not run.
 
 - #105's summaries (run-ae1d; run-ae1a and run-ae1b hold none) predate the new `CACHE_C` (160, 192 and 224 added) and fail the schema now, so they are re-read at #105's harness, 7de9eba.
