@@ -31,8 +31,8 @@ CENSUS_ROW = {
     'l_bin': _opt(_STR), 'ngram8_ratio': _opt(_FLOAT), 'exercised_1024': _BOOL, 'exercised_512': _BOOL,
     'tok': _STR,                                      # #91: the token file the census read; replay loads exactly it
 }
-CENSUS = {
-    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop', 'unread'}),
+CENSUS = {                                            # decision 'long': #108's long census (phase1a.longctx)
+    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop', 'unread', 'long'}),
     'r': _FLOAT, 'r_prime': _opt(_FLOAT), 'gate_ids': (list,), 'reason': _STR,
 }
 REPLAY = {
@@ -101,7 +101,8 @@ CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected a
               'A6q', 'A11', 'A12', 'A13', 'A14')
 SEL_ARMS = ('A6', 'A7', 'A9', 'A10',   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
             'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
-CACHE_C = (32, 48, 64, 96, 128, 256)    # #103 (#105 adds 48, 96): the VRAM page cache capacities simulated, pages per layer
+CACHE_C = (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #103 (#105: 48, 96; #108: 160, 192, 224): the VRAM page
+                                                     # cache capacities simulated, pages per layer
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 

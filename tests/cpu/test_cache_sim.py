@@ -12,7 +12,7 @@ def _sel(steps):
 
 
 def test_the_capacities_are_103s():
-    assert schema.CACHE_C == cache_sim.CAPACITIES == (32, 48, 64, 96, 128, 256)   # #105 adds 48 and 96
+    assert schema.CACHE_C == cache_sim.CAPACITIES == (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #105: 48, 96; #108: 160-224
 
 
 def test_at_c_equal_to_m_the_cache_is_the_previous_step_and_misses_are_the_old_churn():
@@ -71,7 +71,7 @@ def test_question_stats_per_capacity():
 # --- context only: cache misses after the warm-up (the first ceil(C / M) steps), not used by the verdict -------------------
 
 def test_the_warm_up_is_ceil_c_over_m_steps():
-    assert [cache_sim.warm_steps(c, 32) for c in cache_sim.CAPACITIES] == [1, 2, 2, 3, 4, 8]
+    assert [cache_sim.warm_steps(c, 32) for c in cache_sim.CAPACITIES] == [1, 2, 2, 3, 4, 5, 6, 7, 8]
     assert cache_sim.warm_steps(33, 32) == 2 and cache_sim.warm_steps(2, 1) == 2
 
 

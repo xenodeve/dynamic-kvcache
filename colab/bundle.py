@@ -25,7 +25,9 @@ DEV_CAPPED = 2                     # capped dev rows replayed in slice 5: slice 
 REPORT_MIN = 3
 RESUMABLE = ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev', 'dev-read',
              'replay-heldout', 'report', 'reread',   # in stage order (#91: both halves generated, then replayed on another card)
-             'ablation-smoke', 'ablation')           # #99: the root-cause ablation, from the development packs
+             'ablation-smoke', 'ablation',           # #99: the root-cause ablation, from the development packs
+             'gen-long-pilot', 'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke',   # #108
+             'ablation-long')
 MEM_FRACTION = 0.9                 # of the card's memory: allocator slack and activations (a stated margin, not measured)
 
 

@@ -1172,12 +1172,15 @@ V128 = {'A6': (0.303, 0.319, 0.350, 0.413), 'A7': (0.179, 0.195, 0.226, 0.289), 
         'A10': (0.241, 0.257, 0.288, 0.351)}                    # vram_frac_cache_128k at C = 32 / 64 / 128 / 256 (by hand)
 
 
+C_103, C_105 = (32, 64, 128, 256), (32, 48, 64, 96, 128, 256)   # the capacities #103's and #105's fixtures were written at
+
+
 def _per_c(t, fill):
-    """{C: value} from a tuple over every C in CACHE_C, or over #103's four (32, 64, 128, 256), #105's 48 and 96 then
-    `fill` (a failing value, so #103's readings are unchanged)."""
+    """{C: value} from a tuple over every C in CACHE_C, or over #103's four or #105's six; every other C gets `fill` (a
+    failing value, so the earlier readings are unchanged)."""
     if len(t) == len(schema.CACHE_C):
         return dict(zip(schema.CACHE_C, t, strict=True))
-    d = dict(zip((32, 64, 128, 256), t, strict=True))
+    d = dict(zip(C_105 if len(t) == len(C_105) else C_103, t, strict=True))
     return {c: d.get(c, fill) for c in schema.CACHE_C}
 
 
@@ -1507,10 +1510,6 @@ def test_a_q8_arms_run_records_kl_vram_and_churn(tiny):
 
 # --- #105: the page cache at C = 48 and 96, q8_0 cache bytes -----------------------------------------------------------------
 
-def test_the_cache_capacities_add_48_and_96():
-    assert schema.CACHE_C == (32, 48, 64, 96, 128, 256)
-
-
 def test_the_q8_arms_cache_vram_at_128k_by_hand_at_t_37236():
     # sink + tail 1,140, eligible 129,932 at 128K; the C·P cache at 8.5 bits (q8_0), at 16 for a bf16 refine
     kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
@@ -1700,3 +1699,225 @@ def test_the_105_arm_set_runs_and_reports_end_to_end(tiny, tmp_path, capsys):
     assert {k.split(' ')[0] for k in rep['verdict']['pairs']} == {'A6q', 'A11', 'A12', 'A13', 'A14'}
     assert set(rep['early_cut_105']) == {'A11', 'A12', 'A13', 'A14'} and set(rep['attribution']) == set(ablation.ATTRIBUTION)
     assert 'Adopted:' in out and 'K2V4 vs K3V3' in out
+
+
+# #108: the q8_0-refine arms' logits, recorded at 7de9eba before the chunked prefill (#108 changes arms.prefill above
+# PREFILL_CHUNK_ABOVE only; at T0 = 240 the prefill is the one-shot path these were recorded on)
+LOCKS_108 = {
+    'A6q': '8513cd48e0a65e674ea0c408fb8e894bb91bbfb01047ee6e511d9db4231f6203',
+    'A11': 'c1f9ede343bb3b764b0946b49d2e17463c8856a1cbf79afbff247e99601b1e27',
+    'A12': '4119f0751dfaa11ee0c67f9fc1d90362bf8f511f0bc120b2352d058ce4087481',
+    'A13': '9ca84ca84d252636c15f2dd24f9524bd2351498108ecbff1c8c042cf5ca36c73',
+    'A14': '9afd1bbbfe18397d1cb8301c6779600b1ddaaf5c5d2a5b84864438f015d4dd0b',
+}
+
+
+def test_the_q8_arms_logits_are_unchanged_by_108():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_108:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_108
+
+
+# --- #108: the long-context verdict ------------------------------------------------------------------------------------------
+
+def test_the_cache_capacities_are_108s_nine():
+    assert schema.CACHE_C == (32, 48, 64, 96, 128, 160, 192, 224, 256)
+    assert ablation.DESIGN_C == (48, 64, 96, 128, 160, 192, 224, 256)
+
+
+DEC_T, CTX_T = 125_000, 80_000          # a window end in the decision bin, one in the context bin
+
+
+def _rows_108(wins=14, n_dec=9, n_ctx=9, dec=None, ctx=None, vrow=None, v128=None, kl=None, warm=None):
+    """n_dec decision-bin rows, then n_ctx context-bin rows, of longbench2 with E3S, E1b and A12; A12 beats E3S on the first
+    `wins` rows. dec / ctx: {C: per-question misses (a value, or a list per row of the bin)} (default 1.0 at every C);
+    vrow / v128: {C: vram_frac_cache / _128k of A12 (a value, or a list over all rows)} (default 0.25 / 0.2)."""
+    rows, n = [], n_dec + n_ctx
+    for i in range(n):
+        k = {'E3S': 1.0, 'E1b': 0.01, 'A12': 0.5 if i < wins else 1.5, **{a: f(i) for a, f in (kl or {}).items()}}
+        r = _summary(str(i), k, a3_share=None)
+        r.update(pool='longbench2', window_start=(DEC_T if i < n_dec else CTX_T) - 512,
+                 window_end=DEC_T if i < n_dec else CTX_T)
+        for key, src, d in (('vram_frac_cache', vrow or {}, 0.25), ('vram_frac_cache_128k', v128 or {}, 0.2)):
+            r[key]['A12'] = {str(c): float(v[i] if isinstance(v, list) else v)
+                             for c, v in ((c, src.get(c, d)) for c in schema.CACHE_C)}
+        rows.append(r)
+
+    def per_q(c):
+        out = []
+        for count, m in ((n_dec, dec), (n_ctx, ctx)):
+            v = (m or {}).get(c, 1.0)
+            out += [float(v[j] if isinstance(v, list) else v) for j in range(count)]
+        return out
+
+    cache = {'A12': {c: per_q(c) for c in schema.CACHE_C}}
+    return rows, cache, warm
+
+
+def _v108(rows, cache, warm=None):
+    rep = ablation.build_report(rows, cache, warm)
+    return rep['verdict_108'], ablation.table(rep)
+
+
+def _bad_below(c0, good=1.0, bad=9.0):
+    """misses over G1 below C = c0, under it from c0 on."""
+    return {c: (bad if c < c0 else good) for c in schema.CACHE_C}
+
+
+def test_design_c_is_the_smallest_c_meeting_misses_and_vram_on_the_decision_bin():
+    rows, cache, _ = _rows_108(dec=_bad_below(64))
+    v, out = _v108(rows, cache)
+    assert v['rule4_pass'] == [64, 96, 128, 160, 192, 224, 256] and v['design_c'] == 64     # not the largest
+    assert 'Design C: 64' in out.splitlines()
+
+
+def test_rule_4_reads_vram_at_the_rows_own_t_not_128k():
+    # C = 64 passes at 128K (0.2) but not at the rows' own T (0.29): it fails; 96 is the design
+    rows, cache, _ = _rows_108(dec=_bad_below(64), vrow={64: 0.29}, v128={64: 0.2})
+    v, out = _v108(rows, cache)
+    assert v['decision'][64]['vram_met'] is False and v['design_c'] == 96 and 'Design C: 96' in out
+
+
+def test_rule_4s_vram_is_strictly_below_q4():
+    rows, cache, _ = _rows_108(vrow={48: ablation.Q4_FRAC})
+    v, _ = _v108(rows, cache)
+    assert v['decision'][48]['vram_met'] is False and v['design_c'] == 64
+
+
+def test_rule_4s_vram_is_the_max_over_the_decision_rows_only():
+    over = [0.25] * 8 + [0.3] + [0.5] * 9                               # one decision row over q4 fails C = 48
+    rows, cache, _ = _rows_108(vrow={48: over, 64: [0.25] * 9 + [0.5] * 9})
+    v, _ = _v108(rows, cache)
+    assert v['decision'][48]['vram_met'] is False and v['decision'][64]['vram_met'] is True and v['design_c'] == 64
+
+
+def test_rule_4s_misses_are_the_decision_bins_median_not_all_rows_and_not_the_mean():
+    # decision: 5 rows at 0 and 4 at 100 (median 0, mean 44); context: 50 at every C (all rows' median would be 50)
+    rows, cache, _ = _rows_108(dec={c: [0.0] * 5 + [100.0] * 4 for c in schema.CACHE_C},
+                               ctx={c: 50.0 for c in schema.CACHE_C})
+    v, out = _v108(rows, cache)
+    assert v['decision'][48]['misses_median'] == 0.0 and v['design_c'] == 48
+    assert v['context'][48]['misses_median'] == 50.0 and v['first_misses']['context'] is None
+
+
+def test_without_rule_1_there_is_no_design_c_and_the_smallest_c_meeting_misses_is_printed():
+    rows, cache, _ = _rows_108(wins=12, dec=_bad_below(96), vrow={96: 0.3, 128: 0.27})
+    v, out = _v108(rows, cache)
+    assert v['rule1'] is False and v['rule4_pass'] == [128, 160, 192, 224, 256] and v['design_c'] is None
+    assert 'Design C: none' in out.splitlines()
+    assert 'smallest C meeting misses: 96, vram_frac 0.3000' in out
+
+
+def test_no_c_meeting_misses_prints_none():
+    rows, cache, _ = _rows_108(dec={c: 9.0 for c in schema.CACHE_C})
+    v, out = _v108(rows, cache)
+    assert v['design_c'] is None and 'smallest C meeting misses: none' in out
+
+
+def test_rule_1_counts_wins_over_all_rows_and_notes_an_n_other_than_18():
+    rows, cache, _ = _rows_108(wins=13, n_dec=9, n_ctx=7)
+    v, out = _v108(rows, cache)
+    assert (v['wins'], v['n'], v['rule1']) == (13, 16, True) and v['design_c'] == 48
+    assert 'n = 16, not the registered 18; the bar stays 13' in out
+
+
+def test_a_tripped_noise_floor_within_2x_of_e3s_fails_rule_1_closed():
+    # E1b at 0.4 x E3S trips the floor; A12's median KL (0.5) is within 2x of E3S's (1.0)
+    rows, cache, _ = _rows_108(kl={'E1b': lambda i: 0.4})
+    v, out = _v108(rows, cache)
+    assert v['trusted'] is False and v['rule1'] is False and v['design_c'] is None and 'Design C: none' in out
+
+
+def test_the_early_cut_at_more_than_5_losses():
+    rows, cache, _ = _rows_108(wins=12)                                 # 6 losses
+    v, out = _v108(rows, cache)
+    assert v['cut'] == 'cut' and 'A12 vs E3S: 12 wins, 6 losses: cut' in out
+    rows, cache, _ = _rows_108(wins=13)                                 # 5 losses
+    assert _v108(rows, cache)[0]['cut'] == 'decided'
+
+
+def test_the_context_bin_and_the_warm_up_excluded_misses_are_printed_as_context():
+    rows, cache, _ = _rows_108(dec=_bad_below(96), ctx=_bad_below(64))
+    warm = {'A12': {c: [0.5] * 18 for c in schema.CACHE_C}}
+    v, out = _v108(rows, cache, warm)
+    assert v['first_misses'] == {'decision': 96, 'context': 64}
+    assert v['decision'][96]['misses_warm_median'] == 0.5
+    assert 'first C with misses <= 5.05: decision 96, context 64' in out
+    assert any(ln.startswith('context') and 'C=64' in ln for ln in out.splitlines())
+
+
+def test_the_108_verdict_prints_for_longbench2_and_the_105_verdict_for_olympiad():
+    rows, cache, _ = _rows_108()
+    _, out = _v108(rows, cache)
+    assert '#108 verdict' in out and 'Adopted:' not in out
+    rows, cache = _rows_105(dict(A12=14), dict(A12=(9, 4.0, 3.0, 2.0, 1.0, 1.0)))
+    rep, out = _read(rows, cache)
+    assert 'verdict_108' not in rep and '#108' not in out and 'Adopted:' in out
+
+
+def test_the_misses_leave_out_step_0_end_to_end(tmp_path, capsys):
+    # every step selects the same 32 pages: 32 cold misses at step 0, none after; counted, the mean would be 16 > 5.05
+    rows, _, _ = _rows_108()
+    d = tmp_path / 's'
+    d.mkdir()
+    for r in rows:
+        (d / f"longbench2-{r['id']}.json").write_text(json.dumps(r))
+        np.savez_compressed(d / f"longbench2-{r['id']}.npz", kl=np.zeros(1),
+                            sel_A12=np.tile(np.arange(32, dtype=np.int16), (2, 2, 1)))
+    rep = ablation.write_report(d, tmp_path / 'r')
+    assert rep['verdict_108']['decision'][48]['misses_median'] == 0.0 and rep['verdict_108']['design_c'] == 48
+
+
+def test_the_cli_takes_the_ids_from_the_census_gate_list_with_census_ids(tmp_path, monkeypatch):
+    cen = dict(_census([_row(100, 612, '2152'), _row(900, 1412, '2361'), _row(300, 812, '7')]), gate_ids=['2361', '2152'])
+    (tmp_path / 'c.json').write_text(json.dumps(cen))
+    seen = {}
+    monkeypatch.setattr(ablation, 'load_model', lambda path, device: None)
+    monkeypatch.setattr(ablation, 'run', lambda model, rows, tokens_of, out, **kw: seen.update(rows=[r['id'] for r in rows]))
+    argv = ['--model', 'm', '--census', str(tmp_path / 'c.json'), '--out', str(tmp_path / 'o'), '--card', 'A100', '--commit',
+            'abc', '--census-ids']
+    assert ablation.main(argv) == 0 and seen['rows'] == ['2361', '2152']
+    assert ablation.main(argv + ['--longest']) == 0 and seen['rows'] == ['2361']
+    with pytest.raises(SystemExit):
+        ablation.parse_args(argv + ['--ids', '2152'])                    # one source of ids
+
+
+def test_the_108_arm_set_runs_on_a_chunked_prefill_and_reports_the_108_verdict_end_to_end(tiny, tmp_path, capsys, monkeypatch):
+    # ablation-long's path on the tiny model: a longbench2 row, the plan's ARMS, a chunked prefill (threshold lowered), then
+    # --report; the tiny window end (264) is in neither bin, so the verdict reads no row in either and Design C is none
+    model, tokens, _ = tiny
+    monkeypatch.setattr(arms, 'PREFILL_CHUNK_ABOVE', 100)
+    monkeypatch.setattr(arms, 'PREFILL_CHUNK', 64)
+    seen = []
+    real = arms._prefill_chunked
+    monkeypatch.setattr(arms, '_prefill_chunked', lambda *a, **kw: seen.append(1) or real(*a, **kw))
+    rows = [dict(_row(240, 264, qid=q), pool='longbench2', tok=f'gen/tok/longbench2-{q}.npy') for q in 'ab']
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    names = ablation._arms('E3S,E1b,A12')
+    assert ablation.run(model, rows, lambda r: tokens, tmp_path / 'run', names=names, **kw) == ['a', 'b'] and seen
+    assert sorted(p.name for p in (tmp_path / 'run').iterdir()) == ['longbench2-a.json', 'longbench2-a.npz',
+                                                                    'longbench2-b.json', 'longbench2-b.npz']
+    capsys.readouterr()
+    assert ablation.main(['--report', str(tmp_path / 'run'), '--out', str(tmp_path / 'rep')]) == 0
+    out = capsys.readouterr().out
+    rep = json.loads((tmp_path / 'rep' / 'report.json').read_text())
+    v = rep['verdict_108']
+    assert (v['n'], v['n_decision'], v['n_context'], v['design_c']) == (2, 0, 0, None)
+    assert '#108 verdict' in out and 'Design C: none' in out and 'Adopted:' not in out

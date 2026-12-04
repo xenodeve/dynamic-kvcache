@@ -37,6 +37,7 @@ from phase1a.constants import (
     HF_REPO,
     HF_REV,
     L_FULL,
+    LONGBENCH2,
     N_KV_HEADS,
     N_Q_HEADS,
     PRIMARY,
@@ -54,7 +55,7 @@ from phase1a.loops import first_loop
 from phase1a.replay_attn import GQA, gqa_attention_used
 from phase1a.schema import HALVES, validate_census, validate_gen
 
-POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD}
+POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD, 'longbench2': LONGBENCH2}   # #108: longbench2 loads via longctx
 QUESTION_FIELD = {'olympiadbench': 'question', 'aime': 'Question'}   # read at the repos' main, 2026-12-03
 THINK_CLOSE = '</think>'
 HF_SAMPLING = {k: v for k, v in SAMPLING.items() if k != 'presence_penalty'}   # HF generate has no presence_penalty
@@ -73,6 +74,8 @@ def _hf_load(repo, split, revision):
 
 def load_pool(pool, half, loader=_hf_load):
     """(id, question) of one half, in hash order. The split counts are asserted against SPLIT_COUNTS."""
+    if pool not in QUESTION_FIELD:
+        raise ValueError(f'{pool}: loaded by phase1a.longctx (development rows only, #108), not load_pool')
     repo, split, rev, id_field = POOL_SPEC[pool]
     rows = list(loader(repo, split, rev))
     if pool == 'aime':
@@ -238,9 +241,12 @@ def _append(path, rec):
         f.write(json.dumps(rec) + '\n')
 
 
-def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, cap=CAP, stop=None, log=print):
+def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, cap=CAP, stop=None, log=print, prompt_of=None,
+                  prefill_chunk=None):
     """Generate `rows` ((id, question) in hash order; rank = index) in fixed batches. `stop(records)` sees every record of
-    the half so far, resumed ones included, before the first batch and after each; True ends the run. Returns the records."""
+    the half so far, resumed ones included, before the first batch and after each; True ends the run. Returns the records.
+    #108: `prompt_of(x)` gives a row's prompt ids from its second field (default prompt_ids(tokenizer, question)), and
+    `prefill_chunk` sets generate's prefill_chunk_size (default None: one piece, as before)."""
     out = Path(out)
     (out / 'gen' / 'tok').mkdir(parents=True, exist_ok=True)
     jsonl = out / 'gen' / f'{pool}-{half}.jsonl'
@@ -257,6 +263,8 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
                 raise ValueError(f'resume: {qid} was generated in another batch (batch size or limit changed); {fresh}')
     eos, think = eos_ids(tokenizer, model), think_id(tokenizer)
     gc = sampling_config(cap, tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos[0], eos)
+    if prefill_chunk is not None:
+        gc.prefill_chunk_size = prefill_chunk
     log(sampling_header(gc))
     log(f'{pool}/{half}: {len(rows)} rows, batch_size={batch_size}, {len(done)} done, eos={eos}, card={card}')
     if stop and stop(records):
@@ -265,7 +273,7 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
         batch = rows[b:b + batch_size]
         if all(q in done for q, _ in batch):
             continue
-        prompts = [prompt_ids(tokenizer, text) for _, text in batch]
+        prompts = [prompt_ids(tokenizer, text) if prompt_of is None else prompt_of(text) for _, text in batch]
         torch.manual_seed(SEED)
         t0 = time.perf_counter()
         gens = batch_generate(model, prompts, gc)
@@ -440,7 +448,7 @@ def _continue_capped(a, load_model, log):
 def main(argv=None, load_model=_load_model, loader=_hf_load, cap=CAP, log=print):
     """Returns the exit code: 0 when the rows (or the half) are done or the stop held, STOP_EXIT when the census stopped."""
     ap = argparse.ArgumentParser(prog='python -m phase1a.generate')
-    ap.add_argument('--pool', required=True, choices=sorted(POOL_SPEC))
+    ap.add_argument('--pool', required=True, choices=sorted(QUESTION_FIELD))      # #108's pool runs through longctx
     ap.add_argument('--half', required=True, choices=sorted(HALVES))
     ap.add_argument('--limit', type=int, default=None, help='the first N rows of the half in hash order')
     ap.add_argument('--out', required=True)

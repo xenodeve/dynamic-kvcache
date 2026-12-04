@@ -39,9 +39,19 @@ LOOP_ROUNDS, LOOP_ROUNDS_LONG, LOOP_LONG_PERIOD, LOOP_LONGEST = 20, 8, 512, 4_09
 PRIMARY = ('math-ai/olympiadbench', 'test', '4faaf1e6ec17d11a4218a9bf4c049ecaf954dd84', 'id')
 REREAD = ('di-zhang-fdu/AIME_1983_2024', 'train', '3e2cc86390666c5c756622afc0eeb9e6194496bc', 'ID')
 REREAD_MIN_PROBLEM = 10                              # rows with `Problem Number >= 10` (plan A)
-SPLIT_COUNTS = {'olympiadbench': (342, 332), 'aime': (189, 185)}   # (dev, held-out); asserted at preflight
+# #108: the long-context pool; its split counted once from the real `_id` column at this revision (ids only, 2026-12-04)
+LONGBENCH2 = ('zai-org/LongBench-v2', 'train', '2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9', '_id')
+SPLIT_COUNTS = {'olympiadbench': (342, 332), 'aime': (189, 185),   # (dev, held-out); asserted at preflight
+                'longbench2': (257, 246)}
 SALT, ORDER_SALT = 'dkv-p1a/', 'dkv-p1a/order/'
 DEV_CENSUS = 100
+# #108: prompt lengths in tokens (the chat template included), the replay's largest T, the two T bins by think_end
+# ((name, lo, hi, hi inclusive)), and the rows registered per bin
+LONG_TARGETS = (72_000, 118_000)
+LONG_T_MAX = 131_072
+LONG_BINS = (('context', 64_000, 96_000, False), ('decision', 120_000, 131_072, True))
+LONG_PER_BIN = 9
+LONG_PILOT = 6                                       # #108: the pilot's rows at the 118K target
 
 # Gates (plan G)
 MIN_GATE = 40

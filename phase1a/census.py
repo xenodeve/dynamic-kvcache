@@ -270,7 +270,7 @@ def main(argv=None):
     ap.add_argument('--gen', required=True, help='OUT/gen: <pool>-<half>.jsonl and tok/<pool>-<id>.npy')
     ap.add_argument('--cont', default=None, help="the continuation stage's OUT/gen (#91); absent or missing: none")
     ap.add_argument('--cont-cap', type=int, default=CONT_CAP, help='the merged cap; another N is refused')
-    ap.add_argument('--pool', required=True, choices=sorted(SPLIT_COUNTS))
+    ap.add_argument('--pool', required=True, choices=sorted(set(SPLIT_COUNTS) - {'longbench2'}))   # #108: longctx's
     ap.add_argument('--half', required=True, choices=sorted(schema.HALVES))
     ap.add_argument('--out', required=True, help=f'OUT/census; a held-out census reads {PRIMARY_POOL}-dev.json here')
     a = ap.parse_args(argv)

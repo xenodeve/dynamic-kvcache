@@ -51,7 +51,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from phase1a import arms, cache_sim, foveated, pages, rope, schema
+from phase1a import arms, cache_sim, foveated, longctx, pages, rope, schema
 from phase1a.constants import (
     BUILD_LABEL,
     PAGE_BYTES_BF16,
@@ -115,6 +115,7 @@ ATTRIBUTION = {'K2V4 vs K3V3': ('A11', 'A12'), 'K3V4 vs K4V3': ('A13', 'A14')}
 PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0}     # a selected page's bytes, per refine format
 G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16}      # G1 at that page: plan G's 5.05, Amendment 3's 2.685
 PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16'}
+DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (registered on the issue before any run)
 
 
 def _refine(name):
@@ -562,6 +563,8 @@ def build_report(rows, cache, warm=None):
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
     rep['verdict'] = verdict(rows, ran, cache, untrusted)
+    if rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:      # #108: the long-context rows' own reading
+        rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
@@ -638,6 +641,73 @@ def verdict(rows, ran, cache, untrusted=()):
     ok = [k for k, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
     low = min((out[k]['vram_median'] for k in ok), default=None)
     return dict(pairs=out, adopted=[k for k in ok if out[k]['vram_median'] == low])
+
+
+def verdict_108(rows, cache, warm=None, untrusted=()):
+    """#108's reading rule (registered on the issue before any run), for A12 on the long-context rows:
+    1. A12 vs E3S: wins >= WINS (13) of n over all rows (n as it is, noted when not 18);
+    2. the noise floor as #105's, fail-closed: rule 1 is not met when A12 is in `untrusted`;
+    3. the early cut: more than CUT_LOSSES (5) losses is cut (_cut_state);
+    4. per C in DESIGN_C, on the decision-bin rows (T = window_end in [120,000, 131,072]): the median across questions of
+       the per-question mean LRU misses from step 1 (cache[A12][C], cache_sim.question_stats) <= g1('A12') (5.05), AND the
+       max over those rows of vram_frac_cache at the row's own T (not 128K) < Q4_FRAC. Design C: the smallest C passing 4,
+       given rule 1; else none;
+    5. context: the same per C on the context-bin rows ([64,000, 96,000)), the first C of DESIGN_C whose misses meet G1 in
+       each bin, and the warm-up-excluded misses (`warm`, never read by 1-4);
+    6. with no design C: the smallest C of DESIGN_C meeting rule 4's misses on the decision bin, and its vram_frac.
+    `cache` and `warm` are aligned with `rows` by position (cache_misses appends in the rows' order)."""
+    a, bound = 'A12', g1('A12')
+    st = sign_test([r['kl_mean'][a] for r in rows], [r['kl_mean']['E3S'] for r in rows])
+    trusted = a not in untrusted
+    out = dict(wins=st['wins'], losses=st['losses'], ties=st['ties'], p=st['p'], n=len(rows), trusted=trusted,
+               rule1=trusted and st['wins'] >= WINS, cut=_cut_state(st), g1=bound)
+    for name in ('decision', 'context'):
+        idx = [i for i, r in enumerate(rows) if longctx.long_bin(r['window_end']) == name]
+        out[f'n_{name}'] = len(idx)
+        per = {}
+        for c in schema.CACHE_C:
+            mis = _median([cache[a][c][i] for i in idx]) if idx else None
+            v = max(rows[i]['vram_frac_cache'][a][str(c)] for i in idx) if idx else None
+            w = _median([warm[a][c][i] for i in idx]) if idx and warm and a in warm else None
+            per[c] = dict(misses_median=mis, misses_met=mis is not None and mis <= bound, vram_max=v,
+                          vram_met=v is not None and v < Q4_FRAC, misses_warm_median=w)
+        out[name] = per
+        out.setdefault('first_misses', {})[name] = next((c for c in DESIGN_C if per[c]['misses_met']), None)
+    out['rule4_pass'] = [c for c in DESIGN_C if out['decision'][c]['misses_met'] and out['decision'][c]['vram_met']]
+    out['design_c'] = out['rule4_pass'][0] if out['rule1'] and out['rule4_pass'] else None
+    return out
+
+
+def _lines_108(v):
+    def met(x):
+        return 'met' if x else 'not met'
+
+    def f(x, spec):
+        return '-' if x is None else format(x, spec)
+
+    note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}; the bar stays {WINS}"
+    lines = [f"#108 verdict (A12, registered): rule 1 A12 vs E3S {v['wins']} wins of {v['n']} (>= {WINS}) "
+             f"{met(v['rule1']) if v['trusted'] else 'not met: not trusted (noise floor)'}{note}",
+             f"rule 3 early cut: {v['losses']} losses: {v['cut']} (cut > {CUT_LOSSES} losses)",
+             f"rule 4 per C on the decision bin ({v['n_decision']} rows, T in [120,000, 131,072]): the median across "
+             f"questions of the per-question mean LRU misses from step 1 <= {v['g1']:.2f} AND the max vram_frac with the "
+             f'C-page cache at the row\'s own T < {Q4_FRAC}']
+    for name in ('decision', 'context'):
+        if name == 'context':
+            lines.append(f"context bin ({v['n_context']} rows, T in [64,000, 96,000)): the same per C, context only")
+        for c in DESIGN_C:
+            e = v[name][c]
+            lines.append(f"{name} C={c:<3} misses {f(e['misses_median'], '.2f')} {met(e['misses_met'])}; vram_frac max "
+                         f"{f(e['vram_max'], '.4f')} {met(e['vram_met'])}; warm-excl misses {f(e['misses_warm_median'], '.2f')}"
+                         + ('; passes rule 4' if name == 'decision' and c in v['rule4_pass'] else ''))
+    fm = v['first_misses']
+    lines.append(f"first C with misses <= {v['g1']:.2f}: decision {fm['decision'] or 'none'}, context {fm['context'] or 'none'}")
+    lines.append(f"Design C: {v['design_c'] or 'none'}")
+    if v['design_c'] is None:
+        c = fm['decision']
+        lines.append(f"smallest C meeting misses: {c}, vram_frac {v['decision'][c]['vram_max']:.4f}" if c is not None
+                     else 'smallest C meeting misses: none')
+    return lines
 
 
 def cache_misses(src, rows):
@@ -751,6 +821,8 @@ def table(rep):
                      f"{nf['e3s_median']:.3g}){'; measurement problem first' if nf['tripped'] else ''}; rule: at >= "
                      f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
                      f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
+    if 'verdict_108' in rep:                            # #108's rows: its verdict in place of #103's and #105's
+        return '\n'.join(lines + _lines_108(rep['verdict_108']))
     lines.append(f'#103 verdict (with Amendment 1) and #105\'s: VRAM = vram_frac_128k with the cache, max over rows < '
                  f'{Q4_FRAC}; wins vs E3S >= {WINS} of n; median cache misses <= G1 at the arm\'s page ({G1_BUDGET} q8_0 '
                  f'pages for a q8_0 refine, {G1_BF16:.3f} bf16 pages for a bf16 one)')
@@ -789,7 +861,8 @@ def parse_args(argv=None):
     a.add_argument('--census', help="the development census; each row's `tok` is the file replayed")
     a.add_argument('--card')
     a.add_argument('--commit', help='the harness commit (recorded)')
-    a.add_argument('--ids', nargs='+', default=list(REGISTERED_IDS), help='bare census ids; default: the 18 registered')
+    a.add_argument('--ids', nargs='+', default=None, help='bare census ids; default: the 18 registered')
+    a.add_argument('--census-ids', action='store_true', help="#108: the census's gate_ids (its registered rows), in order")
     a.add_argument('--limit', type=int)
     a.add_argument('--longest', action='store_true', help='only the id with the largest census window end (the smoke)')
     a.add_argument('--arms', type=_arms, default=ORDER, help=f"comma-separated, of {','.join(ORDER)} (default: all); E1 "
@@ -798,6 +871,10 @@ def parse_args(argv=None):
     args = a.parse_args(argv)
     if not args.report and (missing := [f'--{k}' for k in ('model', 'census', 'card', 'commit') if getattr(args, k) is None]):
         a.error(f'a replay needs {missing}')
+    if args.census_ids and args.ids is not None:
+        a.error('--census-ids and --ids are two sources of ids: give one')
+    if not args.census_ids and args.ids is None:
+        args.ids = list(REGISTERED_IDS)
     return args
 
 
@@ -809,7 +886,7 @@ def main(argv=None):
     cen = schema.validate_census(json.loads(Path(args.census).read_text(encoding='utf-8')))
     if cen['w_recent'] is None:
         raise SystemExit(f"{args.census}: no W_recent was chosen (decision {cen['decision']})")
-    rows = select_rows(cen, args.ids, longest=args.longest)
+    rows = select_rows(cen, cen['gate_ids'] if args.census_ids else args.ids, longest=args.longest)
     rows = rows[:args.limit] if args.limit else rows
 
     def tokens_of(row):                          # #91: the file the census read, a continuation's included

@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from phase1a import arms, generate, replay
+from phase1a import arms, generate, longctx, replay
 from phase1a.constants import CAP, CONT_CAP, HF_REV, SPLIT_COUNTS, TRANSFORMERS, W_RECENT, WINDOW
 from phase1a.replay_attn import gqa_attention_used
 
@@ -166,14 +166,20 @@ def _check_version():
 
 def cmd_assert(a):
     _check_version()
-    for pool in sorted(SPLIT_COUNTS):
+    for pool in sorted(p for p in SPLIT_COUNTS if p != longctx.POOL):
         n = [len(generate.load_pool(pool, half)) for half in ('dev', 'heldout')]
         print(f'split {pool}: {n[0]} / {n[1]} (want {SPLIT_COUNTS[pool]}): MATCH')     # load_pool raises otherwise
+    if a.long:                         # #108: only the long plans download LongBench v2; its held-out half is never read
+        rows = longctx.load_dev()      # raises unless the ids split as SPLIT_COUNTS says
+        print(f'split {longctx.POOL}: {len(rows)} dev (want {SPLIT_COUNTS[longctx.POOL]}, counted from the ids): MATCH')
     from transformers.models.qwen3_5 import modeling_qwen3_5 as Q
     print(f'DeltaNet kernels: fast path {"ON" if Q.is_fast_path_available else "OFF (torch fallback)"}; '
           f'causal_conv1d {"yes" if Q.causal_conv1d_fn else "no"}, fla {"yes" if Q.chunk_gated_delta_rule else "no"}')
     tok = _tokenizer(a.model)
     print(f'</think> id {generate.think_id(tok)}')
+    if a.long:                         # #108: the token pieces concatenate to the whole prompt's tokens on a real row
+        n = longctx.check_pieces(tok, rows)
+        print(f'{longctx.POOL}: the token pieces equal the whole prompt on {n} development rows: MATCH')
     model = load(a.model)
     print(f'model: {type(model).__name__}, clean load (no missing / unexpected / mismatched key), '
           f'{weight_bytes(model) / 2**30:.2f} GiB of weights, hf_rev {HF_REV}')
@@ -324,6 +330,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('assert')
     p.add_argument('--model', required=True)
+    p.add_argument('--long', action='store_true', help='#108: also LongBench v2 (its dev split and token pieces)')
     p = sub.add_parser('gen', help='generate.main with a cap and a timed model; the arguments after -- go to it')
     p.add_argument('--model', required=True)
     p.add_argument('--cap', type=int, default=CAP)
