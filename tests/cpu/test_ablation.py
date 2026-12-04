@@ -1626,10 +1626,10 @@ def test_the_105_early_cut_reads_cut_decided_or_open():
     rows, cache = _rows_105(dict(A11=14, A12=12, A13=13, A14=0), dict(A11=NOT_MET, A12=NOT_MET, A13=NOT_MET, A14=NOT_MET),
                             kl=kl)
     rep, out = _read(rows, cache)
-    assert rep['early_cut_105'] == {'A11': dict(wins=14, losses=4, state='decided'),
-                                    'A12': dict(wins=12, losses=6, state='cut'),
-                                    'A13': dict(wins=13, losses=5, state='decided'),
-                                    'A14': dict(wins=10, losses=3, state='open')}
+    assert rep['early_cut_105'] == {'A11': dict(wins=14, losses=4, state='decided', trusted=True),
+                                    'A12': dict(wins=12, losses=6, state='cut', trusted=True),
+                                    'A13': dict(wins=13, losses=5, state='decided', trusted=True),
+                                    'A14': dict(wins=10, losses=3, state='open', trusted=True)}
     assert rep['can_stop'] is False and 'the run can stop' not in out
     assert 'A12 vs E3S: 12 wins, 6 losses: cut' in out and 'A13 vs E3S: 13 wins, 5 losses: decided' in out
     assert 'A14 vs E3S: 10 wins, 3 losses: open' in out
@@ -1658,3 +1658,45 @@ def test_the_v_vs_k_attribution_names_only_the_lower_median_kl():
     rows, cache = _rows_105(dict(A11=0, A13=0), dict(A11=NOT_MET, A13=NOT_MET))
     rep, out = _read(rows, cache)
     assert 'attribution' not in rep and 'K2V4 vs K3V3' not in out           # each pair only when both arms ran
+
+
+def test_a_tripped_noise_floor_also_distrusts_the_early_cut_and_the_v_vs_k_sign_tests_within_2x():
+    # the registered rule: sign tests between arms within 2x of each other are not trusted. A11 (median 0.6) and A13
+    # (median 1.5) are within 2x of E3S (1.0); A12 (median 2.5) is not; A11 / A12 are 0.24 apart, A13 / A14 within 2x
+    kl = dict(_noise_kl(0.5), A11=lambda i: 0.6 if i < 14 else 1.5, A12=lambda i: 2.5, A13=lambda i: 1.5,
+              A14=lambda i: 1.2)
+    rows, cache = _rows_105(dict(A11=14, A12=0, A13=0, A14=0), dict(A11=NOT_MET, A12=NOT_MET, A13=NOT_MET, A14=NOT_MET),
+                            kl=kl)
+    rep, out = _read(rows, cache)
+    assert rep['noise_floor']['tripped'] is True
+    cut = rep['early_cut_105']
+    assert cut['A11'] == dict(wins=14, losses=4, state='decided', trusted=False)
+    assert cut['A12'] == dict(wins=0, losses=18, state='cut', trusted=True)
+    assert cut['A13']['trusted'] is False and cut['A14']['trusted'] is False
+    assert rep['can_stop'] is False and 'the run can stop' not in out       # an untrusted decision does not stop the run
+    assert 'A11 vs E3S: 14 wins, 4 losses: decided (cut > 5 losses, decided >= 13 wins); not trusted (noise floor)' in out
+    att = rep['attribution']
+    assert att['K2V4 vs K3V3']['trusted'] is True and att['K3V4 vs K4V3']['trusted'] is False
+    k34 = next(ln for ln in out.splitlines() if ln.startswith('K3V4 vs K4V3'))
+    assert k34.endswith('lower median KL: A14; sign test not trusted (noise floor)')
+    assert next(ln for ln in out.splitlines() if ln.startswith('K2V4 vs K3V3')).endswith('lower median KL: A11')
+    rows, cache = _rows_105(dict(A11=14, A12=12), dict(A11=NOT_MET, A12=NOT_MET))      # no E1b: every reading trusted
+    rep, out = _read(rows, cache)
+    assert all(e['trusted'] for e in rep['early_cut_105'].values()) and rep['can_stop'] is True
+
+
+def test_the_105_arm_set_runs_and_reports_end_to_end(tiny, tmp_path, capsys):
+    # the smoke's exact path on the tiny model: run() with ARMS, then --report; E1b's KL may be exactly 0 here
+    model, tokens, _ = tiny
+    names = ablation._arms('E3,E3S,E1b,A6q,A11,A12,A13,A14')
+    rows = [_row(240, 264, qid=q) for q in 'ab']
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    assert ablation.run(model, rows, lambda r: tokens, tmp_path / 'run', names=names, **kw) == ['a', 'b']
+    capsys.readouterr()
+    assert ablation.main(['--report', str(tmp_path / 'run'), '--out', str(tmp_path / 'rep')]) == 0
+    out = capsys.readouterr().out
+    rep = json.loads((tmp_path / 'rep' / 'report.json').read_text())
+    assert set(rep['arms']) == set(names) - {'E3'} and 'noise_floor' in rep and 'noise floor:' in out
+    assert {k.split(' ')[0] for k in rep['verdict']['pairs']} == {'A6q', 'A11', 'A12', 'A13', 'A14'}
+    assert set(rep['early_cut_105']) == {'A11', 'A12', 'A13', 'A14'} and set(rep['attribution']) == set(ablation.ATTRIBUTION)
+    assert 'Adopted:' in out and 'K2V4 vs K3V3' in out
