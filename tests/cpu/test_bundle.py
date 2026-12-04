@@ -1166,3 +1166,12 @@ def test_the_101_run_section_names_the_set_it_runs():
     run = sec[sec.index('**Running #101.**'):sec.index('**Cutting the arms.**')]
     assert 'E3,E3S,A4,A6,A7,A7b,A8' in run and '126 min' in run
     assert 'ARMS' not in json.loads((COLAB / 'plan-ablation.json').read_text(encoding='utf-8'))['stages'][-1]['env']
+
+
+def test_the_101_readme_says_how_to_cut_reread_and_set_arms():
+    sec = (COLAB / 'README.md').read_text(encoding='utf-8').split('### The q4-shadow selector arms (#101)')[1]
+    assert 'fresh output folder' not in sec and 'fresh `--local` run folder' in sec
+    assert '433df39' in sec                                    # #99's summaries are re-read at #99's harness
+    assert 'both the `ablation-smoke` and `ablation` stages' in sec
+    for fig in ('A6b 0.4751', 'A7b 0.3540', 'A7 0.1792'):      # recomputed with ablation.vram_frac (T 37,236; 128K)
+        assert fig in sec, fig

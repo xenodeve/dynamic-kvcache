@@ -709,13 +709,17 @@ def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, cap
     rows = [_summary(str(i), dict(E3=1.0, E3S=0.8, A6=0.5, A6b=0.6), a3_share=None, churn=c) for i, c in enumerate(churn)]
     d = _write(tmp_path / 'c', rows)
     rep = ablation.write_report(d, tmp_path / 'rep')
+    from phase1a.constants import PAGE_BYTES_BF16, g1_miss_budget
+    bf16 = g1_miss_budget(PAGE_BYTES_BF16)
     assert rep['churn']['A6'] == dict(misses_mean_median=3.0, misses_med_median=2.0, misses_p90_median=7.0,
-                                      budget=G1_BUDGET, under=True)
+                                      budget=G1_BUDGET, under_g1=True, budget_bf16=bf16, under_bf16=False)   # 3.0 > 2.69
     ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
     out = capsys.readouterr().out
     lines = [ln for ln in out.splitlines() if 'churn' in ln.lower()]
     assert any('CONTEXT, not a gate' in ln for ln in lines)
-    assert any(ln.startswith('A6 ') and '5.05' in ln and 'under' in ln for ln in lines), lines
+    assert any(ln.startswith('A6 ') and '5.05' in ln and 'yes' in ln and 'no' in ln for ln in lines), lines
+    assert '<= G1 (5.05 q8_0 pages)' in out and '<= bf16-page equivalent' in out
+    assert f'the verdict uses G1 as registered ({G1_BUDGET} q8_0 pages); the bf16 fetch budget is {bf16:.2f}' in out
     assert any(ln.startswith('A6b ') for ln in lines)
     d2 = _write(tmp_path / 'n', [_summary(str(i), dict(E3=1.0, A4=0.5)) for i in range(3)])
     rep2 = ablation.write_report(d2, tmp_path / 'rep3')
