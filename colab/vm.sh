@@ -2,10 +2,13 @@
 # DKV Phase -1A (#48; slices 3-7) on Colab, the VM side, run stage by stage by MIP's driver
 # (mip-research scripts/colab/session_driver.py + vm_stages.py; colab/plan-a100.json, colab/plan-l4.json, colab/README.md).
 #   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | cont-dev | census-dev | gen-heldout |
-#                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread
+#                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread |
+#                        ablation-smoke | ablation
 # #91: both halves are generated on an A100 80 GB (plan-a100.json, batch 40); each half's capped non-loop rows are continued
 # to CONT_CAP with their own seed (cont-*) before its census. The replay, the reading and the re-read run on an L4
 # (plan-l4.json) from the A100's packs; records keep their generation card.
+# #99: the root-cause ablation (plan-ablation.json, L4) replays the 18 registered development gate rows from the A100's
+# development packs, restored by setup; it has no smoke of the run's own (that one generates), so no timing.txt and no gate.
 # #84, as #91 leaves it: development is replayed and read (dev-read) before held-out is replayed; E3 leading E4 there stops
 # the run (exit 3). Generating held-out no longer waits for that reading.
 # Plan: docs/superpowers/plans/2026-12-03-phase-1a-trace-replay.md (C4, D, E, G and section I's implementation calls).
@@ -38,7 +41,7 @@ MIN_MIB=${MIN_MIB:-}                           # #91: the plan's memory floor in
 SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712, so the smoke's windows select (checked there)
 BUNDLE="python3 -m colab.bundle"; PF="python3 -m colab.preflight"
 CENSUS="python3 -m phase1a.census"; REPLAY="python3 -m phase1a.replay"
-REPORT="python3 -m phase1a.report"
+REPORT="python3 -m phase1a.report"; ABLATION="python3 -m phase1a.ablation"
 TIMING=$OUT/smoke/timing.txt                   # measured this session; budget and every gate read it
 MODEL_FILE=$W/model-path.txt                   # the pinned snapshot's folder, written by setup
 
@@ -67,6 +70,13 @@ same_commit() {   # slice 6 and the re-read run at slice 5's recorded harness co
   [ -n "$rec" ] || { echo "MISSING: an empty $OUT/replay-dev/COMMIT"; exit 1; }
   [ "$rec" = "$COMMIT" ] || { echo "slice 5 ran at $rec, this upload is $COMMIT: refusing (a frozen set is read once)"; exit 1; }
   echo "harness commit $COMMIT: MATCH slice 5's"
+}
+commit_once() {   # #99: a stage records its harness commit at its first run; a resumed run at another commit is refused
+  if [ ! -e $O/COMMIT ]; then echo $COMMIT > $O/COMMIT; echo "harness commit $COMMIT: recorded for $STAGE"; return 0; fi
+  local rec; rec=$(cat $O/COMMIT)
+  [ -n "$rec" ] || { echo "an empty $O/COMMIT: refusing (the commit $STAGE started at is unknown)"; exit 1; }
+  [ "$rec" = "$COMMIT" ] || { echo "$STAGE started at $rec, this upload is $COMMIT: refusing (one stage, one commit)"; exit 1; }
+  echo "harness commit $COMMIT: MATCH $STAGE's record"
 }
 # #91: which DeltaNet kernels ran, recorded per card by each GPU stage's first run; setup compares every later session on
 # this card with these (another card's records are not compared)
@@ -292,6 +302,23 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
     run $O/report.log $REPORT --replay $OUT/replay-heldout/replay --census $OUT/census-heldout/census/olympiadbench-heldout.json \
       --reread $O/replay --reread-census $RC --dev-replay $OUT/replay-dev/replay --out $O/report
   fi
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation-smoke)   # #99: every ablation arm on the longest registered row (by its census window end) first: its peak
+  need setup census-dev; restored; rm -f $O/ablation-smoke.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
+    --model "$(model)" --out $O/ablation --longest
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation)   # #99: all 18 registered rows in this stage's own folder, fail-closed and resumable, then the readout (CPU)
+  need ablation-smoke; restored; rm -f $O/ablation.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
+    --model "$(model)" --out $O/ablation
+  run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 *) echo "unknown stage $STAGE"; exit 2 ;;

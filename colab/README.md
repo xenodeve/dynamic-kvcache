@@ -172,3 +172,39 @@ session.
 2.73 × 200 / 60.
 
 Check the unit balance before launch (`research.md` §4).
+
+## The root-cause ablation (#99)
+
+Registered on #48 (comment 7401180452) before it runs: the 18 development gate rows already replayed, at their census
+windows, through E1 (the reference), E3 and E4 (controls) and A1-A5, each one change from E4 (`phase1a/ablation.py`).
+No held-out row is touched. One L4 session, `plan-ablation.json`: preflight, setup, ablation-smoke, ablation.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+# setup restores the development gen, cont and census packs from the A100 pulls (the census rows name their token files)
+uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pulled C:/Strata-exp/dkv-p1a/run-a11d-dev --local C:/Strata-exp/dkv-p1a/run-ablation-1 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-ablation-1.json
+```
+
+`resume-plan` uploads every resumable pack it finds in the pull folder, held-out ones included if that folder has them;
+nothing in the ablation reads them. The early-stop rule (#97) applies.
+
+| stage | needs | what |
+|---|---|---|
+| ablation-smoke | setup, census-dev | Every arm on the longest registered row by its census window end (T 37,236), into `ablation-smoke/ablation`; the VRAM peak first. It does not use the run's own `smoke`, which generates and replays at T 45,327. |
+| ablation | ablation-smoke | All 18 rows into `ablation/ablation` (the smoke's row runs again here), fail-closed (an invariant writes `STOP`, exit 3) and resumable (a written json is skipped; a cut session resumes from the partial pack). Then the readout into `ablation/report/report.json`: per arm, the median per-question KL ratio against E3 and against E4, the sign test against E3, and A3's mean exact share. |
+
+Each question prints `ablation <pool>-<id> T=... seconds=... peak_gb=... reserved_gb=...`. There is no `timing.txt` and no
+`gate`: the stage budgets are the cut. Each stage records its harness commit in its own `COMMIT` at its first run, and a
+resumed session at another commit is refused (`commit_once`).
+
+`a3_share` is A3's **exact** share of T: (sink + the selected pages + the tail) / T, averaged over the window's steps. #48's
+readout says "selected share"; the selected pages alone are `a3_share` less (sink + tail) / T.
+
+| stage | derivation | budget_min |
+|---|---|---|
+| preflight, setup | as plan-l4 | 5, 60 |
+| ablation-smoke | one question at T 37,236, 8 arms | 15 |
+| ablation | 345 s per question for 7 arms ≈ 49 s per arm; 8 arms × 18 = 118 min × 1.25 | 150 |
+
+`max_minutes` 240; `max_cu` 10.92 = 2.73 × 240 / 60.

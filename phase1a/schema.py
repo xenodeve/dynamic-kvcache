@@ -40,6 +40,13 @@ REPLAY = {
     'window_start': _INT, 'window_end': _INT, 'l_bin': _STR, 'w_recent': W_RECENTS, 'kl_mean': (dict,), 'kl_p99': (dict,),
     'misses_mean': (dict,), 'harness_commit': _STR, 'build': _STR, 'card': _STR, 'invariants': (dict,),
 }
+# #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only
+ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5')
+ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
+ABLATION = {
+    'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
+    'a3_M': _INT, 'a3_share': _FLOAT, 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
+}
 
 
 def _check(rec, spec, what):
@@ -81,4 +88,15 @@ def validate_replay(rec):
             raise ValueError(f'replay summary: {k} keys {sorted(rec[k])} are not {ARMS}')
     if set(rec['misses_mean']) != {'E6', 'E7'}:
         raise ValueError('replay summary: misses_mean keys are not E6, E7')
+    return rec
+
+
+def validate_ablation(rec):
+    _check(rec, ABLATION, 'ablation summary')
+    for k in ('kl_mean', 'kl_p99'):
+        if set(rec[k]) != set(ABLATION_ARMS):
+            raise ValueError(f'ablation summary: {k} keys {sorted(rec[k])} are not {ABLATION_ARMS}')
+    inv = rec['invariants']
+    if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
+        raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')
     return rec

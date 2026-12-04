@@ -27,15 +27,19 @@ HEAD = ('preflight', 'setup', 'smoke', 'budget')          # every session's own 
 # #91: generation (both halves) on an A100 80 GB, each half's capped non-loop rows continued before its census; replay on an L4
 A100_STAGES = HEAD + ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout')
 L4_STAGES = HEAD + ('replay-dev', 'dev-read', 'replay-heldout', 'report', 'reread')
-STAGES = A100_STAGES + L4_STAGES[len(HEAD):]
+# #99: the root-cause ablation on an L4, from the A100's development packs; no smoke of the run's own (it generates)
+ABL_STAGES = HEAD[:2] + ('ablation-smoke', 'ablation')
+STAGES = A100_STAGES + L4_STAGES[len(HEAD):] + ABL_STAGES[2:]
 # #91 review: the L4 smoke runs alone first, so its long-trace replay peak is read before any A100 time is spent
-PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3]}
+PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3],
+         'plan-ablation.json': ABL_STAGES}
 # #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
 # reversed); a dev-read STOP still blocks the held-out replay.
 NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
          'census-dev': {'cont-dev'}, 'gen-heldout': {'census-dev'}, 'cont-heldout': {'gen-heldout'},
          'census-heldout': {'cont-heldout'}, 'replay-dev': {'census-dev'}, 'dev-read': {'replay-dev'},
-         'replay-heldout': {'census-heldout', 'replay-dev', 'dev-read'}, 'report': {'replay-heldout'}, 'reread': {'report'}}
+         'replay-heldout': {'census-heldout', 'replay-dev', 'dev-read'}, 'report': {'replay-heldout'}, 'reread': {'report'},
+         'ablation-smoke': {'setup', 'census-dev'}, 'ablation': {'ablation-smoke'}}
 
 
 def _git(cwd, *args):
@@ -125,7 +129,8 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
 @pytest.mark.parametrize('name, gpu, env, rate', [
     ('plan-a100.json', 'A100', dict(CARD='A100', BATCH='40', CONT_BATCH='16', MIN_MIB='70000', FIT='stage'), 13.1),
     ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
-    ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73)])
+    ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
+    ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -265,8 +270,43 @@ def test_slice_6_keeps_its_commit_check_and_slice_5_its_fresh_restart():
 
 def test_resumable_stages_follow_the_stage_order():
     assert B.RESUMABLE == ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev',
-                           'dev-read', 'replay-heldout', 'report', 'reread')
+                           'dev-read', 'replay-heldout', 'report', 'reread', 'ablation-smoke', 'ablation')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
+
+
+ABL_ARGS = ('--census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT --model "$(model)"')
+
+
+def test_the_ablation_smoke_runs_every_arm_on_the_longest_registered_row_first():
+    b = _joined('ablation-smoke')
+    assert f'$ABLATION {ABL_ARGS} --out $O/ablation --longest' in b
+    assert 'vram_on' in b and 'vram_peak' in b and 'restored' in b and 'kernels_rec' in b
+    assert 'gate ' not in b                                    # no smoke stage, so no timing.txt to project from
+
+
+def test_the_ablation_runs_all_18_in_its_own_folder_then_its_report():
+    b = _joined('ablation')
+    i = b.index(f'$ABLATION {ABL_ARGS} --out $O/ablation')
+    assert '--longest' not in b and '--ids' not in b and '--limit' not in b
+    assert i < b.index('$ABLATION --report $O/ablation --out $O/report')
+    assert 'restored' in b and 'kernels_rec' in b and 'gate ' not in b
+    assert 'ABLATION="python3 -m phase1a.ablation"' in (COLAB / 'vm.sh').read_text(encoding='utf-8')
+
+
+def test_the_ablation_plan_is_priced_from_the_measured_replay():
+    plan = _plan('plan-ablation.json')
+    budgets = {s['name']: s['budget_min'] for s in plan['stages']}
+    # #99: 345 s per question for 7 arms, ~49 s per arm; 8 arms x 18 questions = 118 min x 1.25
+    assert budgets['ablation-smoke'] == 15 and budgets['ablation'] == 150
+    assert (plan['max_minutes'], plan['max_cu'], plan['local']) == (240, 10.92, 'C:/Strata-exp/dkv-p1a/run-ablation-1')
+    assert plan['max_cu'] == round(plan['rate_guess'] * plan['max_minutes'] / 60, 2)
+
+
+def test_resume_plan_restores_the_development_packs_for_the_ablation(tmp_path):
+    pulled = _pulled(tmp_path / 'run-a11d-dev', 'gen-dev.tar.gz', 'cont-dev.tar.gz', 'census-dev.tar.gz')
+    new = B.resume_plan(_plan('plan-ablation.json'), [pulled], tmp_path / 'run-ablation-1')
+    remote = {r for _, r in new['uploads'] if 'resume-' in r}
+    assert remote == {f'/content/resume-{s}.tar.gz' for s in ('gen-dev', 'cont-dev', 'census-dev')}
 
 
 def _bash():
@@ -291,6 +331,36 @@ def test_vm_sh_parses(tmp_path):
     lf.write_bytes((COLAB / 'vm.sh').read_bytes().replace(bytes([13]), b''))
     p = subprocess.run([_bash(), '-n', str(lf)], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.parametrize('stage', ['ablation-smoke', 'ablation'])
+def test_an_ablation_stage_checks_its_own_recorded_commit_before_it_runs(stage):
+    b = _branch(stage)
+    assert b.index('restored') < b.index('commit_once') < b.index('$ABLATION')
+    assert 'same_commit' not in b                      # its own record, not replay-dev's
+
+
+def _vm_function(name):
+    text = (COLAB / 'vm.sh').read_text(encoding='utf-8').replace('\r', '')
+    m = re.search(rf'^{name}\(\) \{{.*?^\}}', text, re.M | re.S)
+    assert m, name
+    return m.group(0)
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+def test_commit_once_records_the_first_commit_then_refuses_another(tmp_path):
+    fn = _vm_function('commit_once')
+
+    def call(commit):
+        return subprocess.run([_bash(), '-c', f'set -u; O={tmp_path.as_posix()}; STAGE=ablation; COMMIT={commit}\n{fn}\n'
+                               'commit_once'], capture_output=True, text=True)
+    assert call('abc').returncode == 0 and (tmp_path / 'COMMIT').read_text().strip() == 'abc'
+    assert call('abc').returncode == 0                 # a resumed session at the same commit
+    r = call('def')
+    assert r.returncode == 1 and 'refusing' in r.stdout, r.stdout + r.stderr
+    assert (tmp_path / 'COMMIT').read_text().strip() == 'abc'
+    (tmp_path / 'COMMIT').write_text('')
+    assert call('abc').returncode == 1                 # an empty record is not a match
 
 
 def _pulled(d, *files):
