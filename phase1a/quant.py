@@ -5,6 +5,9 @@ import torch
 
 KINDS = ('q8_0', 'q4_0')
 QK = 32   # the block size of both kinds; a format constant, pinned against gguf.GGML_QUANT_SIZES in the tests
+G2 = 64   # q2g64's group size (#101): not a llama.cpp kind, so not in KINDS; the replay's KV arms cannot take it
+# resident bits per value, from each format's layout: QK values + one fp16 scale; q2g64: 64 2-bit codes + fp16 scale and min
+BITS = {'q8_0': (QK * 8 + 16) / QK, 'q4_0': (QK * 4 + 16) / QK, 'q2g64': (G2 * 2 + 16 + 16) / G2}
 
 
 def _inv(d: torch.Tensor) -> torch.Tensor:
@@ -49,3 +52,21 @@ def qdq(x: torch.Tensor, kind: str) -> torch.Tensor:
 def qdq_(x: torch.Tensor, kind: str) -> torch.Tensor:
     """qdq written into x (the replay's cache tensors)."""
     return x.copy_(qdq(x, kind))
+
+
+def q2g64(x: torch.Tensor) -> torch.Tensor:
+    """#101's 2.5-bit shadow: x [..., n * 64] -> the same shape and dtype; asymmetric 2-bit per group of 64 along the last dim.
+    m = fp16(group min), s = fp16((group max - m) / 3) with m the fp16 value, q = clamp(floor((x - m) / s + 0.5), 0, 3) and
+    q = 0 where s == 0, x_hat = m + q·s; arithmetic in fp32 from the fp16 m and s. Separate from qdq: q8_0 / q4_0 untouched."""
+    if x.shape[-1] % G2:
+        raise ValueError(f'last dim {x.shape[-1]} is not a multiple of {G2}')
+    if not torch.isfinite(x).all():
+        raise ValueError('non-finite input: a diverged arm is not masked')
+    b = x.to(torch.float32).reshape(*x.shape[:-1], -1, G2)
+    lo, hi = b.amin(-1, keepdim=True), b.amax(-1, keepdim=True)
+    m = lo.to(torch.float16).to(torch.float32)
+    s = ((hi - m) / 3).to(torch.float16).to(torch.float32)
+    if not (torch.isfinite(m).all() and torch.isfinite(s).all()):
+        raise ValueError('a group min or step overflows fp16')
+    q = torch.where(s == 0, 0.0, ((b - m) / torch.where(s == 0, 1.0, s) + 0.5).floor().clamp(0, 3))   # a true division
+    return (m + q * s).reshape(x.shape).to(x.dtype)

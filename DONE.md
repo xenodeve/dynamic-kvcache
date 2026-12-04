@@ -6,6 +6,40 @@
 
 ---
 
+## Shadow-selector arms E3S, A6, A6b, A7, A7b, A8, the q2g64 shadow and the Amendment 2/3 verdict (2026-12-04), branch `feat/101-q4-selector`
+
+**Goal:** #101. A4 was the only #99 arm below E3 on the smoke row. Test whether a realisable selector keeps that, at resident KV VRAM below q4 KV. The selector takes the top M pages by mass from a resident shadow.
+
+**Shipped:**
+- **Arms in `phase1a/ablation.py`:**
+  - E3S: A4 at M = 0. Sink and tail stay bf16 and every eligible token is q4_0. It is the comparator.
+  - A6: A4 with selection by q4-mix page mass.
+  - A6b: A6 at A3's budget.
+  - A7 / A7b: A6 / A6b with a 2.5-bit `q2g64` shadow.
+  - A8: A7's selection with the cold pages dropped.
+- **`quant.q2g64`:** a separate function; q8_0 and q4_0 are unchanged.
+- **Per-question fields:**
+  - churn: misses per layer-step for each shadow arm with M > 0;
+  - `vram_frac`: resident bits / bf16 bits at T;
+  - `vram_frac_128k`: the same formula at T = 131072.
+- **Report:**
+  - one verdict line per arm against Amendments 2 and 3, exactly: VRAM < E3 on every row, wins against E3S ≥ 13, and median misses ≤ G1 counted in bf16 pages (2.685; the registered q8_0 value 5.05 is shown alongside), then `Adopted:`;
+  - `vram_frac_128k` recomputes A3's budget at 128K for A6b and A7b;
+  - a cut arm set is read on its intersection, with each dropped arm named.
+- **`--arms`:** E1 always runs. vm.sh passes `ARMS` through. The colab README gives the #101 resume command (`--local run-ablation-2`) and the time table.
+
+**Validation:** red then green for each part.
+- **Locks:** sha256 digests pin E1-E7 and A1-A5 at the base, and E3S / A6 / A6b at ef5f996.
+- **Tests:**
+  - fp64 references for E3S, A6, A7 and A8, and a bit-for-bit spec test for q2g64;
+  - crafted cases where the shadow selection differs from the oracle's, from eligible-only normalisation and from sink/tail-from-shadow;
+  - vram_frac and the verdict checked by hand.
+- **Bug found:** an in-place alias of an fp32 cache.
+- **Review:** independent reviews over every range; their should-fixes are applied.
+- **Checks:** ruff, `pytest -q tests/cpu`, check-docs and `bash -n`.
+
+---
+
 ## Root-cause ablation arms A1-A5 (2026-12-04), branch `feat/ablation`
 
 **Goal:** #99: build the ablation registered on #48 (comment 7401180452) on the 18 development gate rows: why does E4 lose to E3?

@@ -363,6 +363,24 @@ def test_commit_once_records_the_first_commit_then_refuses_another(tmp_path):
     assert call('abc').returncode == 1                 # an empty record is not a match
 
 
+ARMS_OPT = '${ARMS:+--arms "$ARMS"}'                   # #101: the plan's env may cut the arms (the fast-cut rule, #97)
+
+
+@pytest.mark.parametrize('stage', ['ablation-smoke', 'ablation'])
+def test_an_ablation_stage_passes_arms_only_from_the_env(stage):
+    calls = [ln for ln in _joined(stage).splitlines() if '$ABLATION --census' in ln]
+    assert calls and all(ln.rstrip().endswith(ARMS_OPT) for ln in calls)
+    assert all('ARMS' not in s['env'] for s in _plan('plan-ablation.json')['stages'])     # every arm by default
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+@pytest.mark.parametrize('env, want', [(None, []), ('', []), ('E3,A4,E3S,A6,A6b', ['--arms', 'E3,A4,E3S,A6,A6b'])])
+def test_the_arms_option_expands_only_for_a_non_empty_arms(env, want):
+    script = 'set -u; ' + ('' if env is None else f"ARMS='{env}'; ") + f'printf "%s\\n" x {ARMS_OPT}'
+    r = subprocess.run([_bash(), '-c', script], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split() == ['x', *want], r.stdout + r.stderr
+
+
 def _pulled(d, *files):
     d.mkdir(parents=True)
     for f in files:
@@ -1121,3 +1139,43 @@ def test_the_l4_smoke_stops_on_the_long_peak_check():
     check = smoke.index('long-peak', i)
     assert 'if [ "$CARD" = L4 ]' in smoke[i:check + 200]
     assert '> $O/STOP; exit 3' in smoke[check:check + 300]
+
+
+def test_the_101_resume_command_restores_only_the_development_packs(tmp_path):
+    """#101 reuses plan-ablation.json. A pull folder holding #99's ablation packs would restore its .ok files (the stages
+    exit "nothing to run" with #99's readout) or its partial packs (commit_once refuses): only run-a11d-dev, and a new
+    --local, so #99's pulls are never overwritten."""
+    import shlex
+    text = (COLAB / 'README.md').read_text(encoding='utf-8')
+    sec = text[text.index('### The q4-shadow selector arms (#101)'):]
+    cmd = next(ln for ln in sec.splitlines() if 'bundle.py resume-plan' in ln)
+    a = shlex.split(cmd)
+    pulled = a[a.index('--pulled') + 1:a.index('--local')]
+    local = a[a.index('--local') + 1]
+    assert [Path(x).name for x in pulled] == ['run-a11d-dev'] and a[a.index('--plan') + 1] == 'colab/plan-ablation.json'
+    assert Path(local).name not in ('run-ablation-1', 'run-ab1a', 'run-ab1b', 'run-a11d-dev')
+    assert 'run-ablation-1' in sec and 'run-ab1a' in sec and 'never' in sec.lower()
+    dev = _pulled(tmp_path / 'run-a11d-dev', 'gen-dev.tar.gz', 'cont-dev.tar.gz', 'census-dev.tar.gz')
+    new = B.resume_plan(_plan('plan-ablation.json'), [dev], tmp_path / Path(local).name)
+    assert not [r for _, r in new['uploads'] if 'resume-ablation' in r]
+
+
+def test_the_101_run_section_names_the_set_it_runs():
+    sec = (COLAB / 'README.md').read_text(encoding='utf-8').split('### The q4-shadow selector arms (#101)')[1]
+    assert '"ARMS": "E3,E3S,A4,A6,A7,A7b,A8"' in sec
+    run = sec[sec.index('**Running #101.**'):sec.index('**Cutting the arms.**')]
+    assert 'E3,E3S,A4,A6,A7,A7b,A8' in run and '126 min' in run
+    assert 'ARMS' not in json.loads((COLAB / 'plan-ablation.json').read_text(encoding='utf-8'))['stages'][-1]['env']
+
+
+def test_the_101_readme_says_how_to_cut_reread_and_set_arms():
+    sec = (COLAB / 'README.md').read_text(encoding='utf-8').split('### The q4-shadow selector arms (#101)')[1]
+    assert 'fresh output folder' not in sec and 'fresh `--local` run folder' in sec
+    assert '433df39' in sec                                    # #99's summaries are re-read at #99's harness
+    assert 'both the `ablation-smoke` and `ablation` stages' in sec
+    for fig in ('A6b 0.4751', 'A7b 0.3540', 'A7 0.1792'):      # recomputed with ablation.vram_frac (T 37,236; 128K)
+        assert fig in sec, fig
+    run = sec[sec.index('**Running #101.**'):sec.index('**Cutting the arms.**')]
+    assert '5 + 60 + 15 + 150 = 230 of max_minutes 240' in run
+    k128 = sec[sec.index('`vram_frac_128k`, the same rows at T 131,072'):].splitlines()[0]
+    assert 'A7b 0.3555' in k128 and 'A6b 0.4794' in k128          # A3's M recomputed at 128K (393 pages)

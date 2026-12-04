@@ -2,6 +2,7 @@
 
 Small P / sink / W_recent so a 300-token tiny trace has eligible pages; the code is the same at the plan's values."""
 import json
+import math
 import re
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from phase1a import ablation, arms, foveated, pages, replay, rope, schema
+from phase1a import ablation, arms, foveated, pages, quant, replay, rope, schema
 from phase1a.constants import STOP_EXIT, W_RECENT
 from phase1a.quant import qdq
 from phase1a.tiny import tiny_config, tiny_model
@@ -147,9 +148,9 @@ def test_a4_with_no_page_selected_is_q4_0_on_the_eligible_tokens_and_bf16_elsewh
 
 
 def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_sel):
-    """One decode step's attention output per query head, fp64, written from #99's definitions with plain loops; it calls
-    nothing in phase1a.ablation, phase1a.pages or phase1a.foveated. Returns (output [n_q, D], cold positions, the number
-    of partially selected pages)."""
+    """One decode step's attention output per query head, fp64, written from #99's and #101's definitions with plain loops;
+    it calls nothing in phase1a.ablation, phase1a.pages or phase1a.foveated. Returns (output [n_q, D], cold positions, the
+    number of partially selected pages)."""
     import math
     qh, K, V = q[0, :, 0].double(), key[0].double(), value[0].double()
     n_q, n_kv, T, d = qh.shape[0], K.shape[0], K.shape[1], K.shape[2]
@@ -157,7 +158,15 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     first = sink // P
     end = max(first, (T - w_recent) // P)                       # eligible: full pages after the sink, (p+1)P <= T - W
     elig = [t for p in range(first, end) for t in range(p * P, (p + 1) * P)]
-    weights = [torch.softmax(K[h // rep] @ qh[h] * scale, 0) for h in range(n_q)]
+    k0, v0 = pre.cache.layers[layer].keys[0].float(), pre.cache.layers[layer].values[0].float()
+    if name in ('A7', 'A7b', 'A8'):                             # #101: the 2.5-bit shadow; 64 consecutive values a group
+        kq, vq = (quant.q2g64(x.reshape(-1, 64)).reshape(x.shape).double() for x in (k0, v0))
+    else:
+        kq, vq = qdq(k0, 'q4_0').double(), qdq(v0, 'q4_0').double()
+    Ks = K.clone()
+    if name in ('A6', 'A6b', 'A7', 'A7b', 'A8'):                # #101: scores against the shadow mix (eligible from it)
+        Ks[:, elig] = kq[:, elig]
+    weights = [torch.softmax(Ks[h // rep] @ qh[h] * scale, 0) for h in range(n_q)]
     chunk = P if p_sel is None else p_sel
     chunks = [elig[i:i + chunk] for i in range(0, len(elig), chunk)]
     mass = [sum(float(weights[h][c].sum()) for h in range(n_q)) for c in chunks]
@@ -165,14 +174,12 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     sel = {t for j in top for t in chunks[j]}
     exact = list(range(sink)) + sorted(sel) + list(range(end * P, T))
     cold = [t for t in elig if t not in sel]
-    kq = qdq(pre.cache.layers[layer].keys[0].float(), 'q4_0').double()
-    vq = qdq(pre.cache.layers[layer].values[0].float(), 'q4_0').double()
     partial, out = 0, []
     for h in range(n_q):
         g = h // rep
         logits = [K[g, t] @ qh[h] * scale for t in exact]
         vals = [V[g, t] for t in exact]
-        if name == 'A4':                                        # cold eligible tokens exact from the q4_0 KV
+        if name in ('A4', 'E3S', 'A6', 'A6b', 'A7', 'A7b'):     # cold eligible tokens exact from the shadow KV
             logits += [kq[g, t] @ qh[h] * scale for t in cold]
             vals += [vq[g, t] for t in cold]
         elif name in ('A1', 'A2'):                              # one row per 64-token page over its unselected tokens
@@ -185,7 +192,7 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
                 kr = rope.rotate(km[None], torch.tensor([p * P + P // 2]), inv.double())[0]
                 logits.append(kr @ qh[h] * scale + math.log(len(rest)))
                 vals.append(pre.v[layer][g, rest].double().mean(0))
-        w = torch.softmax(torch.stack(logits), 0)                # A5: the exact rows only
+        w = torch.softmax(torch.stack(logits), 0)                # A5, A8: the exact rows only
         out.append(sum(wi * vi for wi, vi in zip(w, vals, strict=True)))
     return torch.stack(out), cold, partial
 
@@ -194,7 +201,11 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     ('A1', SMALL, 40),                                           # 40 tokens of 192: pages partially selected
     ('A2', dict(P=32, sink=32, w_recent=32), 3),                 # 16-token chunks split the 32-token pages
     ('A4', SMALL, 3),
-    ('A5', SMALL, 3)])
+    ('A5', SMALL, 3),
+    ('E3S', SMALL, 0),                                           # #101: A4 at M 0
+    ('A6', SMALL, 3),                                            # #101: q4-mix selection, 3 of 12 pages
+    ('A7', SMALL, 3),                                            # #101: q2g64-mix selection, q2g64 cold
+    ('A8', SMALL, 3)])                                           # #101: q2g64-mix selection, cold dropped
 def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, layout, M):
     model, _, pre = tiny
     inv = rope.inv_freq(model.config)
@@ -206,7 +217,9 @@ def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, la
     key = torch.cat([k, torch.randn(1, n_kv, 1, d, generator=g)], 2)
     value = torch.cat([v, torch.randn(1, n_kv, 1, d, generator=g)], 2)
     q = torch.randn(1, 4 * n_kv, 1, d, generator=g) * 3                # sharper weights than N(0, 1) gives
-    got, _ = att(SimpleNamespace(layer_idx=layer), q, key, value, None, scaling=d ** -0.5)
+    kv = (key.clone(), value.clone())                              # the reference reads the untouched cache
+    got, _ = att(SimpleNamespace(layer_idx=layer), q, *kv, None, scaling=d ** -0.5)
+    assert torch.equal(kv[0], key) and torch.equal(kv[1], value), 'the arm wrote into the cache'
     want, cold, partial = _reference(name, q, key, value, pre, layer, inv, M=M, p_sel=ablation.ABL[name].p_sel, **layout)
     assert cold                                                  # a non-empty cold set: summarised, shadowed or dropped
     if name in ('A1', 'A2'):
@@ -276,7 +289,10 @@ REGISTERED = ('2152', '2361', '2422', '2527', '2604', '2644', '2649', '2670', '2
 
 def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
     assert ablation.REGISTERED_IDS == REGISTERED
-    assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5')
+    # #101 adds E3S, A6 and A6b after #99's seven
+    assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7',
+                                                      'A7b', 'A8')
+    assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
 def test_the_arm_table_derives_each_budget_from_the_plan_constants():
@@ -299,7 +315,7 @@ def test_one_question_yields_a_valid_summary_and_the_per_step_kl(tiny):
     assert all(s['invariants'].values()), s['invariants']
     assert all(np.isfinite(x) and x > 0 for x in s['kl_mean'].values()), s['kl_mean']
     assert s['a3_M'] == 1 and 0 < s['a3_share'] < 1
-    assert arr['kl'].shape == (7, 24) and list(arr['arms']) == list(ablation.ORDER)
+    assert arr['kl'].shape == (13, 24) and list(arr['arms']) == list(ablation.ORDER)
     assert np.allclose(arr['kl'].mean(1), [s['kl_mean'][a] for a in ablation.ORDER], rtol=1e-5)
 
 
@@ -310,7 +326,7 @@ def test_run_writes_one_file_per_question_resumes_and_prints_its_line(tiny, tmp_
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == ['a', 'b']
     for q in 'ab':
         schema.validate_ablation(json.loads((tmp_path / f'olympiadbench-{q}.json').read_text()))
-        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (7, 24)
+        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (13, 24)
     line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith('ablation '))
     assert re.fullmatch(r'ablation olympiadbench-a T=264 seconds=\d+\.\d peak_gb=\d+\.\d\d reserved_gb=\d+\.\d\d', line), line
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == []
@@ -390,10 +406,15 @@ def test_the_cli_defaults_to_the_registered_ids():
 
 # --- the report --------------------------------------------------------------------------------------------------------------
 
-def _summary(qid, kl, a3_share=0.2, commit='abc'):
-    return dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
-                a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
-                harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4')
+def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
+    s = dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
+             a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
+             harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl},
+             vram_frac_128k={a: 0.4 for a in kl})
+    for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
+        if a in kl:
+            s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
+    return s
 
 
 def _kl(e3, e4, a):
@@ -437,3 +458,584 @@ def test_the_schema_refuses_a_missing_arm_or_invariant():
                    dict(s, invariants={k: v for k, v in s['invariants'].items() if k != 'partition'})):
         with pytest.raises(ValueError):
             schema.validate_ablation(broken)
+
+
+# --- #101: the q4-shadow selector arms (E3S, A6, A6b), --arms, the locks --------------------------------------------------
+
+# sha256 of the decode logits (`.numpy().tobytes()`) recorded at base 433df39, before #101 changed anything: tiny model seed
+# 5, tokens seed 3, T0 240, 24 steps, P 16, sink 16, W_recent 32, M 3 (A1 48 tokens, A2 3 chunks, A3 M 1), CPU, ONE
+# thread. They are CPU-, thread-count-, platform- and torch-build-specific: elsewhere the test skips, it does not fail.
+LOCK_PLATFORM = ('2.15.0+cpu', 'win32', 'AMD64')
+LOCKS = {
+    'E1': 'ea0aeda6d99de82499e17e23f2448d9695a5e05985708d7f2054e89e4fdd7a75',
+    'E2': '55495a4758fac557f72547befd20e4f113106d0c1c75a6d36018e3352afb6c70',
+    'E3': '5ea305f4309bbe7cfa274b1470fe525af975cfed97dcb1f4a093145a5ccdbbb0',
+    'E4': '7683b3c45c5fa836a6de072cf0bcf951e595068b3792f341b316cbc738e694aa',
+    'E5': '0e7018d184feb90631ebb653952b1a2bdc6ea9df2a1e8f53f6fbe7630207e52a',
+    'E6': '802d05852b10f77b1ef1d540febb025a67c22651f5bdee0ccc347f5138608d62',
+    'E7': '51745ab402d1e1237c959ea05fc7db2662bd1651d0a19a98d608663303905848',
+    'A1': '7885dd65518a448c00ffcb627bf5823da86ddc6f2484db450faa18c5f85d7bc9',
+    'A2': 'ddc4bd0b5be4a05bf2b1c14875a695ad4a97ea7ab0937fccdd8e24fca7905bbe',
+    'A3': '1b8cf982f456ad34e9c76acabb895dded8c16155d980b5192ee0ac6401c4e929',
+    'A4': '84bbd1922f7bdd229d926b4fb61914b364f021f84246c65f0d23b9035f400556',
+    'A5': '861ddd71cec3d133933dcc70fbb3952449b462d58719750c4e3c634855449bab',
+}
+
+
+def test_e1_e7_and_a1_a5_logits_are_bit_identical_to_the_base():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS:
+            if name in arms.ARMS:
+                arm, att, m = arms.ARMS[name], arms.ArmAttention, 3
+            else:
+                arm, att = ablation._arm(name)
+                m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS
+
+
+def test_a6_with_every_page_selected_equals_e4(tiny):
+    e4 = _decode(tiny, arms.ARMS['E4'], M=10_000).logits
+    assert torch.allclose(_abl(tiny, 'A6', 10_000), e4, atol=2e-4)
+
+
+def test_the_new_arms_budgets():
+    assert ablation.budget('E3S', 37_236, W_RECENT) == 0
+    assert ablation.budget('A6', 37_236, W_RECENT) == 32
+    assert ablation.budget('A6b', 37_236, W_RECENT) == ablation.budget('A3', 37_236, W_RECENT) == 100
+    assert ablation.budget('A7', 37_236, W_RECENT) == ablation.budget('A8', 37_236, W_RECENT) == 32
+    assert ablation.budget('A7b', 37_236, W_RECENT) == 100
+
+
+def _crafted(t0=T0, n_kv=2, d=32):
+    """Page 2 carries a strong signal under a q4_0 block outlier (dim 31, where q is 0), so q4_0 rounds the signal to 0;
+    page 5 a weaker one that q4_0 keeps. The oracle picks page 2, the q4-mix mass page 5."""
+    g = torch.Generator().manual_seed(0)
+    k = torch.randn(1, n_kv, t0 + 1, d, generator=g) * 0.1
+    v = torch.randn(1, n_kv, t0 + 1, d, generator=g)
+    k[..., 32:48, 0], k[..., 32:48, 31] = 3.0, 100.0
+    k[..., 80:96, 0] = 2.0
+    q = torch.zeros(1, 4 * n_kv, 1, d)
+    q[..., 0] = 10.0
+    cache = SimpleNamespace(layers={3: SimpleNamespace(keys=k[:, :, :t0], values=v[:, :, :t0])})
+    return arms.Prefill(cache, {3: k[0, :, :t0]}, {3: v[0, :, :t0]}, t0), q, k, v
+
+
+def test_a6_selects_by_q4_mix_mass_where_it_differs_from_the_oracle():
+    pre, q, k, v = _crafted()
+    inv = rope.inv_freq(tiny_config())
+    got = {}
+    for name in ('A4', 'A6'):
+        att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=1, **SMALL)
+        out, _ = att(SimpleNamespace(layer_idx=3), q, k, v, None, scaling=32 ** -0.5)
+        got[name] = (out, [s.tolist() for s in att.res.selected[3]])
+    assert got['A4'][1] == [[2]] and got['A6'][1] == [[5]]
+    assert not torch.allclose(got['A6'][0], got['A4'][0], atol=1e-3)
+
+
+def test_a_run_restricted_to_some_arms_records_only_those(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, names=('E3', 'A4', 'E3S', 'A6'))
+    schema.validate_ablation(s)
+    assert set(s['kl_mean']) == set(s['kl_p99']) == {'E3', 'A4', 'E3S', 'A6'}
+    assert all(s['invariants'].values()) and s['a3_M'] == 1 and s['a3_share'] is None
+    assert arr['kl'].shape == (4, 24) and list(arr['arms']) == ['E3', 'A4', 'E3S', 'A6']
+
+
+def test_the_arms_option_keeps_the_canonical_order_and_refuses_an_unknown_arm():
+    base = ['--model', 'm', '--census', 'c', '--out', 'o', '--card', 'L4', '--commit', 'x']
+    assert ablation.parse_args(base).arms == ablation.ORDER
+    assert ablation.parse_args(base + ['--arms', 'A6b,E3,A4']).arms == ('E3', 'A4', 'A6b')
+    for bad in ('E3,A9', 'E1', ''):
+        with pytest.raises(SystemExit):
+            ablation.parse_args(base + ['--arms', bad])
+
+
+def test_resume_refuses_a_written_question_that_lacks_a_requested_arm(tiny, tmp_path):
+    model, tokens, _ = tiny
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3', 'A4'), **kw) == ['7']
+    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('A4',), **kw) == []
+    with pytest.raises(SystemExit, match='A6'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3', 'A6'), **kw)
+
+
+def test_the_schema_takes_any_non_empty_subset_of_the_known_arms():
+    s = _summary('1', dict(E3=1.0, E3S=0.9, A6=0.5), a3_share=None)
+    schema.validate_ablation(s)
+    no_a6 = {k: v for k, v in s.items() if k != 'a6_misses_p90'}
+    for broken in (dict(s, kl_mean={}, kl_p99={}), dict(s, kl_mean={'A9': 1.0}, kl_p99={'A9': 1.0}),
+                   dict(s, kl_p99={'E3': 1.0}), no_a6, dict(s, a6b_misses_mean=1.0)):
+        with pytest.raises(ValueError):
+            schema.validate_ablation(broken)
+
+
+def _write(d, rows):
+    d.mkdir()
+    for r in rows:
+        (d / f"olympiadbench-{r['id']}.json").write_text(json.dumps(r))
+    return d
+
+
+def test_the_report_reads_101s_comparisons_and_skips_absent_arms(tmp_path, capsys):
+    kls = [dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5, A6b=0.9), dict(E3=1.0, A4=0.2, E3S=0.6, A6=0.4, A6b=0.5),
+           dict(E3=2.0, A4=1.0, E3S=1.0, A6=1.5, A6b=1.0)]
+    d = _write(tmp_path / 'a', [_summary(str(i), kl, a3_share=None) for i, kl in enumerate(kls)])
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    assert set(rep['arms']) == {'A4', 'E3S', 'A6', 'A6b'} and 'a3_share_mean' not in rep
+    a6, a6b = rep['arms']['A6'], rep['arms']['A6b']
+    assert 'ratio_e4_median' not in a6                               # E4 did not run
+    assert a6['ratio_a4_median'] == pytest.approx(1.5)               # 1.25, 2.0, 1.5
+    assert (a6['sign_e3s']['wins'], a6['sign_e3s']['losses']) == (2, 1)
+    assert (a6b['sign_e3s']['wins'], a6b['sign_e3s']['losses']) == (1, 1) and a6b['sign_e3s']['ties'] == 1
+    assert 'ratio_a4_median' not in a6b and 'sign_e3s' not in rep['arms']['A4']
+    ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
+    out = capsys.readouterr().out
+    assert '#101 context (not a gate)' in out and '1.25' in out
+    assert 'is the redesign' not in out and 'refine is' not in out      # Amendment 2's verdict is the only adoption reading
+
+
+def test_the_report_refuses_arm_sets_with_no_arm_in_common(tmp_path):
+    d = _write(tmp_path / 'm', [_summary('1', dict(E3=1.0, A6=0.5)), _summary('2', dict(A4=0.5))])
+    with pytest.raises(ValueError, match='no arm in common'):
+        ablation.write_report(d, tmp_path / 'rep')
+
+
+# --- #101 add-on: A6 / A6b churn (misses per layer-step, B = M, as E6 / E7) -----------------------------------------------
+
+# sha256 of E3S / A6 / A6b decode logits at ef5f996 (before the churn bookkeeping), at the LOCKS settings, one thread
+LOCKS_101 = {
+    'E3S': 'aec4b6a53c69bc14bef1cb2922e45c294af94c8ed93d9a71a6b78e99ad8991fd',
+    'A6': '43e993d49658beee123c28292f70fa3b0d9b71f77e165a7abfd5f9e2e7b5aecb',
+    'A6b': '1dca6764e7154a96d5f27de940d7e95fa3595ec689db82ee1d3469053de201ae',
+}
+
+
+def test_e3s_a6_a6b_logits_are_unchanged_by_the_churn_bookkeeping():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_101:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_101
+
+
+def test_a6_misses_are_the_new_pages_against_the_previous_step(tiny):
+    r = _decode(tiny, ablation.ABL['A6'], M=3, attention=ablation.AblationAttention)
+    assert set(r.misses) == set(r.selected) == {3, 7}
+    for ly in r.misses:
+        sel, mis = r.selected[ly], r.misses[ly]
+        assert len(sel) == len(mis) == STEPS and mis[0] is None          # step 0: no previous selection
+        assert mis[1:] == [len(set(sel[i]) - set(sel[i - 1])) for i in range(1, STEPS)]
+    assert any(m for ly in r.misses for m in r.misses[ly][1:])        # the selection churns: not vacuous
+
+
+def test_a6_misses_count_pages_new_to_the_selection_not_pages_dropped_from_it(tiny):
+    """At M above the eligible count every eligible page is selected; when a page becomes eligible, |sel \\ prev| = 1 and
+    |prev \\ sel| = 0. At a fixed |sel| = M the two are equal, so this is the case that pins the direction."""
+    r = _decode(tiny, ablation.ABL['A6'], M=10_000, attention=ablation.AblationAttention)
+    assert set(r.misses) == {3, 7}
+    for ly in r.misses:
+        sel, mis = r.selected[ly], r.misses[ly]
+        grew = [i for i in range(1, STEPS) if len(sel[i]) > len(sel[i - 1])]
+        assert grew                                                       # a page became eligible inside the window
+        for i in grew:
+            assert len(set(sel[i]) - set(sel[i - 1])) == 1 and len(set(sel[i - 1]) - set(sel[i])) == 0
+            assert mis[i] == 1
+
+
+def test_the_churn_fields_summarise_every_layer_from_step_1(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, names=('A6', 'A6b'))
+    schema.validate_ablation(s)
+    for a in ('A6', 'A6b'):
+        mis = arr[f'misses_{a}']
+        assert mis.shape == (24, 2) and (mis[0] == -1).all()            # [steps, layers]; step 0 excluded, as E6 / E7
+        cells = mis[1:].ravel()
+        p = a.lower()
+        assert s[f'{p}_misses_mean'] == pytest.approx(float(np.mean(cells)))
+        assert s[f'{p}_misses_med'] == pytest.approx(float(np.median(cells)))
+        assert s[f'{p}_misses_p90'] == pytest.approx(float(np.percentile(cells, 90)))
+    m = ablation.budget('A6', 264, 32, P=16, sink=16, M=3)
+    with_step0 = np.concatenate([np.full(2, m), arr['misses_A6'][1:].ravel()])     # step 0 counted as |sel| = M
+    assert s['a6_misses_mean'] != pytest.approx(float(np.mean(with_step0)))
+    assert 'a6_misses_mean' not in ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu',
+                                                         commit='abc', build='tiny', small=RUN_SMALL, names=('A4',))[0]
+
+
+def test_resume_refuses_a_written_a6_question_without_its_churn(tiny, tmp_path):
+    model, tokens, _ = tiny
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('A6',), **kw)
+    f = tmp_path / 'olympiadbench-7.json'
+    old = {k: v for k, v in json.loads(f.read_text()).items() if not k.startswith('a6_misses')}   # written before #101's churn
+    f.write_text(json.dumps(old))
+    with pytest.raises(SystemExit, match='A6 churn'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('A6',), **kw)
+
+
+def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, capsys):
+    from phase1a.report import G1_BUDGET
+    churn = [(2.0, 1.0, 4.0), (6.0, 5.0, 9.0), (3.0, 2.0, 7.0)]
+    rows = [_summary(str(i), dict(E3=1.0, E3S=0.8, A6=0.5, A6b=0.6), a3_share=None, churn=c) for i, c in enumerate(churn)]
+    d = _write(tmp_path / 'c', rows)
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    from phase1a.constants import PAGE_BYTES_BF16, g1_miss_budget
+    bf16 = g1_miss_budget(PAGE_BYTES_BF16)
+    assert rep['churn']['A6'] == dict(misses_mean_median=3.0, misses_med_median=2.0, misses_p90_median=7.0,
+                                      budget=G1_BUDGET, under_g1=True, budget_bf16=bf16, under_bf16=False)   # 3.0 > 2.69
+    ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if 'churn' in ln.lower()]
+    assert any('CONTEXT, not a gate' in ln for ln in lines)
+    assert any(ln.startswith('A6 ') and '5.05' in ln and 'yes' in ln and 'no' in ln for ln in lines), lines
+    assert '<= G1 (5.05 q8_0 pages)' in out and '<= bf16-page equivalent' in out
+    assert f'the verdict uses the bf16-page bound per Amendment 3 ({bf16:.3f} bf16 pages); G1 as registered is {G1_BUDGET} ' \
+        'q8_0 pages' in out
+    assert any(ln.startswith('A6b ') for ln in lines)
+    d2 = _write(tmp_path / 'n', [_summary(str(i), dict(E3=1.0, A4=0.5)) for i in range(3)])
+    rep2 = ablation.write_report(d2, tmp_path / 'rep3')
+    assert 'churn' not in rep2
+    ablation.main(['--report', str(d2), '--out', str(tmp_path / 'rep4')])
+    assert 'churn' not in capsys.readouterr().out.lower()
+
+
+# --- #101 scope change: the 2.5-bit q2g64 shadow arms A7, A7b, A8; resident-KV fraction --------------------------------------
+
+def test_a7_with_every_page_selected_equals_e4(tiny):
+    e4 = _decode(tiny, arms.ARMS['E4'], M=10_000).logits
+    assert torch.allclose(_abl(tiny, 'A7', 10_000), e4, atol=2e-4)
+
+
+def test_a8_selects_exactly_a7s_pages(tiny):
+    # layer 3 is the first full-attention layer: its queries do not depend on the arm, so the selections are comparable at
+    # every step (layer 7's queries follow layer 3's output, which A7 and A8 compute differently)
+    sel = {n: _decode(tiny, ablation.ABL[n], M=3, attention=ablation.AblationAttention).selected[3] for n in ('A7', 'A8')}
+    assert sel['A7'] == sel['A8'] and len(sel['A7']) == STEPS
+    assert not torch.equal(_abl(tiny, 'A7', 3), _abl(tiny, 'A8', 3))     # the cold contribution is what differs
+
+
+def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
+    pre, q, k, v = _crafted()
+    inv = rope.inv_freq(tiny_config())
+    got = {}
+    for name in ('A4', 'A7', 'A8'):
+        att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=1, **SMALL)
+        att(SimpleNamespace(layer_idx=3), q, k, v, None, scaling=32 ** -0.5)
+        got[name] = [s.tolist() for s in att.res.selected[3]]
+    assert got['A4'] == [[2]] and got['A7'] == got['A8'] == [[5]]
+
+
+def test_a7_and_a8_record_churn_and_e3s_does_not():
+    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8')        # shadow-selected arms with M > 0
+
+
+@pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])
+def test_the_q2_arms_churn_is_the_new_pages_against_the_previous_step(tiny, name):
+    r = _decode(tiny, ablation.ABL[name], M=3, attention=ablation.AblationAttention)
+    assert set(r.misses) == {3, 7}
+    for ly in r.misses:
+        sel, mis = r.selected[ly], r.misses[ly]
+        assert mis[0] is None and mis[1:] == [len(set(sel[i]) - set(sel[i - 1])) for i in range(1, STEPS)]
+
+
+def test_vram_frac_by_hand_at_t_37236():
+    # P 64, sink 64, W_recent 1,024: eligible pages 1..564 (564·64 = 36,096 tokens), sink + tail = 1,140
+    T, kw = 37_236, dict(P=64, sink=64, w_recent=1_024)
+    assert ablation.vram_frac('E3', T, 32, **kw) == 4.5 / 16 == 0.28125
+    assert ablation.vram_frac('E4', T, 32, **kw) == ablation.vram_frac('A5', T, 32, **kw) == 1.0
+    assert ablation.vram_frac('A4', T, 32, **kw) == pytest.approx(1 + 36_096 * 4.5 / (16 * T))
+    assert ablation.vram_frac('E3S', T, 0, **kw) == pytest.approx((16 * 1_140 + 4.5 * 36_096) / (16 * T))
+    a7 = ablation.vram_frac('A7', T, 32, **kw)
+    assert a7 == pytest.approx((16 * 1_140 + 2.5 * 36_096 + 16 * 32 * 64) / (16 * T)) == pytest.approx(0.237082, abs=1e-6)
+    assert ablation.vram_frac('A8', T, 32, **kw) == a7                  # A8 keeps the q2 shadow resident to select
+    assert a7 < ablation.vram_frac('E3', T, 32, **kw) <= ablation.vram_frac('A6', T, 32, **kw)
+    assert ablation.vram_frac('A6', T, 32, **kw) == pytest.approx(0.358255, abs=1e-6)
+
+
+def test_the_summary_records_vram_frac_per_arm_that_ran(tiny):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, names=('E3', 'A7', 'A8'))
+    assert set(s['vram_frac']) == {'E3', 'A7', 'A8'} and s['vram_frac']['E3'] == 0.28125
+    assert s['vram_frac']['A7'] == ablation.vram_frac('A7', 264, 3, P=16, sink=16, w_recent=32)
+    for a in ('a7', 'a8'):
+        assert {f'{a}_misses_mean', f'{a}_misses_med', f'{a}_misses_p90'} <= set(s)
+    with pytest.raises(ValueError):
+        schema.validate_ablation(dict(s, vram_frac={'E3': 0.28125}))
+    with pytest.raises(ValueError):
+        schema.validate_ablation(dict(s, vram_frac_128k={'E3': 0.28125}))
+    assert set(s['vram_frac_128k']) == {'E3', 'A7', 'A8'} and s['vram_frac_128k']['E3'] == 0.28125
+    assert s['vram_frac_128k']['A7'] == ablation.vram_frac('A7', 264, 3, P=16, sink=16, w_recent=32, at=ablation.T_128K)
+
+
+def test_resume_refuses_a_written_question_without_vram_frac(tiny, tmp_path):
+    model, tokens, _ = tiny
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3',), **kw)
+    f = tmp_path / 'olympiadbench-7.json'
+    f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text()).items() if k != 'vram_frac'}))
+    with pytest.raises(SystemExit, match='vram_frac'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3',), **kw)
+
+
+def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys):
+    kls = [dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5, A7=0.6, A7b=0.5, A8=0.9),
+           dict(E3=1.0, A4=0.2, E3S=0.6, A6=0.4, A7=0.5, A7b=0.4, A8=0.7),
+           dict(E3=2.0, A4=1.0, E3S=1.0, A6=1.5, A7=2.0, A7b=0.9, A8=1.2)]
+    vf = dict(E3=0.28125, A4=1.27, E3S=0.30, A6=0.36, A7=0.237, A7b=0.30, A8=0.237)
+    d = _write(tmp_path / 'q2', [dict(_summary(str(i), kl, a3_share=None), vram_frac=dict(vf),
+                                      vram_frac_128k={a: v * 0.75 for a, v in vf.items()}) for i, kl in enumerate(kls)])
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    a7 = rep['arms']['A7']
+    assert a7['ratio_a6_median'] == pytest.approx(1.25)                  # 1.2, 1.25, 1.333
+    assert a7['ratio_a4_median'] == pytest.approx(2.0)                   # 1.5, 2.5, 2.0
+    assert (a7['sign_e3s']['wins'], a7['sign_e3s']['losses']) == (2, 1)
+    assert (rep['arms']['A8']['sign_e3s']['wins'], rep['arms']['A8']['sign_e3s']['losses']) == (0, 3)
+    assert (rep['arms']['A7b']['sign_e3s']['wins'], rep['arms']['A7b']['sign_e3s']['losses']) == (3, 0)
+    assert rep['vram']['A7'] == dict(median=0.237, max=0.237, median_128k=pytest.approx(0.237 * 0.75), below_q4=True)
+    assert rep['vram']['A6']['below_q4'] is False and rep['vram']['E3']['below_q4'] is False   # E3 is the line itself
+    assert 'sign_e3s' not in rep['arms']['E3S'] and 'sign_e3s' not in rep['arms']['A4']
+    assert set(rep['churn']) == {'A6', 'A7', 'A7b', 'A8'}
+    ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
+    out = capsys.readouterr().out
+    assert 'A7 vs E3S' in out and 'A7 / A6 median KL ratio' in out and 'below q4 on every row' in out and '128K' in out
+    assert any(ln.startswith('A8 ') and '(churn)' in ln for ln in out.splitlines())
+
+
+# --- #101 review: the shadow selector's clauses, the report on a cut arm set, the skip notes ------------------------------
+
+RERECORD = 'when torch changes (a uv.lock bump), re-record the digests at the base commit, before the change under test'
+
+
+def test_a_lock_skip_says_to_re_record_at_the_base():
+    import inspect
+    for t in (test_e1_e7_and_a1_a5_logits_are_bit_identical_to_the_base,
+              test_e3s_a6_a6b_logits_are_unchanged_by_the_churn_bookkeeping):
+        assert 'RERECORD' in inspect.getsource(t)
+
+
+def _heads_disagree(seed, amp, t0=T0, n_kv=2, d=32):
+    """Random keys with the sink scaled by amp, a different random q per head: the heads disagree on pages and on how much
+    the sink and the tail take, so each softmax's normaliser moves the summed page mass."""
+    g = torch.Generator().manual_seed(seed)
+    k = torch.randn(1, n_kv, t0 + 1, d, generator=g)
+    v = torch.randn(1, n_kv, t0 + 1, d, generator=g)
+    k[..., :SMALL['sink'], :] *= amp
+    q = torch.randn(1, 4 * n_kv, 1, d, generator=g) * 2
+    cache = SimpleNamespace(layers={3: SimpleNamespace(keys=k[:, :, :t0], values=v[:, :, :t0])})
+    return arms.Prefill(cache, {3: k[0, :, :t0]}, {3: v[0, :, :t0]}, t0), q, k, v
+
+
+def _selection(q, k, sh, variant, M, *, P, sink, w_recent):
+    """fp64, from the definitions: 'mix' scores the eligible tokens from the shadow and the sink and tail from the cache,
+    one softmax per head over all T; 'oracle' the cache everywhere; 'eligible_only' the mix, normalised over the eligible
+    tokens only; 'sink_tail_shadow' the shadow for every prefill token. Page mass summed over heads, top M, ties low."""
+    qh, K, S = q[0, :, 0].double(), k[0].double(), sh.double()
+    n_q, n_kv, T = qh.shape[0], K.shape[0], K.shape[1]
+    rep, scale = n_q // n_kv, K.shape[-1] ** -0.5
+    first, end = sink // P, max(sink // P, (T - w_recent) // P)
+    elig = list(range(first * P, end * P))
+    Ks = K.clone()
+    if variant in ('mix', 'eligible_only'):
+        Ks[:, elig] = S[:, elig]
+    elif variant == 'sink_tail_shadow':
+        Ks[:, :S.shape[1]] = S
+    mass = [0.0] * (end - first)
+    for h in range(n_q):
+        lg = Ks[h // rep] @ qh[h] * scale
+        w = torch.softmax(lg[elig], 0) if variant == 'eligible_only' else torch.softmax(lg, 0)[elig]
+        for j, m in enumerate(w.reshape(-1, P).sum(1).tolist()):
+            mass[j] += m
+    return sorted(first + j for j in sorted(range(end - first), key=lambda j: (-mass[j], j))[:M])
+
+
+@pytest.mark.parametrize('name, seed, amp', [('A6', 9, 6.0), ('A7', 2, 3.0)])   # seeds searched for three differences
+def test_the_shadow_selector_normalises_over_all_t_with_the_sink_and_tail_from_the_cache(name, seed, amp):
+    pre, q, k, v = _heads_disagree(seed, amp)
+    sh = ablation.shadow(pre.cache.layers[3].keys[0].float(), ablation.ABL[name].shadow)
+    want = {vt: _selection(q, k, sh, vt, 2, **SMALL) for vt in ('mix', 'oracle', 'eligible_only', 'sink_tail_shadow')}
+    for other in ('oracle', 'eligible_only', 'sink_tail_shadow'):
+        assert want['mix'] != want[other], other                     # each clause changes the selection here
+    att = ablation.AblationAttention(ablation.ABL[name], pre, rope.inv_freq(tiny_config()), t_end=T0 + 1, M=2, **SMALL)
+    att(SimpleNamespace(layer_idx=3), q, k, v, None, scaling=32 ** -0.5)
+    assert sorted(att.res.selected[3][0].tolist()) == want['mix']
+
+
+def test_the_report_reads_the_intersection_of_a_cut_arm_set(tmp_path, capsys):
+    # a mid-run cut (#97): the first question ran every arm, the next two only the narrower --arms
+    rows = [_summary('0', dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5, A7=0.6), a3_share=None)]
+    rows += [_summary(str(i), dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5), a3_share=None) for i in (1, 2)]
+    d = _write(tmp_path / 'cut', rows)
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    assert set(rep['arms']) == {'A4', 'E3S', 'A6'} and set(rep['vram']) == {'E3', 'A4', 'E3S', 'A6'}
+    assert rep['dropped'] == {'A7': 1} and set(rep['churn']) == {'A6'}
+    assert ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')]) == 0     # exit 0: vm.sh then writes .ok
+    out = capsys.readouterr().out
+    assert 'A7 dropped: ran on 1 of 3 rows, not on every row' in out
+
+
+@pytest.mark.parametrize('name', ['A1', 'A2'])
+def test_a_subset_arm_at_m_0_still_runs_its_own_path(tiny, name):
+    # E3S's M 0 shortcut skips the scoring pass; a subset arm has no shadow, so it must not take it
+    r = _decode(tiny, ablation.ABL[name], M=0, attention=ablation.AblationAttention)
+    assert torch.isfinite(r.logits).all() and r.logits.shape[0] == STEPS
+
+
+# --- #101 Amendment 2: vram_frac at 128K and the adoption verdict ------------------------------------------------------------
+
+def test_vram_frac_at_128k_keeps_the_rows_fixed_bf16_part():
+    # the 37,236 row: sink + tail = 1,140 tokens (sink 64, tail 1,076), M·P = 2,048; at 128K only the shadow part grows
+    kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
+    assert ablation.T_128K == 131_072 == 2 ** 17
+    assert ablation.vram_frac('E3', 37_236, 32, **kw) == 0.28125
+    assert ablation.vram_frac('E4', 37_236, 32, **kw) == 1.0
+    a7 = ablation.vram_frac('A7', 37_236, 32, **kw)
+    assert a7 == pytest.approx((16 * (1_140 + 2_048) + 2.5 * (131_072 - 1_140)) / (16 * 131_072))
+    assert a7 == pytest.approx(0.179214, abs=1e-6)
+    assert ablation.vram_frac('A8', 37_236, 32, **kw) == a7
+    assert ablation.vram_frac('A4', 37_236, 32, **kw) == pytest.approx(1 + (131_072 - 1_140) * 4.5 / (16 * 131_072))
+    assert ablation.vram_frac('A7', 37_236, 32, P=64, sink=64, w_recent=1_024) == ablation.vram_frac(
+        'A7', 37_236, 32, P=64, sink=64, w_recent=1_024, at=37_236)        # at the row's own T: the row's value
+
+
+def _verdict_rows(arms_kl, vram, churn_mean, n=18):
+    """n rows; arms_kl: {arm: number of rows where it beats E3S (KL 0.5 vs E3S 1.0; else 1.5)}; vram: {arm: [per-row
+    vram_frac] or one value}; churn_mean: {arm: per-question mean misses} for the churn arms."""
+    rows = []
+    for i in range(n):
+        kl = {'E3': 1.2, 'E3S': 1.0, **{a: (0.5 if i < w else 1.5) for a, w in arms_kl.items()}}
+        r = _summary(str(i), kl, a3_share=None)
+        r['vram_frac'] = {a: (v[i] if isinstance(v, list) else v) for a, v in {'E3': 0.28125, 'E3S': 0.3, **vram}.items()}
+        r['vram_frac_128k'] = dict(r['vram_frac'])
+        for a, mean in churn_mean.items():
+            r[f'{a.lower()}_misses_mean'] = mean
+        rows.append(r)
+    return rows
+
+
+def _verdict(tmp_path, rows, name='v'):
+    rep = ablation.write_report(_write(tmp_path / name, rows), tmp_path / f'{name}-rep')
+    return rep, ablation.table(rep)
+
+
+def test_the_verdict_adopts_the_one_arm_meeting_all_three(tmp_path):
+    rows = _verdict_rows(dict(A6=14, A7=14, A4=18), dict(A6=0.358, A7=0.237, A4=1.27), dict(A6=2.0, A7=2.0))
+    rep, out = _verdict(tmp_path, rows)
+    v = rep['verdict']
+    assert set(v['arms']) == {'E3', 'A4', 'A6', 'A7'}                    # E3S is the comparator; E1 is not an arm here
+    assert v['arms']['A7'] == dict(vram_max=0.237, vram_met=True, wins=14, n=18, sign_met=True, misses_median=2.0,
+                                   misses_budget=ablation.G1_BF16, misses_met=True)
+    assert v['arms']['A6']['vram_met'] is False and v['arms']['A6']['sign_met'] is True
+    assert v['arms']['A4']['misses_median'] is None and v['arms']['A4']['misses_met'] is False    # no churn record
+    assert v['arms']['E3']['vram_met'] is False                          # 0.28125 is not below itself
+    assert v['adopted'] == ['A7']
+    assert 'Adopted: A7' in out and 'no misses record' in out and '14/18' in out
+
+
+def test_two_arms_meeting_all_three_adopt_the_lower_vram_frac(tmp_path):
+    rows = _verdict_rows(dict(A7=14, A8=13), dict(A7=0.237, A8=0.236), dict(A7=2.0, A8=ablation.G1_BF16))
+    rep, out = _verdict(tmp_path, rows)
+    assert rep['verdict']['adopted'] == ['A8'] and 'Adopted: A8' in out   # 13 wins is enough; the bf16 bound itself is met
+
+
+def test_an_arm_over_q4_on_one_row_fails_the_vram_condition(tmp_path):
+    over = [0.237] * 17 + [0.29]                                          # median 0.237, one row above E3's line
+    rows = _verdict_rows(dict(A7=18), dict(A7=over), dict(A7=1.0))
+    rep, out = _verdict(tmp_path, rows)
+    a7 = rep['verdict']['arms']['A7']
+    assert a7['vram_max'] == 0.29 and a7['vram_met'] is False and a7['sign_met'] and a7['misses_met']
+    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
+
+
+def test_no_arm_adopted_when_each_misses_one_condition(tmp_path):
+    at_line = [0.237] * 17 + [0.28125]                                    # equal to E3's on one row: not below
+    rows = _verdict_rows(dict(A6=18, A7=18, A8=12), dict(A6=0.25, A7=at_line, A8=0.2), dict(A6=3.0, A7=1.0, A8=1.0))
+    rep, out = _verdict(tmp_path, rows)
+    v = rep['verdict']['arms']
+    assert v['A6']['misses_met'] is False                                # 3.0 > the bf16 bound 2.685, though <= 5.05
+    assert v['A7']['vram_met'] is False                                  # < is strict
+    assert v['A8']['sign_met'] is False and v['A8']['wins'] == 12
+    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
+
+
+def test_the_verdict_names_every_arm_tied_on_vram(tmp_path):
+    rows = _verdict_rows(dict(A7=14, A8=14), dict(A7=0.237, A8=0.237), dict(A7=2.0, A8=2.0))
+    rep, out = _verdict(tmp_path, rows)
+    assert rep['verdict']['adopted'] == ['A7', 'A8'] and 'Adopted: A7, A8' in out
+
+
+def test_the_verdict_skips_arms_that_did_not_run_and_keeps_n_unscaled(tmp_path):
+    rows = _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0), n=16)
+    rep, out = _verdict(tmp_path, rows)
+    assert set(rep['verdict']['arms']) == {'E3', 'A7'}
+    assert rep['verdict']['arms']['A7']['n'] == 16 and rep['verdict']['adopted'] == ['A7'] and '13/16' in out
+
+
+def test_amendment_3_the_tiered_arms_churn_bound_is_g1_at_a_bf16_page(tmp_path):
+    from phase1a.constants import PAGE_BYTES_BF16, g1_miss_budget
+    from phase1a.report import G1_BUDGET
+    bf16 = g1_miss_budget(PAGE_BYTES_BF16)
+    assert ablation.G1_BF16 == bf16 == pytest.approx(2.685, abs=1e-3)
+    below = math.nextafter(bf16, 0.0)
+    rows = _verdict_rows(dict(A6=18, A7=18, A8=18), dict(A6=0.25, A7=0.237, A8=0.236), dict(A6=4.0, A7=bf16, A8=below))
+    rep, out = _verdict(tmp_path, rows)
+    v = rep['verdict']['arms']
+    assert G1_BUDGET > 4.0 > bf16 and v['A6']['misses_met'] is False     # between 2.685 and 5.05: not met
+    assert v['A7']['misses_met'] is True and v['A8']['misses_met'] is True   # at the bound and just below it: met
+    assert {v[a]['misses_budget'] for a in ('A6', 'A7', 'A8')} == {bf16}
+    assert rep['verdict']['adopted'] == ['A8']
+    line = next(ln for ln in out.splitlines() if ln.startswith('A6 ') and 'VRAM' in ln)
+    assert f'<= {bf16:.3f} bf16 pages' in line and f'G1 {G1_BUDGET} q8_0 pages' in line and line.endswith('not met')
+
+
+def test_vram_frac_at_128k_recomputes_the_a3_budget_for_a6b_and_a7b():
+    # round-3 review: A6b / A7b take A3's M, which grows with T: a3_m(131,072) = ceil(0.20·131,072 / 64) - 17 = 393 pages
+    kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
+    assert ablation.a3_m(131_072, 1_024) == 393 and ablation.a3_m(37_236, 1_024) == 100
+    a7b = ablation.vram_frac('A7b', 37_236, 100, **kw)                      # the row's m, 100, is not held at 128K
+    assert a7b == pytest.approx((16 * (1_140 + 393 * 64) + 2.5 * (131_072 - 1_140)) / (16 * 131_072))
+    assert a7b == pytest.approx(0.355483, abs=1e-6) and a7b > ablation.Q4_FRAC
+    a6b = ablation.vram_frac('A6b', 37_236, 100, **kw)
+    assert a6b == pytest.approx((16 * (1_140 + 393 * 64) + 4.5 * (131_072 - 1_140)) / (16 * 131_072))
+    assert a6b == pytest.approx(0.479396, abs=1e-6)
+    assert ablation.vram_frac('A7', 37_236, 32, **kw) == pytest.approx(0.179214, abs=1e-6)   # the fixed M 32 stays
+    assert ablation.vram_frac('A7b', 37_236, 100, P=64, sink=64, w_recent=1_024) == pytest.approx(0.3540, abs=1e-4)
+
+
+def test_the_verdict_notes_a_row_count_other_than_the_registered_18(tmp_path):
+    _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0), n=16), name='n16')
+    line = next(ln for ln in out.splitlines() if ln.startswith('A7 ') and 'VRAM' in ln)
+    assert '13/16 met' in line and 'n = 16, not the registered 18' in line
+    _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0)), name='n18')
+    assert 'not the registered' not in out

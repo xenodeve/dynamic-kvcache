@@ -208,3 +208,67 @@ readout says "selected share"; the selected pages alone are `a3_share` less (sin
 | ablation | 345 s per question for 7 arms ≈ 49 s per arm; 8 arms × 18 = 118 min × 1.25 | 150 |
 
 `max_minutes` 240; `max_cu` 10.92 = 2.73 × 240 / 60.
+
+### The q4-shadow selector arms (#101)
+
+Three arms added behind the same seam, on the same 18 rows, E1 the reference:
+- **E3S:** A4 at M = 0. The sink and the tail stay bf16, and every eligible token comes from the q4_0 shadow. It is E3 with only the sink and tail kept exact, so it isolates that difference.
+- **A6:** A4, except that the top-M pages are chosen by page mass of attention against the q4 mix. In that mix the sink and the tail come from the cache and the eligible tokens from the shadow. The selected pages are then re-read in bf16, as in A4. P 64, M 32.
+- **A6b:** A6 at A3's per-question budget.
+
+The scope change adds a resident shadow smaller than q4, because A4 / A6 keep a q4 shadow of every eligible token and so sit at or above E3's VRAM:
+- **q2g64** (`quant.q2g64`): asymmetric 2-bit, groups of 64 values, an fp16 min and an fp16 step per group, 2.5 bits a value. It is not a llama.cpp kind and not in `quant.KINDS`, so E2 / E3 / E6 / E7 cannot take it.
+- **A7:** A6 with the q2g64 shadow, for the selection and for the cold rows. P 64, M 32.
+- **A7b:** A7 at A3's per-question budget.
+- **A8:** A7's selection, with the unselected eligible pages dropped, as in A5. The shadow only selects. It measures whether the cold rows matter at 2 bits.
+
+**Running #101.** It reuses `plan-ablation.json`, so the restore must not pick up #99's packs:
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pulled C:/Strata-exp/dkv-p1a/run-a11d-dev --local C:/Strata-exp/dkv-p1a/run-ablation-2 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-2.json
+# then set "ARMS": "E3,E3S,A4,A6,A7,A7b,A8" in the ablation-smoke and ablation stages' env of plan-run-ablation-2.json, and run the driver on it
+```
+
+- The run's arm set is `ARMS=E3,E3S,A4,A6,A7,A7b,A8`: the priority set plus A8, 8 decodes (E1 included), about 126 min for 18 questions, inside the stage's 150. The stages sum 5 + 60 + 15 + 150 = 230 of max_minutes 240.
+
+- `--pulled` lists only `run-a11d-dev`, the development gen, cont and census packs that `ablation-smoke` needs (`need setup census-dev`).
+- Never list a #99 pull folder in `--pulled`: `run-ab1a`, `run-ab1b`, or `run-ablation-1` (the plan's own `local`). `run-ab1a` holds #99's final `ablation-smoke.tar.gz`. `resume-plan` uploads it, setup restores its `ablation-smoke.ok`, and the smoke then exits "nothing to run" on #99's arms. A partial `ablation` pack of #99's would make `commit_once` refuse at this commit.
+- `--local` is a new folder. Packs are named `<stage>.tar.gz` inside the `--local` folder, so a new folder leaves #99's packs where they are.
+- On the VM, `--out $O/ablation` is inside the new session's `/content/dkv-out`, which holds only what setup restored from the uploads.
+
+**Cutting the arms.** Set `"ARMS": "E3,E3S,A4,A6,A7,A7b,A8"` (the run's set: the priority set plus A8) in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
+- E1 always runs, as the reference.
+- A question already written without a requested arm is refused, not merged. `vm.sh` always writes to `--out $O/ablation`, so a new arm set needs a fresh `--local` run folder and a new plan copy that points at it.
+- Set `ARMS` in both the `ablation-smoke` and `ablation` stages' `env` of the run's plan copy. With `ARMS` unset, `ablation-smoke` decodes all 14 at T ≈ 37K, about 13-14 min of its 15.
+
+**The summary.** A summary holds only the arms that ran. `a3_M` is always recorded, and `a3_share` is `null` unless A3 ran.
+- `vram_frac` per arm: resident KV bits / (16·T) at the row's T (`ablation.vram_frac`). E3 is 0.28125. A shadow-selected arm counts its sink and tail in bf16, its eligible tokens at the shadow's bits, and the bf16 staging of its M pages.
+- At T 37,236 (`ablation.vram_frac`; P 64, sink 64, W 1,024; A6b / A7b at a3_M 100): E3 0.28125, A7 0.2371 (below q4), A8 0.2371, E3S 0.3033, A7b 0.3540, A6 0.3583, A6b 0.4751, A4 1.2726.
+- `vram_frac_128k`, the same rows at T 131,072: E3 0.28125, A7 0.1792, A8 0.1792, E3S 0.2875, A6 0.3031, A7b 0.3555, A6b 0.4794, A4 1.2788. A6b / A7b take A3's M at 128K, a3_m = 393 pages, not the row's 100.
+- Summaries written before #101 (#99's run-ab1a / run-ab1b) carry no `vram_frac` and fail the schema now, so they are re-read at #99's harness, 433df39.
+
+**Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05), with yes / no for "<= G1 (5.05 q8_0 pages)" and for "<= bf16-page equivalent": G1's formula at a bf16 page (`constants.PAGE_BYTES_BF16`, 262,144 B against q8_0's 139,264), 2.685 pages per layer-step, since the tiered arms fetch bf16 pages. The table is CONTEXT, not a gate; the verdict applies the bf16-page bound (Amendment 3) and the report shows both values.
+
+**The report.**
+- An arm that did not run is skipped, and a ratio whose comparator did not run is omitted.
+- Rows that ran different arm sets (a mid-run `--arms` cut, #97) are read on the arms every row has. Each dropped arm gets one line: `<arm> dropped: ran on k of n rows, not on every row`. Rows with no arm in common are refused.
+- It adds the sign tests of A6, A6b, A7, A7b and A8 against E3S, and the median KL ratios A6 / A4, A7 / A6 and A7 / A4.
+- It prints, per arm, the median and the max `vram_frac` across questions and the median `vram_frac_128k`, flagged "below q4 on every row" when the max is under E3's 0.28125.
+- `vram_frac_128k` (Amendment 2): the same arm at T 131,072, with the row's sink + tail tokens and M·P staging kept in bf16 and only the shadow or KV part grown; A6b / A7b's M is A3's budget recomputed at 131,072. A7 at the T 37,236 row: 0.1792.
+- **The verdict (Amendment 2), the only adoption reading.** For every arm that ran except E3S, it prints three conditions with their numbers, each met / not met: VRAM, the max `vram_frac` over rows < 0.28125; the sign test against E3S, wins ≥ 13 of n rows (n as it is, not rescaled); the median across questions of the per-question mean misses ≤ 2.685 bf16 pages, G1 at the bf16 page the tiered arms fetch (Amendment 3; `ablation.G1_BF16`; the line also shows G1's 5.05 q8_0 pages; no churn record: not met). Then `Adopted: <arm>`: of the arms meeting all three, the lowest median `vram_frac`, every arm tied there named, or `Adopted: none`.
+- A6 within 1.25× of A4 (median KL) is printed as context only.
+
+**Time estimate.**
+- Measured on the #99 L4 run: `ablation olympiadbench-2152 T=34353 seconds=420.6 peak_gb=15.60` for 8 decodes (E1 + 7 arms). That is about 52.6 s per decode at T 34K.
+- Every row below counts one 52.6 s decode per arm, E1 included. That assumes a selection pass against a shadow mix costs what the oracle's dense pass costs, and that A6b / A7b at A3's larger M cost what M 32 costs.
+
+| `ARMS` | decodes (E1 + arms) | per question | 18 questions | vs the stage's 150 min |
+|---|---|---|---|---|
+| `E3,E3S,A4,A6,A7,A7b` (priority) | 7 | 368 s | 110 min | within |
+| priority + `A8` | 8 | 421 s | 126 min | within |
+| priority + `A8,A6b` | 9 | 473 s | 142 min | within, 8 min spare |
+| unset (every arm) | 14 | 736 s | 221 min | **over by 71 min** |
+
+- With `ARMS` unset the CLI runs every arm, and the stage overruns its 150-minute budget. The #101 run MUST set `ARMS`, to the priority set or one of the two rows below it. `plan-ablation.json` sets no `ARMS`, so set it in the run's copy.
+- On the CPU tiny model (T 4,064, 64 steps, P 64, M 32, best of 3, 4 threads), relative to A4: A6 1.06×, A7 1.07×, A7b 1.04× (M 11 at this T), A8 1.01×, E3S 0.97×. A7 / A8 add no cost that the table's per-decode count misses.

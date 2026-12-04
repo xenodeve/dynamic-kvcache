@@ -40,12 +40,15 @@ REPLAY = {
     'window_start': _INT, 'window_end': _INT, 'l_bin': _STR, 'w_recent': W_RECENTS, 'kl_mean': (dict,), 'kl_p99': (dict,),
     'misses_mean': (dict,), 'harness_commit': _STR, 'build': _STR, 'card': _STR, 'invariants': (dict,),
 }
-# #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only
-ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5')
+# #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only; #101 adds E3S, A6, A6b.
+# A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
+ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8')
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
-    'a3_M': _INT, 'a3_share': _FLOAT, 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
+    'a3_M': _INT, 'a3_share': _opt(_FLOAT), 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
+    'vram_frac': (dict,),                # #101: per arm that ran, resident KV bits / (16·T)
+    'vram_frac_128k': (dict,),           # #101 Amendment 2: the same at T 131,072, the row's fixed bf16 part kept
 }
 
 
@@ -91,11 +94,27 @@ def validate_replay(rec):
     return rec
 
 
+CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8')   # #101: shadow-selected arms with M > 0, whose churn is recorded
+CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
+
+
+def churn_keys(arm):
+    return tuple(f'{arm.lower()}_misses_{s}' for s in CHURN_STATS)
+
+
 def validate_ablation(rec):
-    _check(rec, ABLATION, 'ablation summary')
-    for k in ('kl_mean', 'kl_p99'):
-        if set(rec[k]) != set(ABLATION_ARMS):
-            raise ValueError(f'ablation summary: {k} keys {sorted(rec[k])} are not {ABLATION_ARMS}')
+    km = rec.get('kl_mean') if isinstance(rec, dict) else None
+    churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
+    _check(rec, {**ABLATION, **churn}, 'ablation summary')
+    arms = set(rec['kl_mean'])
+    if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms \
+            or set(rec['vram_frac_128k']) != arms:
+        raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])}, kl_p99 keys {sorted(rec['kl_p99'])}, "
+                         f"vram_frac keys {sorted(rec['vram_frac'])} and vram_frac_128k keys {sorted(rec['vram_frac_128k'])} "
+                         f'are not one non-empty subset of {ABLATION_ARMS}')
+    for k in ('vram_frac', 'vram_frac_128k'):
+        if not all(isinstance(v, float) for v in rec[k].values()):
+            raise ValueError(f'ablation summary: {k} {rec[k]} is not floats')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

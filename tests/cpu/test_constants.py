@@ -41,3 +41,11 @@ def test_the_continuation_cap_and_seed_are_their_own():
     # #91: the L4 replay limit less the longest prompt, rounded down to 1,024s; its own seed, CAP and SEED unchanged
     assert (C.CONT_CAP, C.CONT_SEED) == (43 * 1_024, 20_261_204)
     assert C.CONT_CAP > C.CAP and C.CONT_SEED != C.SEED
+
+
+def test_page_bytes_bf16_and_g1_at_a_bf16_page():
+    # #101 review: the tiered arms fetch bf16 pages, 64 tokens x 4 KV heads x (K, V) x 256 x 2 B
+    assert C.PAGE_BYTES_BF16 == 64 * 4 * 2 * 256 * 2 == 262_144
+    assert C.g1_miss_budget() == C.g1_miss_budget(C.PAGE_BYTES_Q8_0)                # the registered G1 is unchanged
+    assert C.g1_miss_budget(C.PAGE_BYTES_BF16) == pytest.approx(60e9 * 12.2e-3 * 0.10 / (13 * 8 * 262_144))
+    assert C.g1_miss_budget(C.PAGE_BYTES_BF16) == pytest.approx(2.685, abs=1e-3)
