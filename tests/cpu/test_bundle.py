@@ -1139,3 +1139,22 @@ def test_the_l4_smoke_stops_on_the_long_peak_check():
     check = smoke.index('long-peak', i)
     assert 'if [ "$CARD" = L4 ]' in smoke[i:check + 200]
     assert '> $O/STOP; exit 3' in smoke[check:check + 300]
+
+
+def test_the_101_resume_command_restores_only_the_development_packs(tmp_path):
+    """#101 reuses plan-ablation.json. A pull folder holding #99's ablation packs would restore its .ok files (the stages
+    exit "nothing to run" with #99's readout) or its partial packs (commit_once refuses): only run-a11d-dev, and a new
+    --local, so #99's pulls are never overwritten."""
+    import shlex
+    text = (COLAB / 'README.md').read_text(encoding='utf-8')
+    sec = text[text.index('### The q4-shadow selector arms (#101)'):]
+    cmd = next(ln for ln in sec.splitlines() if 'bundle.py resume-plan' in ln)
+    a = shlex.split(cmd)
+    pulled = a[a.index('--pulled') + 1:a.index('--local')]
+    local = a[a.index('--local') + 1]
+    assert [Path(x).name for x in pulled] == ['run-a11d-dev'] and a[a.index('--plan') + 1] == 'colab/plan-ablation.json'
+    assert Path(local).name not in ('run-ablation-1', 'run-ab1a', 'run-ab1b', 'run-a11d-dev')
+    assert 'run-ablation-1' in sec and 'run-ab1a' in sec and 'never' in sec.lower()
+    dev = _pulled(tmp_path / 'run-a11d-dev', 'gen-dev.tar.gz', 'cont-dev.tar.gz', 'census-dev.tar.gz')
+    new = B.resume_plan(_plan('plan-ablation.json'), [dev], tmp_path / Path(local).name)
+    assert not [r for _, r in new['uploads'] if 'resume-ablation' in r]

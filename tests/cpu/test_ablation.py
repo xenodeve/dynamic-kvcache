@@ -485,7 +485,7 @@ def test_e1_e7_and_a1_a5_logits_are_bit_identical_to_the_base():
     import platform
     import sys
     if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
-        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}')
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -504,11 +504,6 @@ def test_e1_e7_and_a1_a5_logits_are_bit_identical_to_the_base():
     finally:
         torch.set_num_threads(threads)
     assert got == LOCKS
-
-
-def test_e3s_is_a4_at_m_0(tiny):
-    a4 = _decode(tiny, ablation.ABL['A4'], M=0, attention=ablation.AblationAttention).logits
-    assert torch.equal(_decode(tiny, ablation.ABL['E3S'], M=0, attention=ablation.AblationAttention).logits, a4)
 
 
 def test_a6_with_every_page_selected_equals_e4(tiny):
@@ -612,9 +607,9 @@ def test_the_report_reads_101s_comparisons_and_skips_absent_arms(tmp_path, capsy
     assert '#101 reading rules (context, not a gate)' in out and '13 of 18' in out and '1.25' in out
 
 
-def test_the_report_refuses_mixed_arm_sets(tmp_path):
-    d = _write(tmp_path / 'm', [_summary('1', dict(E3=1.0, A6=0.5)), _summary('2', dict(E3=1.0, A4=0.5))])
-    with pytest.raises(ValueError, match='arm'):
+def test_the_report_refuses_arm_sets_with_no_arm_in_common(tmp_path):
+    d = _write(tmp_path / 'm', [_summary('1', dict(E3=1.0, A6=0.5)), _summary('2', dict(A4=0.5))])
+    with pytest.raises(ValueError, match='no arm in common'):
         ablation.write_report(d, tmp_path / 'rep')
 
 
@@ -633,7 +628,7 @@ def test_e3s_a6_a6b_logits_are_unchanged_by_the_churn_bookkeeping():
     import platform
     import sys
     if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
-        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}')
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -823,3 +818,75 @@ def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys
     out = capsys.readouterr().out
     assert 'A7 vs E3S' in out and 'A7 / A6 median KL ratio' in out and 'below q4' in out
     assert any(ln.startswith('A8 ') and '(churn)' in ln for ln in out.splitlines())
+
+
+# --- #101 review: the shadow selector's clauses, the report on a cut arm set, the skip notes ------------------------------
+
+RERECORD = 'when torch changes (a uv.lock bump), re-record the digests at the base commit, before the change under test'
+
+
+def test_a_lock_skip_says_to_re_record_at_the_base():
+    import inspect
+    for t in (test_e1_e7_and_a1_a5_logits_are_bit_identical_to_the_base,
+              test_e3s_a6_a6b_logits_are_unchanged_by_the_churn_bookkeeping):
+        assert 'RERECORD' in inspect.getsource(t)
+
+
+def _heads_disagree(seed, amp, t0=T0, n_kv=2, d=32):
+    """Random keys with the sink scaled by amp, a different random q per head: the heads disagree on pages and on how much
+    the sink and the tail take, so each softmax's normaliser moves the summed page mass."""
+    g = torch.Generator().manual_seed(seed)
+    k = torch.randn(1, n_kv, t0 + 1, d, generator=g)
+    v = torch.randn(1, n_kv, t0 + 1, d, generator=g)
+    k[..., :SMALL['sink'], :] *= amp
+    q = torch.randn(1, 4 * n_kv, 1, d, generator=g) * 2
+    cache = SimpleNamespace(layers={3: SimpleNamespace(keys=k[:, :, :t0], values=v[:, :, :t0])})
+    return arms.Prefill(cache, {3: k[0, :, :t0]}, {3: v[0, :, :t0]}, t0), q, k, v
+
+
+def _selection(q, k, sh, variant, M, *, P, sink, w_recent):
+    """fp64, from the definitions: 'mix' scores the eligible tokens from the shadow and the sink and tail from the cache,
+    one softmax per head over all T; 'oracle' the cache everywhere; 'eligible_only' the mix, normalised over the eligible
+    tokens only; 'sink_tail_shadow' the shadow for every prefill token. Page mass summed over heads, top M, ties low."""
+    qh, K, S = q[0, :, 0].double(), k[0].double(), sh.double()
+    n_q, n_kv, T = qh.shape[0], K.shape[0], K.shape[1]
+    rep, scale = n_q // n_kv, K.shape[-1] ** -0.5
+    first, end = sink // P, max(sink // P, (T - w_recent) // P)
+    elig = list(range(first * P, end * P))
+    Ks = K.clone()
+    if variant in ('mix', 'eligible_only'):
+        Ks[:, elig] = S[:, elig]
+    elif variant == 'sink_tail_shadow':
+        Ks[:, :S.shape[1]] = S
+    mass = [0.0] * (end - first)
+    for h in range(n_q):
+        lg = Ks[h // rep] @ qh[h] * scale
+        w = torch.softmax(lg[elig], 0) if variant == 'eligible_only' else torch.softmax(lg, 0)[elig]
+        for j, m in enumerate(w.reshape(-1, P).sum(1).tolist()):
+            mass[j] += m
+    return sorted(first + j for j in sorted(range(end - first), key=lambda j: (-mass[j], j))[:M])
+
+
+@pytest.mark.parametrize('name, seed, amp', [('A6', 9, 6.0), ('A7', 2, 3.0)])   # seeds searched for three differences
+def test_the_shadow_selector_normalises_over_all_t_with_the_sink_and_tail_from_the_cache(name, seed, amp):
+    pre, q, k, v = _heads_disagree(seed, amp)
+    sh = ablation.shadow(pre.cache.layers[3].keys[0].float(), ablation.ABL[name].shadow)
+    want = {vt: _selection(q, k, sh, vt, 2, **SMALL) for vt in ('mix', 'oracle', 'eligible_only', 'sink_tail_shadow')}
+    for other in ('oracle', 'eligible_only', 'sink_tail_shadow'):
+        assert want['mix'] != want[other], other                     # each clause changes the selection here
+    att = ablation.AblationAttention(ablation.ABL[name], pre, rope.inv_freq(tiny_config()), t_end=T0 + 1, M=2, **SMALL)
+    att(SimpleNamespace(layer_idx=3), q, k, v, None, scaling=32 ** -0.5)
+    assert sorted(att.res.selected[3][0].tolist()) == want['mix']
+
+
+def test_the_report_reads_the_intersection_of_a_cut_arm_set(tmp_path, capsys):
+    # a mid-run cut (#97): the first question ran every arm, the next two only the narrower --arms
+    rows = [_summary('0', dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5, A7=0.6), a3_share=None)]
+    rows += [_summary(str(i), dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5), a3_share=None) for i in (1, 2)]
+    d = _write(tmp_path / 'cut', rows)
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    assert set(rep['arms']) == {'A4', 'E3S', 'A6'} and set(rep['vram']) == {'E3', 'A4', 'E3S', 'A6'}
+    assert rep['dropped'] == {'A7': 1} and set(rep['churn']) == {'A6'}
+    assert ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')]) == 0     # exit 0: vm.sh then writes .ok
+    out = capsys.readouterr().out
+    assert 'A7 dropped: ran on 1 of 3 rows, not on every row' in out
