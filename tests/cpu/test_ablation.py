@@ -279,7 +279,8 @@ def _kl(e3, e4, a):
 
 
 def test_the_report_reads_the_registered_readout(tmp_path):
-    rows = [_summary('1', _kl(1.0, 2.0, 0.5), 0.2), _summary('2', _kl(1.0, 4.0, 2.0), 0.3), _summary('3', _kl(2.0, 2.0, 1.0), 0.4)]
+    rows = [_summary('1', _kl(1.0, 2.0, 0.5), 0.2), _summary('2', _kl(1.0, 4.0, 2.0), 0.3),
+            _summary('3', _kl(2.0, 2.0, 1.0), 0.4)]
     for r in rows:
         (tmp_path / f"olympiadbench-{r['id']}.json").write_text(json.dumps(r))
     rep = ablation.write_report(tmp_path, tmp_path / 'rep')

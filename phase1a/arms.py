@@ -174,12 +174,13 @@ def prefill(model, tokens, t0) -> Prefill:
 
 
 def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True,
-           keep_kv=False, logger=None) -> Result:
+           keep_kv=False, logger=None, attention=ArmAttention) -> Result:
     """Teacher-forced decode on a copy of the prefill cache: step i feeds the input at position t0 + i, so the window is
-    input positions [t0, t0 + steps) (plan D: t0 = window_start); logits[i] is the prediction after position t0 + i."""
+    input positions [t0, t0 + steps) (plan D: t0 = window_start); logits[i] is the prediction after position t0 + i.
+    `attention` is the class constructed for the arm (#99: the ablation's subclass); the default is E1-E7's."""
     inv = rope.inv_freq(model.config)
-    att = ArmAttention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M, check=check,
-                       keep_kv=keep_kv, logger=logger)
+    att = attention(arm, pre, inv, t_end=pre.t0 + steps, P=P, sink=sink, w_recent=w_recent, M=M, check=check,
+                    keep_kv=keep_kv, logger=logger)
     name = register_attention(att)
     old = model.config._attn_implementation
     model.config._attn_implementation = name

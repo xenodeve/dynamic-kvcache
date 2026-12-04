@@ -24,7 +24,8 @@ MARGIN_MIN = 10                    # the driver keeps 5 for its pulls and stop (
 DEV_CAPPED = 2                     # capped dev rows replayed in slice 5: slice 6's capped path (the largest T) runs on dev first
 REPORT_MIN = 3
 RESUMABLE = ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev', 'dev-read',
-             'replay-heldout', 'report', 'reread')   # in stage order (#91: both halves generated, then replayed on another card)
+             'replay-heldout', 'report', 'reread',   # in stage order (#91: both halves generated, then replayed on another card)
+             'ablation-smoke', 'ablation')           # #99: the root-cause ablation, from the development packs
 MEM_FRACTION = 0.9                 # of the card's memory: allocator slack and activations (a stated margin, not measured)
 
 
