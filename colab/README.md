@@ -337,7 +337,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 **Arms.** A6's design throughout: shadow-mass top-M selection at M 32, sink and tail bf16, the other eligible pages from the shadow.
 - **A6q:** A6 (q4_0 shadow) with the q8_0 refine, the control for the refine. Out of the run since #105 Amendment 1 (it cannot be adopted: over 0.28125 at every C); the code is unchanged and still runnable through `--arms`.
 - **A11:** k2v4. **A12:** k3v3. **A13:** k3v4. **A14:** k4v3. Each has the q8_0 refine.
-- **E1b:** dense bf16 again, its own decode through E1's arm and path (not a copy). KL(E1, E1b) per question is the run's noise floor; it may be exactly 0 on a deterministic card.
+- **E1b:** dense bf16 again, its own decode through E1's arm and path (not a copy). KL(E1, E1b) per question is the run's noise floor; it may be exactly 0 on a deterministic card. Scope: E1b measures only within-session decode nondeterminism (same prefill, same process). A floor of 0 does not clear the cross-session drift #103 saw on row 2846, where E3, E3S and A6 moved between harness versions with no change to their code.
 - A6q and A11-A14 log their selection (`sel_<arm>`) and record churn, as A6 does.
 
 **VRAM.** One formula: (16·(sink + tail) + b_shadow·eligible + b_refine·C·P) / (16·T). b_refine is 8.5 for a q8_0 refine and 16 for a bf16 one (`ablation.refine_bits`). The cache now simulates C ∈ {32, 48, 64, 96, 128, 256}, with warm-up ceil(C / M).
@@ -369,6 +369,7 @@ Computed (`ablation.vram_frac(cache=C, at=131072)`) at the T 37,236 row, 128K, C
   When every candidate that ran is cut or decided: "every candidate cut or decided: the run can stop".
 - **V vs K**: "K2V4 vs K3V3" (A11 / A12) and "K3V4 vs K4V3" (A13 / A14). Each line shows the median of the per-question KL ratios and the sign test, then names only which arm has the lower median KL.
 - #103's lines stay, when their arms ran.
+- #103's summaries (run-ad1a) predate the new `CACHE_C` (48 and 96 added) and fail the schema now, so they are re-read at #103's harness, 411d107.
 
 **Running #105.** A new `--local`, and only the development packs pulled:
 
