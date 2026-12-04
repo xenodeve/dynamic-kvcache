@@ -122,6 +122,18 @@ MIP work runs on this PC in parallel with DKV, and DKV may use both cards as lon
 - **Speed measurements run at high priority** (`--pool-priority 2 --process-priority 2` on Strata) in every arm (Strata).
 - **Everything runs in the background,** with no window on the developer's display (mip 567; Strata).
 - **Model-written code never runs bare on this PC** (mip 501-502).
+- **Delete what is no longer needed, periodically** (dev 2026-12-04, #95). On 2026-12-04 drive C: filled up (33 GB of
+  DKV dumps under `C:\Strata-exp\dkv-p1`, most already scored); in the same minute a Colab CLI `sessions.json` was
+  truncated to 0 bytes and a live session was lost to the CLI.
+  - **When:** after each result is recorded on its issue, at each phase boundary, and at session end; and at once when a
+    drive has under 40 GB free (`df -h /c /d`), before starting anything that writes large files.
+  - **Deletable:** a dump or intermediate (logits `.bin`/`.npz`, `.kld` bases, partial packs, superseded bundles, old
+    run folders) whose result is already recorded on the tracker with its score files kept, and that can be regenerated.
+  - **Never deleted:** model files, packs and GGUFs a pending gate still uses; oracle references that are costly to rebuild
+    (HF logits); score JSON and logs; anything a pending issue names; anything not DKV's (MIP's `mip-work`, the pagefile).
+    When unsure, keep it.
+  - **Record** what was deleted, its size and where its result lives, in `RESUME.md` (and on the issue when the files were
+    named there).
 
 ## 7. Reading and reporting a result (mip 504-532; dev 2026-11-01 to 2026-11-09) (adapted)
 
