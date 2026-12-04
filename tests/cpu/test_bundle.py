@@ -1259,3 +1259,12 @@ def test_the_105_readme_gives_the_time_and_the_vram_and_no_drop_rule():
     for rule in ('0.28125', '5.05', 'measurement problem first', 'within 2x', 'K2V4 vs K3V3', 'K3V4 vs K4V3',
                  'the run can stop'):
         assert rule in sec, rule
+
+
+def test_the_105_readme_scopes_e1b_and_names_the_103_reread_commit():
+    sec = _sec_105()
+    e1b = sec[sec.index('- **E1b:**'):]
+    e1b = e1b[:e1b.index('\n- ')]
+    for want in ('within-session', 'same prefill', 'same process', 'cross-session', '2846'):
+        assert want in e1b, want                       # a 0 floor does not clear #103's cross-session drift on row 2846
+    assert '411d107' in sec and "#103's" in sec        # #103's summaries fail the new CACHE_C schema: re-read at 411d107
