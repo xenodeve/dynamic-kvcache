@@ -8,6 +8,11 @@
 (bf16), do `M` = 32 selected pages per layer carry attention well enough that DKV beats dense Q4 KV in logit KL, with
 few enough misses per step for the target configuration?
 
+**Goal raised (developer, 2026-12-05, #114).** Beating dense Q4 is necessary, not sufficient. Before a design goes to the
+plan-G gates and the held-out run, it must meet the worth-it bar: median KL ratio vs dense `q8_0` (E2) ≤ 1.5,
+`vram_frac` < 0.28125, and total memory `mem_total` (VRAM + RAM) ≤ 0.60 of bf16 (E2 is 0.53). Registered for the next
+round on #113 (Amendment 1); `CLAUDE.md` and `PRODUCT.md` carry the same bar.
+
 **Architecture:**
 1. Generate each question's answer once.
 2. Replay it teacher-forced in HF `transformers`: a dense prefill to the window start, then 512 single-token steps.

@@ -91,6 +91,12 @@ T ≈ 128K; that is the open question of #108.
 - **The q4 line is E3's 4.5 / 16 = 0.28125** (`Q4_FRAC`). DKV's target is KV VRAM below q4 KV ([#101 Am. 1][c101-am1]).
 - `vram_frac_128k` extrapolates to T = 131,072: the row's sink + tail and C stay fixed, and only the shadow part grows ([#101 Am. 2][c101-am2]). From #103 the VRAM condition is read at 128K, because at the dev rows' T the fixed bf16 parts ruled out every pair but one ([#103 Am. 1][c103-am1]). #108 reads it at the row's own T instead.
 
+### Total memory and the worth-it bar
+
+- `mem_total` = `vram_frac` + `ram_frac` (bits resident in RAM / (16 · T)), both computed. A12's RAM holds a full q8_0 copy (8.5 / 16 = 0.53), so its `mem_total` is ≈ 0.80, above dense q8_0 (E2, 0.53).
+- **The worth-it bar** (developer, 2026-12-05, #114; registered for #113 in [Amendment 1](https://github.com/xenodeve/dynamic-kvcache/issues/113#issuecomment-7425541644)): median KL ratio vs **E2** ≤ 1.5, `vram_frac` < 0.28125, and `mem_total` ≤ 0.60.
+- **No arm has met it.** E2 has no measured number yet, so no arm's KL vs E2 is known.
+
 ### Build label
 
 Every result names weights · engine · machine (`docs/agents/research.md` §7). Every replay here is **4B bf16 · HF

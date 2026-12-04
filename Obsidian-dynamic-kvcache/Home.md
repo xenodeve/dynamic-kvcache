@@ -4,6 +4,7 @@
 > One note = one memory. Unresolved `[[links]]` = memories worth writing.
 
 ## feedback — how agents should work here
+- [[total-memory-bar]] — a design is worth it only with KL near q8 (E2), VRAM < q4 and VRAM+RAM ≤ ~q8; A12's full q8 RAM copy fails
 - [[gpu-shared-with-mip]] — MIP runs in parallel on the PC; check `nvidia-smi` before any GPU use
 
 ## project — ongoing goals / constraints not derivable from the code

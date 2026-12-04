@@ -6,6 +6,14 @@
 
 ---
 
+## The worth-it bar recorded for every agent (2026-12-05), branch `docs/114-worth-it-bar`
+
+**Goal:** #114. The developer's bar: KL near dense q8_0 (E2, median ratio ≤ 1.5), VRAM below q4, and total memory (VRAM + RAM) ≤ 0.60 of bf16. A12's full q8_0 RAM copy (`mem_total` ≈ 0.80) fails it.
+
+**Shipped:** the bar in `CLAUDE.md` (North star), `PRODUCT.md` (EN, TH), the Phase -1A plan's goal, `docs/benchmarks.md` (method: `mem_total`, E2 comparator) and the vault note `total-memory-bar`. It is registered for the next round on #113 Amendment 1, which adds A20 (residual refine, `mem_total` ≈ 0.58).
+
+**Verified:** `sh scripts/check-docs.sh` → ok. Docs only.
+
 ## #108 PR 2: GPU prefill check, the Design C cause, CAP_LONG 25,000 from the pilot (2026-12-05), branch `feat/108-pr2-prefill-check`
 
 **Goal:** #108. This PR addresses the #109 review's majors and sets CAP_LONG from the pilot. The pilot readout is #108 comment 7420045137.

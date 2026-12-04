@@ -1,0 +1,22 @@
+---
+name: total-memory-bar
+description: a DKV design is worth it only with KL near q8 (E2), VRAM below q4, and VRAM+RAM about q8 or less
+type: feedback
+---
+
+**Rule.** Judge every DKV design on three numbers together:
+- KL vs dense q8_0 (E2): median ratio ≤ 1.5;
+- `vram_frac` < 0.28125 (q4);
+- `mem_total` = VRAM + RAM fractions of bf16 ≤ 0.60 (E2 is 0.53).
+
+Beating q4 on KL alone is not the goal.
+
+**Why.** The developer, 2026-12-05: A12 keeps a full q8_0 copy in RAM beside a 3.5-bit VRAM shadow (`mem_total` ≈ 0.80, more than q8_0 dense), for quality the developer put at roughly Q5-Q6 (measured: ≈ 0.55× q4's KL; never compared with E2). "อยากดัน KL ให้น้อยที่สุดเพื่อให้มันใช้งานได้จริงและคุ้มค่ากับ Memory รวม".
+
+**How to apply.**
+- Report `mem_total` and KL vs E2 for every arm.
+- Remove redundancy before adding precision: a residual in RAM instead of a full copy (#113 Amendment 1, A20, `mem_total` ≈ 0.58).
+- A design goes to plan G and held-out only after some arm meets the bar.
+- Registered on #113 (comment 7425541644) and #114.
+
+Related: [[dkv-is-a-proposal]].
