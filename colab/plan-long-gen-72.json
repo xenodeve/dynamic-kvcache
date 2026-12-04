@@ -1,11 +1,11 @@
 {
- "session": "dkv-p1a-long",
+ "session": "dkv-p1a-long-gen-72",
  "gpu": "A100",
- "max_minutes": 520,
- "max_cu": 113.54,
+ "max_minutes": 240,
+ "max_cu": 52.4,
  "poll_s": 120,
  "rate_guess": 13.1,
- "local": "C:/Strata-exp/dkv-p1a/run-long-1",
+ "local": "C:/Strata-exp/dkv-p1a/run-long-gen-72-1",
  "new_wait_total_s": 5400,
  "uploads": [
   [
@@ -146,55 +146,10 @@
    "setup": true
   },
   {
-   "name": "gen-long",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-long",
-   "out": "/content/dkv-out/gen-long",
-   "budget_min": 300,
-   "env": {
-    "CARD": "A100",
-    "BATCH": "6",
-    "CONT_BATCH": "16",
-    "MIN_MIB": "70000",
-    "FIT": "stage",
-    "LONGBENCH": "1",
-    "ARMS": "E3S,E1b,A12"
-   }
-  },
-  {
-   "name": "census-long",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-long",
-   "out": "/content/dkv-out/census-long",
-   "budget_min": 5,
-   "env": {
-    "CARD": "A100",
-    "BATCH": "6",
-    "CONT_BATCH": "16",
-    "MIN_MIB": "70000",
-    "FIT": "stage",
-    "LONGBENCH": "1",
-    "ARMS": "E3S,E1b,A12"
-   }
-  },
-  {
-   "name": "ablation-long-smoke",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-long-smoke",
-   "out": "/content/dkv-out/ablation-long-smoke",
-   "budget_min": 20,
-   "env": {
-    "CARD": "A100",
-    "BATCH": "6",
-    "CONT_BATCH": "16",
-    "MIN_MIB": "70000",
-    "FIT": "stage",
-    "LONGBENCH": "1",
-    "ARMS": "E3S,E1b,A12"
-   }
-  },
-  {
-   "name": "ablation-long",
-   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-long",
-   "out": "/content/dkv-out/ablation-long",
-   "budget_min": 120,
+   "name": "gen-long-72",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh gen-long-72",
+   "out": "/content/dkv-out/gen-long-72",
+   "budget_min": 165,
    "env": {
     "CARD": "A100",
     "BATCH": "6",

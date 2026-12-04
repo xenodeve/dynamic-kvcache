@@ -175,7 +175,7 @@ def test_plan_uploads_cover_the_harness_flat(name):
 
 def test_every_plan_stage_has_a_branch_in_vm_sh():
     text = (COLAB / 'vm.sh').read_text(encoding='utf-8')
-    labels = {w for m in re.finditer(r'^([a-z|-]+)\)', text, re.M) for w in m.group(1).split('|')}
+    labels = {w for m in re.finditer(r'^([a-z0-9|-]+)\)', text, re.M) for w in m.group(1).split('|')}
     assert set(STAGES) <= labels, sorted(set(STAGES) - labels)
 
 
@@ -188,7 +188,7 @@ def _branch(stage):
 
 
 def _needs(stage):
-    return {w for m in re.finditer(r'^\s*need ([a-z -]+?);', _branch(stage), re.M) for w in m.group(1).split()}
+    return {w for m in re.finditer(r'^\s*need ([a-z0-9 -]+?);', _branch(stage), re.M) for w in m.group(1).split()}
 
 
 @pytest.mark.parametrize('stage', STAGES[1:])

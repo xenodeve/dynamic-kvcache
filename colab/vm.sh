@@ -3,11 +3,11 @@
 # (mip-research scripts/colab/session_driver.py + vm_stages.py; colab/plan-a100.json, colab/plan-l4.json, colab/README.md).
 #   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | cont-dev | census-dev | gen-heldout |
 #                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread |
-#                        ablation-smoke | ablation | gen-long-pilot | gen-long | census-long | ablation-long-smoke |
-#                        ablation-long
-# #108: the long-context pool (LongBench v2, development rows only) on an A100 80 GB: plan-long-pilot.json runs the pilot,
-# plan-long.json generates (CAP_LONG required), takes the long census and runs the ablation; LONGBENCH=1 makes setup
-# assert LongBench v2 too.
+#                        ablation-smoke | ablation | gen-long-pilot | gen-long-118 | gen-long-72 | census-long |
+#                        ablation-long-smoke | ablation-long
+# #108: the long-context pool (LongBench v2, development rows only) on an A100 80 GB, each plan one VM session (<= 240 min):
+# plan-long-pilot.json the pilot; plan-long-gen-118.json and plan-long-gen-72.json one target each (CAP_LONG required);
+# plan-long-abl.json the long census and the ablation from both packs. LONGBENCH=1 makes setup assert LongBench v2 too.
 # #91: both halves are generated on an A100 80 GB (plan-a100.json, batch 40); each half's capped non-loop rows are continued
 # to CONT_CAP with their own seed (cont-*) before its census. The replay, the reading and the re-read run on an L4
 # (plan-l4.json) from the A100's packs; records keep their generation card.
@@ -326,23 +326,33 @@ ablation)   # #99: all 18 registered rows in this stage's own folder, fail-close
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 gen-long-pilot)   # #108: the first LONG_PILOT development rows of the 118K target in hash order, cap 131,072 - n_prompt;
-  # writes and prints the pilot summary (pilot-summary.txt), from which CAP_LONG is set for gen-long
+  # writes and prints the pilot summary (pilot-summary.txt), from which CAP_LONG is set for gen-long-118 and gen-long-72
   need setup; restored; rm -f $O/gen-long-pilot.ok; vram_on
   kernels_rec
   run $O/gen.log $LONGCTX pilot --model "$(model)" --out $O --batch-size $BATCH --card $CARD --card-gib $(card_gib)
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-gen-long)   # #108: per target (118K, then 72K) in hash order until 9 gated rows land in its bin or its rows run out
+gen-long-118)   # #108: the 118K target in hash order until 9 gated rows land in the decision bin or its rows run out; one
+  # session of its own (plan-long-gen-118.json), resumed by re-running that plan with its previous pull
   CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan from the pilot (#108)}
-  need setup; restored; rm -f $O/gen-long.ok; vram_on
+  need setup; restored; rm -f $O/gen-long-118.ok; vram_on
   kernels_rec
   run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
-    --card-gib $(card_gib)
+    --target 118000 --card-gib $(card_gib)
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-census-long)   # #108: the long census (CPU): the gate, the bins by T = think_end, the first 9 gated rows per bin registered
-  need gen-long; restored; rm -f $O/census-long.ok
-  run $O/census.log $LONGCTX census --gen-long $OUT/gen-long --out $O/census
+gen-long-72)   # #108: the 72K target until 9 gated rows land in the context bin; plan-long-gen-72.json, as gen-long-118
+  CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan from the pilot (#108)}
+  need setup; restored; rm -f $O/gen-long-72.ok; vram_on
+  kernels_rec
+  run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
+    --target 72000 --card-gib $(card_gib)
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+census-long)   # #108: the long census (CPU): the gate, the bins by T = think_end, the first 9 gated rows per bin registered;
+  # both targets' packs restored by setup (plan-long-abl.json)
+  need gen-long-118 gen-long-72; restored; rm -f $O/census-long.ok
+  run $O/census.log $LONGCTX census --gen-long $OUT/gen-long-118 $OUT/gen-long-72 --out $O/census
   ok ;;
 ablation-long-smoke)   # #108: E1 and the plan's ARMS on the longest registered long row first (T up to 131,072): its peak
   need setup census-long; restored; rm -f $O/ablation-long-smoke.ok; vram_on

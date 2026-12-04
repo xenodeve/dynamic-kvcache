@@ -12,8 +12,8 @@
 - `target_of()`: 118K when the uncut prompt has at least 118,000 tokens, else 72K at 72,000, else the row is not used.
 
     python -m phase1a.longctx pilot --model PATH --out DIR --card C --batch-size B [--card-gib G]
-    python -m phase1a.longctx gen --model PATH --out DIR --card C --batch-size B --cap-long N [--card-gib G]
-    python -m phase1a.longctx census --gen-long DIR --out DIR
+    python -m phase1a.longctx gen --model PATH --out DIR --card C --batch-size B --cap-long N [--target T] [--card-gib G]
+    python -m phase1a.longctx census --gen-long DIR [DIR ...] --out DIR
 """
 import argparse
 import statistics
@@ -288,11 +288,12 @@ def pilot_summary(recs):
     return lines
 
 
-def run_gen(model, tokenizer, rows, *, out, batch_size, card, cap_long, log=print):
-    """Per target, 118K then 72K: its rows in hash order, generated in fixed batches until LONG_PER_BIN gated rows land in
-    its bin or its rows run out, cap min(cap_long, LONG_T_MAX - n_prompt); resumable as generate_rows is."""
+def run_gen(model, tokenizer, rows, *, out, batch_size, card, cap_long, targets=LONG_TARGETS, log=print):
+    """Per target of `targets` (default both), 118K then 72K: its rows in hash order, generated in fixed batches until
+    LONG_PER_BIN gated rows land in its bin or its rows run out, cap min(cap_long, LONG_T_MAX - n_prompt); resumable as
+    generate_rows is. colab's gen-long-118 and gen-long-72 each run one target, in a session of its own."""
     prompts = list(long_prompts(tokenizer, rows, log=log))
-    for target in sorted(LONG_TARGETS, reverse=True):
+    for target in sorted(targets, reverse=True):
         mine = [(q, ids) for q, t, ids in prompts if t == target]
         b = TARGET_BIN[target]
 
@@ -327,8 +328,8 @@ def _weights(model):
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
 
-def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights):
-    """pilot | gen | census; see colab/vm.sh's gen-long-pilot, gen-long and census-long."""
+def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights, run=None):
+    """pilot | gen | census; see colab/vm.sh's gen-long-pilot, gen-long-118, gen-long-72 and census-long."""
     ap = argparse.ArgumentParser(prog='python -m phase1a.longctx', description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
     for name in ('pilot', 'gen'):
@@ -342,12 +343,21 @@ def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights):
         if name == 'gen':
             p.add_argument('--cap-long', type=_positive, required=True,
                            help='required, no default: the generated-token cap of the 72K target (the pilot sets it)')
+            p.add_argument('--target', type=int, choices=LONG_TARGETS, default=None,
+                           help='generate this target only (one session each); default: both')
     p = sub.add_parser('census')
-    p.add_argument('--gen-long', required=True, help="gen-long's folder: t<target>/gen/longbench2-dev.jsonl")
+    p.add_argument('--gen-long', required=True, nargs='+',
+                   help="the generation stages' folders (each t<target>/gen/longbench2-dev.jsonl); a target in one only")
     p.add_argument('--out', required=True)
     a = ap.parse_args(argv)
     if a.cmd == 'census':
-        cen = build_census({t: read_target(a.gen_long, t) for t in LONG_TARGETS}, lambda r: np.load(r['tok']))
+        by_target = {}
+        for t in LONG_TARGETS:
+            found = [d for d in a.gen_long if read_target(d, t)]
+            if len(found) > 1:
+                raise SystemExit(f'target {t} is generated in more than one folder: {found}')
+            by_target[t] = read_target(found[0], t) if found else []
+        cen = build_census(by_target, lambda r: np.load(r['tok']))
         path = census.write_census(cen, a.out, POOL, 'dev')
         print(f"{path}: {cen['reason']}; gate_ids {cen['gate_ids']}")
         return 0
@@ -363,7 +373,8 @@ def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights):
     if a.cmd == 'pilot':
         run_pilot(model, tokenizer, rows, **kw)
     else:
-        run_gen(model, tokenizer, rows, cap_long=a.cap_long, **kw)
+        (run or run_gen)(model, tokenizer, rows, cap_long=a.cap_long,
+                         targets=LONG_TARGETS if a.target is None else (a.target,), **kw)
     return 0
 
 

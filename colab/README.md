@@ -430,20 +430,46 @@ Registered on #108 before any run. Development rows only: LongBench v2's held-ou
    - the misses with the warm-up excluded.
 6. With no design C: "smallest C meeting misses: <c>, vram_frac <x>".
 
+Four plans, each one VM session (max_minutes <= 240, a Colab VM's deadline), on an A100 80 GB through the colab80
+stand-in. The two generation plans can run at once on two accounts. Each target has its own stage (`gen-long-118`,
+`gen-long-72`), so each has its own pack name, and the ablation plan restores both packs.
+
 ```sh
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
-# the pilot, a fresh local folder (the plan's "local": run-long-pilot-1); the 80 GB card through the colab80 stand-in
+# 1. the pilot, a fresh local folder (the plan's "local": run-long-pilot-1)
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-pilot.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
-# the main run, once the pilot has set CAP_LONG (#108 PR 2): a copy of plan-long.json with "CAP_LONG" in every stage's env and
-# a fresh "local" (run-long-1); no pull of the pilot is uploaded (gen-long generates its own rows)
-python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-1.json \
+# 2. once the pilot has set CAP_LONG (#108 PR 2): each target in its own session, in parallel. A copy of each plan with
+#    "CAP_LONG" in every stage's env and a fresh "local" (run-long-gen-118-1, run-long-gen-72-1); no pilot pull is uploaded
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-gen-118-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-gen-72-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# 3. a target cut before 9 gated rows landed in its bin: the same plan again, resumed from its own earlier pulls (oldest
+#    first); set CAP_LONG in the written copy as in step 2
+uv run python colab/bundle.py resume-plan --plan colab/plan-long-gen-118.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-gen-118-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-gen-118-2.json
+# 4. both targets finished: the census and the ablation, from both generation pulls
+uv run python colab/bundle.py resume-plan --plan colab/plan-long-abl.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-1 C:/Strata-exp/dkv-p1a/run-long-gen-72-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-abl-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-abl-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-abl-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 ```
 
+**How a generation stage resumes.**
+- `resume-plan` uploads the newest final pack of the stage, or else the newest partial one, and setup restores it into
+  `/content/dkv-out/gen-long-<target>/`.
+- A restored `.ok` means the stage finished, and nothing runs.
+- Otherwise `longctx gen` continues through `generate_rows`. Every batch whose ids are all recorded is skipped. The torn
+  last line of a partial pack is dropped, so its batch is generated again with the same seed and batch size.
+- Generation stops once 9 gated rows are in the bin. A different card or batch size is refused on resume.
+- `census-long` needs both stages' `.ok`, so it refuses to run while either target is unfinished.
+
 **`CAP_LONG` is required** and has no default.
-- `gen-long` stops with a nonzero exit before anything loads when it is unset or empty (`${CAP_LONG:?}` in vm.sh). `longctx gen` also refuses a missing, empty or non-positive `--cap-long`.
-- `plan-long.json` does not set it: the pilot's summary (`gen-long-pilot/pilot-summary.txt`) is what sets it.
+- `gen-long-118` and `gen-long-72` stop with a nonzero exit before anything loads when it is unset or empty (`${CAP_LONG:?}` in vm.sh). `longctx gen` also refuses a missing, empty or non-positive `--cap-long`.
+- The two generation plans do not set it: the pilot's summary (`gen-long-pilot/pilot-summary.txt`) is what sets it.
 - Each row's cap is min(CAP_LONG, 131,072 − n_prompt). For the 118K target that is at most 13,072.
 
 **The plans' settings.**
@@ -480,7 +506,8 @@ Assumed, not measured:
 | preflight | < 1 min | measured | 0.2 | 5 | 1.09 |
 | setup | 3–18 min | measured, plus LongBench v2's 177 MB download | 0.7–3.9 | 60 | 13.1 |
 | gen-long-pilot | ≈ 30 min | 6 × 1 min prefill + 13,072 × 87 ms (19.0 min) + ≤ 5 min tokenizing | 6.6 | 45 | 9.83 |
-| gen-long | ≈ 182 min | 118K: 3 × (6 + 19.0) = 75 min; 72K: 3 × (3.7 + 24,000 × 72 ms = 28.7) = 97 min; + ≤ 10 min tokenizing | 39.7 | 300 | 65.5 |
+| gen-long-118 | ≈ 85 min | 3 × (6 + 19.0) = 75 min + ≤ 10 min tokenizing | 18.6 | 165 | 36.03 |
+| gen-long-72 | ≈ 107 min | 3 × (3.7 + 24,000 × 72 ms = 28.7) = 97 min + ≤ 10 min tokenizing | 23.4 | 165 | 36.03 |
 | census-long | seconds | CPU | 0 | 5 | 1.09 |
 | ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load and 64 prefill chunks | 0.9 | 20 | 4.37 |
 | ablation-long | ≈ 54 min | 18 rows at mean T ≈ 102,500 (9 near 125K, 9 near 80K): (158 + 784) × 4/7 = 538 s a row; 18 × 538 s = 161 min on the L4, ÷ 3 = 54 min | 11.8 | 120 | 26.2 |
@@ -488,12 +515,22 @@ Assumed, not measured:
 Margins and plan totals:
 - **gen-long-pilot is one batch of 6**, so it is all or nothing. generate_rows writes the records when the batch ends, and
   a cut at 45 min loses all six rows. 45 is 1.5× the estimate.
-- **gen-long:** the 300 min hold 4 batches per target (4 × 25 + 4 × 32.4 + 10 = 239 min). That covers a rate down to about
-  0.4, before the stage is resumed.
+- **gen-long-118:** its 165 min hold 6 batches (6 × 25 + 10 = 160 min), so the stage covers a gated-and-in-bin rate down to
+  9 / 36 = 0.25 in one session.
+- **gen-long-72:** its 165 min hold 4 batches (4 × 32.4 + 10 = 140 min), a rate down to 9 / 24 = 0.375. Below either rate,
+  the same plan runs again, resumed.
 - **ablation-long:** the 120 min need a 1.35× A100 speed-up over the L4 line. It is resumable if the speed-up is less.
-- **plan-long-pilot.json:** 5 + 60 + 45 = 110, + 10 margin (`bundle.MARGIN_MIN`) = max_minutes 120. max_cu is 120 / 60 ×
-  13.1 = 26.2.
-- **plan-long.json:** 5 + 60 + 300 + 5 + 20 + 120 = 510, + 10 = max_minutes 520. max_cu is 520 / 60 × 13.1 = 113.54.
+
+Per plan. The estimate counts setup at its usual 3 min, plus 1 min for preflight. max_minutes is the stage budgets plus
+10 (`bundle.MARGIN_MIN`). max_cu is max_minutes / 60 × 13.1, rounded up.
+
+| plan | stages | estimate | budgets | max_minutes | max_cu |
+|---|---|---|---|---|---|
+| plan-long-pilot.json | preflight, setup, gen-long-pilot | ≈ 34 min (7.4 CU) | 5 + 60 + 45 = 110 | 120 | 26.2 |
+| plan-long-gen-118.json | preflight, setup, gen-long-118 | ≈ 89 min (19.4 CU) | 5 + 60 + 165 = 230 | 240 | 52.4 |
+| plan-long-gen-72.json | preflight, setup, gen-long-72 | ≈ 111 min (24.2 CU) | 5 + 60 + 165 = 230 | 240 | 52.4 |
+| plan-long-abl.json | preflight, setup, census-long, ablation-long-smoke, ablation-long | ≈ 62 min (13.5 CU) | 5 + 60 + 5 + 20 + 120 = 210 | 220 | 48.04 |
+| **total** | | ≈ 296 min (64.6 CU) | 780 | 820 | 179.04 |
 
 **The replay's prefill above 49,152 tokens** runs in 2,048-token chunks (`arms.PREFILL_CHUNK_ABOVE`, `arms.PREFILL_CHUNK`).
 - It uses an explicit bottom-right causal mask. Every earlier row (t0 ≤ 45,359) keeps the one-shot prefill.
