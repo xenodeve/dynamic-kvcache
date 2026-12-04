@@ -1817,18 +1817,33 @@ def test_rule_4s_misses_are_the_decision_bins_median_not_all_rows_and_not_the_me
     assert v['context'][48]['misses_median'] == 50.0 and v['first_misses']['context'] is None
 
 
-def test_without_rule_1_there_is_no_design_c_and_the_smallest_c_meeting_misses_is_printed():
+def test_without_rule_1_there_is_no_design_c_its_cause_is_named_and_rule_6_is_not_printed():
     rows, cache, _ = _rows_108(wins=12, dec=_bad_below(96), vrow={96: 0.3, 128: 0.27})
     v, out = _v108(rows, cache)
     assert v['rule1'] is False and v['rule4_pass'] == [128, 160, 192, 224, 256] and v['design_c'] is None
-    assert 'Design C: none' in out.splitlines()
-    assert 'smallest C meeting misses: 96, vram_frac 0.3000' in out
+    assert 'Design C: none: rule 1 not met' in out.splitlines()
+    assert 'smallest C meeting misses' not in out                       # rule 6 reads only a rule-4 failure
+
+
+def test_with_rule_1_and_no_c_passing_rule_4_the_cause_and_the_smallest_c_meeting_misses_are_printed():
+    rows, cache, _ = _rows_108(dec=_bad_below(96), vrow={c: 0.3 for c in schema.CACHE_C})
+    v, out = _v108(rows, cache)
+    assert v['rule1'] is True and v['rule4_pass'] == [] and v['design_c'] is None
+    assert 'Design C: none: no C passes rule 4' in out.splitlines()
+    assert 'smallest C meeting misses: 96, vram_frac 0.3000' in out.splitlines()
 
 
 def test_no_c_meeting_misses_prints_none():
     rows, cache, _ = _rows_108(dec={c: 9.0 for c in schema.CACHE_C})
     v, out = _v108(rows, cache)
-    assert v['design_c'] is None and 'smallest C meeting misses: none' in out
+    assert v['design_c'] is None and 'Design C: none: no C passes rule 4' in out.splitlines()
+    assert 'smallest C meeting misses: none' in out.splitlines()
+
+
+def test_a_design_c_prints_no_cause_and_no_rule_6_line():
+    rows, cache, _ = _rows_108(dec=_bad_below(64))
+    _, out = _v108(rows, cache)
+    assert 'Design C: 64' in out.splitlines() and 'Design C: none' not in out and 'smallest C meeting misses' not in out
 
 
 def test_rule_1_counts_wins_over_all_rows_and_notes_an_n_other_than_18():
@@ -1842,7 +1857,8 @@ def test_a_tripped_noise_floor_within_2x_of_e3s_fails_rule_1_closed():
     # E1b at 0.4 x E3S trips the floor; A12's median KL (0.5) is within 2x of E3S's (1.0)
     rows, cache, _ = _rows_108(kl={'E1b': lambda i: 0.4})
     v, out = _v108(rows, cache)
-    assert v['trusted'] is False and v['rule1'] is False and v['design_c'] is None and 'Design C: none' in out
+    assert v['trusted'] is False and v['rule1'] is False and v['design_c'] is None
+    assert 'Design C: none: rule 1 not met' in out.splitlines() and 'smallest C meeting misses' not in out
 
 
 def test_the_early_cut_at_more_than_5_losses():
@@ -1870,6 +1886,33 @@ def test_the_108_verdict_prints_for_longbench2_and_the_105_verdict_for_olympiad(
     rows, cache = _rows_105(dict(A12=14), dict(A12=(9, 4.0, 3.0, 2.0, 1.0, 1.0)))
     rep, out = _read(rows, cache)
     assert 'verdict_108' not in rep and '#108' not in out and 'Adopted:' in out
+
+
+def _write_108(d, rows, sel):
+    d.mkdir()
+    for r in rows:
+        (d / f"longbench2-{r['id']}.json").write_text(json.dumps(r))
+        np.savez_compressed(d / f"longbench2-{r['id']}.npz", kl=np.zeros(1), sel_A12=sel)
+
+
+def test_a_longbench2_report_json_has_the_108_verdict_and_no_103_105_verdict(tmp_path):
+    rows, _, _ = _rows_108()
+    _write_108(tmp_path / 's', rows, np.tile(np.arange(32, dtype=np.int16), (2, 2, 1)))
+    ablation.write_report(tmp_path / 's', tmp_path / 'r')
+    got = json.loads((tmp_path / 'r' / 'report.json').read_text())
+    assert 'verdict_108' in got and 'verdict' not in got
+
+
+def test_a_non_long_report_json_keeps_the_103_105_verdict_unchanged():
+    rows, cache = _rows_105(dict(A12=14, A11=12), dict(A12=(9, 4.0, 3.0, 2.0, 1.0, 1.0), A11=(9, 9, 9, 9, 9, 9)))
+    rep = ablation.build_report(rows, cache)
+    assert 'verdict_108' not in rep and 'noise_floor' not in rep                   # no E1b: nothing distrusted
+    ran = tuple(a for a in ablation.ORDER if all(a in r['kl_mean'] for r in rows))
+    want = ablation.verdict(rows, ran, cache)
+    got = json.loads(json.dumps(ablation._jsonable(rep)))
+    assert got['verdict'] == json.loads(json.dumps(dict(pairs={f'{a} C={c}': v for (a, c), v in want['pairs'].items()},
+                                                        adopted=[f'{a} C={c}' for a, c in want['adopted']])))
+    assert got['verdict']['adopted'] == ['A12 C=48']
 
 
 def test_the_misses_leave_out_step_0_end_to_end(tmp_path, capsys):
