@@ -1213,3 +1213,46 @@ def test_the_103_readme_gives_the_time_the_vram_and_the_rule():
     assert 'Amendment 1' in sec and 'vram_frac_128k' in sec and 'Adopted: <arm> C=<c>' in sec
     s101 = text[text.index('### The q4-shadow selector arms (#101)'):text.index('### KIVI-style shadows')]
     assert 'the only adoption reading' not in s101 and 'superseded by #103' in s101
+
+
+# --- #105: the q8_0 refine run -------------------------------------------------------------------------------------------
+
+ARMS_105 = 'E3,E3S,E1b,A6q,A11,A12,A13,A14'
+
+
+def _sec_105():
+    text = (COLAB / 'README.md').read_text(encoding='utf-8')
+    return text[text.index('### The q8_0 refine and 3- / 4-bit KIVI shadows (#105)'):]
+
+
+def test_the_105_resume_command_pulls_only_the_development_packs_into_a_new_local(tmp_path):
+    import shlex
+
+    from phase1a import ablation
+    sec = _sec_105()
+    run = sec[sec.index('**Running #105.**'):sec.index('**Time.**')]
+    a = shlex.split(next(ln for ln in run.splitlines() if 'bundle.py resume-plan' in ln))
+    pulled = a[a.index('--pulled') + 1:a.index('--local')]
+    assert [Path(x).name for x in pulled] == ['run-a11d-dev'] and a[a.index('--plan') + 1] == 'colab/plan-ablation.json'
+    assert Path(a[a.index('--local') + 1]).name == 'run-ablation-4'       # not run-ablation-1 / -2 / -3
+    assert f'"ARMS": "{ARMS_105}"' in run and 'both the `ablation-smoke` and `ablation` stages' in run
+    assert ablation._arms(ARMS_105) == tuple(ARMS_105.split(','))          # known arms, already in run order
+    for old in ('run-ablation-3', 'run-ad1a', 'run-ad1b'):
+        assert old in run                                                  # named among the folders never to pull
+    dev = _pulled(tmp_path / 'run-a11d-dev', 'gen-dev.tar.gz', 'cont-dev.tar.gz', 'census-dev.tar.gz')
+    new = B.resume_plan(_plan('plan-ablation.json'), [dev], tmp_path / 'run-ablation-4')
+    assert not [r for _, r in new['uploads'] if 'resume-ablation' in r]
+
+
+def test_the_105_readme_gives_the_time_the_drop_rule_and_the_vram():
+    sec = _sec_105()
+    t = sec[sec.index('**Time.**'):]
+    for want in ('9 decodes', '52.6 s', '473 s', '142 min', '8 min', '55 s', 'drop A6q first', '8 decodes', '126 min',
+                 '5 + 60 + 15 + 150 = 230 of max_minutes 240', 'relative to A6'):
+        assert want in t, want
+    for fig in ('A6q 0.2958 / 0.3000 / 0.3041 / 0.3124 / 0.3207 / 0.3539', 'A11 0.2338 / 0.2380 / 0.2421 / 0.2504',
+                'A13 0.2648 / 0.2690 / 0.2731 / 0.2814 / 0.2897 / 0.3229'):
+        assert fig in sec, fig                                             # ablation.vram_frac(cache=C, at=128K), T 37,236
+    for rule in ('0.28125', '5.05', 'measurement problem first', 'within 2x', 'K2V4 vs K3V3', 'K3V4 vs K4V3',
+                 'the run can stop'):
+        assert rule in sec, rule
