@@ -6,6 +6,37 @@
 
 ---
 
+## KIVI-style shadows A9 / A10, the selection log and the page-cache simulation (2026-12-04), branch `feat/103-kivi-shadow`
+
+**Goal:** #103. #101's run found two root causes. The first is `q2g64`, which groups K per token, so K's outlier channels set the scale for the whole group. The second is churn counted with no VRAM page cache. This slice tests a KIVI-style shadow and models an LRU page cache.
+
+**Shipped:**
+- **`quant.kivi2` and `quant.k4v2`:**
+  - K per channel in page-aligned 64-token groups, 2-bit for kivi2 and 4-bit for k4v2, with an fp16 scale and min per (page, channel);
+  - V per token in 64-value groups, 2-bit;
+  - the partial last page is its own group;
+  - q8_0, q4_0 and q2g64 are byte-identical.
+- **Arms A9 (kivi2) and A10 (k4v2)**, in A6's design.
+- **The selection log:** int16 `sel_<arm>` for A6, A7, A9 and A10 in the per-question npz.
+- **`phase1a/cache_sim.py`:**
+  - a per-layer LRU of C ∈ {32, 64, 128, 256} pages, which counts the misses;
+  - `vram_frac` with the cache, where the cache replaces the M·P staging, at row T and at 128K.
+- **Report:** a verdict per (arm, C) under #103's rule and its Amendment 1 (the VRAM condition on `vram_frac_128k`). It also prints the A9/A7 root-cause line, the early cut and the "neither wins" line. #101's verdict is superseded.
+- **Plans:** each `colab/plan-*.json` gains the `p1a-cache_sim.py` upload. The README gives the #103 run with `ARMS=E3,E3S,A6,A7,A9,A10` and `--local run-ablation-3`, at about 110 min.
+
+**Validation:** red then green for each part.
+- **Locks:** E1-E7, A1-A8, E3S and A6 / A6b are bit-identical; `LOCKS_103` pins A7, A7b and A8 at 33de578.
+- **Tests:**
+  - numpy spec tests for kivi2 and k4v2, and a K-outlier test showing the root cause;
+  - fp64 references for A9 and A10;
+  - hand-built LRU sequences;
+  - the verdict checked by hand.
+- **Mutants killed:** FIFO, step 0 counted, the row-T basis, K grouped per token.
+- **Review:** independent; its should-fixes are applied.
+- **Checks:** ruff, `pytest -q tests/cpu`, check-docs and `bash -n`.
+
+---
+
 ## Shadow-selector arms E3S, A6, A6b, A7, A7b, A8, the q2g64 shadow and the Amendment 2/3 verdict (2026-12-04), branch `feat/101-q4-selector`
 
 **Goal:** #101. A4 was the only #99 arm below E3 on the smoke row. Test whether a realisable selector keeps that, at resident KV VRAM below q4 KV. The selector takes the top M pages by mass from a resident shadow.
