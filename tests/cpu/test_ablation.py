@@ -1700,3 +1700,37 @@ def test_the_105_arm_set_runs_and_reports_end_to_end(tiny, tmp_path, capsys):
     assert {k.split(' ')[0] for k in rep['verdict']['pairs']} == {'A6q', 'A11', 'A12', 'A13', 'A14'}
     assert set(rep['early_cut_105']) == {'A11', 'A12', 'A13', 'A14'} and set(rep['attribution']) == set(ablation.ATTRIBUTION)
     assert 'Adopted:' in out and 'K2V4 vs K3V3' in out
+
+
+# #108: the q8_0-refine arms' logits, recorded at 7de9eba before the chunked prefill (#108 changes arms.prefill above
+# PREFILL_CHUNK_ABOVE only; at T0 = 240 the prefill is the one-shot path these were recorded on)
+LOCKS_108 = {
+    'A6q': '8513cd48e0a65e674ea0c408fb8e894bb91bbfb01047ee6e511d9db4231f6203',
+    'A11': 'c1f9ede343bb3b764b0946b49d2e17463c8856a1cbf79afbff247e99601b1e27',
+    'A12': '4119f0751dfaa11ee0c67f9fc1d90362bf8f511f0bc120b2352d058ce4087481',
+    'A13': '9ca84ca84d252636c15f2dd24f9524bd2351498108ecbff1c8c042cf5ca36c73',
+    'A14': '9afd1bbbfe18397d1cb8301c6779600b1ddaaf5c5d2a5b84864438f015d4dd0b',
+}
+
+
+def test_the_q8_arms_logits_are_unchanged_by_108():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_108:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_108

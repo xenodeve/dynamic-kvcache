@@ -48,6 +48,7 @@ class Prefill:
     k_pre: dict                   # {layer: [n_kv, t0, D] fp32}: exact keys after QK-Norm, before RoPE
     v: dict                       # {layer: [n_kv, t0, D] fp32}: the bf16 prefill's values
     t0: int
+    logits: torch.Tensor | None = None   # #108: the chunked prefill's last-position logits [vocab] fp32; None in one shot
 
 
 @dataclass
@@ -67,6 +68,55 @@ def _sdpa(query, key, value, scaling):
     rep = query.shape[1] // key.shape[1]
     return F.scaled_dot_product_attention(query, key.repeat_interleave(rep, 1), value.repeat_interleave(rep, 1),
                                           is_causal=True, scale=scaling)
+
+
+# #108: a prefill longer than PREFILL_CHUNK_ABOVE tokens runs in chunks. The threshold sits above every row replayed before
+# #108 (the largest t0 so far is 45,359, #105), so their one-shot path is unchanged, and below every long row (t0 >= the
+# 72,000-token prompt, the window being in the generation). PREFILL_CHUNK bounds the chunk's attention transient in the
+# worst case, SDPA falling back to its math kernel for the boolean mask: scores N_Q_HEADS x chunk x T, bf16, at T 131,072:
+# 16 x 2,048 x 131,072 x 2 B = 8 GiB, and as much again for the softmax, next to the ~41 GiB the replay holds at 131K
+# (#108's A100 estimate); 4,096 would double that to 32 GiB. The efficient kernel needs a 2 B x chunk x T mask bias at most
+# (0.5 GiB). The long smoke prints the measured peak.
+PREFILL_CHUNK_ABOVE = 49_152
+PREFILL_CHUNK = 2_048
+
+
+def _sdpa_chunk(query, key, value, scaling):
+    """Causal attention for a chunk on a cache: query i (absolute position T - Tq + i) attends keys [0, T - Tq + i], an
+    explicit bottom-right mask (SDPA's is_causal is top-left aligned)."""
+    tq, t = query.shape[-2], key.shape[-2]
+    mask = torch.ones(tq, t, dtype=torch.bool, device=query.device).tril(t - tq)
+    rep = query.shape[1] // key.shape[1]
+    return F.scaled_dot_product_attention(query, key.repeat_interleave(rep, 1), value.repeat_interleave(rep, 1),
+                                          attn_mask=mask, scale=scaling)
+
+
+def _prefill_chunked(model, tokens, t0):
+    """prefill over [0, t0) in PREFILL_CHUNK pieces on one cache (the Gated DeltaNet conv and recurrent states carried by
+    it): the pre-RoPE keys written per chunk into one tensor per layer, logits for each chunk's last position only (the
+    last chunk's kept)."""
+    name = register_attention(lambda m, q, k, v, mask, scaling=None, **kw: (_sdpa_chunk(q, k, v, scaling).transpose(1, 2),
+                                                                            None))
+    old = model.config._attn_implementation
+    model.config._attn_implementation = name
+    cache, k_pre, logits = None, {}, None
+    try:
+        with torch.no_grad():
+            for s in range(0, t0, PREFILL_CHUNK):
+                e = min(s + PREFILL_CHUNK, t0)
+                with capture_pre_rope_keys(model) as pre:
+                    out = model(tokens[None, s:e], past_key_values=cache, use_cache=True, logits_to_keep=1)
+                cache, logits = out.past_key_values, out.logits[0, -1].float()
+                del out
+                for layer, kp in pre.items():
+                    if layer not in k_pre:
+                        k_pre[layer] = torch.empty(kp.shape[1], t0, kp.shape[3], dtype=torch.float32, device=kp.device)
+                    k_pre[layer][:, s:e] = kp[0].float()
+    finally:
+        model.config._attn_implementation = old
+        unregister_attention(name)
+    v = {layer: cache.layers[layer].values[0].float() for layer in k_pre}
+    return Prefill(cache, k_pre, v, t0, logits)
 
 
 def _dense(q, k, v, scaling):
@@ -157,7 +207,10 @@ class ArmAttention:
 
 
 def prefill(model, tokens, t0) -> Prefill:
-    """Dense prefill over tokens[:t0] with the exact pre-RoPE keys recorded; logits for the last position only."""
+    """Dense prefill over tokens[:t0] with the exact pre-RoPE keys recorded; logits for the last position only. Above
+    PREFILL_CHUNK_ABOVE tokens it runs in chunks (#108, _prefill_chunked); at or below, in one forward, as before #108."""
+    if t0 > PREFILL_CHUNK_ABOVE:
+        return _prefill_chunked(model, tokens, t0)
     name = register_attention(lambda m, q, k, v, mask, scaling=None, **kw: (_sdpa(q, k, v, scaling).transpose(1, 2), None))
     old = model.config._attn_implementation
     model.config._attn_implementation = name

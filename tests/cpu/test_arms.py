@@ -124,7 +124,15 @@ def test_the_chunk_attention_is_bottom_right_causal_against_the_reference():
 
 
 def _layer_tensors(cache):
-    return [(i, n, x) for i, ly in enumerate(cache.layers) for n, x in vars(ly).items() if torch.is_tensor(x) and x.dim()]
+    """Every tensor a cache layer holds: a DynamicLayer's keys / values, a LinearAttentionLayer's conv_states and
+    recurrent_states (dicts of tensors)."""
+    out = []
+    for i, ly in enumerate(cache.layers):
+        for n, x in vars(ly).items():
+            for k, y in (x.items() if isinstance(x, dict) else [(None, x)]):
+                if torch.is_tensor(y) and y.dim():
+                    out.append((i, (n, k), y))
+    return out
 
 
 @pytest.mark.parametrize('chunk', [64, 100])
