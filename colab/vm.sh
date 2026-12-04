@@ -359,8 +359,8 @@ ablation-long-smoke)   # #108: E1 and the plan's ARMS on the longest registered 
   # row's first 16,000 tokens (7 full chunks and a ragged 1,664, a multiple of fla's 64), on this card's fla and
   # causal_conv1d kernels. Gated: k_pre and v at the first full-attention layer (<= ablation.PREFILL_CHECK_TOL) and the
   # first linear layer's recurrent state (<= PREFILL_CHECK_STATE_TOL);
-  # the result in $O/ablation/prefill_check.json. A failure means the chunked prefill does not carry the DeltaNet state or
-  # mask the chunk as the one-shot does on these kernels: it exits 3 before any replay ($O/STOP, no .ok), so ablation-long
+  # the result in $O/ablation/prefill_check.json. A failure means the chunked prefill does not carry the DeltaNet state or the
+  # chunk's K/V as the one-shot does on these kernels: it exits 3 before any replay ($O/STOP, no .ok), so ablation-long
   # (need ablation-long-smoke) cannot spend its session on a wrong prefill.
   need setup census-long; restored; rm -f $O/ablation-long-smoke.ok; vram_on
   kernels_rec

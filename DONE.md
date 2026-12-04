@@ -13,9 +13,9 @@
 **Shipped:**
 - **The prefill check in `ablation-long-smoke`** (`--prefill-check 16000`, `ablation.prefill_check`):
   - It compares the chunked prefill (chunk 2,048) with the one-shot one on the real GPU kernels, before any replay.
-  - **Gate:** max|Δ| / max|ref| of k_pre and v at the config's first two full-attention layers (3 and 7) must be ≤ `PREFILL_CHECK_TOL` = 0.15.
-  - **Where 0.15 comes from:** measured on CPU in bf16, on a tiny Qwen3.5 with all 32 layers, 12 cases. The noise maximum is 0.0208, and broken prefills give at least 0.737. The window [4× noise, 0.25× mutant] is [0.083, 0.184].
-  - **Not gated:** max-rel over all layers and over the logits had no window, so they are printed only.
+  - **Gate (after the #112 review):** k_pre and v at the first full-attention layer (L3) ≤ `PREFILL_CHECK_TOL` = 0.15, and the first linear layer's (L0) final recurrent state ≤ `PREFILL_CHECK_STATE_TOL` = 0.02. Calibrated on a tiny model with the real Qwen3.5-4B decay (A_log / dt_bias fixture at 851bf6e): the first gate missed a recurrent-only carry fault (M5) because the old tiny model forgot its state within a token. L7 is printed only; the mask fault (M2) is covered by the CPU bottom-right-causal test. Every linear layer's state rel is in prefill_check.json.
+  - **Where the tolerances come from:** CPU bf16, the real-decay tiny model, 12 cases; window [4× max noise, 0.25× min of M1, M3, M4, M5]: k_pre L3 [0.048, 0.213], v L3 [0.056, 0.191], recurrent L0 [1.1e-6, 0.0295]. CPU noise is a lower bound on GPU noise, so a GPU failure is fail-closed (one smoke session).
+  - **Not gated (printed):** every full layer's k_pre/v, every linear layer's recurrent and conv state, and the logits.
   - **On failure:** the stage stops with exit 3 and writes no `.ok`, so `ablation-long` cannot run.
 - **`_lines_108`:** "Design C: none" now names its cause, either rule 1 not met or no C passing rule 4. Rule 6 prints only in the second case.
 - **A longbench2 `report.json`** no longer carries #103/#105's `verdict`.
