@@ -15,7 +15,8 @@ the NVFP4 W4A8 build, and nothing here is pooled across builds.
 ## Summary
 
 KL ratios are medians of per-question mean-KL ratios unless a range is given. **The comparator changes:** #48 and #99 read
-against E3; #101 onward read against E3S. **n differs per round** (18, 6, 2, 3 and 13 rows); only #105 has a sign test.
+against E3; #101 onward read against E3S. **n differs per round** (18, 6, 2, 3 and 13 rows). Win/loss counts are reported
+by #48 (18 rows), #99 (6 rows) and #105 (13 rows); only #105's counts were read against a registered sign-test bar.
 
 | Arm | What it does (one line) | Best measured result (n, comparator) | Status |
 |---|---|---|---|
@@ -28,13 +29,13 @@ against E3; #101 onward read against E3S. **n differs per round** (18, 6, 2, 3 a
 | E5 | Axis 1 (`sum`) selection, bf16 | E5/E4 ≈ 2–5×, median ≈ 3.3 (18 rows) [#48][c48-dev] | cut (#48): selector captures ≈ 0.46 vs oracle 0.66 |
 | E6 | Axis 1 (`sum`) selection, q8_0 | vs E3: 0 / 18, ratio 9.7; misses 7.17 vs G1 5.05; E6/E5 = 1.00 [#48][c48-dev] | cut (#48): 0/18 vs E3 |
 | E7 | Axis 1 (`max`) selection, q8_0 | vs E3: 0 / 18, ratio 11.3; misses 11.12 [#48][c48-dev] | cut (#48): 0/18 vs E3 |
-| A1 | E4 with token-level oracle selection (same 2,048-token budget) | vs E3: 6 / 6 wins, 0.29–0.96; A1/E4 0.12–0.22 (6 rows) [#99][c99] | cut (#99): diagnostic; granularity confirmed as root cause |
-| A2 | E4 with oracle selection at 16 tokens, M 128 | vs E3: 1 / 6 wins, 0.93–4.45 (6 rows) [#99][c99] | cut (#99): diagnostic; recovers only part |
+| A1 | E4 with token-level oracle selection (same 2,048-token budget, [registration][c48-abl]) | vs E3: 6 / 6 wins, 0.29–0.96; A1/E4 0.12–0.22 (6 rows) [#99][c99] | cut (#99): diagnostic; granularity confirmed as root cause |
+| A2 | E4 with oracle selection at 16 tokens, M 128 ([registration][c48-abl]) | vs E3: 1 / 6 wins, 0.93–4.45 (6 rows) [#99][c99] | cut (#99): diagnostic; recovers only part |
 | A3 | E4 with M scaled to 20% of T | vs E3: 1 / 6 wins, 0.94–2.07; A3/E4 0.21–0.70 (6 rows) [#99][c99] | cut (#99): diagnostic; fixed budget is second cause |
 | A4 | Oracle top-32 bf16, every other eligible Page exact from a q4_0 shadow | vs E3: 6 / 6 wins, 0.14–0.20 (6 rows) [#99][c99]; vs E3S 0.39, 0.46 (2 rows) [#101][c101] | cut (#101): oracle selector; replaced by A6 |
 | A5 | E4 with cold Pages dropped | vs E3: 0 / 6 wins, 2.00–6.81; E4/A5 0.74–1.13 (6 rows) [#99][c99] | cut (#99): diagnostic; summaries buy nothing |
 | A6 | A4 with top-M by q4-shadow Page mass (realisable selector) | vs E3S 0.33, 0.43 (2 rows) [#101][c101]; median 0.46 (2 rows) [#103][c103] | cut (#101): `vram_frac_128k` 0.30 > q4 line |
-| A6b | A6 with A3's scaled M | Not in any run's arm set ([#101][c101] ran E3, E3S, A4, A6, A7, A7b, A8) | not measured |
+| A6b | A6 with A3's scaled M | Not in any run's arm set: #101 ran E3, E3S, A4, A6, A7, A7b, A8 ([`colab/README.md`](../colab/README.md)) | not measured |
 | A6q | A6 with a q8_0 refine | Dropped before the run: `vram_frac_128k` > 0.28125 at every C [#105 Am. 1][c105-am1] | not measured |
 | A7 | A6 with a 2-bit `q2g64` shadow | vs E3S 9.86, 13.25 (2 rows) [#101][c101] | cut (#101): 2-bit K per token breaks |
 | A7b | A7 with A3's scaled M | vs E3S 1.96, 4.95 (2 rows) [#101][c101] | cut (#101): loses to E3S |
@@ -48,9 +49,10 @@ against E3; #101 onward read against E3S. **n differs per round** (18, 6, 2, 3 a
 
 **A12, plainly.** The arm is settled; its Delta-Page Ring Buffer size C is not. The verdict line "Adopted: A12 C=48" is
 the output of #105's rule, but **C = 48 is withdrawn as a design value** ([#105 addendum][c105-add]): misses were measured
-at T 16–37K while VRAM was computed at 128K. Measured at the rows' own T (19–37K), A12's `vram_frac` is **0.37, above q4's
-0.28** ([#105][c105]). Every `vram_frac_128k` in this file is **computed**, not measured. Whether A12 holds below q4 at
-long context is the open question of #108.
+at T 16–37K while VRAM was computed at 128K. At the rows' own T (19–37K), A12's `vram_frac` is **0.37, above q4's 0.28**
+([#105][c105]). **Every `vram_frac` in this file, at any T, is computed** from the arm's layout and bit widths
+(`ablation.vram_frac`); no VRAM byte has been measured in Phase -1A. A12's misses and its KL vs E3S have no data at
+T ≈ 128K; that is the open question of #108.
 
 ## Method
 
@@ -81,7 +83,7 @@ long context is the open question of #108.
 - **G1** is a bandwidth bound: BW 60e9 × T_STEP 12.2 ms × 10% / (NP 13 × L_FULL 8 × Page bytes) (`phase1a/constants.py` `g1_miss_budget`; BW and T_STEP are **assumed** inputs). At a q8_0 Page (139,264 B) it is **5.05** misses per layer-step; at a bf16 Page (262,144 B) it is **2.685** ([#101 Am. 3][c101-am3]).
 - **Before #103**, misses were |sel_t \ sel_{t−1}| (only this step's M Pages in VRAM) ([#101][c101]).
 - **From #103**, `phase1a/cache_sim.py` replays the logged selected Page ids offline (CPU only) through a Delta-Page Ring Buffer of C Pages per full-attention layer under LRU. Misses are the selected Pages not resident. The buffer starts empty; its bytes are added to `vram_frac` ([#103 body](https://github.com/xenodeve/dynamic-kvcache/issues/103)).
-- The verdict uses the median across questions of the per-question mean misses, against G1 at the arm's refine format: 2.685 for bf16 (#101, #103), 5.05 for q8_0 (#105, #108).
+- The verdict uses the median across questions of the per-question mean misses, against G1 at the arm's refine format: 2.685 for bf16 (#101, #103; [#101 Am. 3][c101-am3]), 5.05 for q8_0 (#105, #108; [#105 body](https://github.com/xenodeve/dynamic-kvcache/issues/105)).
 
 ### `vram_frac` and the q4 line
 
@@ -96,27 +98,28 @@ transformers · L4**; each run's preflight log prints that label with its harnes
 
 ## Results per round
 
-Each round was registered on its issue before the run, then cut early under #97 once the outcome was clear.
+Each round was registered on its issue before the run. #48's reading and #99, #101 and #103 were cut early under #97
+once the outcome was clear; #105 stopped on its own registered rule (every candidate cut or decided).
 
 ### Dev reading of plan G's arms (#48): decided against the plan
 
 - **Rule:** exploratory dev reading of plan G's directions (#84); dev-read stops the plan if E3 leads.
 - **Verdict:** stopped at 18 of 37 dev questions; E3 leads on every gate direction ([readout][c48-dev]).
-- **Numbers:** E4 vs E3 1 / 17 (median 2.79); E6 vs E3 0 / 18 (9.7); E7 vs E3 0 / 18 (11.3); G1 misses E6 7.17, E7 11.12 against 5.05. E6/E5 = 1.00; E5/E4 ≈ 2–5×; E4/E3 7–8× at 32–37K.
+- **Numbers:** E4 vs E3 1 / 17 (median 2.79); E6 vs E3 0 / 18 (9.7); E7 vs E3 0 / 18 (11.3); G1 misses E6 7.17, E7 11.12 against 5.05. E6/E5 = 1.00; E5/E4 ≈ 2–5×; E4/E3 7–8× at 32–37K. ([readout][c48-dev])
 - **Run:** harness `ba7b5df`, 4B bf16 · HF transformers · L4 (replay-dev, local run folder `run-rd1a`).
 
 ### #99: root-cause ablation A1–A5
 
 - **Rule** ([#48 registration][c48-abl]): A5 ≈ E4 means summaries buy nothing; A1 or A2 far below E4 means granularity; A3 far below E4 means the fixed budget; A4 winning its sign test vs E3 is the candidate redesign.
 - **Verdict:** cut at 6 / 18 rows, the question answered on every row ([readout][c99]). Granularity is the main root cause, the fixed budget the second, Foveated Summaries useless; A4 beats E3 6 / 6. No sign test is claimed (6 rows).
-- **Numbers:** A1/E4 0.12–0.22; A3/E4 0.21–0.70; E4/A5 0.74–1.13; A4/E3 0.14–0.20.
+- **Numbers:** A1/E4 0.12–0.22; A3/E4 0.21–0.70; E4/A5 0.74–1.13; A4/E3 0.14–0.20. ([readout][c99])
 - **Run:** harness `433df39`, Colab L4, accounts a/b ([run launched][c99-run]).
 
 ### #101: q4-shadow selector (E3S, A6) and the 2-bit shadow (A7, A7b, A8)
 
 - **Rule** (issue body, then Amendments [1][c101-am1], [2][c101-am2], [3][c101-am3]): adopted = an arm with `vram_frac` < 0.28125 on every row, ≥ 13 / 18 wins vs E3S, median misses ≤ 2.685 bf16 Pages.
 - **Verdict:** cut after the smoke row and row 1; no arm could meet the rule ([readout][c101]).
-- **Numbers:** vs E3S, A6 0.33 / 0.43 (≤ A4's 0.39 / 0.46, so the q4 selector matches the oracle); A7 9.86 / 13.25; misses 6–21 per layer-step against 2.685.
+- **Numbers:** vs E3S, A6 0.33 / 0.43 (≤ A4's 0.39 / 0.46, so the q4 selector matches the oracle); A7 9.86 / 13.25; misses 6–21 per layer-step against 2.685. ([readout][c101])
 - **Root causes found:** `q2g64` groups K per token along head_dim, so K's outlier channels set the scale; churn counted without a ring buffer.
 - **Run:** harness `33de578`, Colab L4, account a (harness and card from the local run folder `run-ac1a`).
 
@@ -124,28 +127,28 @@ Each round was registered on its issue before the run, then cut early under #97 
 
 - **Rule** (issue body and [Am. 1][c103-am1]): adopted = an (arm, C) pair with `vram_frac_128k` < 0.28125, ≥ 13 / 18 wins vs E3S, median misses ≤ 2.685; A9/A7 < 0.5 confirms the K-per-channel cause.
 - **Verdict:** cut after the smoke row and 2 full rows; no pair could still meet the rule ([readout][c103]).
-- **Numbers:** A9/A7 0.30 (cause confirmed); vs E3S median of 2 rows A6 0.46, A10 1.85, A9 3.28, E3 2.77. A10 LRU misses fall from 4.14–6.85 at C 48 to 0.91–1.45 at C 128.
-- **Reading:** V at 2 bits is the dominant remaining error; a bf16 ring buffer needs C ≥ 96 to meet 2.685, which breaks q4 VRAM.
+- **Numbers:** A9/A7 0.30 (cause confirmed); vs E3S median of 2 rows A6 0.46, A10 1.85, A9 3.28, E3 2.77. A10 LRU misses fall from 4.14–6.85 at C 48 to 0.91–1.45 at C 128. ([readout][c103])
+- **Reading:** V at 2 bits is the dominant remaining error; a bf16 ring buffer needs C ≥ 96 to meet 2.685, which breaks q4 VRAM. ([readout][c103])
 - **Run:** harness `411d107`, Colab L4, account a (commit in [`colab/README.md`](../colab/README.md); card from the local run folder `run-ad1a`).
 
 ### #105: q8_0 refine and 3-/4-bit shadows (A11–A14), E1b noise floor
 
 - **Rule** (issue body and [Am. 1][c105-am1]): adopted = an (arm, C) pair with max `vram_frac_128k` (q8_0 buffer) < 0.28125, ≥ 13 / 18 wins vs E3S, median misses ≤ 5.05 q8_0 Pages; lowest median `vram_frac_128k` wins.
 - **Verdict:** "Adopted: A12 C=48" at 13 of 18 rows, every candidate cut or decided ([readout][c105]). **C = 48 is then withdrawn** as a design value; the arm stands ([addendum][c105-add]).
-- **Numbers:** A12 ≈ 0.55, 13 / 0; A11/A12 2.36 (A11 lost 13 of 13), so K below 3 bits fails; K3V4 vs K4V3 0.98, 7 / 6. Noise floor 0.000. Misses at a q8_0 Page: C 48 4.91, C 64 3.15, C 96 1.59, C 128 1.02.
-- **Limits stated in the readout:** n = 13, not 18; C 48's margin is thin (4.91 vs 5.05; worst row 7.64, [addendum][c105-add]); VRAM at the rows' own T is 0.37; dev rows only.
+- **Numbers:** A12 ≈ 0.55, 13 / 0; A11/A12 2.36 (A11 lost 13 of 13), so K below 3 bits fails; K3V4 vs K4V3 0.98, 7 / 6. Noise floor 0.000. Misses at a q8_0 Page: C 48 4.91, C 64 3.15, C 96 1.59, C 128 1.02. `vram_frac_128k` (computed) max 0.2380 at C 48; break-even C with q4 at 128K ≈ 214 ([addendum][c105-add]). ([readout][c105])
+- **Limits stated in the readout:** n = 13, not 18; C 48's margin is thin (4.91 vs 5.05; worst row 7.64, [addendum][c105-add]); VRAM at the rows' own T is 0.37; dev rows only. ([readout][c105])
 - **Run:** harness `5dc0d53`, Colab L4, account d ([readout][c105]).
 
 ### #108: long-context rows (LongBench v2, T 64K–131K): pending
 
 - **Rule** ([#108 body](https://github.com/xenodeve/dynamic-kvcache/issues/108), registered before any run): up to 18 gated dev rows, 9 in a context bin (T 64–96K) and 9 in a decision bin (T 120–131,072). A12 wins its sign test vs E3S on ≥ 13 / 18; > 5 losses stops the run. Design C = the smallest C in {48, 64, 96, 128, 160, 192, 224, 256} whose decision-bin median misses are ≤ 5.05 q8_0 Pages **and** whose max `vram_frac` **at the row's own T** is < 0.28125. If no C passes, the q4 claim at M = 32 fails as specified.
-- **Status:** pipeline merged (PR #109); **no run, no number yet.**
+- **Status:** PR 1 of 2 merged (#109); **no readout posted on #108 as of 2026-12-05.**
 
 ## Not yet proven
 
 | Claim | State | Where |
 |---|---|---|
-| A12's KV VRAM is below q4 KV at 128K | Computed only (`vram_frac_128k`); measured `vram_frac` at 19–37K is 0.37, above q4. The miss extrapolation to 131K is a hypothesis | #108 ([#105 addendum][c105-add]) |
+| A12's KV VRAM is below q4 KV at 128K | `vram_frac_128k` is computed, not measured; at the rows' own T (19–37K) the computed `vram_frac` is 0.37, above q4. A12's misses and KL vs E3S at T ≈ 128K have no data; the miss extrapolation to 131K is a hypothesis | #108 ([#105 addendum][c105-add]) |
 | A12's Delta-Page Ring Buffer size C | Open; C = 48 withdrawn | #108 |
 | Plan G gates G1–G3 on the held-out gate set | Never read; A12 is not yet a plan-G arm ([#41 plan][c41]) | #54, #55 |
 | Any held-out number | None exists; the held-out half is unseen | #54 |
