@@ -548,7 +548,7 @@ def test_a6_selects_by_q4_mix_mass_where_it_differs_from_the_oracle():
 def test_a_run_restricted_to_some_arms_records_only_those(tiny):
     model, tokens, _ = tiny
     s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
-                                   small=RUN_SMALL, arms=('E3', 'A4', 'E3S', 'A6'))
+                                   small=RUN_SMALL, names=('E3', 'A4', 'E3S', 'A6'))
     schema.validate_ablation(s)
     assert set(s['kl_mean']) == set(s['kl_p99']) == {'E3', 'A4', 'E3S', 'A6'}
     assert all(s['invariants'].values()) and s['a3_M'] == 1 and s['a3_share'] is None
@@ -567,10 +567,10 @@ def test_the_arms_option_keeps_the_canonical_order_and_refuses_an_unknown_arm():
 def test_resume_refuses_a_written_question_that_lacks_a_requested_arm(tiny, tmp_path):
     model, tokens, _ = tiny
     kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
-    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('E3', 'A4'), **kw) == ['7']
-    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('A4',), **kw) == []
+    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3', 'A4'), **kw) == ['7']
+    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('A4',), **kw) == []
     with pytest.raises(SystemExit, match='A6'):
-        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('E3', 'A6'), **kw)
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3', 'A6'), **kw)
 
 
 def test_the_schema_takes_any_non_empty_subset_of_the_known_arms():
@@ -673,7 +673,7 @@ def test_a6_misses_count_pages_new_to_the_selection_not_pages_dropped_from_it(ti
 def test_the_churn_fields_summarise_every_layer_from_step_1(tiny):
     model, tokens, _ = tiny
     s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
-                                   small=RUN_SMALL, arms=('A6', 'A6b'))
+                                   small=RUN_SMALL, names=('A6', 'A6b'))
     schema.validate_ablation(s)
     for a in ('A6', 'A6b'):
         mis = arr[f'misses_{a}']
@@ -687,18 +687,18 @@ def test_the_churn_fields_summarise_every_layer_from_step_1(tiny):
     with_step0 = np.concatenate([np.full(2, m), arr['misses_A6'][1:].ravel()])     # step 0 counted as |sel| = M
     assert s['a6_misses_mean'] != pytest.approx(float(np.mean(with_step0)))
     assert 'a6_misses_mean' not in ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu',
-                                                         commit='abc', build='tiny', small=RUN_SMALL, arms=('A4',))[0]
+                                                         commit='abc', build='tiny', small=RUN_SMALL, names=('A4',))[0]
 
 
 def test_resume_refuses_a_written_a6_question_without_its_churn(tiny, tmp_path):
     model, tokens, _ = tiny
     kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
-    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('A6',), **kw)
+    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('A6',), **kw)
     f = tmp_path / 'olympiadbench-7.json'
     old = {k: v for k, v in json.loads(f.read_text()).items() if not k.startswith('a6_misses')}   # written before #101's churn
     f.write_text(json.dumps(old))
     with pytest.raises(SystemExit, match='A6 churn'):
-        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('A6',), **kw)
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('A6',), **kw)
 
 
 def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, capsys):
@@ -778,7 +778,7 @@ def test_vram_frac_by_hand_at_t_37236():
 def test_the_summary_records_vram_frac_per_arm_that_ran(tiny):
     model, tokens, _ = tiny
     s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
-                                 small=RUN_SMALL, arms=('E3', 'A7', 'A8'))
+                                 small=RUN_SMALL, names=('E3', 'A7', 'A8'))
     assert set(s['vram_frac']) == {'E3', 'A7', 'A8'} and s['vram_frac']['E3'] == 0.28125
     assert s['vram_frac']['A7'] == ablation.vram_frac('A7', 264, 3, P=16, sink=16, w_recent=32)
     for a in ('a7', 'a8'):
@@ -790,11 +790,11 @@ def test_the_summary_records_vram_frac_per_arm_that_ran(tiny):
 def test_resume_refuses_a_written_question_without_vram_frac(tiny, tmp_path):
     model, tokens, _ = tiny
     kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
-    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('E3',), **kw)
+    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3',), **kw)
     f = tmp_path / 'olympiadbench-7.json'
     f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text()).items() if k != 'vram_frac'}))
     with pytest.raises(SystemExit, match='vram_frac'):
-        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('E3',), **kw)
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3',), **kw)
 
 
 def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys):

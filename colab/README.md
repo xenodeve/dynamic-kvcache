@@ -222,6 +222,19 @@ The scope change adds a resident shadow smaller than q4, because A4 / A6 keep a 
 - **A7b:** A7 at A3's per-question budget.
 - **A8:** A7's selection, with the unselected eligible pages dropped, as in A5. The shadow only selects. It measures whether the cold rows matter at 2 bits.
 
+**Running #101.** It reuses `plan-ablation.json`, so the restore must not pick up #99's packs:
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pulled C:/Strata-exp/dkv-p1a/run-a11d-dev --local C:/Strata-exp/dkv-p1a/run-ablation-2 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-2.json
+# then set "ARMS" in the ablation-smoke and ablation stages' env of plan-run-ablation-2.json (below), and run the driver on it
+```
+
+- `--pulled` lists only `run-a11d-dev`, the development gen, cont and census packs that `ablation-smoke` needs (`need setup census-dev`).
+- Never list a #99 pull folder in `--pulled`: `run-ab1a`, `run-ab1b`, or `run-ablation-1` (the plan's own `local`). `run-ab1a` holds #99's final `ablation-smoke.tar.gz`. `resume-plan` uploads it, setup restores its `ablation-smoke.ok`, and the smoke then exits "nothing to run" on #99's arms. A partial `ablation` pack of #99's would make `commit_once` refuse at this commit.
+- `--local` is a new folder. Packs are named `<stage>.tar.gz` inside the `--local` folder, so a new folder leaves #99's packs where they are.
+- On the VM, `--out $O/ablation` is inside the new session's `/content/dkv-out`, which holds only what setup restored from the uploads.
+
 **Cutting the arms.** Set `"ARMS": "E3,E3S,A4,A6,A7,A7b"` (the priority set) in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
 - E1 always runs, as the reference.
 - A question already written without a requested arm is refused, not merged. Write a new arm set to a fresh output folder.
@@ -233,7 +246,8 @@ The scope change adds a resident shadow smaller than q4, because A4 / A6 keep a 
 **Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05) with under / over. It is CONTEXT, not a gate.
 
 **The report.**
-- An arm that did not run is skipped, and a ratio whose comparator did not run is omitted. A folder with mixed arm sets is refused.
+- An arm that did not run is skipped, and a ratio whose comparator did not run is omitted.
+- Rows that ran different arm sets (a mid-run `--arms` cut, #97) are read on the arms every row has. Each dropped arm gets one line: `<arm> dropped: ran on k of n rows, not on every row`. Rows with no arm in common are refused.
 - It adds the sign tests of A6, A6b, A7, A7b and A8 against E3S, and the median KL ratios A6 / A4, A7 / A6 and A7 / A4.
 - It prints the median `vram_frac` per arm, flagged "below q4" when it is under E3's 0.28125.
 - #101's reading rules (≥ 13 wins of 18 against E3S; within 1.25× of A4) are printed as context, never as a gate.

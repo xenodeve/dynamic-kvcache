@@ -49,7 +49,6 @@ from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 REGISTERED_IDS = ('2152', '2361', '2422', '2527', '2604', '2644', '2649', '2670', '2680', '2706', '2722', '2825', '2827',
                   '2846', '2854', '2892', '2893', '2979')
 ORDER = schema.ABLATION_ARMS                     # E3, E4, A1-A5, E3S, A6, A6b: after E1, one arm alive at a time
-ARMS_MOD = arms                                  # run_question's and run's `arms` (the arm names) shadow the module
 PARTITION = 'Strict Partition Invariant'         # a ValueError starting so is the invariant, not a crash
 
 
@@ -178,6 +177,8 @@ class AblationAttention(arms.ArmAttention):
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
         ids, tail = pages.layout(T, self.w, self.P, self.sink, device=k.device)
+        if self.M == 0:                          # E3S: nothing to select, so no scoring pass
+            return self._attend_pages(layer, q, k, v, scaling, T, ids, tail, ids[:0])
         if self.arm.select == 'mix':             # #101: the sink and the tail from the cache, the eligible tokens shadowed
             tok = pages.page_tokens(ids, self.P).flatten()
             mix = k.to(torch.float32, copy=True)   # a copy even when k is fp32: the cache must not change
@@ -189,6 +190,10 @@ class AblationAttention(arms.ArmAttention):
         if self.arm.cold == 'subset':
             return self._subset(layer, q, k, v, w, ids, tail, scaling)
         sel = pages.oracle(pages.page_mass(w, ids, self.P), self.M)
+        return self._attend_pages(layer, q, k, v, scaling, T, ids, tail, sel)
+
+    def _attend_pages(self, layer, q, k, v, scaling, T, ids, tail, sel):
+        """The selected pages exact with the sink and the tail; the other eligible pages from the shadow, or dropped."""
         exact = pages.exact_index(T, ids, sel, tail, self.P, self.sink)
         cold = pages.page_tokens(ids[foveated.cold_mask(ids, sel)], self.P).flatten()
         chosen, prev = ids[sel], self.prev.get(layer)   # churn as ArmAttention logs it for E6 / E7: |sel \ prev|, B = M
@@ -241,18 +246,18 @@ def a3_share(selected, t0, P, sink, w_recent):
     return sum(shares) / len(shares)
 
 
-def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, arms=ORDER):
-    """Returns (ablation summary, arrays) for `arms` (after E1, the reference). `small` overrides P / sink / M / steps /
+def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER):
+    """Returns (ablation summary, arrays) for the arms `names` (after E1, the reference). `small` overrides P / sink / M / steps /
     w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None)."""
-    names = tuple(arms)
+    names = tuple(names)
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
     ws, we, steps = row['window_start'], row['window_end'], s['steps']
     if we - ws != steps:
         raise ValueError(f'window [{ws}, {we}) is not {steps} steps')
     kw = dict(P=s['P'], sink=s['sink'], w_recent=s.get('w_recent', w_recent))
     m = {name: budget(name, we, kw['w_recent'], P=s['P'], sink=s['sink'], M=s['M']) for name in ORDER}
-    pre = ARMS_MOD.prefill(model, tokens, ws)
-    e1 = ARMS_MOD.decode(model, pre, tokens, steps, ARMS_MOD.ARMS['E1'], M=s['M'], **kw)
+    pre = arms.prefill(model, tokens, ws)
+    e1 = arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], M=s['M'], **kw)
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
@@ -260,7 +265,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     for name in names:
         arm, attention = _arm(name)
         try:
-            r = ARMS_MOD.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **kw)
+            r = arms.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **kw)
         except ValueError as e:
             if not str(e).startswith(PARTITION):
                 raise
@@ -303,7 +308,7 @@ def churn_stats(mis):
     return float(np.mean(cells)), _median(cells), _pct(cells, 90)
 
 
-def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, arms=ORDER):
+def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER):
     """Every row in order, skipping questions already written (a written one must hold every requested arm: arms are
     never merged into it); development only, so always fail-closed."""
     out = Path(out)
@@ -315,8 +320,8 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
             have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
-            missing = [a for a in arms if a not in have['kl_mean']] + ([] if 'vram_frac' in have else ['vram_frac'])
-            missing += [f'{a} churn' for a in arms if a in schema.CHURN_ARMS and a not in missing
+            missing = [a for a in names if a not in have['kl_mean']] + ([] if 'vram_frac' in have else ['vram_frac'])
+            missing += [f'{a} churn' for a in names if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
@@ -327,7 +332,7 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         summary, arr = run_question(model, tokens_of(row), row, w_recent=w_recent, card=card, commit=commit, build=build,
-                                    small=small, arms=arms)
+                                    small=small, names=names)
         bad = [k for k, v in summary['invariants'].items() if not v]
         if bad:
             (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
@@ -360,8 +365,9 @@ def build_report(rows):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
     sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
     median vram_frac per arm with a below-q4 flag, the churn table; A3's mean exact share. A comparison whose comparator
-    did not run is omitted. Refuses an empty set, a failed invariant, a repeated id, mixed runs or mixed
-    arm sets."""
+    did not run is omitted. Refuses an empty set, a failed invariant, a repeated id, mixed runs, or arm sets with no arm
+    in common; rows with different arm sets (a mid-run --arms cut) are read on the arms every row has, each dropped arm
+    counted in rep['dropped']."""
     if not rows:
         raise ValueError('no ablation summaries')
     for k in ('pool', 'harness_commit', 'card', 'build'):
@@ -373,10 +379,13 @@ def build_report(rows):
     ids = [r['id'] for r in rows]
     if len(set(ids)) != len(ids):
         raise ValueError('a question is counted twice')
-    sets = {tuple(a for a in ORDER if a in r['kl_mean']) for r in rows}
-    if len(sets) > 1:
-        raise ValueError(f'the summaries mix arm sets: {sorted(sets)}')
-    ran = sets.pop()
+    sets = [set(r['kl_mean']) for r in rows]
+    common = set.intersection(*sets)
+    if not common:
+        raise ValueError(f'the summaries have no arm in common: {sorted(tuple(sorted(s)) for s in sets)}')
+    ran = tuple(a for a in ORDER if a in common)
+    # a mid-run --arms cut (#97): the rows are read on the arms every row has; each dropped arm is counted, not hidden
+    dropped = {a: sum(a in s for s in sets) for a in ORDER if a in set.union(*sets) - common}
 
     def kl(a):
         return [r['kl_mean'][a] for r in rows]
@@ -406,6 +415,8 @@ def build_report(rows):
     for a in ran:
         med = _median([r['vram_frac'][a] for r in rows])
         rep['vram'][a] = dict(median=med, below_q4=med < Q4_FRAC)
+    if dropped:
+        rep['dropped'] = dropped
     if 'A3' in ran:
         rep['a3_share_mean'] = float(np.mean([r['a3_share'] for r in rows]))
     churn = {}
@@ -449,6 +460,8 @@ def table(rep):
     lines.append(f'resident KV / bf16 KV, median across questions (CONTEXT, not a gate; below q4 = under E3\'s {Q4_FRAC})')
     for a, v in rep['vram'].items():
         lines.append(f"{a:<4} {v['median']:>7.4f}  {'below q4' if v['below_q4'] else ''}".rstrip())
+    for a, k in rep.get('dropped', {}).items():
+        lines.append(f"{a} dropped: ran on {k} of {rep['n']} rows, not on every row")
     if 'a3_share_mean' in rep:
         lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
     if 'churn' in rep:
@@ -514,7 +527,7 @@ def main(argv=None):
     model = load_model(args.model, args.device)
     try:
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
-            build=f'{BUILD_LABEL} · {args.card}', arms=args.arms)
+            build=f'{BUILD_LABEL} · {args.card}', names=args.arms)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e
