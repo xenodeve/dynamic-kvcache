@@ -314,7 +314,7 @@ def test_one_question_yields_a_valid_summary_and_the_per_step_kl(tiny):
     assert all(s['invariants'].values()), s['invariants']
     assert all(np.isfinite(x) and x > 0 for x in s['kl_mean'].values()), s['kl_mean']
     assert s['a3_M'] == 1 and 0 < s['a3_share'] < 1
-    assert arr['kl'].shape == (10, 24) and list(arr['arms']) == list(ablation.ORDER)
+    assert arr['kl'].shape == (13, 24) and list(arr['arms']) == list(ablation.ORDER)
     assert np.allclose(arr['kl'].mean(1), [s['kl_mean'][a] for a in ablation.ORDER], rtol=1e-5)
 
 
@@ -325,7 +325,7 @@ def test_run_writes_one_file_per_question_resumes_and_prints_its_line(tiny, tmp_
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == ['a', 'b']
     for q in 'ab':
         schema.validate_ablation(json.loads((tmp_path / f'olympiadbench-{q}.json').read_text()))
-        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (10, 24)
+        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (13, 24)
     line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith('ablation '))
     assert re.fullmatch(r'ablation olympiadbench-a T=264 seconds=\d+\.\d peak_gb=\d+\.\d\d reserved_gb=\d+\.\d\d', line), line
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == []
@@ -408,8 +408,8 @@ def test_the_cli_defaults_to_the_registered_ids():
 def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
     s = dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
              a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
-             harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4')
-    for a in ('A6', 'A6b'):                                          # churn (mean, med, p90), only for an arm that ran
+             harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl})
+    for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
         if a in kl:
             s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
     return s
@@ -777,7 +777,7 @@ def test_vram_frac_by_hand_at_t_37236():
     assert a7 == pytest.approx((16 * 1_140 + 2.5 * 36_096 + 16 * 32 * 64) / (16 * T)) == pytest.approx(0.237082, abs=1e-6)
     assert ablation.vram_frac('A8', T, 32, **kw) == a7                  # A8 keeps the q2 shadow resident to select
     assert a7 < ablation.vram_frac('E3', T, 32, **kw) <= ablation.vram_frac('A6', T, 32, **kw)
-    assert ablation.vram_frac('A6', T, 32, **kw) == pytest.approx(0.358259, abs=1e-6)
+    assert ablation.vram_frac('A6', T, 32, **kw) == pytest.approx(0.358255, abs=1e-6)
 
 
 def test_the_summary_records_vram_frac_per_arm_that_ran(tiny):
@@ -815,8 +815,8 @@ def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys
     assert (a7['sign_e3s']['wins'], a7['sign_e3s']['losses']) == (2, 1)
     assert (rep['arms']['A8']['sign_e3s']['wins'], rep['arms']['A8']['sign_e3s']['losses']) == (0, 3)
     assert (rep['arms']['A7b']['sign_e3s']['wins'], rep['arms']['A7b']['sign_e3s']['losses']) == (3, 0)
-    assert a7['vram_frac_median'] == 0.237 and a7['below_q4'] is True
-    assert rep['arms']['A6']['below_q4'] is False and rep['arms']['E3']['below_q4'] is False   # E3 is the line itself
+    assert rep['vram']['A7'] == dict(median=0.237, below_q4=True)
+    assert rep['vram']['A6']['below_q4'] is False and rep['vram']['E3']['below_q4'] is False   # E3 is the line itself
     assert 'sign_e3s' not in rep['arms']['E3S'] and 'sign_e3s' not in rep['arms']['A4']
     assert set(rep['churn']) == {'A6', 'A7', 'A7b', 'A8'}
     ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])

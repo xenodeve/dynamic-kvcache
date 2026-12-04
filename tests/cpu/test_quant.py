@@ -231,3 +231,38 @@ def test_q2g64_keeps_shape_dtype_and_input_and_rejects_bad_input():
         quant.q2g64(torch.full((64,), float('nan')))
     with pytest.raises(ValueError, match='fp16'):
         quant.q2g64(torch.full((64,), 7e4))                           # fp16's range is 65,504
+
+
+def _q2g64_numpy(x):
+    """The spec again, in numpy fp32, written apart from quant.q2g64."""
+    import numpy as np
+    b = x.float().numpy().reshape(-1, 64)
+    m = b.min(1, keepdims=True).astype(np.float16).astype(np.float32)
+    s = ((b.max(1, keepdims=True) - m) / np.float32(3)).astype(np.float16).astype(np.float32)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        q = np.where(s == 0, np.float32(0), np.clip(np.floor((b - m) / s + np.float32(0.5)), 0, 3)).astype(np.float32)
+    return torch.from_numpy((m + q * s).reshape(x.shape))
+
+
+def _q2g64_edges():
+    rows = []
+    mid = torch.zeros(64)
+    mid[:6] = torch.tensor([0.0, 3.0, 0.5, 1.5, 2.5, 1.0])        # m 0, s 1: the half-way points round up, not to even
+    rows.append(mid)
+    # a range below fp16's ulp at 1,000 (0.5): m = fp16(1000.26) = 1000.5 sits above the min by more than s / 2, so the
+    # clamp at 0 is what holds the min; and m = fp16(1000.3) = 1000.5 above the max, so s < 0 and the levels descend
+    rows.append(torch.cat([torch.tensor([1000.26, 1000.6]), torch.linspace(1000.3, 1000.55, 62)]))
+    rows.append(torch.cat([torch.tensor([1000.26, 1000.4]), torch.linspace(1000.27, 1000.39, 62)]))
+    rows.append(torch.cat([torch.tensor([0.1, 1.0]), torch.full((62,), 0.1)]))       # m = fp16(0.1), not 0.1
+    rows.append(torch.cat([torch.tensor([-0.3, 0.7]), torch.linspace(-0.3, 0.7, 62)]))   # s = fp16(1/3), not 1/3
+    return torch.stack(rows)
+
+
+@pytest.mark.parametrize('case', ['edges', 'random'])
+def test_q2g64_matches_the_spec_bit_for_bit(case):
+    x = _q2g64_edges() if case == 'edges' else torch.cat([randn(64, 256, seed=s, scale=c) for s, c in ((5, 1.0), (6, 300.0))])
+    want = _q2g64_numpy(x)
+    assert same_bits(quant.q2g64(x), want)
+    if case == 'edges':
+        assert want[0, 2:5].tolist() == [1.0, 2.0, 3.0]
+        assert want[1, 0] == 1000.5 and want[2, 0] < 1000.5             # the clamp at 0 / the descending levels

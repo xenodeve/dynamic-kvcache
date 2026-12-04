@@ -42,11 +42,12 @@ REPLAY = {
 }
 # #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only; #101 adds E3S, A6, A6b.
 # A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
-ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b')
+ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8')
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
     'a3_M': _INT, 'a3_share': _opt(_FLOAT), 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
+    'vram_frac': (dict,),                # #101: per arm that ran, resident KV bits / (16·T)
 }
 
 
@@ -92,7 +93,7 @@ def validate_replay(rec):
     return rec
 
 
-CHURN_ARMS = ('A6', 'A6b')             # #101: shadow-selected arms with M > 0, whose per-question churn is recorded
+CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8')   # #101: shadow-selected arms with M > 0, whose churn is recorded
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
@@ -105,9 +106,11 @@ def validate_ablation(rec):
     churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
     _check(rec, {**ABLATION, **churn}, 'ablation summary')
     arms = set(rec['kl_mean'])
-    if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms:
-        raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])} and kl_p99 keys {sorted(rec['kl_p99'])} "
-                         f'are not one non-empty subset of {ABLATION_ARMS}')
+    if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms:
+        raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])}, kl_p99 keys {sorted(rec['kl_p99'])} and "
+                         f"vram_frac keys {sorted(rec['vram_frac'])} are not one non-empty subset of {ABLATION_ARMS}")
+    if not all(isinstance(v, float) for v in rec['vram_frac'].values()):
+        raise ValueError(f"ablation summary: vram_frac {rec['vram_frac']} is not floats")
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

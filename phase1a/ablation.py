@@ -17,6 +17,10 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
   the eligible tokens from the shadow; softmax over all T, summed over query heads, ties to the lower page, as
   pages.oracle). Then attended exactly as A4.
 - A6b: A6 at A3's budget.
+- A7 / A7b: A6 / A6b with the 2.5-bit q2g64 shadow (quant.q2g64) in place of q4_0, for selection and for the cold rows.
+- A8: A7's selection (q2g64-mix mass); the unselected eligible pages dropped, as A5: the shadow only selects.
+Each question also records vram_frac per arm (resident KV bits / 16·T, `vram_frac`) and, for the shadow-selected arms with
+M > 0, the churn (misses per layer-step, B = M).
 
 The arms run behind arms.decode's `attention` hook; E1-E7 are untouched. `python -m phase1a.ablation --model PATH --census
 CENSUS --out DIR --card C --commit SHA [--ids ...] [--limit N] [--longest]` replays the registered development gate rows at
@@ -37,7 +41,7 @@ import torch
 
 from phase1a import arms, foveated, pages, rope, schema
 from phase1a.constants import BUILD_LABEL, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P
-from phase1a.quant import qdq
+from phase1a.quant import BITS, G2, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
@@ -52,17 +56,23 @@ PARTITION = 'Strict Partition Invariant'         # a ValueError starting so is t
 @dataclass(frozen=True)
 class AblArm:
     name: str
-    cold: str                    # 'subset' (A1, A2) | 'q4_0' (A4, E3S, A6, A6b) | 'drop' (A5)
+    cold: str                    # 'subset' (A1, A2) | 'shadow' (A4, E3S, A6, A6b, A7, A7b) | 'drop' (A5, A8)
     p_sel: int | None = None     # 'subset': the selection chunk in tokens
-    select: str = 'oracle'       # 'oracle' (bf16 weights) | 'q4mix' (#101: weights against the q4 mix); ArmAttention reads
+    select: str = 'oracle'       # 'oracle' (bf16 weights) | 'mix' (#101: weights against the shadow mix); ArmAttention reads
                                  # select, agg and kv
+    shadow: str | None = None    # 'q4_0' | 'q2g64': the eligible prefill tokens' shadow, for the cold rows and / or 'mix'
     agg: str | None = None
     kv: str = 'bf16'
 
 
-ABL = {a.name: a for a in (AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'q4_0'), AblArm('A5', 'drop'),
-                           AblArm('E3S', 'q4_0'), AblArm('A6', 'q4_0', select='q4mix'),
-                           AblArm('A6b', 'q4_0', select='q4mix'))}
+ABL = {a.name: a for a in (
+    AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'shadow', shadow='q4_0'), AblArm('A5', 'drop'),
+    AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
+    AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
+    AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'))}
+A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
+EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
+Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
 # #101's reading rules, printed as context with the readout, never a gate
 A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25
 
@@ -73,13 +83,42 @@ def a3_m(t_end, w_recent, P=P, sink=SINK):
 
 
 def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M):
-    """The arm's M: chunks of p_sel tokens for A1 / A2 (the same M·P tokens), A3's scaled pages for A3 and A6b, none for
-    E3S (A4 at M 0), else M pages."""
+    """The arm's M: chunks of p_sel tokens for A1 / A2 (the same M·P tokens), A3's scaled pages for A3, A6b and A7b, none
+    for E3S (A4 at M 0), else M pages."""
     if name in ABL and ABL[name].cold == 'subset':
         return M * P // ABL[name].p_sel
     if name == 'E3S':
         return 0
-    return a3_m(t_end, w_recent, P, sink) if name in ('A3', 'A6b') else M
+    return a3_m(t_end, w_recent, P, sink) if name in A3_BUDGET else M
+
+
+def shadow(x, kind):
+    """fp32 x [n_kv, T, D] round-tripped through `kind`: q4_0 per 32-value block along D (quant.qdq, as E3's); q2g64 per 64
+    consecutive values in row-major order: 4 groups a row at head_dim 256, and at the CPU tiny model's head_dim 32 a group
+    spans two tokens' rows (the format's 2.5 bits are unchanged)."""
+    if kind == 'q2g64':
+        return q2g64(x.reshape(-1, G2)).reshape(x.shape)
+    return qdq(x, kind)
+
+
+def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent):
+    """Resident KV bits / (16·T) at the row's T, K and V alike (#101: DKV's target is below q4 KV, E3's 4.5 / 16).
+    - An arm that reads its resident cache for every token (dense, oracle, axis1; E1-E7, A1, A2, A3, A5): all T tokens at
+      its kv format's bits (bf16 16, q8_0 8.5, q4_0 4.5).
+    - The oracle at m > 0 on top of a shadow (A4): every exact key stays resident for the oracle, so it is not tierable:
+      1 + eligible·b_shadow / (16·T).
+    - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + 16·m·P) / (16·T); m·P is
+      the bf16 staging of the selected pages. A8 keeps its shadow resident to select, so it equals A7.
+    eligible = pages.layout's eligible pages · P; sink + tail = T - eligible; m the arm's budget."""
+    first = sink // P
+    eligible = (max(first, (T - w_recent) // P) - first) * P
+    arm = _arm(name)[0]
+    shadow_kind = getattr(arm, 'shadow', None)
+    if shadow_kind is None:
+        return (16 if arm.kv == 'bf16' else BITS[arm.kv]) / 16
+    if arm.select == 'oracle' and m > 0:
+        return 1 + eligible * BITS[shadow_kind] / (16 * T)
+    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + 16 * m * P) / (16 * T)
 
 
 def page_sums(k_pre, v, ids, P):
@@ -126,23 +165,23 @@ class AblationAttention(arms.ArmAttention):
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
-        self.k_pre, self.v_pre, self.sums, self.q4 = pre.k_pre, pre.v, {}, {}
+        self.k_pre, self.v_pre, self.sums, self.sh = pre.k_pre, pre.v, {}, {}
         if arm.cold == 'subset':
             if self.P % arm.p_sel:
                 raise ValueError(f'P_sel {arm.p_sel} does not divide P {self.P}')
             self.sums = {ly: page_sums(kp, pre.v[ly], self.ids_all, self.P) for ly, kp in pre.k_pre.items()}
-        elif arm.cold == 'q4_0':                 # eligible tokens are prefill tokens only: the prefix's shadow covers them
+        elif arm.shadow:                         # eligible tokens are prefill tokens only: the prefix's shadow covers them
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
-                self.q4[ly] = (qdq(k.float(), 'q4_0'), qdq(v.float(), 'q4_0'))
+                self.sh[ly] = (shadow(k.float(), arm.shadow), shadow(v.float(), arm.shadow))
 
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
         ids, tail = pages.layout(T, self.w, self.P, self.sink, device=k.device)
-        if self.arm.select == 'q4mix':           # #101: the sink and the tail from the cache, the eligible tokens from q4
+        if self.arm.select == 'mix':             # #101: the sink and the tail from the cache, the eligible tokens shadowed
             tok = pages.page_tokens(ids, self.P).flatten()
             mix = k.to(torch.float32, copy=True)   # a copy even when k is fp32: the cache must not change
-            mix[:, tok] = self.q4[layer][0].index_select(1, tok)
+            mix[:, tok] = self.sh[layer][0].index_select(1, tok)
             _, w = arms._dense(q, mix, v, scaling)
         else:
             _, w = arms._dense(q, k, v, scaling)
@@ -161,7 +200,7 @@ class AblationAttention(arms.ArmAttention):
         ke, ve = k.index_select(1, exact), v.index_select(1, exact)
         if self.arm.cold == 'drop':
             return attend(q, ke, ve, scaling)
-        sk, sv = self.q4[layer]
+        sk, sv = self.sh[layer]
         return attend(q, ke, ve, scaling, sk.index_select(1, cold), sv.index_select(1, cold),
                       torch.zeros(cold.numel(), device=k.device))
 
@@ -241,6 +280,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
+                   vram_frac={n: float(vram_frac(n, we, m[n], **kw)) for n in names},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -275,7 +315,7 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
             have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
-            missing = [a for a in arms if a not in have['kl_mean']]
+            missing = [a for a in arms if a not in have['kl_mean']] + ([] if 'vram_frac' in have else ['vram_frac'])
             missing += [f'{a} churn' for a in arms if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
             if missing:
@@ -318,8 +358,9 @@ def select_rows(cen, ids, longest=False):
 
 def build_report(rows):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
-    sign test against E3; #101's A6 / A6b sign tests against E3S and A6's ratio to A4; A3's mean exact share. A comparison
-    whose comparator did not run is omitted. Refuses an empty set, a failed invariant, a repeated id, mixed runs or mixed
+    sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
+    median vram_frac per arm with a below-q4 flag, the churn table; A3's mean exact share. A comparison whose comparator
+    did not run is omitted. Refuses an empty set, a failed invariant, a repeated id, mixed runs or mixed
     arm sets."""
     if not rows:
         raise ValueError('no ablation summaries')
@@ -348,18 +389,23 @@ def build_report(rows):
         if a == 'E3':
             continue
         e = dict(n=len(rows))
-        for c in ('E3', 'E4', *(('A4',) if a == 'A6' else ())):
+        for c in ('E3', 'E4', *EXTRA_RATIOS.get(a, ())):
             if c in ran:
                 e[f'ratio_{c.lower()}_median'] = ratio(a, c)
         if 'E3' in ran:
             e['sign_e3'] = sign_test(kl(a), kl('E3'))
-        if a in ('A6', 'A6b') and 'E3S' in ran:
+        if a in schema.CHURN_ARMS and 'E3S' in ran:
             e['sign_e3s'] = sign_test(kl(a), kl('E3S'))
         out[a] = e
     rep = dict(n=len(rows), ids=ids, pool=rows[0]['pool'], harness_commit=rows[0]['harness_commit'], card=rows[0]['card'],
                build=rows[0]['build'], arms=out, a3_M={r['id']: r['a3_M'] for r in rows},
                note='development rows only, exploratory (#99, #101); KL ratios are per-question kl_mean ratios, medians by '
-                    'numpy.median; the sign tests are report.sign_test against E3, and for A6 / A6b also against E3S')
+                    'numpy.median; the sign tests are report.sign_test against E3, and for the shadow-selected arms with '
+                    'M > 0 also against E3S; vram_frac is resident KV bits / (16·T), ablation.vram_frac')
+    rep['vram'] = {}
+    for a in ran:
+        med = _median([r['vram_frac'][a] for r in rows])
+        rep['vram'][a] = dict(median=med, below_q4=med < Q4_FRAC)
     if 'A3' in ran:
         rep['a3_share_mean'] = float(np.mean([r['a3_share'] for r in rows]))
     churn = {}
@@ -392,13 +438,17 @@ def table(rep):
         st = r.get('sign_e3', {})
         lines.append(f"{a:<4} {r['n']:>3} {f(r.get('ratio_e3_median'), '>10.3f')} {f(r.get('ratio_e4_median'), '>10.3f')} "
                      f"{f(st.get('wins'), '>5')} {f(st.get('losses'), '>6')} {f(st.get('p'), '>8.4f')}")
-    for a in ('A6', 'A6b'):
+    for a in schema.CHURN_ARMS:
         r = rep['arms'].get(a, {})
         if 'sign_e3s' in r:
             st = r['sign_e3s']
             lines.append(f"{a} vs E3S: {st['wins']} wins, {st['losses']} losses, {st['ties']} ties, p {st['p']:.4f}")
-        if 'ratio_a4_median' in r:
-            lines.append(f"{a} / A4 median KL ratio: {r['ratio_a4_median']:.3f}")
+        for c in EXTRA_RATIOS.get(a, ()):
+            if f'ratio_{c.lower()}_median' in r:
+                lines.append(f"{a} / {c} median KL ratio: {r[f'ratio_{c.lower()}_median']:.3f}")
+    lines.append(f'resident KV / bf16 KV, median across questions (CONTEXT, not a gate; below q4 = under E3\'s {Q4_FRAC})')
+    for a, v in rep['vram'].items():
+        lines.append(f"{a:<4} {v['median']:>7.4f}  {'below q4' if v['below_q4'] else ''}".rstrip())
     if 'a3_share_mean' in rep:
         lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
     if 'churn' in rep:
