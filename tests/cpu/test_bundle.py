@@ -1175,3 +1175,7 @@ def test_the_101_readme_says_how_to_cut_reread_and_set_arms():
     assert 'both the `ablation-smoke` and `ablation` stages' in sec
     for fig in ('A6b 0.4751', 'A7b 0.3540', 'A7 0.1792'):      # recomputed with ablation.vram_frac (T 37,236; 128K)
         assert fig in sec, fig
+    run = sec[sec.index('**Running #101.**'):sec.index('**Cutting the arms.**')]
+    assert '5 + 60 + 15 + 150 = 230 of max_minutes 240' in run
+    k128 = sec[sec.index('`vram_frac_128k`, the same rows at T 131,072'):].splitlines()[0]
+    assert 'A7b 0.3555' in k128 and 'A6b 0.4794' in k128          # A3's M recomputed at 128K (393 pages)

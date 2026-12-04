@@ -1017,3 +1017,25 @@ def test_amendment_3_the_tiered_arms_churn_bound_is_g1_at_a_bf16_page(tmp_path):
     assert rep['verdict']['adopted'] == ['A8']
     line = next(ln for ln in out.splitlines() if ln.startswith('A6 ') and 'VRAM' in ln)
     assert f'<= {bf16:.3f} bf16 pages' in line and f'G1 {G1_BUDGET} q8_0 pages' in line and line.endswith('not met')
+
+
+def test_vram_frac_at_128k_recomputes_the_a3_budget_for_a6b_and_a7b():
+    # round-3 review: A6b / A7b take A3's M, which grows with T: a3_m(131,072) = ceil(0.20·131,072 / 64) - 17 = 393 pages
+    kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
+    assert ablation.a3_m(131_072, 1_024) == 393 and ablation.a3_m(37_236, 1_024) == 100
+    a7b = ablation.vram_frac('A7b', 37_236, 100, **kw)                      # the row's m, 100, is not held at 128K
+    assert a7b == pytest.approx((16 * (1_140 + 393 * 64) + 2.5 * (131_072 - 1_140)) / (16 * 131_072))
+    assert a7b == pytest.approx(0.355483, abs=1e-6) and a7b > ablation.Q4_FRAC
+    a6b = ablation.vram_frac('A6b', 37_236, 100, **kw)
+    assert a6b == pytest.approx((16 * (1_140 + 393 * 64) + 4.5 * (131_072 - 1_140)) / (16 * 131_072))
+    assert a6b == pytest.approx(0.479396, abs=1e-6)
+    assert ablation.vram_frac('A7', 37_236, 32, **kw) == pytest.approx(0.179214, abs=1e-6)   # the fixed M 32 stays
+    assert ablation.vram_frac('A7b', 37_236, 100, P=64, sink=64, w_recent=1_024) == pytest.approx(0.3540, abs=1e-4)
+
+
+def test_the_verdict_notes_a_row_count_other_than_the_registered_18(tmp_path):
+    _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0), n=16), name='n16')
+    line = next(ln for ln in out.splitlines() if ln.startswith('A7 ') and 'VRAM' in ln)
+    assert '13/16 met' in line and 'n = 16, not the registered 18' in line
+    _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0)), name='n18')
+    assert 'not the registered' not in out
