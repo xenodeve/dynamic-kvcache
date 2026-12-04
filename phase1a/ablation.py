@@ -52,7 +52,18 @@ import numpy as np
 import torch
 
 from phase1a import arms, cache_sim, foveated, pages, rope, schema
-from phase1a.constants import BUILD_LABEL, PAGE_BYTES_BF16, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P, g1_miss_budget
+from phase1a.constants import (
+    BUILD_LABEL,
+    PAGE_BYTES_BF16,
+    PAGE_BYTES_Q8_0,
+    SINK,
+    SPARSITY,
+    STOP_EXIT,
+    WINDOW,
+    M,
+    P,
+    g1_miss_budget,
+)
 from phase1a.quant import BITS, G2, KIVI, kivi_k, kivi_v, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
@@ -95,11 +106,34 @@ A6_NEAR_A4 = 1.25                                 # #101: A6 within 1.25x of A4 
 # #103's reading rules (registered before any run): the sign-test bar against E3S of the 18 rows, the A9 / A7 ratio that
 # confirms the K-per-channel root cause, and the early cut
 WINS, ROWS, A9_A7_CONFIRMS, CUT_LOSSES = 13, 18, 0.5, 5
+# #105's reading rules (registered before any run): the noise floor trips at median KL(E1b) >= 0.3 x median KL(E3S), and
+# then an arm within 2x of E3S's median KL (0.5x to 2x, inclusive) has its sign test vs E3S not trusted; the candidates
+# the early cut reads; the V vs K pairs (each: the same total bits, K and V bits swapped)
+NOISE_FLOOR, NOISE_WITHIN = 0.3, 2.0
+CANDIDATES = ('A11', 'A12', 'A13', 'A14')
+ATTRIBUTION = {'K2V4 vs K3V3': ('A11', 'A12'), 'K3V4 vs K4V3': ('A13', 'A14')}
+PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0}     # a selected page's bytes, per refine format
+G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16}      # G1 at that page: plan G's 5.05, Amendment 3's 2.685
+PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16'}
+
+
+def _refine(name):
+    return getattr(_arm(name)[0], 'refine', 'bf16')
+
+
+def page_bytes(name):
+    """#105: the bytes of one selected page as the arm fetches and caches it (its refine format)."""
+    return PAGE_BYTES[_refine(name)]
+
+
+def g1(name):
+    """#105: the arm's cache-miss bound, G1 at its page: 5.05 for a q8_0 refine, 2.685 for a bf16 one."""
+    return G1_AT[page_bytes(name)]
 
 
 def refine_bits(name):
     """#105: resident bits per value of an arm's selected (staged or cached) pages: 16 for a bf16 refine, 8.5 for q8_0."""
-    r = getattr(_arm(name)[0], 'refine', 'bf16')
+    r = _refine(name)
     return 16 if r == 'bf16' else BITS[r]
 
 
@@ -520,7 +554,25 @@ def build_report(rows, cache, warm=None):
     for a in (a for a in logged if warm and a in warm):        # context only: excludes the warm-up; the verdict never reads it
         for c in schema.CACHE_C:
             rep['cache'][a][c]['misses_warm_mean_median'] = _median(warm[a][c])
-    rep['verdict'] = verdict(rows, ran, cache)
+    untrusted = set()
+    if 'E1b' in ran and 'E3S' in ran:
+        rep['noise_floor'] = noise_floor(rows)
+        if rep['noise_floor']['tripped']:
+            e3s = rep['noise_floor']['e3s_median']
+            untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
+    rep['verdict'] = verdict(rows, ran, cache, untrusted)
+    cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
+    if cands:
+        rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
+                                        state=_cut_state(out[a]['sign_e3s'])) for a in cands}
+        rep['can_stop'] = all(e['state'] != 'open' for e in rep['early_cut_105'].values())
+    pairs = {k: (x, y) for k, (x, y) in ATTRIBUTION.items() if x in ran and y in ran}
+    if pairs:
+        rep['attribution'] = {}
+        for k, (x, y) in pairs.items():
+            mx, my = _median(kl(x)), _median(kl(y))
+            rep['attribution'][k] = dict(a=x, b=y, ratio_median=ratio(x, y), sign=sign_test(kl(x), kl(y)),
+                                         lower=x if mx < my else y if my < mx else None)
     if 'A9' in ran and 'A7' in ran:
         med = ratio('A9', 'A7')
         rep['a9_a7'] = dict(median=med, confirms=med < A9_A7_CONFIRMS)
@@ -547,21 +599,40 @@ def _v128(rows, a, c):
     return [r['vram_frac_cache_128k'][a][str(c)] for r in rows]
 
 
-def verdict(rows, ran, cache):
-    """#103's adoption rule (with its Amendment 1), and nothing else: for every logged arm that ran (A6, A7, A9, A10) and
-    every C in CACHE_C, (1) VRAM: vram_frac with the C-page cache at T 131,072 (vram_frac_cache_128k) < E3's 0.28125 on
-    every row (the max over rows); (2) wins against E3S >= 13 of the n rows (n as it is, not rescaled); (3) the median
-    across questions of the per-question mean cache misses <= G1_BF16, G1 at a bf16 page (2.685). Adopted: of the pairs
-    meeting all three, the lowest median vram_frac_cache_128k; every pair tied there."""
+def noise_floor(rows):
+    """#105: median KL(E1b) / median KL(E3S), a ratio of the medians across questions; tripped at >= NOISE_FLOOR, compared
+    multiplicatively (E1b may be exactly 0 on a deterministic card)."""
+    e1b, e3s = (_median([r['kl_mean'][a] for r in rows]) for a in ('E1b', 'E3S'))
+    return dict(e1b_median=e1b, e3s_median=e3s, ratio=e1b / e3s if e3s else math.inf, tripped=e1b >= NOISE_FLOOR * e3s)
+
+
+def _within(x, ref):
+    """x within NOISE_WITHIN x of ref, both ways, inclusive: ref / 2 <= x <= 2 ref."""
+    return ref <= NOISE_WITHIN * x and x <= NOISE_WITHIN * ref
+
+
+def _cut_state(st):
+    """#105's early cut of a candidate against E3S: more than CUT_LOSSES losses is cut, at least WINS wins decided."""
+    return 'cut' if st['losses'] > CUT_LOSSES else 'decided' if st['wins'] >= WINS else 'open'
+
+
+def verdict(rows, ran, cache, untrusted=()):
+    """#103's adoption rule (with its Amendment 1) and #105's: for every logged arm that ran and every C in CACHE_C,
+    (1) VRAM: vram_frac with the C-page cache at T 131,072 (vram_frac_cache_128k) < E3's 0.28125 on every row (the max
+    over rows); (2) wins against E3S >= 13 of the n rows (n as it is, not rescaled), counted as not met for an arm in
+    `untrusted` (#105's noise floor); (3) the median across questions of the per-question mean cache misses <= G1 at the
+    arm's page (g1: 5.05 for a q8_0 refine, 2.685 for a bf16 one). Adopted: of the pairs meeting all three, the lowest
+    median vram_frac_cache_128k; every pair tied there."""
     out = {}
     for a in (a for a in schema.SEL_ARMS if a in ran):
         wins = sign_test([r['kl_mean'][a] for r in rows], [r['kl_mean']['E3S'] for r in rows])['wins'] \
             if 'E3S' in ran else None
+        trusted, bound = a not in untrusted, g1(a)
         for c in schema.CACHE_C:
             v, mis = _v128(rows, a, c), _median(cache[a][c])
             out[(a, c)] = dict(vram_max=max(v), vram_met=max(v) < Q4_FRAC, wins=wins, n=len(rows),
-                               sign_met=wins is not None and wins >= WINS, misses_median=mis, misses_met=mis <= G1_BF16,
-                               vram_median=_median(v))
+                               sign_met=trusted and wins is not None and wins >= WINS, misses_median=mis,
+                               misses_met=mis <= bound, vram_median=_median(v), g1=bound, sign_trusted=trusted)
     ok = [k for k, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
     low = min((out[k]['vram_median'] for k in ok), default=None)
     return dict(pairs=out, adopted=[k for k in ok if out[k]['vram_median'] == low])
@@ -662,18 +733,36 @@ def table(rep):
         lines.append(f"{a} vs E3S: {e['losses']} losses, {'cut' if e['cut'] else 'not cut'} (> {CUT_LOSSES} losses)")
     if rep.get('neither_wins'):
         lines.append('neither A9 nor A10 wins vs E3S: next round sweeps 3-bit K and pre-RoPE K')
-    lines.append(f'#103 verdict (with Amendment 1): VRAM = vram_frac_128k with the cache, max over rows < {Q4_FRAC}; wins vs '
-                 f'E3S >= {WINS} of n; median cache misses <= {G1_BF16:.3f} bf16 pages (G1 at a bf16 page)')
+    for a, e in rep.get('early_cut_105', {}).items():
+        lines.append(f"{a} vs E3S: {e['wins']} wins, {e['losses']} losses: {e['state']} (cut > {CUT_LOSSES} losses, decided "
+                     f'>= {WINS} wins)')
+    if rep.get('can_stop'):
+        lines.append('every candidate cut or decided: the run can stop')
+    for k, e in rep.get('attribution', {}).items():
+        st = e['sign']
+        lines.append(f"{k}: {e['a']} / {e['b']} median KL ratio {e['ratio_median']:.3f}; {e['a']} vs {e['b']}: {st['wins']} "
+                     f"wins, {st['losses']} losses, {st['ties']} ties, p {st['p']:.4f}; lower median KL: "
+                     f"{e['lower'] or 'neither (equal)'}")
+    if 'noise_floor' in rep:
+        nf = rep['noise_floor']
+        lines.append(f"noise floor: median KL(E1b) / median KL(E3S) {nf['ratio']:.3f} ({nf['e1b_median']:.3g} / "
+                     f"{nf['e3s_median']:.3g}){'; measurement problem first' if nf['tripped'] else ''}; rule: at >= "
+                     f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
+                     f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
+    lines.append(f'#103 verdict (with Amendment 1) and #105\'s: VRAM = vram_frac_128k with the cache, max over rows < '
+                 f'{Q4_FRAC}; wins vs E3S >= {WINS} of n; median cache misses <= G1 at the arm\'s page ({G1_BUDGET} q8_0 '
+                 f'pages for a q8_0 refine, {G1_BF16:.3f} bf16 pages for a bf16 one)')
 
     def met(x):
         return 'met' if x else 'not met'
 
     for (a, c), v in rep['verdict']['pairs'].items():
         sign = 'E3S did not run' if v['wins'] is None else f"{v['wins']}/{v['n']}"
+        verdict_ = met(v['sign_met']) if v['sign_trusted'] else 'not trusted (noise floor)'
         note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}"
         lines.append(f"{a:<4} C={c:<3} VRAM (vram_frac_128k) {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} "
-                     f"{met(v['sign_met'])}{note}; cache misses {v['misses_median']:.2f} <= {G1_BF16:.3f} bf16 pages "
-                     f"{met(v['misses_met'])}")
+                     f"{verdict_}{note}; cache misses {v['misses_median']:.2f} <= {v['g1']:.3f} "
+                     f"{PAGE_NAME[page_bytes(a)]} pages {met(v['misses_met'])}")
     lines.append(f"Adopted: {', '.join(f'{a} C={c}' for a, c in rep['verdict']['adopted']) or 'none'}")
     return '\n'.join(lines)
 
