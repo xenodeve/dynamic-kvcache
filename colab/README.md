@@ -394,3 +394,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
   - On that line, the 8-decode run stays within the 150 min stage while the smoke shows up to about 82 s per decode.
 - CPU tiny model (T 4,000, 64 steps, P 64, M 32, 4 threads, best of 3), relative to A6: A6q 0.99× (not in the run), A11 1.02×, A12 1.02×, A13 1.02×, A14 1.01×, A10 0.98×, E3S 0.89×. The q8_0 prefix is built once per question per arm.
 - `cache_sim` at the real log size (18 rows × 5 arms × 6 C, logs [512 steps, 8 layers, 32]): 30 s on this PC's CPU.
+
+## #108 long context
+
+- #105's summaries (run-ae1a, run-ae1b, run-ae1d) predate the new `CACHE_C` (160, 192 and 224 added) and fail the schema now, so they are re-read at #105's harness, 7de9eba.

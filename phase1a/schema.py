@@ -101,7 +101,8 @@ CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected a
               'A6q', 'A11', 'A12', 'A13', 'A14')
 SEL_ARMS = ('A6', 'A7', 'A9', 'A10',   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
             'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
-CACHE_C = (32, 48, 64, 96, 128, 256)    # #103 (#105 adds 48, 96): the VRAM page cache capacities simulated, pages per layer
+CACHE_C = (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #103 (#105: 48, 96; #108: 160, 192, 224): the VRAM page
+                                                     # cache capacities simulated, pages per layer
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
