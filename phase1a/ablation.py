@@ -177,7 +177,7 @@ class AblationAttention(arms.ArmAttention):
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
         ids, tail = pages.layout(T, self.w, self.P, self.sink, device=k.device)
-        if self.M == 0:                          # E3S: nothing to select, so no scoring pass
+        if self.M == 0 and self.arm.shadow:      # E3S: nothing to select, so no scoring pass (subset arms keep theirs)
             return self._attend_pages(layer, q, k, v, scaling, T, ids, tail, ids[:0])
         if self.arm.select == 'mix':             # #101: the sink and the tail from the cache, the eligible tokens shadowed
             tok = pages.page_tokens(ids, self.P).flatten()
