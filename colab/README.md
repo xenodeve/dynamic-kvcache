@@ -195,7 +195,11 @@ nothing in the ablation reads them. The early-stop rule (#97) applies.
 | ablation | ablation-smoke | All 18 rows into `ablation/ablation` (the smoke's row runs again here), fail-closed (an invariant writes `STOP`, exit 3) and resumable (a written json is skipped; a cut session resumes from the partial pack). Then the readout into `ablation/report/report.json`: per arm, the median per-question KL ratio against E3 and against E4, the sign test against E3, and A3's mean exact share. |
 
 Each question prints `ablation <pool>-<id> T=... seconds=... peak_gb=... reserved_gb=...`. There is no `timing.txt` and no
-`gate`: the stage budgets are the cut.
+`gate`: the stage budgets are the cut. Each stage records its harness commit in its own `COMMIT` at its first run, and a
+resumed session at another commit is refused (`commit_once`).
+
+`a3_share` is A3's **exact** share of T: (sink + the selected pages + the tail) / T, averaged over the window's steps. #48's
+readout says "selected share"; the selected pages alone are `a3_share` less (sink + tail) / T.
 
 | stage | derivation | budget_min |
 |---|---|---|

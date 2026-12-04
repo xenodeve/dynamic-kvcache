@@ -71,6 +71,13 @@ same_commit() {   # slice 6 and the re-read run at slice 5's recorded harness co
   [ "$rec" = "$COMMIT" ] || { echo "slice 5 ran at $rec, this upload is $COMMIT: refusing (a frozen set is read once)"; exit 1; }
   echo "harness commit $COMMIT: MATCH slice 5's"
 }
+commit_once() {   # #99: a stage records its harness commit at its first run; a resumed run at another commit is refused
+  if [ ! -e $O/COMMIT ]; then echo $COMMIT > $O/COMMIT; echo "harness commit $COMMIT: recorded for $STAGE"; return 0; fi
+  local rec; rec=$(cat $O/COMMIT)
+  [ -n "$rec" ] || { echo "an empty $O/COMMIT: refusing (the commit $STAGE started at is unknown)"; exit 1; }
+  [ "$rec" = "$COMMIT" ] || { echo "$STAGE started at $rec, this upload is $COMMIT: refusing (one stage, one commit)"; exit 1; }
+  echo "harness commit $COMMIT: MATCH $STAGE's record"
+}
 # #91: which DeltaNet kernels ran, recorded per card by each GPU stage's first run; setup compares every later session on
 # this card with these (another card's records are not compared)
 kernels_rec() { [ -f $O/kernels-$CARD.txt ] || cp $W/kernels.txt $O/kernels-$CARD.txt; }
@@ -300,6 +307,7 @@ reread)   # plan G / C5: only when the main reading routes to the re-read; the A
 ablation-smoke)   # #99: every ablation arm on the longest registered row (by its census window end) first: its peak
   need setup census-dev; restored; rm -f $O/ablation-smoke.ok; vram_on
   kernels_rec
+  commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
     --model "$(model)" --out $O/ablation --longest
   echo "peak VRAM: $(vram_peak) MiB"
@@ -307,6 +315,7 @@ ablation-smoke)   # #99: every ablation arm on the longest registered row (by it
 ablation)   # #99: all 18 registered rows in this stage's own folder, fail-closed and resumable, then the readout (CPU)
   need ablation-smoke; restored; rm -f $O/ablation.ok; vram_on
   kernels_rec
+  commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
     --model "$(model)" --out $O/ablation
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
