@@ -1158,3 +1158,11 @@ def test_the_101_resume_command_restores_only_the_development_packs(tmp_path):
     dev = _pulled(tmp_path / 'run-a11d-dev', 'gen-dev.tar.gz', 'cont-dev.tar.gz', 'census-dev.tar.gz')
     new = B.resume_plan(_plan('plan-ablation.json'), [dev], tmp_path / Path(local).name)
     assert not [r for _, r in new['uploads'] if 'resume-ablation' in r]
+
+
+def test_the_101_run_section_names_the_set_it_runs():
+    sec = (COLAB / 'README.md').read_text(encoding='utf-8').split('### The q4-shadow selector arms (#101)')[1]
+    assert '"ARMS": "E3,E3S,A4,A6,A7,A7b,A8"' in sec
+    run = sec[sec.index('**Running #101.**'):sec.index('**Cutting the arms.**')]
+    assert 'E3,E3S,A4,A6,A7,A7b,A8' in run and '126 min' in run
+    assert 'ARMS' not in json.loads((COLAB / 'plan-ablation.json').read_text(encoding='utf-8'))['stages'][-1]['env']

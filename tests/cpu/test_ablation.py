@@ -408,7 +408,8 @@ def test_the_cli_defaults_to_the_registered_ids():
 def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
     s = dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
              a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
-             harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl})
+             harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl},
+             vram_frac_128k={a: 0.4 for a in kl})
     for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
         if a in kl:
             s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
@@ -604,7 +605,8 @@ def test_the_report_reads_101s_comparisons_and_skips_absent_arms(tmp_path, capsy
     assert 'ratio_a4_median' not in a6b and 'sign_e3s' not in rep['arms']['A4']
     ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
     out = capsys.readouterr().out
-    assert '#101 reading rules (context, not a gate)' in out and '13 of 18' in out and '1.25' in out
+    assert '#101 context (not a gate)' in out and '1.25' in out
+    assert 'is the redesign' not in out and 'refine is' not in out      # Amendment 2's verdict is the only adoption reading
 
 
 def test_the_report_refuses_arm_sets_with_no_arm_in_common(tmp_path):
@@ -785,6 +787,10 @@ def test_the_summary_records_vram_frac_per_arm_that_ran(tiny):
         assert {f'{a}_misses_mean', f'{a}_misses_med', f'{a}_misses_p90'} <= set(s)
     with pytest.raises(ValueError):
         schema.validate_ablation(dict(s, vram_frac={'E3': 0.28125}))
+    with pytest.raises(ValueError):
+        schema.validate_ablation(dict(s, vram_frac_128k={'E3': 0.28125}))
+    assert set(s['vram_frac_128k']) == {'E3', 'A7', 'A8'} and s['vram_frac_128k']['E3'] == 0.28125
+    assert s['vram_frac_128k']['A7'] == ablation.vram_frac('A7', 264, 3, P=16, sink=16, w_recent=32, at=ablation.T_128K)
 
 
 def test_resume_refuses_a_written_question_without_vram_frac(tiny, tmp_path):
@@ -802,7 +808,8 @@ def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys
            dict(E3=1.0, A4=0.2, E3S=0.6, A6=0.4, A7=0.5, A7b=0.4, A8=0.7),
            dict(E3=2.0, A4=1.0, E3S=1.0, A6=1.5, A7=2.0, A7b=0.9, A8=1.2)]
     vf = dict(E3=0.28125, A4=1.27, E3S=0.30, A6=0.36, A7=0.237, A7b=0.30, A8=0.237)
-    d = _write(tmp_path / 'q2', [dict(_summary(str(i), kl, a3_share=None), vram_frac=dict(vf)) for i, kl in enumerate(kls)])
+    d = _write(tmp_path / 'q2', [dict(_summary(str(i), kl, a3_share=None), vram_frac=dict(vf),
+                                      vram_frac_128k={a: v * 0.75 for a, v in vf.items()}) for i, kl in enumerate(kls)])
     rep = ablation.write_report(d, tmp_path / 'rep')
     a7 = rep['arms']['A7']
     assert a7['ratio_a6_median'] == pytest.approx(1.25)                  # 1.2, 1.25, 1.333
@@ -810,13 +817,13 @@ def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys
     assert (a7['sign_e3s']['wins'], a7['sign_e3s']['losses']) == (2, 1)
     assert (rep['arms']['A8']['sign_e3s']['wins'], rep['arms']['A8']['sign_e3s']['losses']) == (0, 3)
     assert (rep['arms']['A7b']['sign_e3s']['wins'], rep['arms']['A7b']['sign_e3s']['losses']) == (3, 0)
-    assert rep['vram']['A7'] == dict(median=0.237, below_q4=True)
+    assert rep['vram']['A7'] == dict(median=0.237, max=0.237, median_128k=pytest.approx(0.237 * 0.75), below_q4=True)
     assert rep['vram']['A6']['below_q4'] is False and rep['vram']['E3']['below_q4'] is False   # E3 is the line itself
     assert 'sign_e3s' not in rep['arms']['E3S'] and 'sign_e3s' not in rep['arms']['A4']
     assert set(rep['churn']) == {'A6', 'A7', 'A7b', 'A8'}
     ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
     out = capsys.readouterr().out
-    assert 'A7 vs E3S' in out and 'A7 / A6 median KL ratio' in out and 'below q4' in out
+    assert 'A7 vs E3S' in out and 'A7 / A6 median KL ratio' in out and 'below q4 on every row' in out and '128K' in out
     assert any(ln.startswith('A8 ') and '(churn)' in ln for ln in out.splitlines())
 
 
@@ -897,3 +904,93 @@ def test_a_subset_arm_at_m_0_still_runs_its_own_path(tiny, name):
     # E3S's M 0 shortcut skips the scoring pass; a subset arm has no shadow, so it must not take it
     r = _decode(tiny, ablation.ABL[name], M=0, attention=ablation.AblationAttention)
     assert torch.isfinite(r.logits).all() and r.logits.shape[0] == STEPS
+
+
+# --- #101 Amendment 2: vram_frac at 128K and the adoption verdict ------------------------------------------------------------
+
+def test_vram_frac_at_128k_keeps_the_rows_fixed_bf16_part():
+    # the 37,236 row: sink + tail = 1,140 tokens (sink 64, tail 1,076), M·P = 2,048; at 128K only the shadow part grows
+    kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
+    assert ablation.T_128K == 131_072 == 2 ** 17
+    assert ablation.vram_frac('E3', 37_236, 32, **kw) == 0.28125
+    assert ablation.vram_frac('E4', 37_236, 32, **kw) == 1.0
+    a7 = ablation.vram_frac('A7', 37_236, 32, **kw)
+    assert a7 == pytest.approx((16 * (1_140 + 2_048) + 2.5 * (131_072 - 1_140)) / (16 * 131_072))
+    assert a7 == pytest.approx(0.179214, abs=1e-6)
+    assert ablation.vram_frac('A8', 37_236, 32, **kw) == a7
+    assert ablation.vram_frac('A4', 37_236, 32, **kw) == pytest.approx(1 + (131_072 - 1_140) * 4.5 / (16 * 131_072))
+    assert ablation.vram_frac('A7', 37_236, 32, P=64, sink=64, w_recent=1_024) == ablation.vram_frac(
+        'A7', 37_236, 32, P=64, sink=64, w_recent=1_024, at=37_236)        # at the row's own T: the row's value
+
+
+def _verdict_rows(arms_kl, vram, churn_mean, n=18):
+    """n rows; arms_kl: {arm: number of rows where it beats E3S (KL 0.5 vs E3S 1.0; else 1.5)}; vram: {arm: [per-row
+    vram_frac] or one value}; churn_mean: {arm: per-question mean misses} for the churn arms."""
+    rows = []
+    for i in range(n):
+        kl = {'E3': 1.2, 'E3S': 1.0, **{a: (0.5 if i < w else 1.5) for a, w in arms_kl.items()}}
+        r = _summary(str(i), kl, a3_share=None)
+        r['vram_frac'] = {a: (v[i] if isinstance(v, list) else v) for a, v in {'E3': 0.28125, 'E3S': 0.3, **vram}.items()}
+        r['vram_frac_128k'] = dict(r['vram_frac'])
+        for a, mean in churn_mean.items():
+            r[f'{a.lower()}_misses_mean'] = mean
+        rows.append(r)
+    return rows
+
+
+def _verdict(tmp_path, rows, name='v'):
+    rep = ablation.write_report(_write(tmp_path / name, rows), tmp_path / f'{name}-rep')
+    return rep, ablation.table(rep)
+
+
+def test_the_verdict_adopts_the_one_arm_meeting_all_three(tmp_path):
+    rows = _verdict_rows(dict(A6=14, A7=14, A4=18), dict(A6=0.358, A7=0.237, A4=1.27), dict(A6=3.0, A7=3.0))
+    rep, out = _verdict(tmp_path, rows)
+    v = rep['verdict']
+    assert set(v['arms']) == {'E3', 'A4', 'A6', 'A7'}                    # E3S is the comparator; E1 is not an arm here
+    assert v['arms']['A7'] == dict(vram_max=0.237, vram_met=True, wins=14, n=18, sign_met=True, misses_median=3.0,
+                                   misses_met=True)
+    assert v['arms']['A6']['vram_met'] is False and v['arms']['A6']['sign_met'] is True
+    assert v['arms']['A4']['misses_median'] is None and v['arms']['A4']['misses_met'] is False    # no churn record
+    assert v['arms']['E3']['vram_met'] is False                          # 0.28125 is not below itself
+    assert v['adopted'] == ['A7']
+    assert 'Adopted: A7' in out and 'no misses record' in out and '14/18' in out
+
+
+def test_two_arms_meeting_all_three_adopt_the_lower_vram_frac(tmp_path):
+    rows = _verdict_rows(dict(A7=14, A8=13), dict(A7=0.237, A8=0.236), dict(A7=3.0, A8=5.05))
+    rep, out = _verdict(tmp_path, rows)
+    assert rep['verdict']['adopted'] == ['A8'] and 'Adopted: A8' in out   # 13 wins is enough; 5.05 is within G1
+
+
+def test_an_arm_over_q4_on_one_row_fails_the_vram_condition(tmp_path):
+    over = [0.237] * 17 + [0.29]                                          # median 0.237, one row above E3's line
+    rows = _verdict_rows(dict(A7=18), dict(A7=over), dict(A7=1.0))
+    rep, out = _verdict(tmp_path, rows)
+    a7 = rep['verdict']['arms']['A7']
+    assert a7['vram_max'] == 0.29 and a7['vram_met'] is False and a7['sign_met'] and a7['misses_met']
+    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
+
+
+def test_no_arm_adopted_when_each_misses_one_condition(tmp_path):
+    at_line = [0.237] * 17 + [0.28125]                                    # equal to E3's on one row: not below
+    rows = _verdict_rows(dict(A6=18, A7=18, A8=12), dict(A6=0.25, A7=at_line, A8=0.2), dict(A6=5.06, A7=1.0, A8=1.0))
+    rep, out = _verdict(tmp_path, rows)
+    v = rep['verdict']['arms']
+    assert v['A6']['misses_met'] is False                                # 5.06 > G1's 5.05
+    assert v['A7']['vram_met'] is False                                  # < is strict
+    assert v['A8']['sign_met'] is False and v['A8']['wins'] == 12
+    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
+
+
+def test_the_verdict_names_every_arm_tied_on_vram(tmp_path):
+    rows = _verdict_rows(dict(A7=14, A8=14), dict(A7=0.237, A8=0.237), dict(A7=3.0, A8=3.0))
+    rep, out = _verdict(tmp_path, rows)
+    assert rep['verdict']['adopted'] == ['A7', 'A8'] and 'Adopted: A7, A8' in out
+
+
+def test_the_verdict_skips_arms_that_did_not_run_and_keeps_n_unscaled(tmp_path):
+    rows = _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=3.0), n=16)
+    rep, out = _verdict(tmp_path, rows)
+    assert set(rep['verdict']['arms']) == {'E3', 'A7'}
+    assert rep['verdict']['arms']['A7']['n'] == 16 and rep['verdict']['adopted'] == ['A7'] and '13/16' in out
