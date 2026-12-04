@@ -24,6 +24,12 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
 - A9 / A10: A6 with the kivi2 / k4v2 shadow in place of q4_0, for selection and for the cold rows; M = M_PLAN.
 A6, A7, A9 and A10 log their selected page ids per (step, layer) to the npz (`sel_<arm>`, int16) for the page-cache
 simulation (phase1a.cache_sim).
+
+#105 refines the selected pages at q8_0 instead of bf16 (`refine`): their K and V rows are E2's, quant.qdq(·, 'q8_0') of the
+prefill cache's post-RoPE rows, built at the window start as E2 builds its cache; the sink and the tail stay bf16:
+- A6q: A6 with the q8_0 refine (the refine's control).
+- A11 / A12 / A13 / A14: A6 with the k2v4 / k3v3 / k3v4 / k4v3 shadow (quant.kivi) and the q8_0 refine.
+- E1b: E1 again, its own decode through E1's arm and path: KL(E1, E1b) is the run's noise floor.
 Each question also records vram_frac per arm (resident KV bits / 16·T, `vram_frac`) and, for the shadow-selected arms with
 M > 0, the churn (misses per layer-step, B = M).
 
@@ -68,6 +74,7 @@ class AblArm:
                                  # rows and / or 'mix'
     agg: str | None = None
     kv: str = 'bf16'
+    refine: str = 'bf16'         # #105: 'bf16' | 'q8_0': the format the selected pages are attended (and cached) in
 
 
 ABL = {a.name: a for a in (
@@ -75,7 +82,9 @@ ABL = {a.name: a for a in (
     AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
     AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
     AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
-    AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'))}
+    AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'),
+    *(AblArm(n, 'shadow', select='mix', shadow=sh, refine='q8_0')
+      for n, sh in (('A6q', 'q4_0'), ('A11', 'k2v4'), ('A12', 'k3v3'), ('A13', 'k3v4'), ('A14', 'k4v3'))))}
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
@@ -85,6 +94,12 @@ A6_NEAR_A4 = 1.25                                 # #101: A6 within 1.25x of A4 
 # #103's reading rules (registered before any run): the sign-test bar against E3S of the 18 rows, the A9 / A7 ratio that
 # confirms the K-per-channel root cause, and the early cut
 WINS, ROWS, A9_A7_CONFIRMS, CUT_LOSSES = 13, 18, 0.5, 5
+
+
+def refine_bits(name):
+    """#105: resident bits per value of an arm's selected (staged or cached) pages: 16 for a bf16 refine, 8.5 for q8_0."""
+    r = getattr(_arm(name)[0], 'refine', 'bf16')
+    return 16 if r == 'bf16' else BITS[r]
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -132,10 +147,11 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
       its kv format's bits (bf16 16, q8_0 8.5, q4_0 4.5).
     - The oracle at m > 0 on top of a shadow (A4): every exact key stays resident for the oracle, so it is not tierable:
       1 + eligible·b_shadow / (16·T).
-    - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + 16·m·P) / (16·T); m·P is
-      the bf16 staging of the selected pages. A8 keeps its shadow resident to select, so it equals A7.
+    - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + b_refine·m·P) / (16·T);
+      m·P is the staging of the selected pages at the arm's refine bits (refine_bits: 16 bf16, #105's q8_0 8.5). A8 keeps
+      its shadow resident to select, so it equals A7.
     - With a VRAM page cache of C pages (#103, a shadow-selected arm with C >= m): (16·(sink + tail) + b_shadow·eligible +
-      16·C·P) / (16·T). The cache replaces the m·P staging, since the selected pages are inserted before attention and
+      b_refine·C·P) / (16·T). The cache replaces the m·P staging, since the selected pages are inserted before attention and
       C >= m; at C = m it equals the arm's vram_frac. At T' (`at`) C stays fixed, as the sink and the tail do.
     eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
@@ -153,7 +169,7 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
         return (16 if arm.kv == 'bf16' else BITS[arm.kv]) / 16
     if arm.select == 'oracle' and m > 0:
         return 1 + eligible * BITS[shadow_kind] / (16 * T)
-    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + 16 * m * P) / (16 * T)
+    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + refine_bits(name) * m * P) / (16 * T)
 
 
 def page_sums(k_pre, v, ids, P):
@@ -200,7 +216,11 @@ class AblationAttention(arms.ArmAttention):
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
-        self.k_pre, self.v_pre, self.sums, self.sh = pre.k_pre, pre.v, {}, {}
+        self.k_pre, self.v_pre, self.sums, self.sh, self.ref = pre.k_pre, pre.v, {}, {}, {}
+        if arm.refine != 'bf16':                 # #105: the prefix at q8_0 once, at the window start, exactly as E2's cache
+            for ly in pre.k_pre:
+                k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
+                self.ref[ly] = qdq(k.float(), arm.refine), qdq(v.float(), arm.refine)
         if arm.cold == 'subset':
             if self.P % arm.p_sel:
                 raise ValueError(f'P_sel {arm.p_sel} does not divide P {self.P}')
@@ -238,12 +258,25 @@ class AblationAttention(arms.ArmAttention):
         self.res.selected.setdefault(layer, []).append(chosen)
         if self.check:
             check_cover(T, exact, cold)          # A5: the exact set is sink + selected + tail, the rest dropped by design
-        ke, ve = k.index_select(1, exact), v.index_select(1, exact)
+        ke, ve = self._exact_rows(layer, k, v, exact, tail)
         if self.arm.cold == 'drop':
             return attend(q, ke, ve, scaling)
         sk, sv = self.sh[layer]
         return attend(q, ke, ve, scaling, sk.index_select(1, cold), sv.index_select(1, cold),
                       torch.zeros(cold.numel(), device=k.device))
+
+    def _exact_rows(self, layer, k, v, exact, tail):
+        """The exact rows' K and V: the cache's, except a q8_0 refine's selected pages (#105), whose rows are the prefix's
+        q8_0 rows in fp32. `exact` is the sink, the selected pages and [tail, T): its positions in [sink, tail) are the
+        selected pages' tokens, all prefill tokens."""
+        ke, ve = k.index_select(1, exact), v.index_select(1, exact)
+        if self.arm.refine == 'bf16':
+            return ke, ve
+        sel = (exact >= self.sink) & (exact < tail)
+        rows = exact[sel]
+        ke, ve = ke.float(), ve.float()          # fresh tensors (index_select copies), so writing them leaves the cache alone
+        ke[:, sel], ve[:, sel] = (x.index_select(1, rows) for x in self.ref[layer])
+        return ke, ve
 
     def _subset(self, layer, q, k, v, w, ids, tail, scaling):
         T, P, ps, n = k.shape[1], self.P, self.arm.p_sel, len(ids)
@@ -265,10 +298,10 @@ class AblationAttention(arms.ArmAttention):
 
 
 def _arm(name):
-    """(arm, attention class): A3 is E4's own arm and path at its budget."""
+    """(arm, attention class): A3 is E4's own arm and path at its budget; E1b (#105) is E1's, decoded again."""
     if name in ABL:
         return ABL[name], AblationAttention
-    return arms.ARMS['E4' if name == 'A3' else name], arms.ArmAttention
+    return arms.ARMS[{'A3': 'E4', 'E1b': 'E1'}.get(name, name)], arms.ArmAttention
 
 
 def a3_share(selected, t0, P, sink, w_recent):

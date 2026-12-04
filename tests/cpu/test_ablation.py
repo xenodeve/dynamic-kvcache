@@ -327,7 +327,8 @@ def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
     assert ablation.REGISTERED_IDS == REGISTERED
     # #101 adds E3S, A6 and A6b after #99's seven
     assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7',
-                                                      'A7b', 'A8', 'A9', 'A10')   # #103 adds A9, A10
+                                                      'A7b', 'A8', 'A9', 'A10',   # #103 adds A9, A10
+                                                      'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
     assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
@@ -363,7 +364,7 @@ def test_run_writes_one_file_per_question_resumes_and_prints_its_line(tiny, tmp_
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == ['a', 'b']
     for q in 'ab':
         schema.validate_ablation(json.loads((tmp_path / f'olympiadbench-{q}.json').read_text()))
-        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (15, 24)
+        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (len(ablation.ORDER), 24)
     line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith('ablation '))
     assert re.fullmatch(r'ablation olympiadbench-a T=264 seconds=\d+\.\d peak_gb=\d+\.\d\d reserved_gb=\d+\.\d\d', line), line
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == []
@@ -800,7 +801,8 @@ def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
 
 
 def test_a7_and_a8_record_churn_and_e3s_does_not():
-    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10')   # shadow-selected arms with M > 0
+    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0
+                                 'A6q', 'A11', 'A12', 'A13', 'A14')
 
 
 @pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])
@@ -1388,8 +1390,10 @@ def test_a6qs_selected_rows_are_e2s_q8_0_rows_bit_for_bit_and_the_rest_bf16(tiny
         assert ke.dtype == ve.dtype == torch.float32
         assert torch.equal(ke[:, ref].view(torch.int32), e2[layer][0][:, tok].view(torch.int32))
         assert torch.equal(ve[:, ref].view(torch.int32), e2[layer][1][:, tok].view(torch.int32))
-        assert torch.equal(ke[:, ~ref], e1[layer][0][:, exact[~ref]].float())   # the sink and the tail stay bf16
-        assert torch.equal(ve[:, ~ref], e1[layer][1][:, exact[~ref]].float())
+        pre = ~ref & (exact < T0)              # the sink and the tail stay bf16: the prefill's rows are E1's (the window's
+        assert pre.sum() > SMALL['sink']       # rows depend on the arm's own earlier outputs)
+        assert torch.equal(ke[:, pre], e1[layer][0][:, exact[pre]].float())
+        assert torch.equal(ve[:, pre], e1[layer][1][:, exact[pre]].float())
         assert not torch.equal(ke[:, ref], e1[layer][0][:, tok].float())       # the refine changed something
 
 
@@ -1399,7 +1403,9 @@ def test_a6s_exact_rows_stay_the_bf16_cache(tiny):
     _decode(tiny, ablation.ABL['A6'], M=3, attention=_Rows)
     assert _Rows.seen
     for layer, (exact, ke, ve, _) in _Rows.seen.items():
-        assert torch.equal(ke, e1[layer][0][:, exact]) and torch.equal(ve, e1[layer][1][:, exact])
+        pre = exact < T0                       # the prefill's rows; the window's depend on the arm's own outputs
+        assert ke.dtype == e1[layer][0].dtype
+        assert torch.equal(ke[:, pre], e1[layer][0][:, exact[pre]]) and torch.equal(ve[:, pre], e1[layer][1][:, exact[pre]])
 
 
 @pytest.mark.parametrize('seed', [11, 12, 13])
