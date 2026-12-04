@@ -147,6 +147,16 @@ def test_a4_with_no_page_selected_is_q4_0_on_the_eligible_tokens_and_bf16_elsewh
     assert torch.allclose(out[0, 0], want, atol=1e-5)
 
 
+REF_KIVI = {'A11': (2, 4), 'A12': (3, 3), 'A13': (3, 4), 'A14': (4, 3)}   # #105, written here, not read from the code
+
+
+def _ref_asym(b, L):
+    """fp32 groups along the last dim: m = fp16(min), s = fp16((max - m) / L), q = clamp(floor((x - m) / s + 0.5), 0, L)."""
+    m = b.amin(-1, keepdim=True).half().float()
+    st = ((b.amax(-1, keepdim=True) - m) / L).half().float()
+    return m + torch.where(st == 0, 0.0, ((b - m) / torch.where(st == 0, 1.0, st) + 0.5).floor().clamp(0, L)) * st
+
+
 def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_sel):
     """One decode step's attention output per query head, fp64, written from #99's and #101's definitions with plain loops;
     it calls nothing in phase1a.ablation, phase1a.pages or phase1a.foveated. Returns (output [n_q, D], cold positions, the
@@ -171,10 +181,16 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
             lv = torch.where(st == 0, 0.0, ((b - m) / torch.where(st == 0, 1.0, st) + 0.5).floor().clamp(0, L))
             kq[:, p0:p0 + P] = m + lv * st
         kq, vq = kq.double(), quant.q2g64(v0.reshape(-1, 64)).reshape(v0.shape).double()
+    elif name in REF_KIVI:                                      # #105: K b_k-bit per channel per page, V b_v-bit per 64
+        bk, bv = REF_KIVI[name]
+        kq, vq = k0.clone(), v0.clone().reshape(-1, 64)
+        for p0 in range(0, k0.shape[1], P):
+            kq[:, p0:p0 + P] = _ref_asym(k0[:, p0:p0 + P].transpose(1, 2), 2 ** bk - 1).transpose(1, 2)
+        kq, vq = kq.double(), _ref_asym(vq, 2 ** bv - 1).reshape(v0.shape).double()
     else:
         kq, vq = qdq(k0, 'q4_0').double(), qdq(v0, 'q4_0').double()
     Ks = K.clone()
-    if name in ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10'):   # #101: scores against the shadow mix (eligible from it)
+    if name in ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10', 'A6q', *REF_KIVI):   # #101: scores against the shadow mix
         Ks[:, elig] = kq[:, elig]
     weights = [torch.softmax(Ks[h // rep] @ qh[h] * scale, 0) for h in range(n_q)]
     chunk = P if p_sel is None else p_sel
@@ -184,12 +200,17 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     sel = {t for j in top for t in chunks[j]}
     exact = list(range(sink)) + sorted(sel) + list(range(end * P, T))
     cold = [t for t in elig if t not in sel]
+    Kx, Vx = K.clone(), V.clone()
+    if name in ('A6q', *REF_KIVI):                              # #105: the selected pages' rows q8_0, as E2's cache holds them
+        k8, v8 = qdq(k0, 'q8_0').double(), qdq(v0, 'q8_0').double()
+        for t in sel:
+            Kx[:, t], Vx[:, t] = k8[:, t], v8[:, t]
     partial, out = 0, []
     for h in range(n_q):
         g = h // rep
-        logits = [K[g, t] @ qh[h] * scale for t in exact]
-        vals = [V[g, t] for t in exact]
-        if name in ('A4', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A9', 'A10'):   # cold eligible tokens exact from the shadow KV
+        logits = [Kx[g, t] @ qh[h] * scale for t in exact]
+        vals = [Vx[g, t] for t in exact]
+        if name in ('A4', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A9', 'A10', 'A6q', *REF_KIVI):   # cold eligible tokens: shadow
             logits += [kq[g, t] @ qh[h] * scale for t in cold]
             vals += [vq[g, t] for t in cold]
         elif name in ('A1', 'A2'):                              # one row per 64-token page over its unselected tokens
@@ -217,7 +238,10 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     ('A7', SMALL, 3),                                            # #101: q2g64-mix selection, q2g64 cold
     ('A8', SMALL, 3),                                            # #101: q2g64-mix selection, cold dropped
     ('A9', SMALL, 3),                                            # #103: kivi2-mix selection, kivi2 cold
-    ('A10', SMALL, 3)])                                          # #103: k4v2-mix selection, k4v2 cold
+    ('A10', SMALL, 3),                                           # #103: k4v2-mix selection, k4v2 cold
+    ('A6q', SMALL, 3),                                           # #105: A6 with the selected pages q8_0
+    ('A11', SMALL, 3),                                           # #105: k2v4-mix selection and cold, q8_0 refine
+    ('A14', SMALL, 3)])                                          # #105: k4v3
 def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, layout, M):
     model, _, pre = tiny
     inv = rope.inv_freq(model.config)
@@ -325,9 +349,10 @@ def test_one_question_yields_a_valid_summary_and_the_per_step_kl(tiny):
                                    small=RUN_SMALL)
     schema.validate_ablation(s)
     assert all(s['invariants'].values()), s['invariants']
-    assert all(np.isfinite(x) and x > 0 for x in s['kl_mean'].values()), s['kl_mean']
+    assert all(np.isfinite(x) and x > 0 for a, x in s['kl_mean'].items() if a != 'E1b'), s['kl_mean']
+    assert s['kl_mean']['E1b'] >= 0                               # #105: E1 recomputed; may be exactly 0 on CPU
     assert s['a3_M'] == 1 and 0 < s['a3_share'] < 1
-    assert arr['kl'].shape == (15, 24) and list(arr['arms']) == list(ablation.ORDER)
+    assert arr['kl'].shape == (len(ablation.ORDER), 24) and list(arr['arms']) == list(ablation.ORDER)
     assert np.allclose(arr['kl'].mean(1), [s['kl_mean'][a] for a in ablation.ORDER], rtol=1e-5)
 
 
@@ -1284,3 +1309,181 @@ def test_the_report_reads_the_warm_up_excluded_misses_from_the_logs(tmp_path):
     c = rep['cache']['A9']
     assert c[32]['misses_mean_median'] == pytest.approx(6 / 39) and c[32]['misses_warm_mean_median'] == 0.0
     assert c[64]['misses_warm_mean_median'] == 0.0 and math.isnan(c[128]['misses_warm_mean_median'])
+
+
+# --- #105: the q8_0 refine (A6q, A11-A14), E1b, the A9 / A10 locks ---------------------------------------------------------
+
+# sha256 of the decode logits recorded at base 411d107, before #105 changed anything; as LOCKS (same setup, platform-specific)
+LOCKS_105 = {
+    'A9': '1d0c6c144058580fa200b07eab626e91a6fbd9eaeb1b1493240a661d1511100a',
+    'A10': 'b0213333d1b860cfccd5a2d7ca490b89ff21bea64b3aacdc41e9ddc166518f6d',
+}
+Q8_ARMS = ('A6q', 'A11', 'A12', 'A13', 'A14')
+
+
+def test_a9_a10_logits_are_unchanged_by_105():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_105:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_105
+
+
+def test_the_105_arms_are_a6s_design_with_their_shadow_and_a_q8_0_refine():
+    want = {'A6q': 'q4_0', 'A11': 'k2v4', 'A12': 'k3v3', 'A13': 'k3v4', 'A14': 'k4v3'}
+    for name, sh in want.items():
+        a = ablation.ABL[name]
+        assert (a.cold, a.select, a.shadow, a.refine, a.kv) == ('shadow', 'mix', sh, 'q8_0', 'bf16'), name
+        assert ablation.budget(name, 37_236, W_RECENT) == 32
+    assert all(a.refine == 'bf16' for n, a in ablation.ABL.items() if n not in want)
+    assert ablation._arm('E1b') == (arms.ARMS['E1'], arms.ArmAttention)          # E1's own arm and path
+    assert schema.ABLATION_ARMS[-6:] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')
+    assert set(Q8_ARMS) <= set(schema.CHURN_ARMS) and 'E1b' not in schema.CHURN_ARMS
+    assert ablation._arms('E3,E3S,E1b,A6q,A11,A12,A13,A14') == ('E3', 'E3S', 'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')
+
+
+@pytest.mark.parametrize('kind', ['k2v4', 'k3v3', 'k3v4', 'k4v3'])
+def test_the_ablation_kivi_shadow_is_quants_kivi_at_head_dim_256(kind):
+    g = torch.Generator().manual_seed(4)
+    k, v = torch.randn(2, 200, 256, generator=g), torch.randn(2, 200, 256, generator=g) * 3
+    got, want = ablation.shadow_kv(k, v, kind, 64), quant.kivi(k, v, *quant.KIVI[kind], 64)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
+class _Rows(ablation.AblationAttention):
+    """Records each step's exact rows as the arm attends them: {layer: (exact positions, K rows, V rows)}, the last step."""
+    seen = {}
+
+    def _exact_rows(self, layer, k, v, exact, tail):
+        ke, ve = super()._exact_rows(layer, k, v, exact, tail)
+        _Rows.seen[layer] = (exact.clone(), ke.clone(), ve.clone(), tail)
+        return ke, ve
+
+
+def test_a6qs_selected_rows_are_e2s_q8_0_rows_bit_for_bit_and_the_rest_bf16(tiny):
+    e2 = _decode(tiny, arms.ARMS['E2'], M=3, keep_kv=True).kv          # E2's q8_0 cache, as attended at the last step
+    e1 = _decode(tiny, arms.ARMS['E1'], M=3, keep_kv=True).kv          # the bf16 cache
+    _Rows.seen = {}
+    r = _decode(tiny, ablation.ABL['A6q'], M=3, attention=_Rows)
+    assert set(_Rows.seen) == set(e2) and _Rows.seen
+    for layer, (exact, ke, ve, tail) in _Rows.seen.items():
+        tok = torch.tensor([p * 16 + i for p in r.selected[layer][-1] for i in range(16)])
+        ref = (exact >= SMALL['sink']) & (exact < tail)
+        assert torch.equal(exact[ref], tok)                             # the refined rows are the selected pages' tokens
+        assert ke.dtype == ve.dtype == torch.float32
+        assert torch.equal(ke[:, ref].view(torch.int32), e2[layer][0][:, tok].view(torch.int32))
+        assert torch.equal(ve[:, ref].view(torch.int32), e2[layer][1][:, tok].view(torch.int32))
+        assert torch.equal(ke[:, ~ref], e1[layer][0][:, exact[~ref]].float())   # the sink and the tail stay bf16
+        assert torch.equal(ve[:, ~ref], e1[layer][1][:, exact[~ref]].float())
+        assert not torch.equal(ke[:, ref], e1[layer][0][:, tok].float())       # the refine changed something
+
+
+def test_a6s_exact_rows_stay_the_bf16_cache(tiny):
+    e1 = _decode(tiny, arms.ARMS['E1'], M=3, keep_kv=True).kv
+    _Rows.seen = {}
+    _decode(tiny, ablation.ABL['A6'], M=3, attention=_Rows)
+    assert _Rows.seen
+    for layer, (exact, ke, ve, _) in _Rows.seen.items():
+        assert torch.equal(ke, e1[layer][0][:, exact]) and torch.equal(ve, e1[layer][1][:, exact])
+
+
+@pytest.mark.parametrize('seed', [11, 12, 13])
+def test_a6q_selects_what_a6_selects_from_the_same_inputs(tiny, seed):
+    # the refine is applied after the selection: the same (q, K, V) into both arms gives the same pages
+    model, _, pre = tiny
+    inv = rope.inv_freq(model.config)
+    layer = 3
+    k, v = pre.cache.layers[layer].keys, pre.cache.layers[layer].values
+    n_kv, d = k.shape[1], k.shape[-1]
+    g = torch.Generator().manual_seed(seed)
+    key = torch.cat([k, torch.randn(1, n_kv, 1, d, generator=g)], 2)
+    value = torch.cat([v, torch.randn(1, n_kv, 1, d, generator=g)], 2)
+    q = torch.randn(1, 4 * n_kv, 1, d, generator=g) * 3
+    sel = {}
+    for name in ('A6', 'A6q'):
+        att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=3, **SMALL)
+        att(SimpleNamespace(layer_idx=layer), q, key.clone(), value.clone(), None, scaling=d ** -0.5)
+        sel[name] = att.res.selected[layer]
+    assert [s.tolist() for s in sel['A6']] == [s.tolist() for s in sel['A6q']]
+
+
+def test_a6q_selects_what_a6_selects_at_the_first_full_attention_layer_over_a_decode(tiny):
+    # the first full-attention layer's query does not depend on any attention output, so its selection is A6's at every
+    # step; deeper layers see the refined outputs, and their selection may differ by construction
+    a6 = _decode(tiny, ablation.ABL['A6'], M=3, attention=ablation.AblationAttention).selected
+    a6q = _decode(tiny, ablation.ABL['A6q'], M=3, attention=ablation.AblationAttention).selected
+    first = min(a6)
+    assert a6q[first] == a6[first]
+
+
+class _EligibleQ8(arms.ArmAttention):
+    """An independent formulation of 'every eligible page selected, refined to q8_0': dense attention over the bf16 cache
+    with every eligible token's K and V replaced by its q8_0 row (quant.qdq on the cache rows); nothing from ablation."""
+
+    def _kv(self, layer, key, value):
+        k, v = key[0].float().clone(), value[0].float().clone()
+        T = k.shape[1]
+        first, end = SMALL['sink'] // SMALL['P'], max(SMALL['sink'] // SMALL['P'], (T - SMALL['w_recent']) // SMALL['P'])
+        tok = torch.arange(first * SMALL['P'], end * SMALL['P'])
+        k[:, tok], v[:, tok] = qdq(k[:, tok], 'q8_0'), qdq(v[:, tok], 'q8_0')
+        return k, v
+
+
+@pytest.mark.parametrize('name', Q8_ARMS)
+def test_a_q8_arm_with_every_page_selected_equals_dense_attention_over_q8_0_eligible_rows(tiny, name):
+    want = _decode(tiny, arms.ARMS['E1'], M=3, attention=_EligibleQ8).logits
+    got = _abl(tiny, name, 10_000)
+    assert torch.allclose(got, want, atol=1e-5), (got - want).abs().max()
+    assert not torch.allclose(got, _decode(tiny, arms.ARMS['E4'], M=10_000).logits, atol=1e-7)   # the refine is visible
+
+
+def test_e1b_runs_the_dense_bf16_decode_again(tiny):
+    model, tokens, _ = tiny
+    calls = []
+    h = model.register_forward_pre_hook(lambda mod, args: calls.append(1))
+    try:
+        kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+        ablation.run_question(model, tokens, _row(240, 264), names=('E3',), **kw)
+        base = len(calls)
+        s, arr = ablation.run_question(model, tokens, _row(240, 264), names=('E3', 'E1b'), **kw)
+    finally:
+        h.remove()
+    assert base == 1 + 2 * 24                                     # the prefill, E1, E3
+    assert len(calls) - base == 1 + 3 * 24                        # E1b is a third decode, not a copy of E1's logits
+    assert s['kl_mean']['E1b'] >= 0 and np.isfinite(s['kl_mean']['E1b'])
+    assert s['vram_frac']['E1b'] == 1.0 and list(arr['arms']) == ['E3', 'E1b']
+
+
+def test_the_q8_arms_count_the_m_p_staging_and_the_cache_at_8_5_bits():
+    T, kw = 37_236, dict(P=64, sink=64, w_recent=1_024)
+    for name, b in (('A6q', 4.5), ('A11', 3.5), ('A12', 3.5), ('A13', 4.0), ('A14', 4.0)):
+        assert ablation.refine_bits(name) == 8.5
+        assert ablation.vram_frac(name, T, 32, **kw) == pytest.approx((16 * 1_140 + b * 36_096 + 8.5 * 32 * 64) / (16 * T))
+        assert ablation.vram_frac(name, T, 32, cache=64, at=131_072, **kw) == pytest.approx(
+            (16 * 1_140 + b * 129_932 + 8.5 * 64 * 64) / (16 * 131_072))
+    for name in ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10', 'E3S', 'A4'):
+        assert ablation.refine_bits(name) == 16
+
+
+def test_a_q8_arms_run_records_kl_vram_and_churn(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, names=('E3S', 'A6q', 'A12'))
+    assert all(s['invariants'].values()) and set(s['kl_mean']) == {'E3S', 'A6q', 'A12'}
+    assert s['vram_frac']['A6q'] == ablation.vram_frac('A6q', 264, 3, P=16, sink=16, w_recent=32)
+    assert {'a6q_misses_mean', 'a12_misses_mean'} <= set(s) and 'misses_A6q' in arr
