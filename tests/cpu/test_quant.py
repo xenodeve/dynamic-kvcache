@@ -365,15 +365,20 @@ def test_kivi_k_error_is_within_half_a_step_plus_fp16_slack(bits):
 
 
 def test_kivi_k_keeps_an_outlier_channel_out_of_the_others_scale():
-    # #101's root cause: one K channel 100x larger. Per token (q2g64) it sets every group's step, so the other channels
-    # collapse to a level; per channel (kivi2) their own range sets their step
-    x = randn(2, 256, 256, seed=13)
-    x[..., 7] *= 100
-    other = torch.ones(256, dtype=torch.bool)
+    # #101's root cause: one K channel far out of the others' range. Per token (q2g64) it sets the step of every group it is
+    # in, so that group's other channels collapse to its lowest level; per channel (kivi2) their own range sets their step.
+    # The outlier channel is offset, as K's massive channels are: 100 + N(0, 1)
+    base = randn(2, 256, 256, seed=13)
+    x = base.clone()
+    x[..., 7] += 100
+    other = torch.zeros(256, dtype=torch.bool)
+    other[:64] = True                                                     # channel 7's q2g64 group, less channel 7
     other[7] = False
+    assert torch.equal(quant.kivi_k(x, 2)[..., other], quant.kivi_k(base, 2)[..., other])   # channels are independent
     e_kivi = (quant.kivi_k(x, 2) - x)[..., other].abs().mean()
     e_q2 = (quant.q2g64(x) - x)[..., other].abs().mean()
-    assert e_kivi < 0.5 and e_q2 > 3 * e_kivi, (float(e_kivi), float(e_q2))
+    e_q2_base = (quant.q2g64(base) - base)[..., other].abs().mean()
+    assert e_kivi < 0.5 and e_q2 > 4 * e_kivi and e_q2 > 4 * e_q2_base, (float(e_kivi), float(e_q2), float(e_q2_base))
 
 
 def test_kivi_keeps_shape_dtype_and_input_and_rejects_bad_input():
