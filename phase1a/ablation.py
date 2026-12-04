@@ -119,7 +119,7 @@ def shadow_kv(k, v, kind, P):
     return shadow(k, kind), shadow(v, kind)
 
 
-def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
+def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
     """Resident KV bits / (16·T') at T' = `at` (default the row's T), K and V alike (#101: DKV's target is below q4 KV,
     E3's 4.5 / 16). The row's layout fixes the bf16 part: sink + tail = T - eligible(T) tokens stay as at the row's T; at
     T' the variable part grows, eligible = T' - (sink + tail) (Amendment 2's 128K extrapolation). The m·P staging stays,
@@ -130,6 +130,9 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
       1 + eligible·b_shadow / (16·T).
     - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + 16·m·P) / (16·T); m·P is
       the bf16 staging of the selected pages. A8 keeps its shadow resident to select, so it equals A7.
+    - With a VRAM page cache of C pages (#103, a shadow-selected arm with C >= m): (16·(sink + tail) + b_shadow·eligible +
+      16·C·P) / (16·T). The cache replaces the m·P staging, since the selected pages are inserted before attention and
+      C >= m; at C = m it equals the arm's vram_frac. At T' (`at`) C stays fixed, as the sink and the tail do.
     eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
     exact = T - (max(first, (T - w_recent) // P) - first) * P      # the row's sink + tail tokens
@@ -138,6 +141,10 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
     eligible = T - exact
     arm = _arm(name)[0]
     shadow_kind = getattr(arm, 'shadow', None)
+    if cache is not None:
+        if getattr(arm, 'select', None) != 'mix' or cache < m:
+            raise ValueError(f'{name}: a cache of {cache} pages needs a shadow-selected arm and C >= M ({m})')
+        m = cache
     if shadow_kind is None:
         return (16 if arm.kv == 'bf16' else BITS[arm.kv]) / 16
     if arm.select == 'oracle' and m > 0:
@@ -314,6 +321,10 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
                    vram_frac={n: float(vram_frac(n, we, m[n], **kw)) for n in names},
                    vram_frac_128k={n: float(vram_frac(n, we, m[n], **kw, at=T_128K)) for n in names},
+                   vram_frac_cache={n: {str(c): float(vram_frac(n, we, m[n], **kw, cache=c)) for c in schema.CACHE_C}
+                                    for n in names if n in schema.SEL_ARMS},
+                   vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **kw, at=T_128K, cache=c))
+                                             for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -360,7 +371,8 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
             have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
-            missing = [a for a in names if a not in have['kl_mean']] + ([] if 'vram_frac' in have else ['vram_frac'])
+            missing = [a for a in names if a not in have['kl_mean']]
+            missing += [k for k in ('vram_frac', 'vram_frac_cache') if k not in have]
             missing += [f'{a} churn' for a in names if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
             npz = out / f'{stem}.npz'

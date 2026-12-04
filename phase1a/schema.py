@@ -49,6 +49,8 @@ ABLATION = {
     'a3_M': _INT, 'a3_share': _opt(_FLOAT), 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
     'vram_frac': (dict,),                # #101: per arm that ran, resident KV bits / (16·T)
     'vram_frac_128k': (dict,),           # #101 Amendment 2: the same at T 131,072, the row's fixed bf16 part kept
+    'vram_frac_cache': (dict,),          # #103: {arm: {str(C): vram_frac with a C-page cache}} per SEL_ARMS arm that ran
+    'vram_frac_cache_128k': (dict,),     # #103: the same at T 131,072
 }
 
 
@@ -96,6 +98,7 @@ def validate_replay(rec):
 
 CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10')   # shadow-selected arms with M > 0, whose churn is recorded
 SEL_ARMS = ('A6', 'A7', 'A9', 'A10')   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
+CACHE_C = (32, 64, 128, 256)            # #103: the VRAM page cache capacities simulated, pages per layer
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
@@ -116,6 +119,11 @@ def validate_ablation(rec):
     for k in ('vram_frac', 'vram_frac_128k'):
         if not all(isinstance(v, float) for v in rec[k].values()):
             raise ValueError(f'ablation summary: {k} {rec[k]} is not floats')
+    logged = {a for a in SEL_ARMS if a in arms}
+    for k in ('vram_frac_cache', 'vram_frac_cache_128k'):
+        if set(rec[k]) != logged or not all(isinstance(c, dict) and set(c) == {str(x) for x in CACHE_C}
+                                            and all(isinstance(v, float) for v in c.values()) for c in rec[k].values()):
+            raise ValueError(f'ablation summary: {k} is not {{arm: {{C: float}}}} for {sorted(logged)} and C in {CACHE_C}')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

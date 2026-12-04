@@ -37,9 +37,9 @@ def test_a_hit_refreshes_a_page_so_lru_evicts_another_than_fifo_would():
 
 
 def test_pages_of_one_step_become_most_recent_in_ascending_id_order():
-    # C 3: [1, 2] then [3, 4] evicts 1 (the lower id of the older step) and keeps 2: then [1] misses and [2] hits
-    assert cache_sim.lru_misses(_sel([[1, 2], [3, 4], [1, 5], [2, 6]]), 3)[:, 0].tolist() == [2, 2, 2, 1]
-    assert cache_sim.lru_misses(_sel([[1, 2], [3, 4], [1, 5], [2, 6]]), 4)[:, 0].tolist() == [2, 2, 1, 1]
+    # C 3: [1, 2] then [3, 4] evicts 1 (the lower id of the older step) and keeps 2: so 2 then hits and 1 misses
+    assert cache_sim.lru_misses(_sel([[1, 2], [3, 4], [2, 5]]), 3)[:, 0].tolist() == [2, 2, 1]
+    assert cache_sim.lru_misses(_sel([[1, 2], [3, 4], [1, 5]]), 3)[:, 0].tolist() == [2, 2, 2]
 
 
 def test_layers_are_independent():
