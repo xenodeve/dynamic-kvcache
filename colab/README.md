@@ -347,6 +347,7 @@ Computed (`ablation.vram_frac(cache=C, at=131072)`) at the T 37,236 row, 128K, C
 - A11 0.2338 / 0.2380 / 0.2421 / 0.2504 / 0.2587 / 0.2920 (A12 the same)
 - A13 0.2648 / 0.2690 / 0.2731 / 0.2814 / 0.2897 / 0.3229 (A14 the same)
 - A13 / A14 at C = 96 is 590,192 / 2,097,152 = 0.28143, just over E3's 0.28125.
+- The max over the 18 registered rows at 128K (from the development census): A11 / A12 under 0.28125 at C ≤ 128, A13 / A14 at C ≤ 64 (0.2815 at C = 96), A6q at no C (0.2958 at C = 32). A6q is the control and can never be adopted.
 
 **The report** adds:
 - **G1 per arm**, from the page bytes of its refine: ≤ 5.05 q8_0 pages for the q8 arms (139,264 B), and ≤ 2.685 bf16 pages for A6, A7, A9 and A10 (262,144 B).
@@ -359,6 +360,7 @@ Computed (`ablation.vram_frac(cache=C, at=131072)`) at the T 37,236 row, 128K, C
 - **The noise floor**: median KL(E1b) / median KL(E3S).
   - At ≥ 0.3 the line reads "measurement problem first".
   - Then the sign test vs E3S of an arm whose median KL is within 2x of E3S's (1/2 to 2 times, inclusive) is "not trusted (noise floor)" and counts as not met. The rule is printed in the line.
+  - The same holds for the early cut (an untrusted cut or decision is flagged and does not let the run stop) and for each V vs K sign test whose two arms are within 2x of each other.
 - **The early cut** for A11-A14:
   - more than 5 losses vs E3S is "cut";
   - at least 13 wins is "decided";
@@ -382,11 +384,12 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 
 **Time.**
 - 9 decodes (E1 + E3, E3S, E1b, A6q, A11-A14) × 52.6 s (#99's L4 rate at T 34K) ≈ 473 s per question. That is ≈ 142 min for 18 questions, within the `ablation` stage's 150 with 8 min margin.
-- `ablation-smoke`: the same 9 decodes on the longest row, about 8 min plus the prefill, within its 15.
+- `ablation-smoke`: the same 9 decodes on the longest row (T 37,236): about 8 min at 52.6 s, or about 9.5 min at #103's measured 63.2 s there (below), within its 15 either way.
 - The stages sum 5 + 60 + 15 + 150 = 230 of max_minutes 240.
 - **Drop rule:** if the smoke shows more than about 55 s per decode, drop A6q first. That gives 8 decodes, ≈ 421 s per question, ≈ 126 min.
 - **Measured context (#103 on the L4):** 442.2 s for 7 decodes on the smoke row (T 37,236), which is 63.2 s a decode with the prefill included. Rows 2152 (T 34,353) and 2361 (T 22,202) took 421.2 s and 327.6 s.
-  - The smoke row is the longest, so its per-decode time sits above the 18-row mean (T 23,239). Read the 55 s against that.
-  - By a line through those three rows, 9 decodes over the 18 registered rows ≈ 129 min.
+  - The smoke row is the longest, so its per-decode time sits above the 18-row mean (T 23,239). A smoke like #103's (63.2 s) trips the 55 s rule as written.
+  - By a line through those three rows (seconds per 7 decodes ≈ 158 + 0.00765·T), 9 decodes over the 18 registered rows ≈ 129 min.
+  - On that line, the 9-decode run stays within the 150 min stage while the smoke shows up to about 73 s per decode, and within 142 min (8 min margin) up to about 69 s. The 55 s rule is #105's as registered; these figures are context for it.
 - CPU tiny model (T 4,000, 64 steps, P 64, M 32, 4 threads, best of 3), relative to A6: A6q 0.99×, A11 1.02×, A12 1.02×, A13 1.02×, A14 1.01×, A10 0.98×, E3S 0.89×. The q8_0 prefix is built once per question per arm.
 - `cache_sim` at the real log size (18 rows × 5 arms × 6 C, logs [512 steps, 8 layers, 32]): 30 s on this PC's CPU.

@@ -554,25 +554,27 @@ def build_report(rows, cache, warm=None):
     for a in (a for a in logged if warm and a in warm):        # context only: excludes the warm-up; the verdict never reads it
         for c in schema.CACHE_C:
             rep['cache'][a][c]['misses_warm_mean_median'] = _median(warm[a][c])
-    untrusted = set()
+    untrusted, tripped = set(), False                # #105: a tripped floor distrusts a sign test between arms within 2x
     if 'E1b' in ran and 'E3S' in ran:
         rep['noise_floor'] = noise_floor(rows)
-        if rep['noise_floor']['tripped']:
+        tripped = rep['noise_floor']['tripped']
+        if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
     rep['verdict'] = verdict(rows, ran, cache, untrusted)
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
-                                        state=_cut_state(out[a]['sign_e3s'])) for a in cands}
-        rep['can_stop'] = all(e['state'] != 'open' for e in rep['early_cut_105'].values())
+                                        state=_cut_state(out[a]['sign_e3s']), trusted=a not in untrusted) for a in cands}
+        rep['can_stop'] = all(e['state'] != 'open' and e['trusted'] for e in rep['early_cut_105'].values())
     pairs = {k: (x, y) for k, (x, y) in ATTRIBUTION.items() if x in ran and y in ran}
     if pairs:
         rep['attribution'] = {}
         for k, (x, y) in pairs.items():
             mx, my = _median(kl(x)), _median(kl(y))
             rep['attribution'][k] = dict(a=x, b=y, ratio_median=ratio(x, y), sign=sign_test(kl(x), kl(y)),
-                                         lower=x if mx < my else y if my < mx else None)
+                                         lower=x if mx < my else y if my < mx else None,
+                                         trusted=not (tripped and _within(mx, my)))
     if 'A9' in ran and 'A7' in ran:
         med = ratio('A9', 'A7')
         rep['a9_a7'] = dict(median=med, confirms=med < A9_A7_CONFIRMS)
@@ -735,14 +737,14 @@ def table(rep):
         lines.append('neither A9 nor A10 wins vs E3S: next round sweeps 3-bit K and pre-RoPE K')
     for a, e in rep.get('early_cut_105', {}).items():
         lines.append(f"{a} vs E3S: {e['wins']} wins, {e['losses']} losses: {e['state']} (cut > {CUT_LOSSES} losses, decided "
-                     f'>= {WINS} wins)')
+                     f">= {WINS} wins){'' if e['trusted'] else '; not trusted (noise floor)'}")
     if rep.get('can_stop'):
         lines.append('every candidate cut or decided: the run can stop')
     for k, e in rep.get('attribution', {}).items():
         st = e['sign']
         lines.append(f"{k}: {e['a']} / {e['b']} median KL ratio {e['ratio_median']:.3f}; {e['a']} vs {e['b']}: {st['wins']} "
                      f"wins, {st['losses']} losses, {st['ties']} ties, p {st['p']:.4f}; lower median KL: "
-                     f"{e['lower'] or 'neither (equal)'}")
+                     f"{e['lower'] or 'neither (equal)'}{'' if e['trusted'] else '; sign test not trusted (noise floor)'}")
     if 'noise_floor' in rep:
         nf = rep['noise_floor']
         lines.append(f"noise floor: median KL(E1b) / median KL(E3S) {nf['ratio']:.3f} ({nf['e1b_median']:.3g} / "
