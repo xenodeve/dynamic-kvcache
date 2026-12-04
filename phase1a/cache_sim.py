@@ -8,6 +8,7 @@ M]). Each full-attention layer has its own LRU cache of C pages. At each step, p
 
 C >= M is required, so S always fits. The cache starts empty, so step 0 (its cold fill) is left out of the stats, as for
 #101's churn (|sel \ prev|, which this equals at C = M)."""
+import math
 from collections import OrderedDict
 
 import numpy as np
@@ -46,3 +47,18 @@ def stats(misses):
 def question_stats(sel, capacities=CAPACITIES):
     """{C: (mean, median, p90)} of one question's selection log."""
     return {c: stats(lru_misses(sel, c)) for c in capacities}
+
+
+def warm_steps(C, m):
+    """The cache's warm-up: ceil(C / M) steps, the most it takes M new pages a step to fill C."""
+    return math.ceil(C / m)
+
+
+def warm_stats(sel, capacities=CAPACITIES):
+    """CONTEXT only, never the verdict's: {C: (mean, median, p90)} over every (step > warm_steps(C, M), layer) cell; NaN
+    when the window has no step left after the warm-up."""
+    out = {}
+    for c in capacities:
+        cells = lru_misses(sel, c)[warm_steps(c, sel.shape[-1]) + 1:].ravel()
+        out[c] = (float(np.mean(cells)), _median(cells), _pct(cells, 90)) if cells.size else (math.nan,) * 3
+    return out

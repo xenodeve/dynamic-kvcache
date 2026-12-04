@@ -297,6 +297,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 **The report** (`--report`, on the CPU, reads the json summaries and the npz logs):
 - The no-cache churn table stays, labelled "no cache".
 - A page-cache table per (arm, C): the median across questions of the per-question mean cache misses, and the max `vram_frac` with the cache at the rows' T and at 128K.
+- Beside it, `warm-excl`: the same median with the cache's warm-up left out, over steps > ceil(C / M) (NaN when a window has no step left). Context only, excludes warm-up; not used by the verdict, which counts from step 1 as registered.
 - **The verdict (#103 with its Amendment 1), the only adoption reading.** For each (arm, C) of A6, A7, A9 and A10 that ran: VRAM, the max over rows of `vram_frac_128k` with the cache < 0.28125 (Amendment 1: at the dev rows' T the fixed bf16 parts ruled out every pair but A9 at C = 32); wins against E3S ≥ 13 of n (n not rescaled, a note when n ≠ 18); the median cache misses ≤ 2.685 bf16 pages (G1 at a bf16 page). Then `Adopted: <arm> C=<c>`, the lowest median `vram_frac_128k` among the pairs meeting all three, every tied pair named, or `Adopted: none`.
 - A9 / A7, the median over rows of the KL ratio: < 0.5 "confirms the K-per-channel root cause", otherwise "does not confirm".
 - The early cut: A9's and A10's losses against E3S, "cut" when > 5.

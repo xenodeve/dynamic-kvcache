@@ -418,11 +418,12 @@ def select_rows(cen, ids, longest=False):
 
 # --- the report --------------------------------------------------------------------------------------------------------------
 
-def build_report(rows, cache):
+def build_report(rows, cache, warm=None):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
     sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
     median vram_frac per arm with a below-q4 flag, the no-cache churn table (context); A3's mean exact share; #103's page
-    cache per (arm, C) from `cache` ({arm: {C: [per-question mean misses]}}, cache_misses), its verdict, the A9 / A7 ratio
+    cache per (arm, C) from `cache` ({arm: {C: [per-question mean misses]}}, cache_misses; `warm` the same after the
+    warm-up, context only), its verdict, the A9 / A7 ratio
     and the early cut. A comparison whose comparator did not run is omitted. Refuses an empty set, a failed invariant, a
     repeated id, mixed runs, or arm sets with no arm in common; rows with different arm sets (a mid-run --arms cut) are
     read on the arms every row has, each dropped arm counted in rep['dropped']."""
@@ -480,6 +481,9 @@ def build_report(rows, cache):
     rep['cache'] = {a: {c: dict(misses_mean_median=_median(cache[a][c]), vram_128k_max=max(_v128(rows, a, c)),
                                 vram_max=max(r['vram_frac_cache'][a][str(c)] for r in rows)) for c in schema.CACHE_C}
                     for a in logged}
+    for a in (a for a in logged if warm and a in warm):        # context only: excludes the warm-up; the verdict never reads it
+        for c in schema.CACHE_C:
+            rep['cache'][a][c]['misses_warm_mean_median'] = _median(warm[a][c])
     rep['verdict'] = verdict(rows, ran, cache)
     if 'A9' in ran and 'A7' in ran:
         med = ratio('A9', 'A7')
@@ -528,10 +532,12 @@ def verdict(rows, ran, cache):
 
 
 def cache_misses(src, rows):
-    """{arm: {C: [per-question mean cache misses]}} for every logged arm every row ran, from each row's npz selection
-    log (`sel_<arm>`), by cache_sim; a row without a log its arm needs is refused."""
+    """({arm: {C: [per-question mean cache misses from step 1]}}, the same over step > ceil(C / M), context only) for
+    every logged arm every row ran, from each row's npz selection log (`sel_<arm>`), by cache_sim; a row without a log
+    its arm needs is refused."""
     arms_ = [a for a in schema.SEL_ARMS if all(a in r['kl_mean'] for r in rows)]
     out = {a: {c: [] for c in schema.CACHE_C} for a in arms_}
+    warm = {a: {c: [] for c in schema.CACHE_C} for a in arms_}
     for r in rows:
         npz = Path(src) / f"{r['pool']}-{r['id']}.npz"
         logs = np.load(npz) if npz.exists() else {}
@@ -540,12 +546,14 @@ def cache_misses(src, rows):
                 raise ValueError(f'{npz}: no {a} selection log (sel_{a})')
             for c, st in cache_sim.question_stats(logs[f'sel_{a}']).items():
                 out[a][c].append(st[0])
-    return out
+            for c, st in cache_sim.warm_stats(logs[f'sel_{a}']).items():
+                warm[a][c].append(st[0])
+    return out, warm
 
 
 def write_report(src, out):
     rows = [schema.validate_ablation(json.loads(p.read_text(encoding='utf-8'))) for p in sorted(Path(src).glob('*.json'))]
-    rep = build_report(rows, cache_misses(src, rows))
+    rep = build_report(rows, *cache_misses(src, rows))
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out / 'report.json', _jsonable(rep))
@@ -602,10 +610,14 @@ def table(rep):
     if rep['cache']:
         lines.append('page cache (LRU), C pages per layer; cache misses per layer-step from step 1: the median across questions '
                      'of the per-question means; vram_frac with the cache at the rows\' T (max) and at 128K (max)')
-        lines.append(f"{'arm':<4} {'C':>4} {'misses':>7} {'vram max':>9} {'128K max':>9}")
+        lines.append('warm-excl: the same median after the first ceil(C / M) steps (context, excludes warm-up; not used by '
+                     'the verdict)')
+        lines.append(f"{'arm':<4} {'C':>4} {'misses':>7} {'warm-excl':>9} {'vram max':>9} {'128K max':>9}")
         for a, d in rep['cache'].items():
             for c, v in d.items():
-                lines.append(f"{a:<4} {c:>4} {v['misses_mean_median']:>7.2f} {v['vram_max']:>9.4f} {v['vram_128k_max']:>9.4f}")
+                w = v.get('misses_warm_mean_median')
+                lines.append(f"{a:<4} {c:>4} {v['misses_mean_median']:>7.2f} {'-' if w is None else format(w, '.2f'):>9} "
+                             f"{v['vram_max']:>9.4f} {v['vram_128k_max']:>9.4f}")
     if 'a9_a7' in rep:
         r = rep['a9_a7']
         lines.append(f"A9 / A7 median KL ratio {r['median']:.3f} (< {A9_A7_CONFIRMS}): "
