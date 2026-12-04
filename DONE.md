@@ -6,6 +6,26 @@
 
 ---
 
+## q4-shadow selector arms E3S, A6, A6b (2026-12-04), branch `feat/101-q4-selector`
+
+**Goal:** #101: A4 was the only #99 arm below E3 on the smoke row. Test whether a realisable selector, top-M by page mass from the q4_0 shadow it already holds, keeps that, against E3 with its sink and tail kept bf16.
+
+**Shipped:**
+- **Arms in `phase1a/ablation.py`:**
+  - E3S: A4 at M = 0, so sink and tail are bf16 and every eligible token is q4_0.
+  - A6: A4 with q4-mix page-mass selection.
+  - A6b: A6 at A3's budget.
+- **`--arms`:** E1 always runs. Resume refuses to merge arms into a written json. vm.sh passes `ARMS` through.
+- **Report:** A6 and A6b sign-tested against E3S, and the median A6/A4.
+
+**Validation:** red then green.
+- **Locks:** sha256 digests pin E1-E7 and A1-A5 logits, recorded at the base, single-threaded; they run only on torch 2.15.0+cpu win32.
+- **Reference and crafted case:** the fp64 reference covers E3S and A6. A crafted case in which q4 and bf16 mass pick different pages kills a bf16-selector mutant.
+- **Bug found:** an in-place aliasing of the cache on fp32 caches, fixed with an explicit copy.
+- **Checks:** ruff, pytest, check-docs.
+
+---
+
 ## Root-cause ablation arms A1-A5 (2026-12-04), branch `feat/ablation`
 
 **Goal:** #99: build the ablation registered on #48 (comment 7401180452) on the 18 development gate rows: why does E4 lose to E3?
