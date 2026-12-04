@@ -19,6 +19,11 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
 - A6b: A6 at A3's budget.
 - A7 / A7b: A6 / A6b with the 2.5-bit q2g64 shadow (quant.q2g64) in place of q4_0, for selection and for the cold rows.
 - A8: A7's selection (q2g64-mix mass); the unselected eligible pages dropped, as A5: the shadow only selects.
+
+#103 adds KIVI-style shadows (quant.kivi2 / quant.k4v2: K per channel in groups of one page, V per token as q2g64):
+- A9 / A10: A6 with the kivi2 / k4v2 shadow in place of q4_0, for selection and for the cold rows; M = M_PLAN.
+A6, A7, A9 and A10 log their selected page ids per (step, layer) to the npz (`sel_<arm>`, int16) for the page-cache
+simulation (phase1a.cache_sim).
 Each question also records vram_frac per arm (resident KV bits / 16·T, `vram_frac`) and, for the shadow-selected arms with
 M > 0, the churn (misses per layer-step, B = M).
 
@@ -41,7 +46,7 @@ import torch
 
 from phase1a import arms, foveated, pages, rope, schema
 from phase1a.constants import BUILD_LABEL, PAGE_BYTES_BF16, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P, g1_miss_budget
-from phase1a.quant import BITS, G2, q2g64, qdq
+from phase1a.quant import BITS, G2, KIVI_K_BITS, kivi_k, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
@@ -59,7 +64,8 @@ class AblArm:
     p_sel: int | None = None     # 'subset': the selection chunk in tokens
     select: str = 'oracle'       # 'oracle' (bf16 weights) | 'mix' (#101: weights against the shadow mix); ArmAttention reads
                                  # select, agg and kv
-    shadow: str | None = None    # 'q4_0' | 'q2g64': the eligible prefill tokens' shadow, for the cold rows and / or 'mix'
+    shadow: str | None = None    # 'q4_0' | 'q2g64' | 'kivi2' | 'k4v2': the eligible prefill tokens' shadow, for the cold
+                                 # rows and / or 'mix'
     agg: str | None = None
     kv: str = 'bf16'
 
@@ -68,7 +74,8 @@ ABL = {a.name: a for a in (
     AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'shadow', shadow='q4_0'), AblArm('A5', 'drop'),
     AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
     AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
-    AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'))}
+    AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
+    AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'))}
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
@@ -100,6 +107,16 @@ def shadow(x, kind):
     if kind == 'q2g64':
         return q2g64(x.reshape(-1, G2)).reshape(x.shape)
     return qdq(x, kind)
+
+
+def shadow_kv(k, v, kind, P):
+    """(K, V) shadows of fp32 [n_kv, T, D]: per tensor through `shadow` for q4_0 / q2g64; for kivi2 / k4v2 (#103) K per
+    channel in groups of one page of P tokens on the absolute grid (quant.kivi_k), V exactly A7's (shadow(v, 'q2g64'), per
+    token in 64-value groups along D at head_dim 256). The prefix [0, t0) may end in a partial page, its own group; it is
+    never eligible: ArmAttention refuses a window whose last eligible page reaches past the prefill."""
+    if kind in KIVI_K_BITS:
+        return kivi_k(k, KIVI_K_BITS[kind], P), shadow(v, 'q2g64')
+    return shadow(k, kind), shadow(v, kind)
 
 
 def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
@@ -180,7 +197,7 @@ class AblationAttention(arms.ArmAttention):
         elif arm.shadow:                         # eligible tokens are prefill tokens only: the prefix's shadow covers them
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
-                self.sh[ly] = (shadow(k.float(), arm.shadow), shadow(v.float(), arm.shadow))
+                self.sh[ly] = shadow_kv(k.float(), v.float(), arm.shadow, self.P)
 
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
@@ -269,7 +286,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share, churn = {}, True, None, {}
+    kl, partition, share, churn, sels = {}, True, None, {}, {}
     for name in names:
         arm, attention = _arm(name)
         try:
@@ -286,6 +303,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
         if name in schema.CHURN_ARMS:
             churn[name] = misses_array(r.misses)
+        if name in schema.SEL_ARMS:
+            sels[name] = selection_array(r.selected, m[name])
         del r
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
@@ -302,13 +321,25 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         summary.update(zip(schema.churn_keys(name), churn_stats(churn[name]) if name in churn else (math.nan,) * 3,
                            strict=True))
     arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy(),
-               **{f'misses_{n}': mis for n, mis in churn.items()})
+               **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()})
     return schema.validate_ablation(summary), arr
 
 
 def misses_array(misses):
     """{layer: [steps] misses, None at step 0} -> int array [steps, layers] in layer order, -1 where there is no count."""
     return np.array([[-1 if m is None else m for m in misses[ly]] for ly in sorted(misses)], dtype=np.int64).T
+
+
+def selection_array(selected, m):
+    """{layer: [steps][m] page ids} (host lists, as arms.decode returns them) -> int16 [steps, layers, m] in layer order.
+    Refuses a step with other than m ids (the stack would be ragged) and an id outside int16."""
+    lys = sorted(selected)
+    if any(len(s) != m for ly in lys for s in selected[ly]):
+        raise ValueError(f'a step selected other than {m} page ids')
+    a = np.array([selected[ly] for ly in lys], dtype=np.int64).reshape(len(lys), -1, m)
+    if a.size and (a.min() < 0 or a.max() > np.iinfo(np.int16).max):
+        raise ValueError(f'page ids {a.min()}..{a.max()} do not fit int16')
+    return a.transpose(1, 0, 2).astype(np.int16)
 
 
 def churn_stats(mis):
@@ -332,6 +363,9 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             missing = [a for a in names if a not in have['kl_mean']] + ([] if 'vram_frac' in have else ['vram_frac'])
             missing += [f'{a} churn' for a in names if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
+            npz = out / f'{stem}.npz'
+            logs = set(np.load(npz).files) if npz.exists() else set()
+            missing += [f'{a} selection log' for a in names if a in schema.SEL_ARMS and f'sel_{a}' not in logs]
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')

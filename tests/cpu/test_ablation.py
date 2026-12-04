@@ -573,7 +573,7 @@ def test_the_arms_option_keeps_the_canonical_order_and_refuses_an_unknown_arm():
     base = ['--model', 'm', '--census', 'c', '--out', 'o', '--card', 'L4', '--commit', 'x']
     assert ablation.parse_args(base).arms == ablation.ORDER
     assert ablation.parse_args(base + ['--arms', 'A6b,E3,A4']).arms == ('E3', 'A4', 'A6b')
-    for bad in ('E3,A9', 'E1', ''):
+    for bad in ('E3,A99', 'E1', ''):
         with pytest.raises(SystemExit):
             ablation.parse_args(base + ['--arms', bad])
 
@@ -769,7 +769,7 @@ def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
 
 
 def test_a7_and_a8_record_churn_and_e3s_does_not():
-    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8')        # shadow-selected arms with M > 0
+    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10')   # shadow-selected arms with M > 0
 
 
 @pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])

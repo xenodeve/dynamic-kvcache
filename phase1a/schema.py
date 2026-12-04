@@ -42,7 +42,7 @@ REPLAY = {
 }
 # #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only; #101 adds E3S, A6, A6b.
 # A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
-ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8')
+ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10')
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
@@ -94,7 +94,8 @@ def validate_replay(rec):
     return rec
 
 
-CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8')   # #101: shadow-selected arms with M > 0, whose churn is recorded
+CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10')   # shadow-selected arms with M > 0, whose churn is recorded
+SEL_ARMS = ('A6', 'A7', 'A9', 'A10')   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
