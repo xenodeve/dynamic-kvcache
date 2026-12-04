@@ -1217,7 +1217,7 @@ def test_the_103_readme_gives_the_time_the_vram_and_the_rule():
 
 # --- #105: the q8_0 refine run -------------------------------------------------------------------------------------------
 
-ARMS_105 = 'E3,E3S,E1b,A6q,A11,A12,A13,A14'
+ARMS_105 = 'E3,E3S,E1b,A11,A12,A13,A14'   # #105 Amendment 1: A6q is out of the run
 
 
 def _sec_105():
@@ -1244,12 +1244,15 @@ def test_the_105_resume_command_pulls_only_the_development_packs_into_a_new_loca
     assert not [r for _, r in new['uploads'] if 'resume-ablation' in r]
 
 
-def test_the_105_readme_gives_the_time_the_drop_rule_and_the_vram():
+def test_the_105_readme_gives_the_time_and_the_vram_and_no_drop_rule():
     sec = _sec_105()
     t = sec[sec.index('**Time.**'):]
-    for want in ('9 decodes', '52.6 s', '473 s', '142 min', '8 min', '55 s', 'drop A6q first', '8 decodes', '126 min',
-                 '5 + 60 + 15 + 150 = 230 of max_minutes 240', 'relative to A6'):
+    for want in ('8 decodes', '52.6 s', '421 s', '126 min', "within the `ablation` stage's 150", 'about 7 min',
+                 '5 + 60 + 15 + 150 = 230 of max_minutes 240', 'relative to A6', 'Amendment 1', '115 min'):
         assert want in t, want
+    for gone in ('55 s', 'drop A6q first', '9 decodes', '473 s', '142 min'):
+        assert gone not in sec, gone                                       # Amendment 1: no time-based drop rule
+    assert 'A6q' in sec and 'still runnable' in sec                        # the code stays; only the run set changes
     for fig in ('A6q 0.2958 / 0.3000 / 0.3041 / 0.3124 / 0.3207 / 0.3539', 'A11 0.2338 / 0.2380 / 0.2421 / 0.2504',
                 'A13 0.2648 / 0.2690 / 0.2731 / 0.2814 / 0.2897 / 0.3229'):
         assert fig in sec, fig                                             # ablation.vram_frac(cache=C, at=128K), T 37,236
