@@ -73,7 +73,7 @@ A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budge
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
 T_128K = 2 ** 17                                  # Amendment 2: vram_frac extrapolated to T 131,072
-G1_BF16 = g1_miss_budget(PAGE_BYTES_BF16)          # G1's bandwidth at a bf16 page, the page A6 / A7 fetch: context only
+G1_BF16 = g1_miss_budget(PAGE_BYTES_BF16)          # Amendment 3: G1's bandwidth at a bf16 page, the tiered arms' churn bound
 # #101's reading rules, printed as context with the readout, never a gate
 A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25         # A6_WINS is Amendment 2's sign-test bar for every arm
 
@@ -440,10 +440,11 @@ def build_report(rows):
 
 
 def verdict(rows, ran):
-    """#101 Amendment 2, and nothing else: for every arm that ran except E3S (the comparator), (1) vram_frac < E3's
-    0.28125 on every row (the max over rows), (2) wins against E3S >= A6_WINS of the n rows (n as it is, not rescaled),
-    (3) the median across questions of the per-question mean misses <= G1_BUDGET (G1's form; an arm with no churn record
-    does not meet it). Adopted: of the arms meeting all three, the lowest median vram_frac; every arm tied there."""
+    """#101 Amendments 2 and 3, and nothing else: for every arm that ran except E3S (the comparator), (1) vram_frac <
+    E3's 0.28125 on every row (the max over rows), (2) wins against E3S >= A6_WINS of the n rows (n as it is, not
+    rescaled), (3) the median across questions of the per-question mean misses <= G1_BF16, G1 at the bf16 page the tiered
+    arms fetch (Amendment 3, 2.685; an arm with no churn record does not meet it). Adopted: of the arms meeting all
+    three, the lowest median vram_frac; every arm tied there."""
     out = {}
     for a in (a for a in ran if a != 'E3S'):
         vmax = max(r['vram_frac'][a] for r in rows)
@@ -452,8 +453,8 @@ def verdict(rows, ran):
         key = f'{a.lower()}_misses_mean'
         mis = _median([r[key] for r in rows]) if a in schema.CHURN_ARMS else None
         out[a] = dict(vram_max=vmax, vram_met=vmax < Q4_FRAC, wins=wins, n=len(rows),
-                      sign_met=wins is not None and wins >= A6_WINS, misses_median=mis,
-                      misses_met=mis is not None and mis <= G1_BUDGET)
+                      sign_met=wins is not None and wins >= A6_WINS, misses_median=mis, misses_budget=G1_BF16,
+                      misses_met=mis is not None and mis <= G1_BF16)
     ok = [a for a, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
     low = min((_median([r['vram_frac'][a] for r in rows]) for a in ok), default=None)
     return dict(arms=out, adopted=[a for a in ok if _median([r['vram_frac'][a] for r in rows]) == low])
@@ -500,17 +501,17 @@ def table(rep):
     if 'churn' in rep:
         lines.append(f"churn, misses per layer-step (B = M), medians across questions (CONTEXT, not a gate; G1's form is the "
                      f"median of per-question means <= {G1_BUDGET})")
-        lines.append(f'the verdict uses G1 as registered ({G1_BUDGET} q8_0 pages); the bf16 fetch budget is {G1_BF16:.2f} '
-                     'bf16 pages per layer-step, the same bandwidth at a bf16 page')
-        g1h, bfh = f'<= G1 ({G1_BUDGET} q8_0 pages)', '<= bf16-page equivalent'
+        lines.append(f'the verdict uses the bf16-page bound per Amendment 3 ({G1_BF16:.3f} bf16 pages); G1 as registered is '
+                     f'{G1_BUDGET} q8_0 pages, the same bandwidth at a q8_0 page')
+        g1h, bfh = f'<= G1 ({G1_BUDGET} q8_0 pages)', f'<= bf16-page equivalent ({G1_BF16:.3f})'
         lines.append(f"{'arm':<4} {'mean':>7} {'med':>7} {'p90':>7} {'budget':>7}  {g1h}  {bfh}")
         for a, c in rep['churn'].items():
             lines.append(f"{a:<4} {c['misses_mean_median']:>7.2f} {c['misses_med_median']:>7.2f} "
                          f"{c['misses_p90_median']:>7.2f} {c['budget']:>7.2f}  {'yes' if c['under_g1'] else 'no':<{len(g1h)}}  "
                          f"{'yes' if c['under_bf16'] else 'no':<{len(bfh)}}  (churn)")
     lines.append(f'#101 context (not a gate): A6 within {A6_NEAR_A4}x of A4 (median KL) -> the q4 selector is near-oracle')
-    lines.append(f'#101 verdict (Amendment 2): VRAM max over rows < {Q4_FRAC}; wins vs E3S >= {A6_WINS} of n; median of the '
-                 f'per-question mean misses <= {G1_BUDGET}')
+    lines.append(f'#101 verdict (Amendments 2, 3): VRAM max over rows < {Q4_FRAC}; wins vs E3S >= {A6_WINS} of n; median of '
+                 f'the per-question mean misses <= {G1_BF16:.3f} bf16 pages (G1 at a bf16 page)')
     def met(x):
         return 'met' if x else 'not met'
 
@@ -518,7 +519,8 @@ def table(rep):
         sign = 'E3S did not run' if v['wins'] is None else f"{v['wins']}/{v['n']}"
         mis = 'no misses record' if v['misses_median'] is None else f"{v['misses_median']:.2f}"
         lines.append(f"{a:<4} VRAM {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} {met(v['sign_met'])}; "
-                     f"misses {mis} {met(v['misses_met'])}")
+                     f"misses {mis} <= {v['misses_budget']:.3f} bf16 pages (G1 {G1_BUDGET} q8_0 pages) "
+                     f"{met(v['misses_met'])}")
     lines.append(f"Adopted: {', '.join(rep['verdict']['adopted']) or 'none'}")
     return '\n'.join(lines)
 
