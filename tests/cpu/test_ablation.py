@@ -1211,7 +1211,7 @@ def test_the_103_verdict_adopts_the_one_pair_meeting_all_three():
     v = rep['verdict']
     assert set(v['pairs']) == {(a, c) for a in ('A6', 'A7', 'A9', 'A10') for c in schema.CACHE_C}
     assert v['pairs'][('A9', 128)] == dict(vram_max=0.226, vram_met=True, wins=14, n=18, sign_met=True, misses_median=2.0,
-                                           misses_met=True, vram_median=0.226)
+                                           misses_met=True, vram_median=0.226, g1=ablation.G1_BF16, sign_trusted=True)
     assert v['pairs'][('A9', 256)]['vram_met'] is False and v['pairs'][('A9', 64)]['misses_met'] is False
     assert v['pairs'][('A6', 32)]['vram_met'] is False and v['pairs'][('A7', 128)]['sign_met'] is False
     assert v['adopted'] == [('A9', 128)] and 'Adopted: A9 C=128' in out
@@ -1534,3 +1534,127 @@ def test_the_summary_records_the_q8_arms_cache_vram_at_every_c(tiny):
         assert s['vram_frac_cache_128k'][a] == {str(c): ablation.vram_frac(a, 264, 3, cache=c, at=ablation.T_128K, **kw)
                                                 for c in schema.CACHE_C}
         assert arr[f'sel_{a}'].shape == (24, 2, 3)
+
+
+# --- #105: the report: G1 per arm, the noise floor, the early cut, V vs K -------------------------------------------------
+
+V128_Q8 = {'A6q': (0.296, 0.300, 0.304, 0.312, 0.321, 0.354), 'A11': (0.234, 0.238, 0.242, 0.250, 0.259, 0.292),
+           'A12': (0.234, 0.238, 0.242, 0.250, 0.259, 0.292), 'A13': (0.265, 0.269, 0.273, 0.2814, 0.290, 0.323),
+           'A14': (0.265, 0.269, 0.273, 0.2814, 0.290, 0.323)}     # vram_frac_cache_128k at every C, near the hand values
+NOT_MET = (99.0,) * 6
+
+
+def _rows_105(wins, misses, kl=None, n=18):
+    return _pairs_rows(wins, misses, n=n, v128={a: V128_Q8[a] for a in wins if a in V128_Q8}, kl=kl)
+
+
+def test_g1_is_per_arm_from_the_page_bytes_of_its_refine():
+    from phase1a.constants import PAGE_BYTES_BF16, PAGE_BYTES_Q8_0
+    assert {a: ablation.page_bytes(a) for a in ('A6q', 'A11', 'A14')} == dict.fromkeys(('A6q', 'A11', 'A14'), PAGE_BYTES_Q8_0)
+    assert {a: ablation.page_bytes(a) for a in ('A6', 'A7', 'A9', 'A10')} == dict.fromkeys(('A6', 'A7', 'A9', 'A10'),
+                                                                                         PAGE_BYTES_BF16)
+    assert ablation.g1('A6q') == ablation.G1_BUDGET == 5.05 and ablation.g1('A6') == ablation.G1_BF16
+    assert round(ablation.G1_BF16, 3) == 2.685
+    rows, cache = _rows_105(dict(A6q=14, A6=14), dict(A6q=(9, 5.05, 5.06, 9, 9, 9), A6=(9, 2.7, 2.68, 9, 9, 9)))
+    rep, out = _read(rows, cache)
+    p = rep['verdict']['pairs']
+    assert p[('A6q', 48)]['misses_met'] is True and p[('A6q', 64)]['misses_met'] is False      # <= 5.05, a q8_0 page
+    assert p[('A6', 48)]['misses_met'] is False and p[('A6', 64)]['misses_met'] is True        # <= 2.685, a bf16 page
+    assert p[('A6q', 48)]['g1'] == 5.05 and p[('A6', 48)]['g1'] == ablation.G1_BF16
+    q8 = next(ln for ln in out.splitlines() if ln.startswith('A6q') and 'C=48' in ln)
+    bf = next(ln for ln in out.splitlines() if ln.startswith('A6 ') and 'C=48' in ln)
+    assert '<= 5.050 q8_0 pages' in q8 and '<= 2.685 bf16 pages' in bf
+
+
+def test_a_q8_arm_passing_all_three_is_adopted_at_its_lowest_vram():
+    rows, cache = _rows_105(dict(A11=14, A6q=14), dict(A11=(9, 4.0, 3.0, 2.0, 1.0, 1.0), A6q=(9, 4.0, 3.0, 2.0, 1.0, 1.0)))
+    rep, out = _read(rows, cache)
+    assert rep['verdict']['adopted'] == [('A11', 48)] and 'Adopted: A11 C=48' in out        # 4.0 misses: over 2.685
+    assert rep['verdict']['pairs'][('A6q', 48)]['vram_met'] is False                          # 0.300: over q4
+
+
+def _noise_kl(e1b, **arms_):
+    return dict(E1b=lambda i: e1b, **{a: (lambda i, v=v: v) for a, v in arms_.items()})
+
+
+def test_the_noise_floor_trips_at_0_3_and_distrusts_the_sign_test_of_an_arm_within_2x_of_e3s():
+    # E3S's KL is 1.0 on every row; E1b's 0.3: the ratio of medians is exactly 0.3, which trips (>=)
+    kl = dict(_noise_kl(0.3), A11=lambda i: 0.45 if i < 14 else 1.5,        # median 0.45: outside 2x (below 0.5)
+              A13=lambda i: 0.6 if i < 14 else 1.5,                         # median 0.6: within
+              A12=lambda i: 2.5, A14=lambda i: 2.0)                         # 2.5: outside (above 2); 2.0: within, inclusive
+    rows, cache = _rows_105(dict(A11=14, A12=0, A13=14, A14=0, E1b=0), dict(A11=(9, 4.0, 9, 9, 9, 9), A12=NOT_MET,
+                                                                           A13=(4.0,) * 6, A14=NOT_MET), kl=kl)
+    rep, out = _read(rows, cache)
+    assert rep['noise_floor'] == dict(e1b_median=0.3, e3s_median=1.0, ratio=pytest.approx(0.3), tripped=True)
+    p = rep['verdict']['pairs']
+    assert p[('A11', 48)]['sign_trusted'] is True and p[('A11', 48)]['sign_met'] is True
+    assert p[('A13', 32)]['sign_trusted'] is False and p[('A13', 32)]['sign_met'] is False and p[('A13', 32)]['wins'] == 14
+    assert p[('A12', 32)]['sign_trusted'] is True and p[('A14', 32)]['sign_trusted'] is False
+    assert rep['verdict']['adopted'] == [('A11', 48)]                       # A13 C=32 met VRAM and misses, not the sign
+    line = next(ln for ln in out.splitlines() if ln.startswith('noise floor'))
+    assert 'median KL(E1b) / median KL(E3S) 0.300' in line and 'measurement problem first' in line
+    assert '>= 0.3' in line and 'within 2x' in line and 'not met' in line   # the rule, printed
+    a13 = next(ln for ln in out.splitlines() if ln.startswith('A13') and 'C=32' in ln)
+    assert '14/18 not trusted (noise floor)' in a13 and 'vs E3S 14/18 met' not in a13
+    # the 0.5 bound is inclusive too
+    rows, cache = _rows_105(dict(A13=14, E1b=0), dict(A13=(4.0,) * 6), kl=dict(_noise_kl(0.3), A13=lambda i: 0.5 if i < 14
+                                                                                        else 1.5))
+    assert _read(rows, cache)[0]['verdict']['pairs'][('A13', 32)]['sign_trusted'] is False
+
+
+def test_the_noise_floor_below_0_3_trusts_every_sign_test():
+    kl = dict(_noise_kl(0.29), A13=lambda i: 0.6 if i < 14 else 1.5)
+    rows, cache = _rows_105(dict(A13=14, E1b=0), dict(A13=(4.0,) * 6), kl=kl)
+    rep, out = _read(rows, cache)
+    assert rep['noise_floor']['tripped'] is False
+    assert rep['verdict']['pairs'][('A13', 32)]['sign_trusted'] is True and rep['verdict']['adopted'] == [('A13', 32)]
+    line = next(ln for ln in out.splitlines() if ln.startswith('noise floor'))
+    assert '0.290' in line and 'measurement problem first' not in line
+    rows, cache = _rows_105(dict(A13=14, E1b=0), dict(A13=(4.0,) * 6), kl=dict(_noise_kl(0.0), A13=lambda i: 0.6))
+    assert _read(rows, cache)[0]['noise_floor'] == dict(e1b_median=0.0, e3s_median=1.0, ratio=0.0, tripped=False)
+
+
+def test_no_noise_floor_without_e1b():
+    rows, cache = _rows_105(dict(A13=14), dict(A13=(4.0,) * 6))
+    rep, out = _read(rows, cache)
+    assert 'noise_floor' not in rep and 'noise floor' not in out
+    assert rep['verdict']['pairs'][('A13', 32)]['sign_trusted'] is True
+
+
+def test_the_105_early_cut_reads_cut_decided_or_open():
+    kl = dict(A14=lambda i: 0.5 if i < 10 else (1.0 if i < 15 else 1.5))     # 10 wins, 5 ties, 3 losses
+    rows, cache = _rows_105(dict(A11=14, A12=12, A13=13, A14=0), dict(A11=NOT_MET, A12=NOT_MET, A13=NOT_MET, A14=NOT_MET),
+                            kl=kl)
+    rep, out = _read(rows, cache)
+    assert rep['early_cut_105'] == {'A11': dict(wins=14, losses=4, state='decided'),
+                                    'A12': dict(wins=12, losses=6, state='cut'),
+                                    'A13': dict(wins=13, losses=5, state='decided'),
+                                    'A14': dict(wins=10, losses=3, state='open')}
+    assert rep['can_stop'] is False and 'the run can stop' not in out
+    assert 'A12 vs E3S: 12 wins, 6 losses: cut' in out and 'A13 vs E3S: 13 wins, 5 losses: decided' in out
+    assert 'A14 vs E3S: 10 wins, 3 losses: open' in out
+    rows, cache = _rows_105(dict(A11=14, A12=12), dict(A11=NOT_MET, A12=NOT_MET))
+    rep, out = _read(rows, cache)
+    assert rep['can_stop'] is True and 'every candidate cut or decided: the run can stop' in out
+    rows, cache = _rows_105(dict(A6q=0), dict(A6q=NOT_MET))
+    rep, out = _read(rows, cache)
+    assert 'early_cut_105' not in rep and 'can stop' not in out              # A6q is the control, not a candidate
+
+
+def test_the_v_vs_k_attribution_names_only_the_lower_median_kl():
+    kl = dict(A11=lambda i: 0.5, A12=lambda i: 1.0 if i < 10 else 0.25, A13=lambda i: 1.0, A14=lambda i: 1.0)
+    rows, cache = _rows_105(dict(A11=0, A12=0, A13=0, A14=0), dict(A11=NOT_MET, A12=NOT_MET, A13=NOT_MET, A14=NOT_MET),
+                            kl=kl)
+    rep, out = _read(rows, cache)
+    a = rep['attribution']
+    assert a['K2V4 vs K3V3']['ratio_median'] == pytest.approx(0.5)          # 0.5 on 10 rows, 2.0 on 8
+    assert (a['K2V4 vs K3V3']['sign']['wins'], a['K2V4 vs K3V3']['sign']['losses']) == (10, 8)
+    assert a['K2V4 vs K3V3']['lower'] == 'A11' and a['K3V4 vs K4V3']['lower'] is None
+    line = next(ln for ln in out.splitlines() if ln.startswith('K2V4 vs K3V3'))
+    assert 'A11 / A12 median KL ratio 0.500' in line and 'A11 vs A12: 10 wins, 8 losses, 0 ties' in line
+    assert line.endswith('lower median KL: A11')
+    assert next(ln for ln in out.splitlines() if ln.startswith('K3V4 vs K4V3')).endswith('lower median KL: neither (equal)')
+    assert not any(w in out.lower() for w in ('dominant', 'root cause of v', 'v precision', 'k precision'))
+    rows, cache = _rows_105(dict(A11=0, A13=0), dict(A11=NOT_MET, A13=NOT_MET))
+    rep, out = _read(rows, cache)
+    assert 'attribution' not in rep and 'K2V4 vs K3V3' not in out           # each pair only when both arms ran
