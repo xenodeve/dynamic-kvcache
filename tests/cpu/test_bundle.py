@@ -1316,6 +1316,12 @@ def test_the_long_ablation_reads_the_long_census_ids_and_the_arms():
     assert '$ABLATION --report $O/ablation --out $O/report' in _joined('ablation-long')
 
 
+def test_only_the_long_smoke_checks_the_chunked_prefill_against_the_one_shot_first():
+    # #108 PR 2: 16,000 = 7 chunks of 2,048 and a ragged 1,664, a multiple of fla's 64; a failure exits 3 (STOP, no .ok)
+    assert '--prefill-check 16000' in _joined('ablation-long-smoke') and '--prefill-check' not in _joined('ablation-long')
+    assert 16_000 % 2_048 == 1_664 and 16_000 % 64 == 0
+
+
 def test_setup_asserts_longbench_only_when_the_plan_sets_it():
     assert _joined('setup').count('${LONGBENCH:+--long}') == 2              # the first try and the torch-fallback retry
     for name in PLANS:
