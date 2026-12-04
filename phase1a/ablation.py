@@ -40,7 +40,7 @@ import numpy as np
 import torch
 
 from phase1a import arms, foveated, pages, rope, schema
-from phase1a.constants import BUILD_LABEL, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P
+from phase1a.constants import BUILD_LABEL, PAGE_BYTES_BF16, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P, g1_miss_budget
 from phase1a.quant import BITS, G2, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
@@ -73,6 +73,7 @@ A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budge
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
 T_128K = 2 ** 17                                  # Amendment 2: vram_frac extrapolated to T 131,072
+G1_BF16 = g1_miss_budget(PAGE_BYTES_BF16)          # G1's bandwidth at a bf16 page, the page A6 / A7 fetch: context only
 # #101's reading rules, printed as context with the readout, never a gate
 A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25         # A6_WINS is Amendment 2's sign-test bar for every arm
 
@@ -431,7 +432,8 @@ def build_report(rows):
     for a in (a for a in schema.CHURN_ARMS if a in ran):
         c = {f'misses_{s}_median': _median([r[k] for r in rows]) for s, k in zip(schema.CHURN_STATS, schema.churn_keys(a),
                                                                                  strict=True)}
-        churn[a] = dict(c, budget=G1_BUDGET, under=c['misses_mean_median'] <= G1_BUDGET)
+        churn[a] = dict(c, budget=G1_BUDGET, under_g1=c['misses_mean_median'] <= G1_BUDGET, budget_bf16=G1_BF16,
+                        under_bf16=c['misses_mean_median'] <= G1_BF16)
     if churn:
         rep['churn'] = churn
     return rep
@@ -498,11 +500,14 @@ def table(rep):
     if 'churn' in rep:
         lines.append(f"churn, misses per layer-step (B = M), medians across questions (CONTEXT, not a gate; G1's form is the "
                      f"median of per-question means <= {G1_BUDGET})")
-        lines.append(f"{'arm':<4} {'mean':>7} {'med':>7} {'p90':>7} {'budget':>7}")
+        lines.append(f'the verdict uses G1 as registered ({G1_BUDGET} q8_0 pages); the bf16 fetch budget is {G1_BF16:.2f} '
+                     'bf16 pages per layer-step, the same bandwidth at a bf16 page')
+        g1h, bfh = f'<= G1 ({G1_BUDGET} q8_0 pages)', '<= bf16-page equivalent'
+        lines.append(f"{'arm':<4} {'mean':>7} {'med':>7} {'p90':>7} {'budget':>7}  {g1h}  {bfh}")
         for a, c in rep['churn'].items():
             lines.append(f"{a:<4} {c['misses_mean_median']:>7.2f} {c['misses_med_median']:>7.2f} "
-                         f"{c['misses_p90_median']:>7.2f} {c['budget']:>7.2f}  {'under' if c['under'] else 'over'} "
-                         '(churn)')
+                         f"{c['misses_p90_median']:>7.2f} {c['budget']:>7.2f}  {'yes' if c['under_g1'] else 'no':<{len(g1h)}}  "
+                         f"{'yes' if c['under_bf16'] else 'no':<{len(bfh)}}  (churn)")
     lines.append(f'#101 context (not a gate): A6 within {A6_NEAR_A4}x of A4 (median KL) -> the q4 selector is near-oracle')
     lines.append(f'#101 verdict (Amendment 2): VRAM max over rows < {Q4_FRAC}; wins vs E3S >= {A6_WINS} of n; median of the '
                  f'per-question mean misses <= {G1_BUDGET}')

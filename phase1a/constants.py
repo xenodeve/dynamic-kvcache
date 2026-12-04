@@ -53,6 +53,7 @@ T_BUDGET_FRAC = 0.10
 NP = 13
 QK = 32                                              # ggml block: 32 values, one fp16 scale (q8_0: 34 B, q4_0: 18 B)
 PAGE_BYTES_Q8_0 = P * N_KV_HEADS * 2 * (HEAD_DIM // QK) * (QK + 2)   # 139,264 B
+PAGE_BYTES_BF16 = P * N_KV_HEADS * 2 * HEAD_DIM * 2                  # 262,144 B: a page the tiered arms fetch in bf16 (#101)
 STOP_EXIT = 3                                        # a deliberate stop (a plan stop condition), distinct from a crash
 
 # L bins (fixed, plan C3/H): K = 1,000, so the exercised bound 16,192 sits in 16-20K and the fallback 13,632 in <16K
@@ -65,9 +66,9 @@ def exercised_bound(w_recent: int) -> int:
     return int(round((SINK + w_recent + M * P) / SPARSITY)) + WINDOW
 
 
-def g1_miss_budget() -> float:
-    """G1: BW * T_budget / (np * L_full * page_bytes)."""
-    return BW_DDR5 * T_STEP * T_BUDGET_FRAC / (NP * L_FULL * PAGE_BYTES_Q8_0)
+def g1_miss_budget(page_bytes: int = PAGE_BYTES_Q8_0) -> float:
+    """G1: BW * T_budget / (np * L_full * page_bytes); registered at a q8_0 page."""
+    return BW_DDR5 * T_STEP * T_BUDGET_FRAC / (NP * L_FULL * page_bytes)
 
 
 def l_bin(end: int) -> str:

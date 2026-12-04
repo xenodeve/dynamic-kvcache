@@ -239,13 +239,16 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 
 **Cutting the arms.** Set `"ARMS": "E3,E3S,A4,A6,A7,A7b,A8"` (the run's set: the priority set plus A8) in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
 - E1 always runs, as the reference.
-- A question already written without a requested arm is refused, not merged. Write a new arm set to a fresh output folder.
+- A question already written without a requested arm is refused, not merged. `vm.sh` always writes to `--out $O/ablation`, so a new arm set needs a fresh `--local` run folder and a new plan copy that points at it.
+- Set `ARMS` in both the `ablation-smoke` and `ablation` stages' `env` of the run's plan copy. With `ARMS` unset, `ablation-smoke` decodes all 14 at T ≈ 37K, about 13-14 min of its 15.
 
 **The summary.** A summary holds only the arms that ran. `a3_M` is always recorded, and `a3_share` is `null` unless A3 ran.
 - `vram_frac` per arm: resident KV bits / (16·T) at the row's T (`ablation.vram_frac`). E3 is 0.28125. A shadow-selected arm counts its sink and tail in bf16, its eligible tokens at the shadow's bits, and the bf16 staging of its M pages.
-- At T 37,236: A7 0.2371 (below q4), E3S 0.3033, A6 0.3583, A4 1.2726.
+- At T 37,236 (`ablation.vram_frac`; P 64, sink 64, W 1,024; A6b / A7b at a3_M 100): E3 0.28125, A7 0.2371 (below q4), A8 0.2371, E3S 0.3033, A7b 0.3540, A6 0.3583, A6b 0.4751, A4 1.2726.
+- `vram_frac_128k`, the same rows at T 131,072: E3 0.28125, A7 0.1792, A8 0.1792, A7b 0.2124, E3S 0.2875, A6 0.3031, A6b 0.3363, A4 1.2788.
+- Summaries written before #101 (#99's run-ab1a / run-ab1b) carry no `vram_frac` and fail the schema now, so they are re-read at #99's harness, 433df39.
 
-**Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05) with under / over. It is CONTEXT, not a gate.
+**Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05), with yes / no for "<= G1 (5.05 q8_0 pages)" and for "<= bf16-page equivalent": G1's formula at a bf16 page (`constants.PAGE_BYTES_BF16`, 262,144 B against q8_0's 139,264), 2.69 pages per layer-step, since A6 / A7 fetch bf16 pages. It is CONTEXT, not a gate; the verdict uses G1 as registered.
 
 **The report.**
 - An arm that did not run is skipped, and a ratio whose comparator did not run is omitted.
