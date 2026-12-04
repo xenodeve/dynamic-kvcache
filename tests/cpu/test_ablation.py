@@ -37,10 +37,46 @@ def _abl(tiny, name, M):
 
 # --- the seam: E1-E7 unchanged ---------------------------------------------------------------------------------------------
 
+def _decode_before_the_hook(model, pre, tokens, steps, arm, **kw):
+    """arms.decode's body at a9e3797, before the hook: ArmAttention constructed directly."""
+    import copy
+
+    from phase1a.replay_attn import register_attention, unregister_attention
+    att = arms.ArmAttention(arm, pre, rope.inv_freq(model.config), t_end=pre.t0 + steps, check=True, keep_kv=False,
+                            logger=None, **kw)
+    name = register_attention(att)
+    old = model.config._attn_implementation
+    model.config._attn_implementation = name
+    cache = copy.deepcopy(pre.cache)
+    out = []
+    try:
+        with torch.no_grad():
+            for i in range(steps):
+                o = model(tokens[None, pre.t0 + i:pre.t0 + i + 1], past_key_values=cache, use_cache=True)
+                out.append(o.logits[0, -1].float())
+    finally:
+        model.config._attn_implementation = old
+        unregister_attention(name)
+    return torch.stack(out)
+
+
 @pytest.mark.parametrize('name', list(arms.ARMS))
-def test_the_attention_hook_leaves_every_existing_arm_identical(tiny, name):
-    got = _decode(tiny, arms.ARMS[name], M=3, attention=arms.ArmAttention).logits
-    assert torch.equal(got, _decode(tiny, arms.ARMS[name], M=3).logits)
+def test_the_hooked_decode_equals_the_pre_hook_decode_for_every_existing_arm(tiny, name):
+    model, tokens, pre = tiny
+    want = _decode_before_the_hook(model, pre, tokens, STEPS, arms.ARMS[name], M=3, **SMALL)
+    assert torch.equal(_decode(tiny, arms.ARMS[name], M=3).logits, want)
+
+
+def test_the_hook_constructs_the_given_class_with_decodes_arguments(tiny):
+    seen = []
+
+    class Spy(arms.ArmAttention):
+        def __init__(self, arm, pre, inv, **kw):
+            seen.append((arm.name, kw))
+            super().__init__(arm, pre, inv, **kw)
+    _decode(tiny, arms.ARMS['E4'], M=3, attention=Spy)
+    assert seen == [('E4', dict(t_end=T0 + STEPS, P=16, sink=16, w_recent=32, M=3, check=True, keep_kv=False,
+                                logger=None))]
 
 
 # --- the arms ----------------------------------------------------------------------------------------------------------------
@@ -108,6 +144,74 @@ def test_a4_with_no_page_selected_is_q4_0_on_the_eligible_tokens_and_bf16_elsewh
     bf16, _ = arms._dense(q[0, :, 0], key[0], value[0], d ** -0.5)
     assert len(elig) and not torch.allclose(want, bf16, atol=1e-4)                 # the shadow is not vacuous
     assert torch.allclose(out[0, 0], want, atol=1e-5)
+
+
+def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_sel):
+    """One decode step's attention output per query head, fp64, written from #99's definitions with plain loops; it calls
+    nothing in phase1a.ablation, phase1a.pages or phase1a.foveated. Returns (output [n_q, D], cold positions, the number
+    of partially selected pages)."""
+    import math
+    qh, K, V = q[0, :, 0].double(), key[0].double(), value[0].double()
+    n_q, n_kv, T, d = qh.shape[0], K.shape[0], K.shape[1], K.shape[2]
+    rep, scale = n_q // n_kv, d ** -0.5
+    first = sink // P
+    end = max(first, (T - w_recent) // P)                       # eligible: full pages after the sink, (p+1)P <= T - W
+    elig = [t for p in range(first, end) for t in range(p * P, (p + 1) * P)]
+    weights = [torch.softmax(K[h // rep] @ qh[h] * scale, 0) for h in range(n_q)]
+    chunk = P if p_sel is None else p_sel
+    chunks = [elig[i:i + chunk] for i in range(0, len(elig), chunk)]
+    mass = [sum(float(weights[h][c].sum()) for h in range(n_q)) for c in chunks]
+    top = sorted(range(len(chunks)), key=lambda j: (-mass[j], j))[:M]
+    sel = {t for j in top for t in chunks[j]}
+    exact = list(range(sink)) + sorted(sel) + list(range(end * P, T))
+    cold = [t for t in elig if t not in sel]
+    kq = qdq(pre.cache.layers[layer].keys[0].float(), 'q4_0').double()
+    vq = qdq(pre.cache.layers[layer].values[0].float(), 'q4_0').double()
+    partial, out = 0, []
+    for h in range(n_q):
+        g = h // rep
+        logits = [K[g, t] @ qh[h] * scale for t in exact]
+        vals = [V[g, t] for t in exact]
+        if name == 'A4':                                        # cold eligible tokens exact from the q4_0 KV
+            logits += [kq[g, t] @ qh[h] * scale for t in cold]
+            vals += [vq[g, t] for t in cold]
+        elif name in ('A1', 'A2'):                              # one row per 64-token page over its unselected tokens
+            for p in range(first, end):
+                rest = [t for t in range(p * P, (p + 1) * P) if t not in sel]
+                if not rest:
+                    continue
+                partial += h == 0 and len(rest) < P
+                km = pre.k_pre[layer][g, rest].double().mean(0)
+                kr = rope.rotate(km[None], torch.tensor([p * P + P // 2]), inv.double())[0]
+                logits.append(kr @ qh[h] * scale + math.log(len(rest)))
+                vals.append(pre.v[layer][g, rest].double().mean(0))
+        w = torch.softmax(torch.stack(logits), 0)                # A5: the exact rows only
+        out.append(sum(wi * vi for wi, vi in zip(w, vals, strict=True)))
+    return torch.stack(out), cold, partial
+
+
+@pytest.mark.parametrize('name, layout, M', [
+    ('A1', SMALL, 40),                                           # 40 tokens of 192: pages partially selected
+    ('A2', dict(P=32, sink=32, w_recent=32), 3),                 # 16-token chunks split the 32-token pages
+    ('A4', SMALL, 3),
+    ('A5', SMALL, 3)])
+def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, layout, M):
+    model, _, pre = tiny
+    inv = rope.inv_freq(model.config)
+    att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=M, **layout)
+    layer = 3
+    k, v = pre.cache.layers[layer].keys, pre.cache.layers[layer].values
+    n_kv, d = k.shape[1], k.shape[-1]
+    g = torch.Generator().manual_seed(11)
+    key = torch.cat([k, torch.randn(1, n_kv, 1, d, generator=g)], 2)
+    value = torch.cat([v, torch.randn(1, n_kv, 1, d, generator=g)], 2)
+    q = torch.randn(1, 4 * n_kv, 1, d, generator=g) * 3                # sharper weights than N(0, 1) gives
+    got, _ = att(SimpleNamespace(layer_idx=layer), q, key, value, None, scaling=d ** -0.5)
+    want, cold, partial = _reference(name, q, key, value, pre, layer, inv, M=M, p_sel=ablation.ABL[name].p_sel, **layout)
+    assert cold                                                  # a non-empty cold set: summarised, shadowed or dropped
+    if name in ('A1', 'A2'):
+        assert partial, 'no page is partially selected: ln(count) would equal ln(P)'
+    assert torch.allclose(got[0, 0].double(), want, atol=1e-5), (got[0, 0].double() - want).abs().max()
 
 
 def _synthetic(seed=0, n_kv=2, T=96, d=32):

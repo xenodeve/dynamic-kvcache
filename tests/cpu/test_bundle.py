@@ -333,6 +333,36 @@ def test_vm_sh_parses(tmp_path):
     assert p.returncode == 0, p.stderr
 
 
+@pytest.mark.parametrize('stage', ['ablation-smoke', 'ablation'])
+def test_an_ablation_stage_checks_its_own_recorded_commit_before_it_runs(stage):
+    b = _branch(stage)
+    assert b.index('restored') < b.index('commit_once') < b.index('$ABLATION')
+    assert 'same_commit' not in b                      # its own record, not replay-dev's
+
+
+def _vm_function(name):
+    text = (COLAB / 'vm.sh').read_text(encoding='utf-8').replace('\r', '')
+    m = re.search(rf'^{name}\(\) \{{.*?^\}}', text, re.M | re.S)
+    assert m, name
+    return m.group(0)
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+def test_commit_once_records_the_first_commit_then_refuses_another(tmp_path):
+    fn = _vm_function('commit_once')
+
+    def call(commit):
+        return subprocess.run([_bash(), '-c', f'set -u; O={tmp_path.as_posix()}; STAGE=ablation; COMMIT={commit}\n{fn}\n'
+                               'commit_once'], capture_output=True, text=True)
+    assert call('abc').returncode == 0 and (tmp_path / 'COMMIT').read_text().strip() == 'abc'
+    assert call('abc').returncode == 0                 # a resumed session at the same commit
+    r = call('def')
+    assert r.returncode == 1 and 'refusing' in r.stdout, r.stdout + r.stderr
+    assert (tmp_path / 'COMMIT').read_text().strip() == 'abc'
+    (tmp_path / 'COMMIT').write_text('')
+    assert call('abc').returncode == 1                 # an empty record is not a match
+
+
 def _pulled(d, *files):
     d.mkdir(parents=True)
     for f in files:
