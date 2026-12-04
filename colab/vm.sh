@@ -3,7 +3,11 @@
 # (mip-research scripts/colab/session_driver.py + vm_stages.py; colab/plan-a100.json, colab/plan-l4.json, colab/README.md).
 #   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | cont-dev | census-dev | gen-heldout |
 #                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread |
-#                        ablation-smoke | ablation
+#                        ablation-smoke | ablation | gen-long-pilot | gen-long | census-long | ablation-long-smoke |
+#                        ablation-long
+# #108: the long-context pool (LongBench v2, development rows only) on an A100 80 GB: plan-long-pilot.json runs the pilot,
+# plan-long.json generates (CAP_LONG required), takes the long census and runs the ablation; LONGBENCH=1 makes setup
+# assert LongBench v2 too.
 # #91: both halves are generated on an A100 80 GB (plan-a100.json, batch 40); each half's capped non-loop rows are continued
 # to CONT_CAP with their own seed (cont-*) before its census. The replay, the reading and the re-read run on an L4
 # (plan-l4.json) from the A100's packs; records keep their generation card.
@@ -41,7 +45,7 @@ MIN_MIB=${MIN_MIB:-}                           # #91: the plan's memory floor in
 SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712, so the smoke's windows select (checked there)
 BUNDLE="python3 -m colab.bundle"; PF="python3 -m colab.preflight"
 CENSUS="python3 -m phase1a.census"; REPLAY="python3 -m phase1a.replay"
-REPORT="python3 -m phase1a.report"; ABLATION="python3 -m phase1a.ablation"
+REPORT="python3 -m phase1a.report"; ABLATION="python3 -m phase1a.ablation"; LONGCTX="python3 -m phase1a.longctx"
 TIMING=$OUT/smoke/timing.txt                   # measured this session; budget and every gate read it
 MODEL_FILE=$W/model-path.txt                   # the pinned snapshot's folder, written by setup
 
@@ -129,11 +133,11 @@ PY
   ( cd "$(model)" && sha256sum -- * ) | tee $O/model.sha
   # the assertions: split counts on the real datasets, a clean load, the </think> id, a generate through the kernels.
   # A kernel that installs but breaks is removed and the assertions run once more on the torch fallback.
-  if ! run_assert=$($PF assert --model "$(model)" 2>&1); then
+  if ! run_assert=$($PF assert --model "$(model)" ${LONGBENCH:+--long} 2>&1); then
     echo "$run_assert" | tail -20
     echo "the assertions failed with the optional kernels; removing them and trying once more on the torch fallback"
     pip -q uninstall -y flash-linear-attention fla-core causal-conv1d > /dev/null 2>&1
-    run $O/assert.log $PF assert --model "$(model)"
+    run $O/assert.log $PF assert --model "$(model)" ${LONGBENCH:+--long}
   else
     echo "$run_assert" | tee $O/assert.log
   fi
@@ -317,6 +321,42 @@ ablation)   # #99: all 18 registered rows in this stage's own folder, fail-close
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
+    --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
+  run $O/report.log $ABLATION --report $O/ablation --out $O/report
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+gen-long-pilot)   # #108: the first LONG_PILOT development rows of the 118K target in hash order, cap 131,072 - n_prompt;
+  # writes and prints the pilot summary (pilot-summary.txt), from which CAP_LONG is set for gen-long
+  need setup; restored; rm -f $O/gen-long-pilot.ok; vram_on
+  kernels_rec
+  run $O/gen.log $LONGCTX pilot --model "$(model)" --out $O --batch-size $BATCH --card $CARD --card-gib $(card_gib)
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+gen-long)   # #108: per target (118K, then 72K) in hash order until 9 gated rows land in its bin or its rows run out
+  CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan from the pilot (#108)}
+  need setup; restored; rm -f $O/gen-long.ok; vram_on
+  kernels_rec
+  run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
+    --card-gib $(card_gib)
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+census-long)   # #108: the long census (CPU): the gate, the bins by T = think_end, the first 9 gated rows per bin registered
+  need gen-long; restored; rm -f $O/census-long.ok
+  run $O/census.log $LONGCTX census --gen-long $OUT/gen-long --out $O/census
+  ok ;;
+ablation-long-smoke)   # #108: E1 and the plan's ARMS on the longest registered long row first (T up to 131,072): its peak
+  need setup census-long; restored; rm -f $O/ablation-long-smoke.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT \
+    --model "$(model)" --out $O/ablation --longest ${ARMS:+--arms "$ARMS"}
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation-long)   # #108: the registered long rows (the census's gate_ids, up to 9 per bin), resumable; then #108's verdict
+  need ablation-long-smoke; restored; rm -f $O/ablation-long.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT \
     --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"

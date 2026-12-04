@@ -861,7 +861,8 @@ def parse_args(argv=None):
     a.add_argument('--census', help="the development census; each row's `tok` is the file replayed")
     a.add_argument('--card')
     a.add_argument('--commit', help='the harness commit (recorded)')
-    a.add_argument('--ids', nargs='+', default=list(REGISTERED_IDS), help='bare census ids; default: the 18 registered')
+    a.add_argument('--ids', nargs='+', default=None, help='bare census ids; default: the 18 registered')
+    a.add_argument('--census-ids', action='store_true', help="#108: the census's gate_ids (its registered rows), in order")
     a.add_argument('--limit', type=int)
     a.add_argument('--longest', action='store_true', help='only the id with the largest census window end (the smoke)')
     a.add_argument('--arms', type=_arms, default=ORDER, help=f"comma-separated, of {','.join(ORDER)} (default: all); E1 "
@@ -870,6 +871,10 @@ def parse_args(argv=None):
     args = a.parse_args(argv)
     if not args.report and (missing := [f'--{k}' for k in ('model', 'census', 'card', 'commit') if getattr(args, k) is None]):
         a.error(f'a replay needs {missing}')
+    if args.census_ids and args.ids is not None:
+        a.error('--census-ids and --ids are two sources of ids: give one')
+    if not args.census_ids and args.ids is None:
+        args.ids = list(REGISTERED_IDS)
     return args
 
 
@@ -881,7 +886,7 @@ def main(argv=None):
     cen = schema.validate_census(json.loads(Path(args.census).read_text(encoding='utf-8')))
     if cen['w_recent'] is None:
         raise SystemExit(f"{args.census}: no W_recent was chosen (decision {cen['decision']})")
-    rows = select_rows(cen, args.ids, longest=args.longest)
+    rows = select_rows(cen, cen['gate_ids'] if args.census_ids else args.ids, longest=args.longest)
     rows = rows[:args.limit] if args.limit else rows
 
     def tokens_of(row):                          # #91: the file the census read, a continuation's included

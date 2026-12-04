@@ -10,9 +10,30 @@
   prompt is exactly the target; the template and the question are never cut. The ids are the pieces concatenated, never
   decoded and re-encoded.
 - `target_of()`: 118K when the uncut prompt has at least 118,000 tokens, else 72K at 72,000, else the row is not used.
+
+    python -m phase1a.longctx pilot --model PATH --out DIR --card C --batch-size B [--card-gib G]
+    python -m phase1a.longctx gen --model PATH --out DIR --card C --batch-size B --cap-long N [--card-gib G]
+    python -m phase1a.longctx census --gen-long DIR --out DIR
 """
-from phase1a import census, schema
-from phase1a.constants import LONG_BINS, LONG_PER_BIN, LONG_TARGETS, LONGBENCH2, SPLIT_COUNTS, W_RECENT, WINDOW
+import argparse
+import statistics
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from phase1a import census, generate, schema
+from phase1a.constants import (
+    LONG_BINS,
+    LONG_PER_BIN,
+    LONG_PILOT,
+    LONG_T_MAX,
+    LONG_TARGETS,
+    LONGBENCH2,
+    SPLIT_COUNTS,
+    W_RECENT,
+    WINDOW,
+)
 from phase1a.data import half_of, hash_order
 
 POOL = 'longbench2'
@@ -201,3 +222,150 @@ def build_census(by_target, tokens_of):
     return schema.validate_census(dict(
         rows=rows, w_recent=W_RECENT, decision='long', r=gate / len(rows) if rows else 0.0, r_prime=None, gate_ids=ids,
         reason=f"#108: registered {'; '.join(counts)}; r is the gated share of the rows generated"))
+
+
+# --- the generation stages (#108 part 5) --------------------------------------------------------------------------------------
+# generate.batch_generate's chunked prefill for a 72K / 118K prompt: in one piece, transformers' SDPA path would build a
+# B x 1 x T x T mask (13 GiB a row at 118K). 4,096 is generate.PREFILL_CHUNK, measured on the A100 by #91's cont-dev
+# (batch 16, T up to 44K, peak_allocated 42.09 GiB); generate.cont_batch_fits bounds the batch at 118K (--card-gib).
+GEN_PREFILL_CHUNK = 4_096
+
+
+def target_dir(out, target):
+    return Path(out) / f't{target}'
+
+
+def read_target(out, target):
+    """A target's generation records, each `tok` its token file's path ([] when the target has none yet)."""
+    gen = target_dir(out, target) / 'gen'
+    return census._located(gen, census.read_gen(gen, POOL, 'dev')) if (gen / f'{POOL}-dev.jsonl').exists() else []
+
+
+def _generate(model, tokenizer, rows, target, *, out, batch_size, card, cap, stop=None, log=print):
+    """generate.generate_rows on (id, ids) rows of one target, into OUT/t<target>, with the chunked prefill."""
+    return generate.generate_rows(model, tokenizer, rows, pool=POOL, half='dev', out=target_dir(out, target),
+                                  batch_size=batch_size, card=card, cap=cap, stop=stop, log=log, prompt_of=list,
+                                  prefill_chunk=GEN_PREFILL_CHUNK)
+
+
+def run_pilot(model, tokenizer, rows, *, out, batch_size, card, n=LONG_PILOT, log=print):
+    """The pilot: the first n development rows in hash order whose target is 118K (rows are tokenized only until n are
+    found), cap LONG_T_MAX - n_prompt; then the summary, printed and written to OUT/pilot-summary.txt."""
+    target = max(LONG_TARGETS)
+    picked = []
+    for qid, t, ids in long_prompts(tokenizer, rows, log=log):
+        if t == target:
+            picked.append((qid, ids))
+            if len(picked) == n:
+                break
+    recs = _generate(model, tokenizer, picked, target, out=out, batch_size=batch_size, card=card, cap=LONG_T_MAX - target,
+                     log=log)
+    lines = pilot_summary(recs)
+    (Path(out) / 'pilot-summary.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    for line in lines:
+        print(line, flush=True)
+    return recs
+
+
+def pilot_summary(recs):
+    """Per row n_prompt, the think length (think_end - n_prompt) or capped, finish, loop, gate and bin; then the gate rate
+    and the median / max think length of the rows that closed </think>."""
+    lines = ['pilot (#108): the first rows of the 118K target in hash order, cap 131,072 - n_prompt']
+    think = []
+    for r in recs:
+        k = None if r['think_end'] is None else r['think_end'] - r['n_prompt']
+        if k is not None:
+            think.append(k)
+        b = long_bin(r['think_end']) if k is not None else None
+        lines.append(f"{r['id']} n_prompt {r['n_prompt']} think {'capped' if k is None else k} finish {r['finish_kind']} "
+                     f"loop {'yes' if r['repeat_cycle'] else 'no'} gate {'yes' if gated(r) else 'no'} bin {b or '-'}")
+    g = sum(gated(r) for r in recs)
+    in_bin = sum(gated(r) and long_bin(r['think_end']) == 'decision' for r in recs)
+    lines.append(f'gated and in the decision bin: {in_bin} / {len(recs)}')
+    lines.append(f'gate rate {g} / {len(recs)}; think length '
+                 + (f'median {statistics.median(think):g}, max {max(think)} (of {len(think)} rows that closed </think>)'
+                    if think else 'none closed </think>'))
+    return lines
+
+
+def run_gen(model, tokenizer, rows, *, out, batch_size, card, cap_long, log=print):
+    """Per target, 118K then 72K: its rows in hash order, generated in fixed batches until LONG_PER_BIN gated rows land in
+    its bin or its rows run out, cap min(cap_long, LONG_T_MAX - n_prompt); resumable as generate_rows is."""
+    prompts = list(long_prompts(tokenizer, rows, log=log))
+    for target in sorted(LONG_TARGETS, reverse=True):
+        mine = [(q, ids) for q, t, ids in prompts if t == target]
+        b = TARGET_BIN[target]
+
+        def stop(recs, b=b):
+            return sum(gated(r) and long_bin(r['think_end']) == b for r in recs) >= LONG_PER_BIN
+
+        recs = _generate(model, tokenizer, mine, target, out=out, batch_size=batch_size, card=card,
+                         cap=min(cap_long, LONG_T_MAX - target), stop=stop, log=log)
+        k = sum(gated(r) and long_bin(r['think_end']) == b for r in recs)
+        log(f'target {target}: {k} gated rows in the {b} bin from {len(recs)} of {len(mine)} rows'
+            + ('' if k >= LONG_PER_BIN else ' (the rows ran out)'))
+
+
+def _load(path, device):
+    from transformers import AutoTokenizer
+
+    from phase1a.replay import load_model
+    return load_model(str(path), device), AutoTokenizer.from_pretrained(str(path))
+
+
+def _positive(text):
+    try:
+        v = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a positive integer') from None
+    if v <= 0:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a positive integer')
+    return v
+
+
+def _weights(model):
+    return sum(p.numel() * p.element_size() for p in model.parameters())
+
+
+def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights):
+    """pilot | gen | census; see colab/vm.sh's gen-long-pilot, gen-long and census-long."""
+    ap = argparse.ArgumentParser(prog='python -m phase1a.longctx', description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    for name in ('pilot', 'gen'):
+        p = sub.add_parser(name)
+        p.add_argument('--model', required=True)
+        p.add_argument('--out', required=True)
+        p.add_argument('--card', required=True)
+        p.add_argument('--batch-size', type=_positive, required=True)
+        p.add_argument('--device', default='cuda')
+        p.add_argument('--card-gib', type=float, default=None, help='refuse a batch whose derived peak does not fit')
+        if name == 'gen':
+            p.add_argument('--cap-long', type=_positive, required=True,
+                           help='required, no default: the generated-token cap of the 72K target (the pilot sets it)')
+    p = sub.add_parser('census')
+    p.add_argument('--gen-long', required=True, help="gen-long's folder: t<target>/gen/longbench2-dev.jsonl")
+    p.add_argument('--out', required=True)
+    a = ap.parse_args(argv)
+    if a.cmd == 'census':
+        cen = build_census({t: read_target(a.gen_long, t) for t in LONG_TARGETS}, lambda r: np.load(r['tok']))
+        path = census.write_census(cen, a.out, POOL, 'dev')
+        print(f"{path}: {cen['reason']}; gate_ids {cen['gate_ids']}")
+        return 0
+    model, tokenizer = load_model(a.model, a.device)
+    if a.card_gib is not None:
+        fits = [b for b in range(1, a.batch_size + 1) if generate.cont_batch_fits(
+            b, max(LONG_TARGETS), LONG_T_MAX, GEN_PREFILL_CHUNK, a.card_gib * 2 ** 30, weights_bytes(model))]
+        if a.batch_size not in fits:
+            raise SystemExit(f'--batch-size {a.batch_size} does not fit {a.card_gib} GiB at prefill {max(LONG_TARGETS)}, '
+                             f'row {LONG_T_MAX}, chunk {GEN_PREFILL_CHUNK}; largest batch that fits: {max(fits, default=0)}')
+    rows = load_dev(loader)
+    kw = dict(out=a.out, batch_size=a.batch_size, card=a.card)
+    if a.cmd == 'pilot':
+        run_pilot(model, tokenizer, rows, **kw)
+    else:
+        run_gen(model, tokenizer, rows, cap_long=a.cap_long, **kw)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

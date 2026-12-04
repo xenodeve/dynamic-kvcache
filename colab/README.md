@@ -397,4 +397,96 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 
 ## #108 long context
 
+Registered on #108 before any run. Development rows only: LongBench v2's held-out half is never tokenized, generated or read.
+
+**The pool** (`phase1a/longctx.py`):
+- `zai-org/LongBench-v2` at 2b48e494. The split is counted from the `_id` column alone: 257 dev, 246 held-out.
+- The prompt is LongBench v2's official 0-shot template, verbatim from THUDM/LongBench 2e00731f `prompts/0shot.txt`. It goes inside the chat template, with thinking on and no system prompt.
+- The document is cut in the middle, in tokens, so the prompt is exactly 118,000 or 72,000 tokens:
+  - 118K if the uncut prompt has at least 118,000 tokens;
+  - else 72K if it has at least 72,000;
+  - else the row is not used.
+- A document holding `</think>` or `<think>` is excluded and logged.
+
+**The gate and the bins** (`census-long`):
+- A row is gated when census.exercised holds and the whole window `[think_end - 512, think_end)` lies in the generation.
+- Its bin is set by T = think_end:
+  - context: [64,000, 96,000), the 72K target;
+  - decision: [120,000, 131,072], the 118K target.
+- In each bin, the first 9 gated rows of its target, in hash order, are registered.
+- Rows outside both bins are not used. A gap in a target's hash order is refused.
+
+**The rule** (`ablation-long`'s report prints it in place of #103's and #105's verdict):
+1. A12 vs E3S: at least 13 wins over all n rows. When n ≠ 18 the line notes it, and the bar stays 13.
+2. #105's noise floor, fail-closed.
+3. The early cut: more than 5 losses.
+4. For each C in 48, 64, 96, 128, 160, 192, 224, 256, on the decision-bin rows, both must hold:
+   - the median per-question mean of LRU misses from step 1 is at most 5.05;
+   - the largest `vram_frac` with the C-page cache, at the row's own T, is below 0.28125.
+   - **Design C** is the smallest C that passes, given rule 1. Otherwise it prints "Design C: none".
+5. Context only:
+   - the same per-C figures on the context bin;
+   - the first C whose misses meet 5.05 in each bin;
+   - the misses with the warm-up excluded.
+6. With no design C: "smallest C meeting misses: <c>, vram_frac <x>".
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+# the pilot, a fresh local folder (the plan's "local": run-long-pilot-1); the 80 GB card through the colab80 stand-in
+python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-pilot.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# the main run, once the pilot has set CAP_LONG (#108 PR 2): a copy of plan-long.json with "CAP_LONG" in every stage's env and
+# a fresh "local" (run-long-1); no pull of the pilot is uploaded (gen-long generates its own rows)
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+```
+
+**`CAP_LONG` is required** and has no default.
+- `gen-long` stops with a nonzero exit before anything loads when it is unset or empty (`${CAP_LONG:?}` in vm.sh). `longctx gen` also refuses a missing, empty or non-positive `--cap-long`.
+- `plan-long.json` does not set it: the pilot's summary (`gen-long-pilot/pilot-summary.txt`) is what sets it.
+- Each row's cap is min(CAP_LONG, 131,072 − n_prompt). For the 118K target that is at most 13,072.
+
+**The plans' settings.**
+- `BATCH` is 6. `generate.cont_batch_fits` allows 8 at a 118,000-token prefill with rows to 131,072 and chunk 4,096 on 80 GiB. The DeltaNet states and the allocator slack are not counted there, which is why the plan stays below 8. `--card-gib` refuses a batch that does not fit.
+- `LONGBENCH=1` makes setup assert LongBench v2's split, and that the token pieces equal the whole prompt on two real development rows.
+- `ARMS=E3S,E1b,A12` is set in every stage (one env per plan), and the two ablation stages read it.
+
+**A100 estimate per stage.** Measured on this repo's runs unless marked otherwise.
+
+Measured inputs:
+- **A100 generation** (#91/#92):
+  - the smoke's `gen batch=40 … a=0.0645` s a step at short T;
+  - cont-dev batch 16: 886.2 s for 11,264 steps at T 33K–44K, which is 0.0787 s a step with its 16 × 33K-token prefill included.
+- **A100 setup:** 167–218 s in five sessions, 1,057 s in one.
+- **L4 replay** (#103): seconds per 7 decodes ≈ 158 + 0.00765·T, fit on T 22K–37K.
+
+Assumed, not measured:
+- **Decode at T 118K–131K:** 0.08 s a step at batch 6. The KV read per step (6 × 125K tokens) is about cont-dev's (16 × 38K).
+- **Prefill:** up to 1 min per 118K row on the A100, in 4,096-token chunks.
+- **Tokenizing the development rows:** up to 10 min on CPU.
+- **A100 replay vs the L4:** 3× faster, the low end of an unmeasured 3–5×. The L4 line is also extrapolated 3.5× past its largest measured T (37,236).
+- **Rows needed:** a gated-and-in-bin rate of 0.5, so 18 rows (3 batches) per target. The pilot measures this rate.
+- **Context-target generation length:** CAP_LONG of 24,000, since the context bin ends at T 96,000 = 72,000 + 24,000.
+
+| stage | estimate | arithmetic | budget_min |
+|---|---|---|---|
+| preflight | < 1 min | measured | 5 |
+| setup | 3–18 min | measured, plus LongBench v2's 177 MB download | 60 |
+| gen-long-pilot | ≈ 29 min | 6 × 1 min prefill + 13,072 × 0.08 s (17.4 min) + ≤ 5 min tokenizing | 45 |
+| gen-long | ≈ 190 min | 118K: 3 × (6 + 17.4) = 70 min; 72K: 3 × (3.7 + 24,000 × 0.08 s = 32) = 107 min; + ≤ 10 min tokenizing | 300 |
+| census-long | seconds | CPU | 5 |
+| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load and 64 prefill chunks | 20 |
+| ablation-long | ≈ 54 min | 18 rows at mean T ≈ 102,500 (9 near 125K, 9 near 80K): (158 + 784) × 4/7 = 538 s a row; 18 × 538 s = 161 min on the L4, ÷ 3 = 54 min | 120 |
+
+Margins and plan totals:
+- **gen-long:** the 300 min hold 4 batches per target, a rate down to about 0.4, before resuming.
+- **ablation-long:** the 120 min need a 1.35× A100 speed-up. It is resumable if the speed-up is less.
+- **plan-long-pilot.json:** 5 + 60 + 45 = 110, + 10 margin (`bundle.MARGIN_MIN`) = max_minutes 120. max_cu is 120 / 60 × 13.1 = 26.2.
+- **plan-long.json:** 5 + 60 + 300 + 5 + 20 + 120 = 510, + 10 = max_minutes 520. max_cu is 520 / 60 × 13.1 = 113.54.
+
+**The replay's prefill above 49,152 tokens** runs in 2,048-token chunks (`arms.PREFILL_CHUNK_ABOVE`, `arms.PREFILL_CHUNK`).
+- It uses an explicit bottom-right causal mask. Every earlier row (t0 ≤ 45,359) keeps the one-shot prefill.
+- The worst case, SDPA's math kernel at T 131,072, is 8 GiB of scores and 8 GiB of softmax next to the replay's ~41 GiB.
+- `ablation-long-smoke` prints the measured peak.
+
 - #105's summaries (run-ae1a, run-ae1b, run-ae1d) predate the new `CACHE_C` (160, 192 and 224 added) and fail the schema now, so they are re-read at #105's harness, 7de9eba.

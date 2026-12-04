@@ -241,9 +241,12 @@ def _append(path, rec):
         f.write(json.dumps(rec) + '\n')
 
 
-def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, cap=CAP, stop=None, log=print):
+def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, cap=CAP, stop=None, log=print, prompt_of=None,
+                  prefill_chunk=None):
     """Generate `rows` ((id, question) in hash order; rank = index) in fixed batches. `stop(records)` sees every record of
-    the half so far, resumed ones included, before the first batch and after each; True ends the run. Returns the records."""
+    the half so far, resumed ones included, before the first batch and after each; True ends the run. Returns the records.
+    #108: `prompt_of(x)` gives a row's prompt ids from its second field (default prompt_ids(tokenizer, question)), and
+    `prefill_chunk` sets generate's prefill_chunk_size (default None: one piece, as before)."""
     out = Path(out)
     (out / 'gen' / 'tok').mkdir(parents=True, exist_ok=True)
     jsonl = out / 'gen' / f'{pool}-{half}.jsonl'
@@ -260,6 +263,8 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
                 raise ValueError(f'resume: {qid} was generated in another batch (batch size or limit changed); {fresh}')
     eos, think = eos_ids(tokenizer, model), think_id(tokenizer)
     gc = sampling_config(cap, tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos[0], eos)
+    if prefill_chunk is not None:
+        gc.prefill_chunk_size = prefill_chunk
     log(sampling_header(gc))
     log(f'{pool}/{half}: {len(rows)} rows, batch_size={batch_size}, {len(done)} done, eos={eos}, card={card}')
     if stop and stop(records):
@@ -268,7 +273,7 @@ def generate_rows(model, tokenizer, rows, *, pool, half, out, batch_size, card, 
         batch = rows[b:b + batch_size]
         if all(q in done for q, _ in batch):
             continue
-        prompts = [prompt_ids(tokenizer, text) for _, text in batch]
+        prompts = [prompt_ids(tokenizer, text) if prompt_of is None else prompt_of(text) for _, text in batch]
         torch.manual_seed(SEED)
         t0 = time.perf_counter()
         gens = batch_generate(model, prompts, gc)
