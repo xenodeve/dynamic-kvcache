@@ -6,7 +6,9 @@ import torch
 KINDS = ('q8_0', 'q4_0')
 QK = 32   # the block size of both kinds; a format constant, pinned against gguf.GGML_QUANT_SIZES in the tests
 G2 = 64   # q2g64's group size (#101): not a llama.cpp kind, so not in KINDS; the replay's KV arms cannot take it
-KIVI_K_BITS = {'kivi2': 2, 'k4v2': 4}   # #103: K's code width per KIVI-style format; V is 2-bit (q2g64) in both
+# KIVI-style formats (#103, #105): (K bits per channel, V bits per token), each half in groups of 64 with an fp16 scale and min
+KIVI = {'kivi2': (2, 2), 'k4v2': (4, 2), 'k2v4': (2, 4), 'k3v3': (3, 3), 'k3v4': (3, 4), 'k4v3': (4, 3)}
+KIVI_BITS = (2, 3, 4)   # the code widths the KIVI-style halves take
 
 
 def _asym_bits(b):
@@ -15,9 +17,9 @@ def _asym_bits(b):
 
 
 # resident bits per value, from each format's layout: QK values + one fp16 scale; q2g64: 64 2-bit codes + fp16 scale and min;
-# kivi2 / k4v2 (#103): K and V each in groups of 64 (K per channel along tokens, V per token), the mean of K's and V's bits
+# the KIVI formats (#103, #105): K and V each in groups of 64 (K per channel along tokens, V per token), the mean of the two
 BITS = {'q8_0': (QK * 8 + 16) / QK, 'q4_0': (QK * 4 + 16) / QK, 'q2g64': _asym_bits(2),
-        **{f: (_asym_bits(kb) + _asym_bits(2)) / 2 for f, kb in KIVI_K_BITS.items()}}
+        **{f: (_asym_bits(kb) + _asym_bits(vb)) / 2 for f, (kb, vb) in KIVI.items()}}
 
 
 def _inv(d: torch.Tensor) -> torch.Tensor:
@@ -68,11 +70,22 @@ def q2g64(x: torch.Tensor) -> torch.Tensor:
     """#101's 2.5-bit shadow: x [..., n * 64] -> the same shape and dtype; asymmetric 2-bit per group of 64 along the last dim.
     m = fp16(group min), s = fp16((group max - m) / 3) with m the fp16 value, q = clamp(floor((x - m) / s + 0.5), 0, 3) and
     q = 0 where s == 0, x_hat = m + q·s; arithmetic in fp32 from the fp16 m and s. Separate from qdq: q8_0 / q4_0 untouched."""
+    return kivi_v(x, 2)
+
+
+def kivi_v(x: torch.Tensor, bits: int) -> torch.Tensor:
+    """#105: V per token, asymmetric `bits`-bit in groups of 64 along the last dim (head_dim); q2g64 is bits = 2."""
+    _check_bits(bits)
     if x.shape[-1] % G2:
         raise ValueError(f'last dim {x.shape[-1]} is not a multiple of {G2}')
     _finite(x)
     b = x.to(torch.float32).reshape(*x.shape[:-1], -1, G2)
-    return _asym(b, 2).reshape(x.shape).to(x.dtype)
+    return _asym(b, bits).reshape(x.shape).to(x.dtype)
+
+
+def _check_bits(bits):
+    if bits not in KIVI_BITS:
+        raise ValueError(f'bits {bits} is not one of {list(KIVI_BITS)}')
 
 
 def _finite(x):
@@ -94,11 +107,10 @@ def _asym(b: torch.Tensor, bits: int) -> torch.Tensor:
 
 
 def kivi_k(k: torch.Tensor, bits: int, group: int = G2) -> torch.Tensor:
-    """#103: K [..., T, D] per channel, asymmetric `bits`-bit (2 or 4) in groups of `group` tokens on the absolute grid
+    """#103: K [..., T, D] per channel, asymmetric `bits`-bit (KIVI_BITS) in groups of `group` tokens on the absolute grid
     [g·group, (g+1)·group): with group = P one group is one page, one fp16 scale and min per (page, channel). When T is not
     a multiple, the last group is the remaining rows, its scale and min over those rows only. Level math as q2g64's."""
-    if bits not in KIVI_K_BITS.values():
-        raise ValueError(f'bits {bits} is not one of {sorted(KIVI_K_BITS.values())}')
+    _check_bits(bits)
     _finite(k)
     x = k.to(torch.float32)
     T, full = x.shape[-2], x.shape[-2] // group * group
@@ -111,12 +123,17 @@ def kivi_k(k: torch.Tensor, bits: int, group: int = G2) -> torch.Tensor:
     return torch.cat(parts, -2).to(k.dtype)
 
 
+def kivi(k: torch.Tensor, v: torch.Tensor, b_k: int, b_v: int, group: int = G2) -> tuple[torch.Tensor, torch.Tensor]:
+    """#105's general KIVI-style shadow: K b_k-bit per channel in `group`-token groups (kivi_k; group = P is one page),
+    V b_v-bit per token in groups of 64 along head_dim (kivi_v)."""
+    return kivi_k(k, b_k, group), kivi_v(v, b_v)
+
+
 def kivi2(k: torch.Tensor, v: torch.Tensor, group: int = G2) -> tuple[torch.Tensor, torch.Tensor]:
-    """#103's 2.5-bit KIVI-style shadow: K 2-bit per channel (kivi_k), V 2-bit per token in groups of 64 along head_dim,
-    exactly q2g64."""
-    return kivi_k(k, KIVI_K_BITS['kivi2'], group), q2g64(v)
+    """#103's 2.5-bit KIVI-style shadow: K 2-bit per channel, V 2-bit per token, exactly q2g64."""
+    return kivi(k, v, *KIVI['kivi2'], group)
 
 
 def k4v2(k: torch.Tensor, v: torch.Tensor, group: int = G2) -> tuple[torch.Tensor, torch.Tensor]:
-    """#103's 3.5-bit shadow: K 4-bit per channel (kivi_k), V as kivi2's."""
-    return kivi_k(k, KIVI_K_BITS['k4v2'], group), q2g64(v)
+    """#103's 3.5-bit shadow: K 4-bit per channel, V as kivi2's."""
+    return kivi(k, v, *KIVI['k4v2'], group)

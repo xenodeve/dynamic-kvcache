@@ -46,7 +46,7 @@ import torch
 
 from phase1a import arms, cache_sim, foveated, pages, rope, schema
 from phase1a.constants import BUILD_LABEL, PAGE_BYTES_BF16, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P, g1_miss_budget
-from phase1a.quant import BITS, G2, KIVI_K_BITS, kivi_k, q2g64, qdq
+from phase1a.quant import BITS, G2, KIVI, kivi_k, kivi_v, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
@@ -112,12 +112,14 @@ def shadow(x, kind):
 
 
 def shadow_kv(k, v, kind, P):
-    """(K, V) shadows of fp32 [n_kv, T, D]: per tensor through `shadow` for q4_0 / q2g64; for kivi2 / k4v2 (#103) K per
-    channel in groups of one page of P tokens on the absolute grid (quant.kivi_k), V exactly A7's (shadow(v, 'q2g64'), per
-    token in 64-value groups along D at head_dim 256). The prefix [0, t0) may end in a partial page, its own group; it is
-    never eligible: ArmAttention refuses a window whose last eligible page reaches past the prefill."""
-    if kind in KIVI_K_BITS:
-        return kivi_k(k, KIVI_K_BITS[kind], P), shadow(v, 'q2g64')
+    """(K, V) shadows of fp32 [n_kv, T, D]: per tensor through `shadow` for q4_0 / q2g64; for the KIVI formats (#103, #105)
+    K b_k-bit per channel in groups of one page of P tokens on the absolute grid (quant.kivi_k), V b_v-bit in 64 consecutive
+    values in row-major order as `shadow`'s q2g64 (per token along D at head_dim 256; at b_v = 2 exactly A7's V).
+    The prefix [0, t0) may end in a partial page, its own group; it is never eligible: ArmAttention
+    refuses a window whose last eligible page reaches past the prefill."""
+    if kind in KIVI:
+        b_k, b_v = KIVI[kind]
+        return kivi_k(k, b_k, P), kivi_v(v.reshape(-1, G2), b_v).reshape(v.shape)
     return shadow(k, kind), shadow(v, kind)
 
 
