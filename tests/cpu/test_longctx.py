@@ -429,3 +429,37 @@ def test_the_census_cli_writes_the_long_census(gen_env, tmp_path, capsys):
     cen = json.loads((tmp_path / 'census' / 'longbench2-dev.json').read_text(encoding='utf-8'))
     assert cen['gate_ids'] == [f'd{i}' for i in range(9)] and cen['decision'] == 'long'
     assert 'decision 9 of 9' in capsys.readouterr().out
+
+
+def test_a_target_selector_restricts_generation_to_that_target(gen_env, tmp_path):
+    run, calls = gen_env
+    rows = run([(f'd{i}', 118_000, 2_500) for i in range(3)] + [(f'c{i}', 72_000, 1_000) for i in range(3)])
+    LC.run_gen(GenModel(), GenTok(), rows, out=tmp_path, batch_size=3, card='A100', cap_long=5_000, targets=(72_000,))
+    assert [r['id'] for r in LC.read_target(tmp_path, 72_000)] == ['c0', 'c1', 'c2']
+    assert LC.read_target(tmp_path, 118_000) == [] and not (tmp_path / 't118000').exists()
+    assert {c[3][0] for c in calls} == {72_000}
+
+
+def test_the_target_option_takes_a_long_target_only(tmp_path):
+    base = ['gen', '--model', 'm', '--out', str(tmp_path), '--card', 'A100', '--batch-size', '2', '--cap-long', '9000']
+    with pytest.raises(SystemExit):
+        LC.main(base + ['--target', '50000'], load_model=lambda *a: pytest.fail('loaded'))
+    seen = {}
+    LC.main(base + ['--target', '118000'], load_model=lambda *a: (GenModel(), GenTok()), loader=lambda *a: fixture_rows(),
+            run=lambda *a, **kw: seen.update(kw))
+    assert seen['targets'] == (118_000,)
+    LC.main(base, load_model=lambda *a: (GenModel(), GenTok()), loader=lambda *a: fixture_rows(),
+            run=lambda *a, **kw: seen.update(kw))
+    assert seen['targets'] == LONG_TARGETS                               # unset: both
+
+
+def test_the_census_cli_reads_each_targets_stage_folder(gen_env, tmp_path):
+    run, _ = gen_env
+    rows = run([(f'd{i}', 118_000, 2_500) for i in range(9)] + [(f'c{i}', 72_000, 1_000) for i in range(9)])
+    for t, d in ((118_000, 'gen-long-118'), (72_000, 'gen-long-72')):
+        LC.run_gen(GenModel(), GenTok(), rows, out=tmp_path / d, batch_size=9, card='A100', cap_long=5_000, targets=(t,))
+    assert LC.main(['census', '--gen-long', str(tmp_path / 'gen-long-118'), str(tmp_path / 'gen-long-72'), '--out',
+                    str(tmp_path / 'census')]) == 0
+    import json
+    cen = json.loads((tmp_path / 'census' / 'longbench2-dev.json').read_text(encoding='utf-8'))
+    assert cen['gate_ids'] == [f'd{i}' for i in range(9)] + [f'c{i}' for i in range(9)]
