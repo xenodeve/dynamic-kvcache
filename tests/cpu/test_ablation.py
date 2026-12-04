@@ -64,6 +64,24 @@ def test_each_ablation_arm_at_a_small_budget_moves_the_logits_but_stays_close(ti
     assert 0 < d < 5
 
 
+def test_a2_with_whole_page_chunks_is_e4(tiny):
+    """At P 16 an A2 chunk is a whole page: the subset path must then reproduce E4 (a cross-check of that path)."""
+    e4 = _decode(tiny, arms.ARMS['E4'], M=3).logits
+    assert torch.allclose(_abl(tiny, 'A2', 3), e4, atol=1e-4)
+
+
+SUB = dict(P=64, sink=64, w_recent=32)          # 2 eligible pages of 64: A2's 16-token chunks split pages
+
+
+def test_a2_selects_sub_pages_that_split_a_page(tiny):
+    dense = _decode(tiny, arms.ARMS['E1'], **SUB).logits
+    e4 = _decode(tiny, arms.ARMS['E4'], M=1, **SUB).logits
+    a2 = _decode(tiny, ablation.ABL['A2'], M=3, attention=ablation.AblationAttention, **SUB).logits
+    assert not torch.allclose(a2, e4, atol=1e-4) and not torch.allclose(a2, dense, atol=1e-4)
+    full = _decode(tiny, ablation.ABL['A2'], M=10_000, attention=ablation.AblationAttention, **SUB).logits
+    assert torch.allclose(full, dense, atol=2e-4)
+
+
 def test_a1_differs_from_e4_at_the_same_token_budget(tiny):
     """Token-level selection is a different arm from page-level selection, not E4 again."""
     e4 = _decode(tiny, arms.ARMS['E4'], M=3).logits

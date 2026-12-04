@@ -301,12 +301,13 @@ def write_report(src, out):
 
 
 def table(rep):
-    lines = [f"ablation readout: n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
-             f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8} outcome"]
+    # sign_test's `outcome` is G2's gate vocabulary; this reading is exploratory, so the table prints wins, losses and p only
+    lines = [f"ablation readout (exploratory, development rows): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
+             f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8}"]
     for a, r in rep['arms'].items():
         st = r['sign_e3']
         lines.append(f"{a:<4} {r['n']:>3} {r['ratio_e3_median']:>10.3f} {r['ratio_e4_median']:>10.3f} {st['wins']:>5} "
-                     f"{st['losses']:>6} {st['p']:>8.4f} {st['outcome']}")
+                     f"{st['losses']:>6} {st['p']:>8.4f}")
     lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
     return '\n'.join(lines)
 
