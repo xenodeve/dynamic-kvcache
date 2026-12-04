@@ -398,6 +398,8 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 ## #108 long context
 
 Registered on #108 before any run. Development rows only: LongBench v2's held-out half is never tokenized, generated or read.
+`datasets` still downloads the held-out rows' bytes, because the parquet comes whole. Only their `_id` is read, to count
+the split, and a spy test (`test_long_prompts_tokenize_no_held_out_row`) proves that no held-out row is tokenized.
 
 **The pool** (`phase1a/longctx.py`):
 - `zai-org/LongBench-v2` at 2b48e494. The split is counted from the `_id` column alone: 257 dev, 246 held-out.
@@ -423,12 +425,26 @@ Registered on #108 before any run. Development rows only: LongBench v2's held-ou
 4. For each C in 48, 64, 96, 128, 160, 192, 224, 256, on the decision-bin rows, both must hold:
    - the median per-question mean of LRU misses from step 1 is at most 5.05;
    - the largest `vram_frac` with the C-page cache, at the row's own T, is below 0.28125.
-   - **Design C** is the smallest C that passes, given rule 1. Otherwise it prints "Design C: none".
+   - **Design C** is the smallest C that passes, given rule 1. Otherwise the line names the cause: "Design C: none: rule 1
+     not met" (rule 1 failed or was not trusted), or "Design C: none: no C passes rule 4".
 5. Context only:
    - the same per-C figures on the context bin;
    - the first C whose misses meet 5.05 in each bin;
    - the misses with the warm-up excluded.
-6. With no design C: "smallest C meeting misses: <c>, vram_frac <x>".
+6. Only when rule 1 holds and no C passes rule 4: "smallest C meeting misses: <c>, vram_frac <x>".
+
+**Which C can pass rule 4's VRAM half.** This is A12's `vram_frac` with a C-page cache (`ablation.vram_frac`): a k3v3
+shadow at 3.5 bits, the q8_0 refine at 8.5 bits, P 64, the sink 64 and W_recent 1,024. The bf16 part is
+T − eligible = 1,088 + (T − 1,024) mod 64 tokens. Then
+
+    vram_frac < 0.28125  ⇔  12.5 · (T − eligible) + 544 · C < T
+
+The first T that passes is 118,080 at C = 192, 135,488 at C = 224 and 152,896 at C = 256. The decision bin ends at
+T 131,072, so C = 224 and 256 can never pass there. C = 192 is the largest C that can, and it passes at every T in the
+bin, as every smaller C does. `test_rule_4s_vram_bound_reaches_c_192_and_never_224_or_256_in_the_decision_bin` pins this
+on the real function, over the whole bin. Rule 4 still lists 224 and 256 (registered); their lines read "not met".
+
+`report.json` of a long run carries `verdict_108` and no #103 / #105 `verdict`.
 
 Four plans, each one VM session (max_minutes <= 240, a Colab VM's deadline), on an A100 80 GB through the colab80
 stand-in. The two generation plans can run at once on two accounts. Each target has its own stage (`gen-long-118`,
@@ -439,14 +455,15 @@ uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
 # 1. the pilot, a fresh local folder (the plan's "local": run-long-pilot-1)
 python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-pilot.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
-# 2. once the pilot has set CAP_LONG (#108 PR 2): each target in its own session, in parallel. A copy of each plan with
-#    "CAP_LONG" in every stage's env and a fresh "local" (run-long-gen-118-1, run-long-gen-72-1); no pilot pull is uploaded
+# 2. each target in its own session, in parallel. Both plans carry CAP_LONG 25,000, set from the pilot (#108 readout,
+#    https://github.com/xenodeve/dynamic-kvcache/issues/108#issuecomment-7420045137). A copy of each plan with a fresh "local"
+#    (run-long-gen-118-1, run-long-gen-72-1); no pilot pull is uploaded
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-gen-118-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-gen-72-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 # 3. a target cut before 9 gated rows landed in its bin: the same plan again, resumed from its own earlier pulls (oldest
-#    first); set CAP_LONG in the written copy as in step 2
+#    first); the written copy keeps the plan's CAP_LONG
 uv run python colab/bundle.py resume-plan --plan colab/plan-long-gen-118.json \
   --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-gen-118-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-gen-118-2.json
@@ -457,6 +474,20 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-long-abl.json \
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-abl-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 ```
+
+**`--pulled` must list every earlier pull of the plan's stages, oldest first** (`bundle.py resume-plan`, `resume_plan`).
+Per resumable stage it uploads the newest final pack it finds in those folders, else the newest partial one. It cannot
+know of a folder that is not listed. If one pull is left out:
+- When that pull holds the only pack of a stage (for example `run-long-gen-72-1` left out of the plan-long-abl step),
+  that stage is not restored. `census-long` then exits 1 at `need gen-long-118 gen-long-72`, after preflight and setup
+  were paid for. Nothing wrong is recorded, but the session is lost.
+- When an older pull of the same stage is listed, its older pack is restored instead, silently. A generation stage
+  regenerates the batches the left-out pull had already finished (the same seed and batch, so the same rows), and
+  `ablation-long` replays its rows again. Time and CU are lost, not data.
+- The printed `upload /content/resume-<stage>.tar.gz` lines name the stages, not the folders they came from.
+
+A cheap guard exists but is not built: print each pack's source folder next to its stage, or refuse when a stage that
+one of the plan's stages `need`s, and that the plan does not run itself, has no pack.
 
 **How a generation stage resumes.**
 - `resume-plan` uploads the newest final pack of the stage, or else the newest partial one, and setup restores it into
@@ -469,8 +500,14 @@ python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-
 
 **`CAP_LONG` is required** and has no default.
 - `gen-long-118` and `gen-long-72` stop with a nonzero exit before anything loads when it is unset or empty (`${CAP_LONG:?}` in vm.sh). `longctx gen` also refuses a missing, empty or non-positive `--cap-long`.
-- The two generation plans do not set it: the pilot's summary (`gen-long-pilot/pilot-summary.txt`) is what sets it.
 - Each row's cap is min(CAP_LONG, 131,072 − n_prompt). For the 118K target that is at most 13,072.
+- The two generation plans set **CAP_LONG 25,000**, decided from the pilot (https://github.com/xenodeve/dynamic-kvcache/issues/108#issuecomment-7420045137):
+  - 118K: the cap is min(25,000, 13,072) = 13,072, so CAP_LONG does not bind there.
+  - 72K: the context bin ends at T 96,000, so a row registers only with at most about 24,000 tokens of think. 25,000 is
+    those 24,000 plus 1,000 for the answer after `</think>`, since the gate needs `finish == stop`.
+  - The pilot's measured natural think on the rows that closed `</think>`: median 5,644, max 11,817. 2 of its 6 rows were
+    capped at 13,072, their natural length unknown.
+- The pilot plan and the ablation plan do not set it. vm.sh still refuses an unset or empty one.
 
 **The plans' settings.**
 - `BATCH` is 6. `generate.cont_batch_fits` allows 8 at a 118,000-token prefill with rows to 131,072 and chunk 4,096 on 80 GiB. The DeltaNet states and the allocator slack are not counted there, which is why the plan stays below 8. `--card-gib` refuses a batch that does not fit.
@@ -490,6 +527,8 @@ Measured inputs:
 - **L4 replay** (#103): seconds per 7 decodes ≈ 158 + 0.00765·T, fit on T 22K–37K. No A100 replay has been timed: the
   A100 smoke (run-a801a) wrote only a `gen` line to timing.txt.
 - **A100 rate:** 13.1 CU/h (README Budget).
+- **The pilot, measured** (session dkv-p1a-lpa, harness f9b0c63, A100 80 GB, batch 6; https://github.com/xenodeve/dynamic-kvcache/issues/108#issuecomment-7420045137):
+  27.9 min and 6.10 CU for the whole session, gate 4 / 6, peak VRAM 57,086 MiB.
 
 Assumed, not measured:
 - **Prefill:** at most 1 min per 118K row in generation, in 4,096-token chunks.
@@ -497,19 +536,20 @@ Assumed, not measured:
   row).
 - **A100 replay vs the L4:** 3× faster, the low end of an unmeasured 3–5×. The L4 line is also extrapolated 3.5× past its
   largest measured T (37,236).
-- **Rows needed:** a gated-and-in-bin rate of 0.5, so 18 rows (3 batches of 6) per target. The pilot measures the rate for
-  the 118K target.
-- **Context target length:** CAP_LONG 24,000, since the context bin ends at T 96,000 = 72,000 + 24,000.
+- **Rows needed:** a gated-and-in-bin rate of 0.5, so 18 rows (3 batches of 6) per target. The pilot measured 4 / 6 for
+  the 118K target. The 72K rate is still assumed.
+- **Context target length:** CAP_LONG 25,000: the context bin ends at T 96,000 = 72,000 + 24,000 of think, plus 1,000 for
+  the answer.
 
 | stage | estimate | arithmetic | CU (estimate) | budget_min | CU (budget) |
 |---|---|---|---|---|---|
 | preflight | < 1 min | measured | 0.2 | 5 | 1.09 |
 | setup | 3–18 min | measured, plus LongBench v2's 177 MB download | 0.7–3.9 | 60 | 13.1 |
-| gen-long-pilot | ≈ 30 min | 6 × 1 min prefill + 13,072 × 87 ms (19.0 min) + ≤ 5 min tokenizing | 6.6 | 45 | 9.83 |
+| gen-long-pilot | ≈ 30 min (estimate; the whole session measured 27.9 min) | 6 × 1 min prefill + 13,072 × 87 ms (19.0 min) + ≤ 5 min tokenizing | 6.6 | 45 | 9.83 |
 | gen-long-118 | ≈ 85 min | 3 × (6 + 19.0) = 75 min + ≤ 10 min tokenizing | 18.6 | 165 | 36.03 |
-| gen-long-72 | ≈ 107 min | 3 × (3.7 + 24,000 × 72 ms = 28.7) = 97 min + ≤ 10 min tokenizing | 23.4 | 165 | 36.03 |
+| gen-long-72 | ≈ 111 min | 3 × (3.7 + 25,000 × 72 ms = 30.0) = 101 min + ≤ 10 min tokenizing | 24.2 | 165 | 36.03 |
 | census-long | seconds | CPU | 0 | 5 | 1.09 |
-| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load and 64 prefill chunks | 0.9 | 20 | 4.37 |
+| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load, 64 prefill chunks, and the prefill check's two 16,000-token prefills (seconds) | 0.9 | 20 | 4.37 |
 | ablation-long | ≈ 54 min | 18 rows at mean T ≈ 102,500 (9 near 125K, 9 near 80K): (158 + 784) × 4/7 = 538 s a row; 18 × 538 s = 161 min on the L4, ÷ 3 = 54 min | 11.8 | 120 | 26.2 |
 
 Margins and plan totals:
@@ -517,24 +557,48 @@ Margins and plan totals:
   a cut at 45 min loses all six rows. 45 is 1.5× the estimate.
 - **gen-long-118:** its 165 min hold 6 batches (6 × 25 + 10 = 160 min), so the stage covers a gated-and-in-bin rate down to
   9 / 36 = 0.25 in one session.
-- **gen-long-72:** its 165 min hold 4 batches (4 × 32.4 + 10 = 140 min), a rate down to 9 / 24 = 0.375. Below either rate,
+- **gen-long-72:** its 165 min hold 4 batches (4 × 33.7 + 10 = 145 min), a rate down to 9 / 24 = 0.375. Below either rate,
   the same plan runs again, resumed.
 - **ablation-long:** the 120 min need a 1.35× A100 speed-up over the L4 line. It is resumable if the speed-up is less.
 
-Per plan. The estimate counts setup at its usual 3 min, plus 1 min for preflight. max_minutes is the stage budgets plus
+Per plan. The pilot's row is measured; the others are estimates, counting setup at its usual 3 min, plus 1 min for
+preflight. max_minutes is the stage budgets plus
 10 (`bundle.MARGIN_MIN`). max_cu is max_minutes / 60 × 13.1, rounded up.
 
 | plan | stages | estimate | budgets | max_minutes | max_cu |
 |---|---|---|---|---|---|
-| plan-long-pilot.json | preflight, setup, gen-long-pilot | ≈ 34 min (7.4 CU) | 5 + 60 + 45 = 110 | 120 | 26.2 |
+| plan-long-pilot.json | preflight, setup, gen-long-pilot | 27.9 min (6.10 CU), measured | 5 + 60 + 45 = 110 | 120 | 26.2 |
 | plan-long-gen-118.json | preflight, setup, gen-long-118 | ≈ 89 min (19.4 CU) | 5 + 60 + 165 = 230 | 240 | 52.4 |
-| plan-long-gen-72.json | preflight, setup, gen-long-72 | ≈ 111 min (24.2 CU) | 5 + 60 + 165 = 230 | 240 | 52.4 |
+| plan-long-gen-72.json | preflight, setup, gen-long-72 | ≈ 115 min (25.1 CU) | 5 + 60 + 165 = 230 | 240 | 52.4 |
 | plan-long-abl.json | preflight, setup, census-long, ablation-long-smoke, ablation-long | ≈ 62 min (13.5 CU) | 5 + 60 + 5 + 20 + 120 = 210 | 220 | 48.04 |
-| **total** | | ≈ 296 min (64.6 CU) | 780 | 820 | 179.04 |
+| **total** | | ≈ 294 min (64.1 CU), the pilot measured | 780 | 820 | 179.04 |
 
 **The replay's prefill above 49,152 tokens** runs in 2,048-token chunks (`arms.PREFILL_CHUNK_ABOVE`, `arms.PREFILL_CHUNK`).
 - It uses an explicit bottom-right causal mask. Every earlier row (t0 ≤ 45,359) keeps the one-shot prefill.
 - The worst case, SDPA's math kernel at T 131,072, is 8 GiB of scores and 8 GiB of softmax next to the replay's ~41 GiB.
 - `ablation-long-smoke` prints the measured peak.
+- **The prefill check** (`--prefill-check 16000`, `ablation.prefill_check`) runs first in `ablation-long-smoke`. The
+  CPU tests prove the chunked prefill only against the torch fallback for DeltaNet. On the A100 it runs through fla's
+  `chunk_gated_delta_rule` and `causal_conv1d`, so the smoke compares it there with the one-shot prefill, over the
+  first 16,000 tokens of its row (7 chunks of 2,048 and a ragged 1,664).
+  - The fault in scope is the DeltaNet state carry across chunks. Gated, as max|Δ| / max|ref|, with the layers read
+    from the config:
+    - k_pre and v at the first full-attention layer (3), each at most `PREFILL_CHECK_TOL` = 0.15;
+    - the final recurrent state of the first linear-attention layer (0), at most `PREFILL_CHECK_STATE_TOL` = 0.02.
+  - Printed, not gated: every full layer's k_pre and v, every linear layer's conv and recurrent state, and the last
+    logits.
+  - The tolerances were measured on CPU in bf16, on a deep tiny Qwen3.5 carrying Qwen3.5-4B's real state decay (each
+    linear layer's A_log and dt_bias, `tests/cpu/fixtures/qwen35_4b_decay.json`). The tiny model's own init forgets its
+    state within about a token, which would hide a carry fault.
+  - Over 12 cases, the noise is at most 0.014 at layer 3 and 2.7e-7 on layer 0's state. Four broken carries (no cache,
+    conv and recurrent reset, conv only, recurrent only) give at least 0.76 and 0.118 there. The table is in the
+    constants' comment.
+  - A top-left chunk mask is a fault in our own `_sdpa_chunk`, not a GPU kernel's. A CPU test covers it exactly, so it is
+    out of this gate's scope.
+  - **The tolerances are a CPU lower bound.** GPU kernels reorder the reductions, so GPU noise is likely larger. A GPU
+    failure is fail-closed: it costs one smoke session, and `prefill_check.json` holds every layer's numbers. Kernel noise
+    is small and even across layers; a carry failure is large from the first layers on.
+  - The result goes to `ablation-long-smoke/ablation/prefill_check.json`. A failure exits 3 before any replay, so
+    `ablation-long` does not run.
 
 - #105's summaries (run-ae1d; run-ae1a and run-ae1b hold none) predate the new `CACHE_C` (160, 192 and 224 added) and fail the schema now, so they are re-read at #105's harness, 7de9eba.

@@ -37,7 +37,8 @@ M > 0, the churn (misses per layer-step, B = M).
 The arms run behind arms.decode's `attention` hook; E1-E7 are untouched. `python -m phase1a.ablation --model PATH --census
 CENSUS --out DIR --card C --commit SHA [--ids ...] [--limit N] [--longest]` replays the registered development gate rows at
 their census windows (one prefill, E1 first as the reference, then the arms in ORDER, or `--arms A,B,...`), fail-closed
-and resumable; `python -m phase1a.ablation --report DIR --out REPORTDIR` writes the registered readout.
+and resumable; `python -m phase1a.ablation --report DIR --out REPORTDIR` writes the registered readout. #108 PR 2:
+`--prefill-check N` first compares the chunked prefill with the one-shot one on the first row (prefill_check).
 """
 import argparse
 import json
@@ -116,6 +117,44 @@ PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0}     # a selected
 G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16}      # G1 at that page: plan G's 5.05, Amendment 3's 2.685
 PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16'}
 DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (registered on the issue before any run)
+# #108 PR 2: the prefill check (`--prefill-check N`, ablation-long-smoke). Before any replay, the chunked prefill
+# (arms._prefill_chunked, PREFILL_CHUNK) is compared with the one-shot one over the first row's N tokens on the real kernels:
+# fla's chunk_gated_delta_rule and causal_conv1d on the GPU, where the CPU tests prove only the torch fallback. The fault in
+# scope is the DeltaNet state carry across chunks. rel = max|chunked - one-shot| / max|one-shot|. Gated, the layers read
+# from the config's layer_types:
+# - k_pre and v at the first full-attention layer (3 in Qwen3.5-4B), <= PREFILL_CHECK_TOL. It reads only DeltaNet layers
+#   0-2, before bf16 rounding compounds.
+# - recurrent_states of the final cache at the first linear-attention layer (0), <= PREFILL_CHECK_STATE_TOL: the state at
+#   risk, read directly.
+# Printed, not gated: every full layer's k_pre and v, every linear layer's conv and recurrent state, the last logits.
+# Measured on CPU, bf16, a deep tiny Qwen3.5 with Qwen3.5-4B's 32 layers, layer_types, 16 key / 32 value heads per linear
+# layer and each linear layer's real A_log and dt_bias (tests/cpu/fixtures/qwen35_4b_decay.json, Qwen/Qwen3.5-4B at
+# 851bf6e). Seeds 0-2, each at (t0, chunk) = (300, 64), (500, 96), (700, 128), (2,100, 512): several chunks and a ragged tail.
+# Max over the 12 cases of the noise (the real chunked prefill), min of each broken prefill:
+#   M1 no cache carried between chunks; M2 SDPA's top-left is_causal in place of the bottom-right mask; M3 the DeltaNet conv
+#   and recurrent states zeroed before each chunk; M4 the conv state only; M5 the recurrent state only (fla ignoring
+#   initial_state).
+#                     noise    M1     M2     M3     M4     M5    window [4x noise, 0.25x min of M1, M3-M5]
+#   k_pre L3          0.012    0.904  0*     0.904  0.854  0.901  [0.048, 0.213]
+#   v     L3          0.014    0.888  0*     0.888  0.763  0.860  [0.056, 0.191]
+#   recurrent L0      2.7e-7   0.453  0*     0.453  0.118  0.465  [1.1e-6, 0.0295]
+#   k_pre L7          0.043    1.25   0.462  1.18   0.976  1.16   none with M2 (4x 0.174 > 0.25x 0.462); printed only
+#   v     L7          0.029    1.14   0.417  1.21   0.989  1.16   none with M2 (4x 0.116 > 0.25x 0.417); printed only
+#   * 0 by construction: no attention runs before layer 3, and layer 0's state precedes any.
+# M2 is a fault of our own _sdpa_chunk (torch SDPA, an explicit boolean mask), not of a GPU kernel: its semantics are
+# covered exactly on CPU (test_arms.test_the_chunk_attention_is_bottom_right_causal_against_the_reference), so it is out
+# of this gate's scope, and L7 (no window with M2 in it) is printed only.
+# The registered tiny init (A ~ U(0, 16), dt_bias 1: a decay of about exp(-1.31 A) per token, against the real model's
+# median 0.965) forgets its state within about a token, so a state-carry fault is invisible there by construction. Same 12
+# cases: k_pre L3 noise 0.0070, M1 0.776, M3 0.776, M4 0.78, M5 0.022; v L3 0.0056, 0.841, 0.841, 0.843, 0.019; recurrent
+# L0 9.8e-8 and 0 under every mutant; k_pre L7 0.021, M2 0.737, M5 0.104. Hence the real-decay model.
+# TOL 0.15 lies in both L3 windows on both models. STATE_TOL 0.02 lies in [1.1e-6, 0.0295], above the 0.01 midpoint for GPU
+# headroom: fla's chunked recurrence reorders the fp32 accumulation. Both come from CPU noise, which is only a lower bound
+# on GPU noise. A GPU failure is fail-closed: it costs one smoke session, and prefill_check.json holds every layer's numbers
+# to tell kernel noise (uniform and small across layers) from a carry failure (large from the first layers on).
+PREFILL_CHECK_TOL = 0.15
+PREFILL_CHECK_STATE_TOL = 0.02
+PREFILL_CHECK_JSON = 'prefill_check.json'
 
 
 def _refine(name):
@@ -489,6 +528,83 @@ def select_rows(cen, ids, longest=False):
 
 # --- the report --------------------------------------------------------------------------------------------------------------
 
+def _rel(ref, got):
+    """max|got - ref|, max|ref| and their ratio; a shape mismatch is an infinite rel (never a pass)."""
+    r = float(ref.abs().max())
+    if got.shape != ref.shape:
+        return dict(abs=math.inf, ref=r, rel=math.inf)
+    d = float((got.float() - ref.float()).abs().max())
+    return dict(abs=d, ref=r, rel=d / r if r else (0.0 if d == 0 else math.inf))
+
+
+def _linear_states(cache):
+    """{layer: {'conv': fp32 copy, 'recurrent': fp32 copy}} of every linear-attention layer's final cache states."""
+    out = {}
+    for i, ly in enumerate(getattr(cache, 'layers', None) or []):
+        st = {f: getattr(ly, f'{f}_states', None) for f in ('conv', 'recurrent')}
+        if all(isinstance(d, dict) and torch.is_tensor(d.get(0)) for d in st.values()):
+            out[i] = {f: d[0].detach().float().clone() for f, d in st.items()}
+    return out
+
+
+def prefill_check(model, tokens, n, out):
+    """#108 PR 2 (PREFILL_CHECK_TOL, PREFILL_CHECK_STATE_TOL): the one-shot prefill (arms.prefill at n <=
+    PREFILL_CHUNK_ABOVE) against the chunked one (arms._prefill_chunked, PREFILL_CHUNK) over tokens[:n]. Gated: rel of
+    k_pre and v at the config's first full-attention layer <= PREFILL_CHECK_TOL, and of the recurrent state at its first
+    linear-attention layer <= PREFILL_CHECK_STATE_TOL. Printed: every full layer's k_pre and v, every linear layer's conv
+    and recurrent state, the last logits. Writes <out>/prefill_check.json (it travels in the pack), frees both prefills,
+    then raises Stop on a failure."""
+    if not arms.PREFILL_CHUNK < n <= arms.PREFILL_CHUNK_ABOVE:
+        raise ValueError(f'prefill check: n = {n} must be over PREFILL_CHUNK ({arms.PREFILL_CHUNK}: two chunks at least) and '
+                         f'at most PREFILL_CHUNK_ABOVE ({arms.PREFILL_CHUNK_ABOVE}: the one-shot path)')
+    if len(tokens) < n:
+        raise ValueError(f'prefill check: the row has {len(tokens)} tokens, fewer than n = {n}')
+    types = model.config.layer_types
+    full = [i for i, t in enumerate(types) if t == 'full_attention']
+    linear = [i for i, t in enumerate(types) if t == 'linear_attention']
+    g_full, g_state = full[:1], linear[:1]
+    one = arms.prefill(model, tokens, n)
+    chunked = arms._prefill_chunked(model, tokens, n)
+    if sorted(one.k_pre) != full:
+        raise ValueError(f'prefill check: the captured layers {sorted(one.k_pre)} are not the config\'s full layers {full}')
+    s1, s2 = _linear_states(one.cache), _linear_states(chunked.cache)          # read before the prefills are freed
+    if sorted(s1) != linear:
+        raise ValueError(f'prefill check: the one-shot cache\'s linear layers {sorted(s1)} are not the config\'s {linear}')
+    none = torch.empty(0)
+    res = dict(n=n, chunk=arms.PREFILL_CHUNK, gated_full_layers=g_full, tol=PREFILL_CHECK_TOL, gated_state_layers=g_state,
+               state_tol=PREFILL_CHECK_STATE_TOL,
+               **{f: {str(ly): _rel(getattr(one, f)[ly], getattr(chunked, f).get(ly, none)) for ly in full}
+                  for f in ('k_pre', 'v')},
+               **{f: {str(ly): _rel(s1[ly][f], s2.get(ly, {}).get(f, none)) for ly in linear} for f in ('conv', 'recurrent')},
+               logits=_rel(one.logits, chunked.logits))
+    del one, chunked, s1, s2
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    gates = [(f, ly, PREFILL_CHECK_TOL) for f in ('k_pre', 'v') for ly in g_full] + \
+        [('recurrent', ly, PREFILL_CHECK_STATE_TOL) for ly in g_state]
+    res['failed'] = [f"{f} layer {ly} rel {res[f][str(ly)]['rel']:.4g} > {tol}" for f, ly, tol in gates
+                     if not res[f][str(ly)]['rel'] <= tol]                          # a NaN fails
+    res['passed'] = not res['failed']
+    print(f'prefill check (#108): chunked (chunk {arms.PREFILL_CHUNK}) vs one-shot over {n} tokens; gated: max|d| / max|ref| '
+          f'of k_pre and v at full layer {g_full} <= {PREFILL_CHECK_TOL}, of the recurrent state at linear layer {g_state} '
+          f'<= {PREFILL_CHECK_STATE_TOL}')
+    for f, ly, tol in gates:
+        e = res[f][str(ly)]
+        print(f"  {f} layer {ly}: max|d| {e['abs']:.4g}, max|ref| {e['ref']:.4g}, rel {e['rel']:.4g} (gated, <= {tol})")
+    for f, layers, kind in (('k_pre', full, 'full'), ('v', full, 'full'), ('recurrent', linear, 'linear'),
+                            ('conv', linear, 'linear')):
+        print(f'  {f} rel per {kind} layer: ' + ' '.join(f"{ly}:{res[f][str(ly)]['rel']:.3g}" for ly in layers))
+    lg = res['logits']
+    print(f"  logits: max|d| {lg['abs']:.4g}, max|ref| {lg['ref']:.4g}, rel {lg['rel']:.4g} (not gated)")
+    print(f"prefill check: {'passed' if res['passed'] else 'FAILED: ' + '; '.join(res['failed'])}", flush=True)
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(out / PREFILL_CHECK_JSON, res)
+    if not res['passed']:
+        raise Stop(f"prefill check: the chunked prefill differs from the one-shot over {n} tokens: {'; '.join(res['failed'])}")
+    return res
+
+
 def build_report(rows, cache, warm=None):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
     sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
@@ -562,9 +678,10 @@ def build_report(rows, cache, warm=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    rep['verdict'] = verdict(rows, ran, cache, untrusted)
-    if rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:      # #108: the long-context rows' own reading
-        rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)
+    if rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:      # #108: the long-context rows' own reading,
+        rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
+    else:
+        rep['verdict'] = verdict(rows, ran, cache, untrusted)
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
@@ -702,11 +819,15 @@ def _lines_108(v):
                          + ('; passes rule 4' if name == 'decision' and c in v['rule4_pass'] else ''))
     fm = v['first_misses']
     lines.append(f"first C with misses <= {v['g1']:.2f}: decision {fm['decision'] or 'none'}, context {fm['context'] or 'none'}")
-    lines.append(f"Design C: {v['design_c'] or 'none'}")
-    if v['design_c'] is None:
+    if v['design_c'] is not None:
+        lines.append(f"Design C: {v['design_c']}")
+    elif not v['rule1']:                                # not met, or not trusted: rule 4 is not read for a design
+        lines.append('Design C: none: rule 1 not met')
+    else:                                               # rule 6 reads only this case
         c = fm['decision']
-        lines.append(f"smallest C meeting misses: {c}, vram_frac {v['decision'][c]['vram_max']:.4f}" if c is not None
-                     else 'smallest C meeting misses: none')
+        lines += ['Design C: none: no C passes rule 4',
+                  f"smallest C meeting misses: {c}, vram_frac {v['decision'][c]['vram_max']:.4f}" if c is not None
+                  else 'smallest C meeting misses: none']
     return lines
 
 
@@ -731,7 +852,8 @@ def cache_misses(src, rows):
 
 
 def write_report(src, out):
-    rows = [schema.validate_ablation(json.loads(p.read_text(encoding='utf-8'))) for p in sorted(Path(src).glob('*.json'))]
+    rows = [schema.validate_ablation(json.loads(p.read_text(encoding='utf-8'))) for p in sorted(Path(src).glob('*.json'))
+            if p.name != PREFILL_CHECK_JSON]
     rep = build_report(rows, *cache_misses(src, rows))
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -740,10 +862,11 @@ def write_report(src, out):
 
 
 def _jsonable(rep):
-    """report.json's form: (arm, C) pair keys as 'A9 C=64', C keys as strings."""
-    rep = dict(rep, cache={a: {str(c): v for c, v in d.items()} for a, d in rep['cache'].items()},
-               verdict=dict(pairs={f'{a} C={c}': v for (a, c), v in rep['verdict']['pairs'].items()},
-                            adopted=[f'{a} C={c}' for a, c in rep['verdict']['adopted']]))
+    """report.json's form: (arm, C) pair keys as 'A9 C=64', C keys as strings; a #108 report has no #103 / #105 verdict."""
+    rep = dict(rep, cache={a: {str(c): v for c, v in d.items()} for a, d in rep['cache'].items()})
+    if 'verdict' in rep:
+        rep['verdict'] = dict(pairs={f'{a} C={c}': v for (a, c), v in rep['verdict']['pairs'].items()},
+                              adopted=[f'{a} C={c}' for a, c in rep['verdict']['adopted']])
     return rep
 
 
@@ -868,7 +991,13 @@ def parse_args(argv=None):
     a.add_argument('--arms', type=_arms, default=ORDER, help=f"comma-separated, of {','.join(ORDER)} (default: all); E1 "
                    'always runs as the reference')
     a.add_argument('--device', default='cuda')
+    a.add_argument('--prefill-check', type=int, metavar='N', help='#108: before the replay, the chunked prefill against the '
+                   f'one-shot over the first row\'s N tokens ({arms.PREFILL_CHUNK} < N <= {arms.PREFILL_CHUNK_ABOVE}); '
+                   'a failure stops (exit 3)')
     args = a.parse_args(argv)
+    if args.prefill_check is not None and not arms.PREFILL_CHUNK < args.prefill_check <= arms.PREFILL_CHUNK_ABOVE:
+        a.error(f'--prefill-check {args.prefill_check}: want over {arms.PREFILL_CHUNK} (two chunks at least) and at most '
+                f'{arms.PREFILL_CHUNK_ABOVE} (the one-shot path)')
     if not args.report and (missing := [f'--{k}' for k in ('model', 'census', 'card', 'commit') if getattr(args, k) is None]):
         a.error(f'a replay needs {missing}')
     if args.census_ids and args.ids is not None:
@@ -894,6 +1023,10 @@ def main(argv=None):
 
     model = load_model(args.model, args.device)
     try:
+        if args.prefill_check:
+            if not rows:
+                raise SystemExit('--prefill-check: no row selected')
+            prefill_check(model, tokens_of(rows[0]), args.prefill_check, args.out)
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
             build=f'{BUILD_LABEL} · {args.card}', names=args.arms)
     except Stop as e:

@@ -6,6 +6,34 @@
 
 ---
 
+## #108 PR 2: GPU prefill check, the Design C cause, CAP_LONG 25,000 from the pilot (2026-12-05), branch `feat/108-pr2-prefill-check`
+
+**Goal:** #108. This PR addresses the #109 review's majors and sets CAP_LONG from the pilot. The pilot readout is #108 comment 7420045137.
+
+**Shipped:**
+- **The prefill check in `ablation-long-smoke`** (`--prefill-check 16000`, `ablation.prefill_check`):
+  - It compares the chunked prefill (chunk 2,048) with the one-shot one on the real GPU kernels, before any replay.
+  - **Gate (after the #112 review):** k_pre and v at the first full-attention layer (L3) ≤ `PREFILL_CHECK_TOL` = 0.15, and the first linear layer's (L0) final recurrent state ≤ `PREFILL_CHECK_STATE_TOL` = 0.02. Calibrated on a tiny model with the real Qwen3.5-4B decay (A_log / dt_bias fixture at 851bf6e): the first gate missed a recurrent-only carry fault (M5) because the old tiny model forgot its state within a token. L7 is printed only; the mask fault (M2) is covered by the CPU bottom-right-causal test. Every linear layer's state rel is in prefill_check.json.
+  - **Where the tolerances come from:** CPU bf16, the real-decay tiny model, 12 cases; window [4× max noise, 0.25× min of M1, M3, M4, M5]: k_pre L3 [0.048, 0.213], v L3 [0.056, 0.191], recurrent L0 [1.1e-6, 0.0295]. CPU noise is a lower bound on GPU noise, so a GPU failure is fail-closed (one smoke session).
+  - **Not gated (printed):** every full layer's k_pre/v, every linear layer's recurrent and conv state, and the logits.
+  - **On failure:** the stage stops with exit 3 and writes no `.ok`, so `ablation-long` cannot run.
+- **`_lines_108`:** "Design C: none" now names its cause, either rule 1 not met or no C passing rule 4. Rule 6 prints only in the second case.
+- **A longbench2 `report.json`** no longer carries #103/#105's `verdict`.
+- **The one-shot prefill** keeps its last logits. KV is unchanged.
+- **README notes:**
+  - C 224 and 256 can never pass rule 4 at T ≤ 131,072; 192 is the largest C that can. A test pins this.
+  - `datasets` downloads the held-out bytes, but only `_id` is read from them.
+  - `--pulled` must list every resume pull.
+- **CAP_LONG = 25000** in every stage of `plan-long-gen-118.json` and `plan-long-gen-72.json`:
+  - At 118K it does not bind: the cap is 13,072.
+  - At 72K the context bin ends at 96K, so the cap is 24,000 plus 1,000 tokens for the answer.
+- **Pilot, measured:** 27.9 min, 6.10 CU, gate 4/6, peak 57,086 MiB at batch 6, A100 80 GB, f9b0c63.
+
+**Validation:**
+- **Red then green** for every item. The README item 3 test pins existing behaviour, so it was green when written.
+- **Mutants:** M1 (no cache carry), M2 (top-left mask) and M3 (DeltaNet state zeroed) each stop the check.
+- **Review:** independent; its should-fixes land as follow-up commits.
+- **Checks:** ruff, `pytest -q tests/cpu`, check-docs and `bash -n`.
 ## `docs/benchmarks.md`: every Phase -1A measurement and the state of each arm (2026-12-05), branch `docs/110-benchmarks`
 
 **Goal:** #110. The proven results lived only in issue comments (#48, #99, #101, #103, #105). One file now holds them, with their setup, and says which arm stands.

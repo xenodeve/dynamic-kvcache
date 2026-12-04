@@ -355,11 +355,18 @@ census-long)   # #108: the long census (CPU): the gate, the bins by T = think_en
   run $O/census.log $LONGCTX census --gen-long $OUT/gen-long-118 $OUT/gen-long-72 --out $O/census
   ok ;;
 ablation-long-smoke)   # #108: E1 and the plan's ARMS on the longest registered long row first (T up to 131,072): its peak
+  # First, the prefill check (#108 PR 2): the chunked replay prefill (2,048-token chunks) against the one-shot one over the
+  # row's first 16,000 tokens (7 full chunks and a ragged 1,664, a multiple of fla's 64), on this card's fla and
+  # causal_conv1d kernels. Gated: k_pre and v at the first full-attention layer (<= ablation.PREFILL_CHECK_TOL) and the
+  # first linear layer's recurrent state (<= PREFILL_CHECK_STATE_TOL);
+  # the result in $O/ablation/prefill_check.json. A failure means the chunked prefill does not carry the DeltaNet state or the
+  # chunk's K/V as the one-shot does on these kernels: it exits 3 before any replay ($O/STOP, no .ok), so ablation-long
+  # (need ablation-long-smoke) cannot spend its session on a wrong prefill.
   need setup census-long; restored; rm -f $O/ablation-long-smoke.ok; vram_on
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT \
-    --model "$(model)" --out $O/ablation --longest ${ARMS:+--arms "$ARMS"}
+    --model "$(model)" --out $O/ablation --longest ${ARMS:+--arms "$ARMS"} --prefill-check 16000
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 ablation-long)   # #108: the registered long rows (the census's gate_ids, up to 9 per bin), resumable; then #108's verdict

@@ -48,7 +48,7 @@ class Prefill:
     k_pre: dict                   # {layer: [n_kv, t0, D] fp32}: exact keys after QK-Norm, before RoPE
     v: dict                       # {layer: [n_kv, t0, D] fp32}: the bf16 prefill's values
     t0: int
-    logits: torch.Tensor | None = None   # #108: the chunked prefill's last-position logits [vocab] fp32; None in one shot
+    logits: torch.Tensor | None = None   # #108: the last position's logits [vocab] fp32, both paths (prefill_check)
 
 
 @dataclass
@@ -223,7 +223,7 @@ def prefill(model, tokens, t0) -> Prefill:
     cache = out.past_key_values
     k_pre = {layer: kp[0].float() for layer, kp in pre.items()}
     v = {layer: cache.layers[layer].values[0].float() for layer in k_pre}
-    return Prefill(cache, k_pre, v, t0)
+    return Prefill(cache, k_pre, v, t0, out.logits[0, -1].float())
 
 
 def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True,

@@ -166,3 +166,13 @@ def test_a_decode_after_the_chunked_prefill_matches_the_one_shot(run, monkeypatc
     monkeypatch.setattr(arms, 'PREFILL_CHUNK_ABOVE', T0 - 1)
     monkeypatch.setattr(arms, 'PREFILL_CHUNK', 64)
     torch.testing.assert_close(_logits(model, tokens, arms.ARMS['E1']), want, atol=CHUNK_TOL, rtol=0)
+
+
+def test_the_one_shot_prefill_keeps_the_last_logits_of_a_plain_forward(run):
+    # #108 PR 2: prefill_check compares the one-shot logits with the chunked ones; the one-shot path no longer returns None
+    model, tokens = run
+    got = arms.prefill(model, tokens, T0)
+    with torch.no_grad():
+        want = model(tokens[None, :T0]).logits[0, -1].float()
+    assert got.logits is not None and got.logits.dtype == torch.float32 and got.logits.shape == want.shape
+    torch.testing.assert_close(got.logits, want, atol=CHUNK_TOL, rtol=0)

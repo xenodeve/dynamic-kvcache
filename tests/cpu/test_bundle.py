@@ -146,7 +146,8 @@ LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='s
     ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
-    *((name, 'A100', LONG_ENV, 13.1) for name in PLANS if name.startswith('plan-long'))])
+    *((name, 'A100', {**LONG_ENV, **({'CAP_LONG': '25000'} if name.startswith('plan-long-gen') else {})}, 13.1)
+      for name in PLANS if name.startswith('plan-long'))])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -1294,8 +1295,10 @@ def test_gen_long_refuses_an_unset_or_empty_cap_long_before_anything_runs(stage)
     body = [ln.strip() for ln in _branch(stage).splitlines() if ln.strip() and not ln.strip().startswith('#')]
     assert body[0].startswith('CAP_LONG=${CAP_LONG:?')                  # ':?' refuses unset and empty alike, exit 1
     assert '--cap-long $CAP_LONG' in _joined(stage)
-    for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json', 'plan-long-pilot.json'):
-        assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])   # PR 1: set from the pilot, later
+    for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json'):      # PR 2: 25,000 from the pilot (#108 readout)
+        assert all(s['env'].get('CAP_LONG') == '25000' for s in _plan(name)['stages'])
+    for name in ('plan-long-pilot.json', 'plan-long-abl.json'):
+        assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])
 
 
 def test_the_long_generation_stages_call_longctx_with_the_cards_memory():
@@ -1314,6 +1317,12 @@ def test_the_long_ablation_reads_the_long_census_ids_and_the_arms():
         assert '${ARMS:+--arms "$ARMS"}' in b and 'commit_once' in b
     assert '--longest' in _joined('ablation-long-smoke') and '--longest' not in _joined('ablation-long')
     assert '$ABLATION --report $O/ablation --out $O/report' in _joined('ablation-long')
+
+
+def test_only_the_long_smoke_checks_the_chunked_prefill_against_the_one_shot_first():
+    # #108 PR 2: 16,000 = 7 chunks of 2,048 and a ragged 1,664, a multiple of fla's 64; a failure exits 3 (STOP, no .ok)
+    assert '--prefill-check 16000' in _joined('ablation-long-smoke') and '--prefill-check' not in _joined('ablation-long')
+    assert 16_000 % 2_048 == 1_664 and 16_000 % 64 == 0
 
 
 def test_setup_asserts_longbench_only_when_the_plan_sets_it():
