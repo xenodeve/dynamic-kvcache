@@ -146,7 +146,8 @@ LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='s
     ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
-    *((name, 'A100', LONG_ENV, 13.1) for name in PLANS if name.startswith('plan-long'))])
+    *((name, 'A100', {**LONG_ENV, **({'CAP_LONG': '25000'} if name.startswith('plan-long-gen') else {})}, 13.1)
+      for name in PLANS if name.startswith('plan-long'))])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -1294,8 +1295,10 @@ def test_gen_long_refuses_an_unset_or_empty_cap_long_before_anything_runs(stage)
     body = [ln.strip() for ln in _branch(stage).splitlines() if ln.strip() and not ln.strip().startswith('#')]
     assert body[0].startswith('CAP_LONG=${CAP_LONG:?')                  # ':?' refuses unset and empty alike, exit 1
     assert '--cap-long $CAP_LONG' in _joined(stage)
-    for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json', 'plan-long-pilot.json'):
-        assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])   # PR 1: set from the pilot, later
+    for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json'):      # PR 2: 25,000 from the pilot (#108 readout)
+        assert all(s['env'].get('CAP_LONG') == '25000' for s in _plan(name)['stages'])
+    for name in ('plan-long-pilot.json', 'plan-long-abl.json'):
+        assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])
 
 
 def test_the_long_generation_stages_call_longctx_with_the_cards_memory():
