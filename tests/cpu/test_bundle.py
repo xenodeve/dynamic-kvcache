@@ -1179,3 +1179,37 @@ def test_the_101_readme_says_how_to_cut_reread_and_set_arms():
     assert '5 + 60 + 15 + 150 = 230 of max_minutes 240' in run
     k128 = sec[sec.index('`vram_frac_128k`, the same rows at T 131,072'):].splitlines()[0]
     assert 'A7b 0.3555' in k128 and 'A6b 0.4794' in k128          # A3's M recomputed at 128K (393 pages)
+
+
+def _sec_103():
+    text = (COLAB / 'README.md').read_text(encoding='utf-8')
+    return text, text[text.index('### KIVI-style shadows and the page cache (#103)'):]
+
+
+def test_the_103_resume_command_pulls_only_the_development_packs_into_a_new_local(tmp_path):
+    import shlex
+    _, sec = _sec_103()
+    run = sec[sec.index('**Running #103.**'):sec.index('**Time.**')]
+    a = shlex.split(next(ln for ln in run.splitlines() if 'bundle.py resume-plan' in ln))
+    pulled = a[a.index('--pulled') + 1:a.index('--local')]
+    local = a[a.index('--local') + 1]
+    assert [Path(x).name for x in pulled] == ['run-a11d-dev'] and a[a.index('--plan') + 1] == 'colab/plan-ablation.json'
+    assert Path(local).name == 'run-ablation-3'                      # not #99's run-ablation-1 nor #101's run-ablation-2
+    assert '"ARMS": "E3,E3S,A6,A7,A9,A10"' in run and 'both the `ablation-smoke` and `ablation` stages' in run
+    dev = _pulled(tmp_path / 'run-a11d-dev', 'gen-dev.tar.gz', 'cont-dev.tar.gz', 'census-dev.tar.gz')
+    new = B.resume_plan(_plan('plan-ablation.json'), [dev], tmp_path / 'run-ablation-3')
+    assert not [r for _, r in new['uploads'] if 'resume-ablation' in r]
+    assert 'ARMS' not in json.loads((COLAB / 'plan-ablation.json').read_text(encoding='utf-8'))['stages'][-1]['env']
+
+
+def test_the_103_readme_gives_the_time_the_vram_and_the_rule():
+    text, sec = _sec_103()
+    t = sec[sec.index('**Time.**'):]
+    for want in ('52.6 s', '7 decodes', '368 s', '110 min', '5 + 60 + 15 + 150 = 230 of max_minutes 240'):
+        assert want in t, want
+    for fig in ('A9 0.2371 / 0.2921 / 0.4021 / 0.6221', 'A9 0.1792 / 0.1948 / 0.2261 / 0.2886',
+                'A10 0.2977 / 0.3527 / 0.4627 / 0.6827', 'A10 0.2412 / 0.2568 / 0.2880 / 0.3505'):
+        assert fig in sec, fig                                       # ablation.vram_frac(cache=C), T 37,236 and 128K
+    assert 'Amendment 1' in sec and 'vram_frac_128k' in sec and 'Adopted: <arm> C=<c>' in sec
+    s101 = text[text.index('### The q4-shadow selector arms (#101)'):text.index('### KIVI-style shadows')]
+    assert 'the only adoption reading' not in s101 and 'superseded by #103' in s101
