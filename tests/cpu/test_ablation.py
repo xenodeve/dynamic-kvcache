@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from phase1a import ablation, arms, foveated, pages, replay, rope, schema
+from phase1a import ablation, arms, foveated, pages, quant, replay, rope, schema
 from phase1a.constants import STOP_EXIT, W_RECENT
 from phase1a.quant import qdq
 from phase1a.tiny import tiny_config, tiny_model
@@ -157,10 +157,13 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     first = sink // P
     end = max(first, (T - w_recent) // P)                       # eligible: full pages after the sink, (p+1)P <= T - W
     elig = [t for p in range(first, end) for t in range(p * P, (p + 1) * P)]
-    kq = qdq(pre.cache.layers[layer].keys[0].float(), 'q4_0').double()
-    vq = qdq(pre.cache.layers[layer].values[0].float(), 'q4_0').double()
+    k0, v0 = pre.cache.layers[layer].keys[0].float(), pre.cache.layers[layer].values[0].float()
+    if name in ('A7', 'A7b', 'A8'):                             # #101: the 2.5-bit shadow; 64 consecutive values a group
+        kq, vq = (quant.q2g64(x.reshape(-1, 64)).reshape(x.shape).double() for x in (k0, v0))
+    else:
+        kq, vq = qdq(k0, 'q4_0').double(), qdq(v0, 'q4_0').double()
     Ks = K.clone()
-    if name in ('A6', 'A6b'):                                   # #101: scores against the q4 mix (eligible tokens from q4)
+    if name in ('A6', 'A6b', 'A7', 'A7b', 'A8'):                # #101: scores against the shadow mix (eligible from it)
         Ks[:, elig] = kq[:, elig]
     weights = [torch.softmax(Ks[h // rep] @ qh[h] * scale, 0) for h in range(n_q)]
     chunk = P if p_sel is None else p_sel
@@ -175,7 +178,7 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
         g = h // rep
         logits = [K[g, t] @ qh[h] * scale for t in exact]
         vals = [V[g, t] for t in exact]
-        if name in ('A4', 'E3S', 'A6', 'A6b'):                  # cold eligible tokens exact from the q4_0 KV
+        if name in ('A4', 'E3S', 'A6', 'A6b', 'A7', 'A7b'):     # cold eligible tokens exact from the shadow KV
             logits += [kq[g, t] @ qh[h] * scale for t in cold]
             vals += [vq[g, t] for t in cold]
         elif name in ('A1', 'A2'):                              # one row per 64-token page over its unselected tokens
@@ -188,7 +191,7 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
                 kr = rope.rotate(km[None], torch.tensor([p * P + P // 2]), inv.double())[0]
                 logits.append(kr @ qh[h] * scale + math.log(len(rest)))
                 vals.append(pre.v[layer][g, rest].double().mean(0))
-        w = torch.softmax(torch.stack(logits), 0)                # A5: the exact rows only
+        w = torch.softmax(torch.stack(logits), 0)                # A5, A8: the exact rows only
         out.append(sum(wi * vi for wi, vi in zip(w, vals, strict=True)))
     return torch.stack(out), cold, partial
 
@@ -199,7 +202,9 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     ('A4', SMALL, 3),
     ('A5', SMALL, 3),
     ('E3S', SMALL, 0),                                           # #101: A4 at M 0
-    ('A6', SMALL, 3)])                                           # #101: q4-mix selection, 3 of 12 pages
+    ('A6', SMALL, 3),                                            # #101: q4-mix selection, 3 of 12 pages
+    ('A7', SMALL, 3),                                            # #101: q2g64-mix selection, q2g64 cold
+    ('A8', SMALL, 3)])                                           # #101: q2g64-mix selection, cold dropped
 def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, layout, M):
     model, _, pre = tiny
     inv = rope.inv_freq(model.config)
@@ -284,7 +289,9 @@ REGISTERED = ('2152', '2361', '2422', '2527', '2604', '2644', '2649', '2670', '2
 def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
     assert ablation.REGISTERED_IDS == REGISTERED
     # #101 adds E3S, A6 and A6b after #99's seven
-    assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b')
+    assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7',
+                                                      'A7b', 'A8')
+    assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
 def test_the_arm_table_derives_each_budget_from_the_plan_constants():
@@ -513,6 +520,8 @@ def test_the_new_arms_budgets():
     assert ablation.budget('E3S', 37_236, W_RECENT) == 0
     assert ablation.budget('A6', 37_236, W_RECENT) == 32
     assert ablation.budget('A6b', 37_236, W_RECENT) == ablation.budget('A3', 37_236, W_RECENT) == 100
+    assert ablation.budget('A7', 37_236, W_RECENT) == ablation.budget('A8', 37_236, W_RECENT) == 32
+    assert ablation.budget('A7b', 37_236, W_RECENT) == 100
 
 
 def _crafted(t0=T0, n_kv=2, d=32):
@@ -716,3 +725,101 @@ def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, cap
     assert 'churn' not in rep2
     ablation.main(['--report', str(d2), '--out', str(tmp_path / 'rep4')])
     assert 'churn' not in capsys.readouterr().out.lower()
+
+
+# --- #101 scope change: the 2.5-bit q2g64 shadow arms A7, A7b, A8; resident-KV fraction --------------------------------------
+
+def test_a7_with_every_page_selected_equals_e4(tiny):
+    e4 = _decode(tiny, arms.ARMS['E4'], M=10_000).logits
+    assert torch.allclose(_abl(tiny, 'A7', 10_000), e4, atol=2e-4)
+
+
+def test_a8_selects_exactly_a7s_pages(tiny):
+    # layer 3 is the first full-attention layer: its queries do not depend on the arm, so the selections are comparable at
+    # every step (layer 7's queries follow layer 3's output, which A7 and A8 compute differently)
+    sel = {n: _decode(tiny, ablation.ABL[n], M=3, attention=ablation.AblationAttention).selected[3] for n in ('A7', 'A8')}
+    assert sel['A7'] == sel['A8'] and len(sel['A7']) == STEPS
+    assert not torch.equal(_abl(tiny, 'A7', 3), _abl(tiny, 'A8', 3))     # the cold contribution is what differs
+
+
+def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
+    pre, q, k, v = _crafted()
+    inv = rope.inv_freq(tiny_config())
+    got = {}
+    for name in ('A4', 'A7', 'A8'):
+        att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=1, **SMALL)
+        att(SimpleNamespace(layer_idx=3), q, k, v, None, scaling=32 ** -0.5)
+        got[name] = [s.tolist() for s in att.res.selected[3]]
+    assert got['A4'] == [[2]] and got['A7'] == got['A8'] == [[5]]
+
+
+def test_a7_and_a8_record_churn_and_e3s_does_not():
+    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8')        # shadow-selected arms with M > 0
+
+
+@pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])
+def test_the_q2_arms_churn_is_the_new_pages_against_the_previous_step(tiny, name):
+    r = _decode(tiny, ablation.ABL[name], M=3, attention=ablation.AblationAttention)
+    assert set(r.misses) == {3, 7}
+    for ly in r.misses:
+        sel, mis = r.selected[ly], r.misses[ly]
+        assert mis[0] is None and mis[1:] == [len(set(sel[i]) - set(sel[i - 1])) for i in range(1, STEPS)]
+
+
+def test_vram_frac_by_hand_at_t_37236():
+    # P 64, sink 64, W_recent 1,024: eligible pages 1..564 (564·64 = 36,096 tokens), sink + tail = 1,140
+    T, kw = 37_236, dict(P=64, sink=64, w_recent=1_024)
+    assert ablation.vram_frac('E3', T, 32, **kw) == 4.5 / 16 == 0.28125
+    assert ablation.vram_frac('E4', T, 32, **kw) == ablation.vram_frac('A5', T, 32, **kw) == 1.0
+    assert ablation.vram_frac('A4', T, 32, **kw) == pytest.approx(1 + 36_096 * 4.5 / (16 * T))
+    assert ablation.vram_frac('E3S', T, 0, **kw) == pytest.approx((16 * 1_140 + 4.5 * 36_096) / (16 * T))
+    a7 = ablation.vram_frac('A7', T, 32, **kw)
+    assert a7 == pytest.approx((16 * 1_140 + 2.5 * 36_096 + 16 * 32 * 64) / (16 * T)) == pytest.approx(0.237082, abs=1e-6)
+    assert ablation.vram_frac('A8', T, 32, **kw) == a7                  # A8 keeps the q2 shadow resident to select
+    assert a7 < ablation.vram_frac('E3', T, 32, **kw) <= ablation.vram_frac('A6', T, 32, **kw)
+    assert ablation.vram_frac('A6', T, 32, **kw) == pytest.approx(0.358259, abs=1e-6)
+
+
+def test_the_summary_records_vram_frac_per_arm_that_ran(tiny):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, arms=('E3', 'A7', 'A8'))
+    assert set(s['vram_frac']) == {'E3', 'A7', 'A8'} and s['vram_frac']['E3'] == 0.28125
+    assert s['vram_frac']['A7'] == ablation.vram_frac('A7', 264, 3, P=16, sink=16, w_recent=32)
+    for a in ('a7', 'a8'):
+        assert {f'{a}_misses_mean', f'{a}_misses_med', f'{a}_misses_p90'} <= set(s)
+    with pytest.raises(ValueError):
+        schema.validate_ablation(dict(s, vram_frac={'E3': 0.28125}))
+
+
+def test_resume_refuses_a_written_question_without_vram_frac(tiny, tmp_path):
+    model, tokens, _ = tiny
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('E3',), **kw)
+    f = tmp_path / 'olympiadbench-7.json'
+    f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text()).items() if k != 'vram_frac'}))
+    with pytest.raises(SystemExit, match='vram_frac'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('E3',), **kw)
+
+
+def test_the_report_reads_the_q2_arms_and_the_resident_fraction(tmp_path, capsys):
+    kls = [dict(E3=1.0, A4=0.4, E3S=0.8, A6=0.5, A7=0.6, A7b=0.5, A8=0.9),
+           dict(E3=1.0, A4=0.2, E3S=0.6, A6=0.4, A7=0.5, A7b=0.4, A8=0.7),
+           dict(E3=2.0, A4=1.0, E3S=1.0, A6=1.5, A7=2.0, A7b=0.9, A8=1.2)]
+    vf = dict(E3=0.28125, A4=1.27, E3S=0.30, A6=0.36, A7=0.237, A7b=0.30, A8=0.237)
+    d = _write(tmp_path / 'q2', [dict(_summary(str(i), kl, a3_share=None), vram_frac=dict(vf)) for i, kl in enumerate(kls)])
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    a7 = rep['arms']['A7']
+    assert a7['ratio_a6_median'] == pytest.approx(1.25)                  # 1.2, 1.25, 1.333
+    assert a7['ratio_a4_median'] == pytest.approx(2.0)                   # 1.5, 2.5, 2.0
+    assert (a7['sign_e3s']['wins'], a7['sign_e3s']['losses']) == (2, 1)
+    assert (rep['arms']['A8']['sign_e3s']['wins'], rep['arms']['A8']['sign_e3s']['losses']) == (0, 3)
+    assert (rep['arms']['A7b']['sign_e3s']['wins'], rep['arms']['A7b']['sign_e3s']['losses']) == (3, 0)
+    assert a7['vram_frac_median'] == 0.237 and a7['below_q4'] is True
+    assert rep['arms']['A6']['below_q4'] is False and rep['arms']['E3']['below_q4'] is False   # E3 is the line itself
+    assert 'sign_e3s' not in rep['arms']['E3S'] and 'sign_e3s' not in rep['arms']['A4']
+    assert set(rep['churn']) == {'A6', 'A7', 'A7b', 'A8'}
+    ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
+    out = capsys.readouterr().out
+    assert 'A7 vs E3S' in out and 'A7 / A6 median KL ratio' in out and 'below q4' in out
+    assert any(ln.startswith('A8 ') and '(churn)' in ln for ln in out.splitlines())

@@ -159,3 +159,75 @@ def test_rejects_non_finite_input(kind, bad):
         with pytest.raises(ValueError):
             quant.qdq_(x, kind)
         assert same_bits(x, before)
+
+
+# --- q2g64: #101's 2.5-bit shadow (asymmetric 2-bit, groups of 64, fp16 scale and min); not a llama.cpp kind -------------
+
+def test_q2g64_is_not_a_kv_kind_and_costs_2_5_bits():
+    assert 'q2g64' not in quant.KINDS                                   # E2 / E3 / E6 / E7 cannot take it
+    assert quant.G2 == 64 and quant.BITS == {'q8_0': 8.5, 'q4_0': 4.5, 'q2g64': 2.5}   # (64·2 + 16 + 16) / 64
+
+
+def test_q2g64_levels_round_trip_exactly():
+    # every group is b + c·{0, 1, 2, 3} in some order, b and c exact in fp16, so m = b, s = c and each value is a level
+    g = torch.Generator().manual_seed(1)
+    b = torch.tensor([-1.5, 0.0, 3.25, -40.0, 0.125, 7.0, -0.75, 1024.0])
+    c = torch.tensor([0.25, 1.0, 0.5, 8.0, 0.0625, 2.0, 0.375, 16.0])
+    lv = torch.arange(4.0).repeat(16)
+    x = torch.stack([b[i] + c[i] * lv[torch.randperm(64, generator=g)] for i in range(8)]).reshape(2, 256)
+    assert torch.equal(quant.q2g64(x), x)
+    assert torch.equal(quant.q2g64(x.to(torch.bfloat16)), x.to(torch.bfloat16))   # each value exact in bf16 too
+
+
+def test_q2g64_follows_the_spec_by_hand():
+    # one group: min -1, max 2 -> m = -1, s = 1; x = 0.4 -> floor(1.4 + 0.5) = 1 -> 0; x = 0.6 -> 2 -> 1; the other 60 are -1
+    x = torch.full((64,), -1.0)
+    x[1], x[2], x[3] = 2.0, 0.4, 0.6
+    want = x.clone()
+    want[2], want[3] = 0.0, 1.0
+    assert torch.equal(quant.q2g64(x), want)
+
+
+def _group_bound(x):
+    """Per group of 64: s / 2 + slack, from the spec's own m and s, in fp64. Inside [m, m + 3s] the nearest level is at most
+    s / 2 away. The fp16 rounding moves the levels off the data's range by |m - min| at the bottom and by
+    3·|s - (max - m) / 3| at the top, where a clamped value is that far out. Plus 1e-6 relative for the fp32 arithmetic."""
+    gx = x.double().reshape(-1, 64)
+    lo, hi = gx.min(-1).values, gx.max(-1).values
+    m = lo.float().half().double()
+    s = ((hi.float() - m.float()) / 3).half().double()
+    slack = (m - lo).abs() + 3 * (s - (hi - m) / 3).abs() + 1e-6 * torch.maximum(lo.abs(), hi.abs())
+    return s, (s / 2 + slack)[:, None]
+
+
+@pytest.mark.parametrize('scale', [1e-3, 1.0, 30.0, 3e3])
+def test_q2g64_error_is_within_half_a_step_plus_fp16_slack(scale):
+    x = randn(512, 256, seed=7, scale=scale)                           # 2,048 groups
+    err = (x.double() - quant.q2g64(x).double()).abs().reshape(-1, 64)
+    s, bound = _group_bound(x)
+    assert (s > 0).all() and (err <= bound).all()
+    assert (err.amax(-1) > 0.4 * s).float().mean() > 0.5                 # the bound is near tight: half a step is reached
+
+
+def test_q2g64_constant_group():
+    # s == 0 only when the constant is exact in fp16 (max - m is then 0): q = 0 and x_hat = m = x
+    x = torch.cat([torch.full((64,), 0.75), torch.full((64,), -3.0), torch.full((64,), 0.1), randn(64, seed=2)])
+    y = quant.q2g64(x)
+    assert torch.equal(y[:128], x[:128])
+    # 0.1 is not: m = fp16(0.1) and s = fp16((0.1 - m) / 3) > 0, a subnormal step, so 0.1 is still within the bound
+    s, bound = _group_bound(x)
+    assert s[0] == s[1] == 0 and s[2] > 0
+    assert ((x.double() - y.double()).abs().reshape(-1, 64) <= bound).all()
+
+
+def test_q2g64_keeps_shape_dtype_and_input_and_rejects_bad_input():
+    x = randn(3, 4, 256, seed=3).to(torch.bfloat16)
+    before = x.clone()
+    y = quant.q2g64(x)
+    assert y.shape == x.shape and y.dtype == x.dtype and torch.equal(x, before)
+    with pytest.raises(ValueError, match='multiple of 64'):
+        quant.q2g64(randn(2, 96))
+    with pytest.raises(ValueError, match='non-finite'):
+        quant.q2g64(torch.full((64,), float('nan')))
+    with pytest.raises(ValueError, match='fp16'):
+        quant.q2g64(torch.full((64,), 7e4))                           # fp16's range is 65,504
