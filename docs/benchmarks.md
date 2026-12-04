@@ -48,7 +48,7 @@ by #48 (18 rows), #99 (6 rows) and #105 (13 rows); only #105's counts were read 
 | A14 | K4 / V3 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.48, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 
 **A12, plainly.** The arm is settled; its Delta-Page Ring Buffer size C is not. The verdict line "Adopted: A12 C=48" is
-the output of #105's rule, but **C = 48 is withdrawn as a design value** ([#105 addendum][c105-add]): misses were measured
+the output of #105's rule, but **C = 48 is withdrawn as a design value** ([#105 addendum][c105-add], [`ERRATA.md` DKV-12](ERRATA.md)): misses were measured
 at T 16–37K while VRAM was computed at 128K. At the rows' own T (19–37K), A12's `vram_frac` is **0.37, above q4's 0.28**
 ([#105][c105]). **Every `vram_frac` in this file, at any T, is computed** from the arm's layout and bit widths
 (`ablation.vram_frac`); no VRAM byte has been measured in Phase -1A. A12's misses and its KL vs E3S have no data at
