@@ -1039,3 +1039,36 @@ def test_the_verdict_notes_a_row_count_other_than_the_registered_18(tmp_path):
     assert '13/16 met' in line and 'n = 16, not the registered 18' in line
     _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0)), name='n18')
     assert 'not the registered' not in out
+
+
+# --- #103: KIVI-style shadow arms A9 / A10, the selection log, the page cache ------------------------------------------------
+
+# sha256 of A7 / A7b / A8 decode logits at 33de578 (before #103), at the LOCKS settings, one thread
+LOCKS_103 = {
+    'A7': 'a59d9e5ebd1c695dd91c8d76c7f78e88ca34f3268c5d48645d3c79e414acd95c',
+    'A7b': '8b04b7cb820bd988116d35d207db24d0f551df375d718278df539b41e396c339',
+    'A8': '50f9436bc33af9f050926047af09ec4aef034d4f711bb6aee22f7d699c033076',
+}
+
+
+def test_a7_a7b_a8_logits_are_unchanged_by_103():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_103:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_103
