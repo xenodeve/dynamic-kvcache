@@ -211,7 +211,9 @@ def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, la
     key = torch.cat([k, torch.randn(1, n_kv, 1, d, generator=g)], 2)
     value = torch.cat([v, torch.randn(1, n_kv, 1, d, generator=g)], 2)
     q = torch.randn(1, 4 * n_kv, 1, d, generator=g) * 3                # sharper weights than N(0, 1) gives
-    got, _ = att(SimpleNamespace(layer_idx=layer), q, key, value, None, scaling=d ** -0.5)
+    kv = (key.clone(), value.clone())                              # the reference reads the untouched cache
+    got, _ = att(SimpleNamespace(layer_idx=layer), q, *kv, None, scaling=d ** -0.5)
+    assert torch.equal(kv[0], key) and torch.equal(kv[1], value), 'the arm wrote into the cache'
     want, cold, partial = _reference(name, q, key, value, pre, layer, inv, M=M, p_sel=ablation.ABL[name].p_sel, **layout)
     assert cold                                                  # a non-empty cold set: summarised, shadowed or dropped
     if name in ('A1', 'A2'):

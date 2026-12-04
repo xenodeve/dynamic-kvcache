@@ -40,12 +40,13 @@ REPLAY = {
     'window_start': _INT, 'window_end': _INT, 'l_bin': _STR, 'w_recent': W_RECENTS, 'kl_mean': (dict,), 'kl_p99': (dict,),
     'misses_mean': (dict,), 'harness_commit': _STR, 'build': _STR, 'card': _STR, 'invariants': (dict,),
 }
-# #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only
-ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5')
+# #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only; #101 adds E3S, A6, A6b.
+# A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
+ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b')
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
-    'a3_M': _INT, 'a3_share': _FLOAT, 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
+    'a3_M': _INT, 'a3_share': _opt(_FLOAT), 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
 }
 
 
@@ -93,9 +94,10 @@ def validate_replay(rec):
 
 def validate_ablation(rec):
     _check(rec, ABLATION, 'ablation summary')
-    for k in ('kl_mean', 'kl_p99'):
-        if set(rec[k]) != set(ABLATION_ARMS):
-            raise ValueError(f'ablation summary: {k} keys {sorted(rec[k])} are not {ABLATION_ARMS}')
+    arms = set(rec['kl_mean'])
+    if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms:
+        raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])} and kl_p99 keys {sorted(rec['kl_p99'])} "
+                         f'are not one non-empty subset of {ABLATION_ARMS}')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

@@ -11,10 +11,17 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
   quant.qdq, as E3's); the sink, the selected pages and the tail from the cache. One softmax over all T positions.
 - A5: E4's selection; cold eligible pages dropped: one softmax over the exact positions only.
 
+#101 adds the q4-shadow selector arms (A4's shadow already holds every eligible token at q4_0):
+- E3S: A4 at M = 0: the sink and the tail bf16, every eligible token from the q4_0 shadow; one softmax over all T.
+- A6: A4 with the top-M pages chosen by page mass of attention against the q4 mix (the sink and the tail from the cache,
+  the eligible tokens from the shadow; softmax over all T, summed over query heads, ties to the lower page, as
+  pages.oracle). Then attended exactly as A4.
+- A6b: A6 at A3's budget.
+
 The arms run behind arms.decode's `attention` hook; E1-E7 are untouched. `python -m phase1a.ablation --model PATH --census
 CENSUS --out DIR --card C --commit SHA [--ids ...] [--limit N] [--longest]` replays the registered development gate rows at
-their census windows (one prefill, E1 first as the reference, then E3, E4, A1-A5), fail-closed and resumable;
-`python -m phase1a.ablation --report DIR --out REPORTDIR` writes the registered readout.
+their census windows (one prefill, E1 first as the reference, then the arms in ORDER, or `--arms A,B,...`), fail-closed
+and resumable; `python -m phase1a.ablation --report DIR --out REPORTDIR` writes the registered readout.
 """
 import argparse
 import json
@@ -37,21 +44,27 @@ from phase1a.report import sign_test
 # comment 7401180452's abl-ids, in its order: the 18 development gate rows already replayed
 REGISTERED_IDS = ('2152', '2361', '2422', '2527', '2604', '2644', '2649', '2670', '2680', '2706', '2722', '2825', '2827',
                   '2846', '2854', '2892', '2893', '2979')
-ORDER = schema.ABLATION_ARMS                     # E3, E4, A1-A5: after E1, one arm alive at a time
+ORDER = schema.ABLATION_ARMS                     # E3, E4, A1-A5, E3S, A6, A6b: after E1, one arm alive at a time
+ARMS_MOD = arms                                  # run_question's and run's `arms` (the arm names) shadow the module
 PARTITION = 'Strict Partition Invariant'         # a ValueError starting so is the invariant, not a crash
 
 
 @dataclass(frozen=True)
 class AblArm:
     name: str
-    cold: str                    # 'subset' (A1, A2) | 'q4_0' (A4) | 'drop' (A5)
+    cold: str                    # 'subset' (A1, A2) | 'q4_0' (A4, E3S, A6, A6b) | 'drop' (A5)
     p_sel: int | None = None     # 'subset': the selection chunk in tokens
-    select: str = 'oracle'       # ArmAttention reads these three
+    select: str = 'oracle'       # 'oracle' (bf16 weights) | 'q4mix' (#101: weights against the q4 mix); ArmAttention reads
+                                 # select, agg and kv
     agg: str | None = None
     kv: str = 'bf16'
 
 
-ABL = {a.name: a for a in (AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'q4_0'), AblArm('A5', 'drop'))}
+ABL = {a.name: a for a in (AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'q4_0'), AblArm('A5', 'drop'),
+                           AblArm('E3S', 'q4_0'), AblArm('A6', 'q4_0', select='q4mix'),
+                           AblArm('A6b', 'q4_0', select='q4mix'))}
+# #101's reading rules, printed as context with the readout, never a gate
+A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -60,10 +73,13 @@ def a3_m(t_end, w_recent, P=P, sink=SINK):
 
 
 def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M):
-    """The arm's M: chunks of p_sel tokens for A1 / A2 (the same M·P tokens), A3's scaled pages, else M pages."""
+    """The arm's M: chunks of p_sel tokens for A1 / A2 (the same M·P tokens), A3's scaled pages for A3 and A6b, none for
+    E3S (A4 at M 0), else M pages."""
     if name in ABL and ABL[name].cold == 'subset':
         return M * P // ABL[name].p_sel
-    return a3_m(t_end, w_recent, P, sink) if name == 'A3' else M
+    if name == 'E3S':
+        return 0
+    return a3_m(t_end, w_recent, P, sink) if name in ('A3', 'A6b') else M
 
 
 def page_sums(k_pre, v, ids, P):
@@ -106,7 +122,7 @@ def attend(q, ke, ve, scale, kc=None, vc=None, bias=None):
 
 
 class AblationAttention(arms.ArmAttention):
-    """A1, A2, A4, A5 behind the seam; the parent's precompute, `_kv` and dense path are reused unchanged."""
+    """A1, A2, A4, A5, E3S, A6, A6b behind the seam; the parent's precompute, `_kv` and dense path are reused unchanged."""
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
@@ -123,13 +139,20 @@ class AblationAttention(arms.ArmAttention):
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
         ids, tail = pages.layout(T, self.w, self.P, self.sink, device=k.device)
-        _, w = arms._dense(q, k, v, scaling)
+        if self.arm.select == 'q4mix':           # #101: the sink and the tail from the cache, the eligible tokens from q4
+            tok = pages.page_tokens(ids, self.P).flatten()
+            mix = k.to(torch.float32, copy=True)   # a copy even when k is fp32: the cache must not change
+            mix[:, tok] = self.q4[layer][0].index_select(1, tok)
+            _, w = arms._dense(q, mix, v, scaling)
+        else:
+            _, w = arms._dense(q, k, v, scaling)
         w = w.reshape(q.shape[0], T)
         if self.arm.cold == 'subset':
             return self._subset(layer, q, k, v, w, ids, tail, scaling)
         sel = pages.oracle(pages.page_mass(w, ids, self.P), self.M)
         exact = pages.exact_index(T, ids, sel, tail, self.P, self.sink)
         cold = pages.page_tokens(ids[foveated.cold_mask(ids, sel)], self.P).flatten()
+        self.res.selected.setdefault(layer, []).append(ids[sel])
         if self.check:
             check_cover(T, exact, cold)          # A5: the exact set is sink + selected + tail, the rest dropped by design
         ke, ve = k.index_select(1, exact), v.index_select(1, exact)
@@ -176,24 +199,26 @@ def a3_share(selected, t0, P, sink, w_recent):
     return sum(shares) / len(shares)
 
 
-def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None):
-    """Returns (ablation summary, arrays). `small` overrides P / sink / M / steps / w_recent for the CPU tests only."""
+def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, arms=ORDER):
+    """Returns (ablation summary, arrays) for `arms` (after E1, the reference). `small` overrides P / sink / M / steps /
+    w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None)."""
+    names = tuple(arms)
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
     ws, we, steps = row['window_start'], row['window_end'], s['steps']
     if we - ws != steps:
         raise ValueError(f'window [{ws}, {we}) is not {steps} steps')
     kw = dict(P=s['P'], sink=s['sink'], w_recent=s.get('w_recent', w_recent))
     m = {name: budget(name, we, kw['w_recent'], P=s['P'], sink=s['sink'], M=s['M']) for name in ORDER}
-    pre = arms.prefill(model, tokens, ws)
-    e1 = arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], M=s['M'], **kw)
+    pre = ARMS_MOD.prefill(model, tokens, ws)
+    e1 = ARMS_MOD.decode(model, pre, tokens, steps, ARMS_MOD.ARMS['E1'], M=s['M'], **kw)
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share = {}, True, math.nan
-    for name in ORDER:
+    kl, partition, share = {}, True, None
+    for name in names:
         arm, attention = _arm(name)
         try:
-            r = arms.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **kw)
+            r = ARMS_MOD.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **kw)
         except ValueError as e:
             if not str(e).startswith(PARTITION):
                 raise
@@ -206,20 +231,21 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
         del r
     del pre, lp1
-    kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in ORDER])
+    kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
     summary = dict(pool=row['pool'], id=row['id'], window_start=ws, window_end=we,
-                   kl_mean={n: float(kl[i].mean()) for i, n in enumerate(ORDER)},
-                   kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(ORDER)},
+                   kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
+                   kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
-                                   steps=len(n_steps) == len(ORDER) + 1 and all(n == steps for n in n_steps.values()),
+                                   steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
-    arr = dict(kl=kl.numpy(), arms=np.array(ORDER), token_ids=tokens[ws:we].cpu().numpy())
+    arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy())
     return schema.validate_ablation(summary), arr
 
 
-def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None):
-    """Every row in order, skipping questions already written; development only, so always fail-closed."""
+def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, arms=ORDER):
+    """Every row in order, skipping questions already written (a written one must hold every requested arm: arms are
+    never merged into it); development only, so always fail-closed."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / 'STOP').exists():
@@ -228,13 +254,17 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
     for row in rows:
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
+            have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))['kl_mean']
+            if missing := [a for a in arms if a not in have]:
+                raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
+                                 '(write these arms to another --out)')
             continue
         t0 = time.time()
         cuda = torch.cuda.is_available()
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         summary, arr = run_question(model, tokens_of(row), row, w_recent=w_recent, card=card, commit=commit, build=build,
-                                    small=small)
+                                    small=small, arms=arms)
         bad = [k for k, v in summary['invariants'].items() if not v]
         if bad:
             (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
@@ -264,8 +294,10 @@ def select_rows(cen, ids, longest=False):
 # --- the report --------------------------------------------------------------------------------------------------------------
 
 def build_report(rows):
-    """The registered readout per arm against E3 (and E4): n, the median per-question kl_mean ratios, the paired sign test
-    against E3; A3's mean exact share. Refuses an empty set, a failed invariant, a repeated id, or mixed runs."""
+    """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
+    sign test against E3; #101's A6 / A6b sign tests against E3S and A6's ratio to A4; A3's mean exact share. A comparison
+    whose comparator did not run is omitted. Refuses an empty set, a failed invariant, a repeated id, mixed runs or mixed
+    arm sets."""
     if not rows:
         raise ValueError('no ablation summaries')
     for k in ('pool', 'harness_commit', 'card', 'build'):
@@ -277,18 +309,37 @@ def build_report(rows):
     ids = [r['id'] for r in rows]
     if len(set(ids)) != len(ids):
         raise ValueError('a question is counted twice')
+    sets = {tuple(a for a in ORDER if a in r['kl_mean']) for r in rows}
+    if len(sets) > 1:
+        raise ValueError(f'the summaries mix arm sets: {sorted(sets)}')
+    ran = sets.pop()
+
+    def kl(a):
+        return [r['kl_mean'][a] for r in rows]
+
+    def ratio(a, c):
+        return float(np.median([x / y for x, y in zip(kl(a), kl(c), strict=True)]))
+
     out = {}
-    for a in ORDER[1:]:
-        x = [r['kl_mean'][a] for r in rows]
-        out[a] = dict(n=len(rows),
-                      ratio_e3_median=float(np.median([xi / r['kl_mean']['E3'] for xi, r in zip(x, rows, strict=True)])),
-                      ratio_e4_median=float(np.median([xi / r['kl_mean']['E4'] for xi, r in zip(x, rows, strict=True)])),
-                      sign_e3=sign_test(x, [r['kl_mean']['E3'] for r in rows]))
-    return dict(n=len(rows), ids=ids, pool=rows[0]['pool'], harness_commit=rows[0]['harness_commit'], card=rows[0]['card'],
-                build=rows[0]['build'], arms=out, a3_share_mean=float(np.mean([r['a3_share'] for r in rows])),
-                a3_M={r['id']: r['a3_M'] for r in rows},
-                note='development rows only, exploratory (#99); KL ratios are per-question kl_mean ratios, medians by '
-                     'numpy.median; the sign test is report.sign_test against E3')
+    for a in ran:
+        if a == 'E3':
+            continue
+        e = dict(n=len(rows))
+        for c in ('E3', 'E4', *(('A4',) if a == 'A6' else ())):
+            if c in ran:
+                e[f'ratio_{c.lower()}_median'] = ratio(a, c)
+        if 'E3' in ran:
+            e['sign_e3'] = sign_test(kl(a), kl('E3'))
+        if a in ('A6', 'A6b') and 'E3S' in ran:
+            e['sign_e3s'] = sign_test(kl(a), kl('E3S'))
+        out[a] = e
+    rep = dict(n=len(rows), ids=ids, pool=rows[0]['pool'], harness_commit=rows[0]['harness_commit'], card=rows[0]['card'],
+               build=rows[0]['build'], arms=out, a3_M={r['id']: r['a3_M'] for r in rows},
+               note='development rows only, exploratory (#99, #101); KL ratios are per-question kl_mean ratios, medians by '
+                    'numpy.median; the sign tests are report.sign_test against E3, and for A6 / A6b also against E3S')
+    if 'A3' in ran:
+        rep['a3_share_mean'] = float(np.mean([r['a3_share'] for r in rows]))
+    return rep
 
 
 def write_report(src, out):
@@ -302,17 +353,41 @@ def write_report(src, out):
 
 def table(rep):
     # sign_test's `outcome` is G2's gate vocabulary; this reading is exploratory, so the table prints wins, losses and p only
+    def f(x, spec):
+        return '-' if x is None else format(x, spec)
+
     lines = [f"ablation readout (exploratory, development rows): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
-             f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8}"]
+             f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8}  (sign test vs E3)"]
     for a, r in rep['arms'].items():
-        st = r['sign_e3']
-        lines.append(f"{a:<4} {r['n']:>3} {r['ratio_e3_median']:>10.3f} {r['ratio_e4_median']:>10.3f} {st['wins']:>5} "
-                     f"{st['losses']:>6} {st['p']:>8.4f}")
-    lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
+        st = r.get('sign_e3', {})
+        lines.append(f"{a:<4} {r['n']:>3} {f(r.get('ratio_e3_median'), '>10.3f')} {f(r.get('ratio_e4_median'), '>10.3f')} "
+                     f"{f(st.get('wins'), '>5')} {f(st.get('losses'), '>6')} {f(st.get('p'), '>8.4f')}")
+    for a in ('A6', 'A6b'):
+        r = rep['arms'].get(a, {})
+        if 'sign_e3s' in r:
+            st = r['sign_e3s']
+            lines.append(f"{a} vs E3S: {st['wins']} wins, {st['losses']} losses, {st['ties']} ties, p {st['p']:.4f}")
+        if 'ratio_a4_median' in r:
+            lines.append(f"{a} / A4 median KL ratio: {r['ratio_a4_median']:.3f}")
+    if 'a3_share_mean' in rep:
+        lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
+    lines.append(f'#101 reading rules (context, not a gate): A6 wins >= {A6_WINS} of {A6_ROWS} against E3S -> the q4-shadow + '
+                 f'bf16 refine is the redesign; A6 within {A6_NEAR_A4}x of A4 (median) -> the q4 selector is near-oracle; '
+                 'A6 loses against E3S -> the A4 gain came from the oracle or the bf16 sink and tail')
     return '\n'.join(lines)
 
 
 # --- the command line --------------------------------------------------------------------------------------------------------
+
+def _arms(text):
+    """--arms: a non-empty comma list of known arms, returned in ORDER."""
+    names = [x for x in text.split(',') if x]
+    bad = [x for x in names if x not in ORDER]
+    if not names or bad:
+        raise argparse.ArgumentTypeError(f"{text!r}: unknown {bad or 'none given'}; want a non-empty comma list of "
+                                         f"{','.join(ORDER)}")
+    return tuple(a for a in ORDER if a in names)
+
 
 def parse_args(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -325,6 +400,8 @@ def parse_args(argv=None):
     a.add_argument('--ids', nargs='+', default=list(REGISTERED_IDS), help='bare census ids; default: the 18 registered')
     a.add_argument('--limit', type=int)
     a.add_argument('--longest', action='store_true', help='only the id with the largest census window end (the smoke)')
+    a.add_argument('--arms', type=_arms, default=ORDER, help=f"comma-separated, of {','.join(ORDER)} (default: all); E1 "
+                   'always runs as the reference')
     a.add_argument('--device', default='cuda')
     args = a.parse_args(argv)
     if not args.report and (missing := [f'--{k}' for k in ('model', 'census', 'card', 'commit') if getattr(args, k) is None]):
@@ -349,7 +426,7 @@ def main(argv=None):
     model = load_model(args.model, args.device)
     try:
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
-            build=f'{BUILD_LABEL} · {args.card}')
+            build=f'{BUILD_LABEL} · {args.card}', arms=args.arms)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e

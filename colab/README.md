@@ -208,3 +208,28 @@ readout says "selected share"; the selected pages alone are `a3_share` less (sin
 | ablation | 345 s per question for 7 arms ≈ 49 s per arm; 8 arms × 18 = 118 min × 1.25 | 150 |
 
 `max_minutes` 240; `max_cu` 10.92 = 2.73 × 240 / 60.
+
+### The q4-shadow selector arms (#101)
+
+Three arms added behind the same seam, on the same 18 rows, E1 the reference:
+- **E3S:** A4 at M = 0. The sink and the tail stay bf16, and every eligible token comes from the q4_0 shadow. It is E3 with only the sink and tail kept exact, so it isolates that difference.
+- **A6:** A4, except that the top-M pages are chosen by page mass of attention against the q4 mix. In that mix the sink and the tail come from the cache and the eligible tokens from the shadow. The selected pages are then re-read in bf16, as in A4. P 64, M 32.
+- **A6b:** A6 at A3's per-question budget.
+
+**Cutting the arms.** Set `"ARMS": "E3,E4,A4,E3S,A6,A6b"` in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
+- E1 always runs, as the reference.
+- A question already written without a requested arm is refused, not merged. Write a new arm set to a fresh output folder.
+
+**The summary.** A summary holds only the arms that ran. `a3_M` is always recorded, and `a3_share` is `null` unless A3 ran.
+
+**The report.**
+- An arm that did not run is skipped, and a ratio whose comparator did not run is omitted. A folder with mixed arm sets is refused.
+- It adds the sign tests of A6 and A6b against E3S, and A6's median KL ratio to A4.
+- #101's reading rules (≥ 13 wins of 18 against E3S; within 1.25× of A4) are printed as context, never as a gate.
+
+**Time estimate.**
+- Measured on the #99 L4 run: `ablation olympiadbench-2152 T=34353 seconds=420.6 peak_gb=15.60` for 8 decodes (E1 + 7 arms). That is about 52.6 s per decode at T 34K.
+- For `ARMS=E3,E4,A4,E3S,A6,A6b`: 7 decodes (E1 + 6 arms) ≈ 368 s per question. 18 questions ≈ 110 min.
+- This assumes A6's selection pass costs the same as the oracle's dense pass. Each is one extra dense attention per layer per step; A6 also builds a fp32 copy of K with the eligible rows taken from the shadow.
+- On the CPU tiny model (T 4,064, P 64, M 32, best of 3), A6 took 1.06× A4's time and E3S 1.00×.
+- Within the `ablation` stage's 150-minute budget.

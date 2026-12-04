@@ -309,7 +309,7 @@ ablation-smoke)   # #99: every ablation arm on the longest registered row (by it
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
-    --model "$(model)" --out $O/ablation --longest
+    --model "$(model)" --out $O/ablation --longest ${ARMS:+--arms "$ARMS"}
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 ablation)   # #99: all 18 registered rows in this stage's own folder, fail-closed and resumable, then the readout (CPU)
@@ -317,7 +317,7 @@ ablation)   # #99: all 18 registered rows in this stage's own folder, fail-close
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-dev/census/olympiadbench-dev.json --card $CARD --commit $COMMIT \
-    --model "$(model)" --out $O/ablation
+    --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
