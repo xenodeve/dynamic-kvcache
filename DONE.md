@@ -6,6 +6,31 @@
 
 ---
 
+## Long-context development rows (LongBench v2), chunked replay prefill and the #108 verdict, PR 1 of 2 (2026-12-04), branch `feat/108-long-context`
+
+**Goal:** #108. A12 is settled, but its page-cache size C is not. Misses grow with T, and the VRAM claim is made at long context. This PR builds the pipeline to measure A12 vs E3S, and the LRU misses over a C grid, on development rows at T 64K–131K. The pilot measures the natural thinking length before `CAP_LONG` is set in PR 2.
+
+**Shipped:**
+- **The `longbench2` pool:**
+  - `zai-org/LongBench-v2` at 2b48e494, split 257 dev / 246 held-out (only `_id` was read);
+  - development rows only, and a spy test shows held-out rows are never tokenized;
+  - LongBench's official 0-shot template, pinned at THUDM/LongBench 2e00731f, with thinking on;
+  - the context middle-truncated in tokens to prompt targets of 72K and 118K.
+- **Census gate:** a row also needs `think_end − n_prompt ≥ WINDOW`. The bins are context [64K, 96K) and decision [120K, 131,072], and the first 9 gated rows of each bin in hash order are registered.
+- **Chunked replay prefill:** above t0 49,152, in 2,048-token chunks. Below that, the one-shot path is byte-identical.
+- **`CACHE_C`:** adds 160, 192 and 224.
+- **The #108 verdict:** the smallest C on the decision bin where misses are ≤ 5.05 q8_0 pages and `vram_frac` at the row's own T is < 0.28125, provided A12 wins against E3S on ≥ 13 rows.
+- **Colab:** stages `gen-long-pilot`, `gen-long-118` and `gen-long-72` (`CAP_LONG` required, no default), `census-long`, `ablation-long-smoke` and `ablation-long`, with A100 plans that each fit one session.
+
+**Validation:** red then green for each part.
+- **Locks:** every lock holds, and `LOCKS_108` pins A6q and A11-A14.
+- **Chunked prefill:** matches the one-shot prefill within 1.25e-5 on the tiny model. A spy shows rows below the threshold take the one-shot path.
+- **Mutants killed:** the verdict reading 128K, the largest C chosen, all rows used instead of the decision bin, among others.
+- **Review:** independent; its should-fixes land as follow-up commits.
+- **Checks:** ruff, `pytest -q tests/cpu`, check-docs and `bash -n`.
+
+---
+
 ## The q8_0 refine, 3- / 4-bit KIVI shadows A11-A14, A6q and the E1b noise floor (2026-12-04), branch `feat/105-q8-refine`
 
 **Goal:** #105. #103's run found that V at 2 bits is the main error, and that bf16 refine and cache pages are too large for q4 VRAM. So refine and cache the selected pages at q8_0, which brings G1 back to the registered 5.05, and sweep the K and V bits.
