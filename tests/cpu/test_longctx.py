@@ -230,3 +230,81 @@ def test_generate_and_census_leave_the_long_pool_to_longctx():
         with pytest.raises(SystemExit):
             main(['--pool', 'longbench2', '--half', 'dev', '--out', 'x', '--gen', 'y', '--batch-size', '1', '--card', 'c'])
 
+
+
+# --- the census ---------------------------------------------------------------------------------------------------------------
+
+THINK = 7
+
+
+def rec(qid, rank, target, think, *, finish='stop', loop=False, extra=10):
+    """A generation record of `target` prompt tokens whose </think> is `think` tokens into the generation (None: none)."""
+    te = None if think is None else target + think
+    n_gen = (think or 0) + extra
+    return dict(pool='longbench2', id=qid, half='dev', rank=rank, n_prompt=target, n_gen=n_gen, finish_kind=finish,
+                think_end=te, repeat_cycle=loop, loop_at=None, batch=rank, batch_size=1, seed=1, card='A100', build='b',
+                seconds=1.0, tok=f'gen/tok/longbench2-{qid}.npy', hf_rev='r', dataset_rev=LONGBENCH2[2],
+                transformers='t', think_id=THINK)
+
+
+def tokens(r):
+    import numpy as np
+    t = np.zeros(r['n_prompt'] + r['n_gen'], dtype=np.int32)
+    if r['think_end'] is not None:
+        t[r['think_end']] = THINK
+    return t
+
+
+@pytest.mark.parametrize('T,want', [(63_999, None), (64_000, 'context'), (95_999, 'context'), (96_000, None),
+                                    (119_999, None), (120_000, 'decision'), (131_072, 'decision'), (131_073, None)])
+def test_the_bin_edges(T, want):
+    assert LC.long_bin(T) == want
+
+
+def test_the_gate_needs_the_exercised_conditions_and_the_whole_window_in_the_generation():
+    assert LC.gated(rec('a', 0, 118_000, 512))
+    assert not LC.gated(rec('a', 0, 118_000, 511))                      # the window would reach into the prompt
+    assert not LC.gated(rec('a', 0, 118_000, 5_000, finish='length'))
+    assert not LC.gated(rec('a', 0, 118_000, 5_000, loop=True))
+    assert not LC.gated(rec('a', 0, 118_000, None))
+
+
+def _census(by_target):
+    return LC.build_census(by_target, tokens)
+
+
+def test_the_registered_rows_are_the_first_9_gated_rows_of_each_bin_in_hash_order():
+    dec = [rec(f'd{i}', i, 118_000, 2_000 + i) for i in range(12)]
+    dec[1] = rec('d1', 1, 118_000, 300)                                 # window in the prompt: not gated
+    dec[3] = rec('d3', 3, 118_000, 1_000)                               # T 119,000: outside both bins
+    dec[4] = rec('d4', 4, 118_000, 5_000, finish='length')
+    ctx = [rec(f'c{i}', i, 72_000, 600 + i) for i in range(11)]
+    ctx[0] = rec('c0', 0, 72_000, 24_000)                               # T 96,000: outside both bins
+    cen = _census({118_000: dec, 72_000: ctx})
+    want_dec = ['d0', 'd2'] + [f'd{i}' for i in range(5, 12)]
+    want_ctx = [f'c{i}' for i in range(1, 10)]
+    assert cen['gate_ids'] == want_dec + want_ctx
+    by = {r['id']: r for r in cen['rows']}
+    assert by['d1']['stratum'] != 'gate' and by['d1']['window_start'] is None
+    assert by['d0']['stratum'] == 'gate' and (by['d0']['window_start'], by['d0']['window_end']) == (119_488, 120_000)
+    assert cen['w_recent'] == 1024 and cen['decision'] == 'long'
+    from phase1a import schema
+    schema.validate_census(cen)
+
+
+def test_a_row_in_the_other_targets_bin_is_not_registered():
+    ctx = [rec('c0', 0, 72_000, 50_000)]                                # T 122,000: the decision bin, from the 72K target
+    cen = _census({72_000: ctx, 118_000: [rec('d0', 0, 118_000, 2_500)]})
+    assert cen['gate_ids'] == ['d0']
+
+
+def test_a_gap_in_a_targets_hash_order_or_a_prompt_off_its_target_is_refused():
+    with pytest.raises(ValueError, match='gap'):
+        _census({118_000: [rec('d0', 0, 118_000, 2_000), rec('d2', 2, 118_000, 2_000)]})
+    with pytest.raises(ValueError, match='target'):
+        _census({118_000: [rec('d0', 0, 117_999, 2_000)]})
+
+
+def test_fewer_than_9_in_a_bin_registers_what_there_is_and_says_so():
+    cen = _census({118_000: [rec('d0', 0, 118_000, 2_000)], 72_000: []})
+    assert cen['gate_ids'] == ['d0'] and 'decision 1 of 9' in cen['reason'] and 'context 0 of 9' in cen['reason']
