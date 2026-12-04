@@ -126,7 +126,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E3S,E1b,A12"
+    "ARMS": "E3S,E1b,A12",
+    "CAP_LONG": "25000"
    }
   },
   {
@@ -141,7 +142,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E3S,E1b,A12"
+    "ARMS": "E3S,E1b,A12",
+    "CAP_LONG": "25000"
    },
    "setup": true
   },
@@ -157,7 +159,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E3S,E1b,A12"
+    "ARMS": "E3S,E1b,A12",
+    "CAP_LONG": "25000"
    }
   }
  ]
