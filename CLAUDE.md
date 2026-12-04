@@ -65,6 +65,7 @@ build step. A new check goes into `.github/workflows/t4-verify.yml` and `.claude
 and `tasklist` (§6). Before any live run: the nine-item test report (§5). Every result carries its build label (§7).
 Every Colab session follows `docs/agents/colab.md` (MIP's Colab rules copied verbatim, plus DKV's: race every account, #80).
 Delete data that is no longer needed periodically, and at once under 40 GB free (`docs/agents/research.md` §6, #95).
+Stop a plan at once when it clearly will not meet its goal, then fix the root cause; never run on to the end (§10, #97).
 
 ## Routing — `using-t4` is the standing default
 
