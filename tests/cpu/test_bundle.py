@@ -29,17 +29,22 @@ A100_STAGES = HEAD + ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-
 L4_STAGES = HEAD + ('replay-dev', 'dev-read', 'replay-heldout', 'report', 'reread')
 # #99: the root-cause ablation on an L4, from the A100's development packs; no smoke of the run's own (it generates)
 ABL_STAGES = HEAD[:2] + ('ablation-smoke', 'ablation')
-STAGES = A100_STAGES + L4_STAGES[len(HEAD):] + ABL_STAGES[2:]
+# #108: the long-context pilot, then generation, census and the ablation on an A100 80 GB, each plan its own session
+LONG_PILOT_STAGES = HEAD[:2] + ('gen-long-pilot',)
+LONG_STAGES = HEAD[:2] + ('gen-long', 'census-long', 'ablation-long-smoke', 'ablation-long')
+STAGES = A100_STAGES + L4_STAGES[len(HEAD):] + ABL_STAGES[2:] + LONG_PILOT_STAGES[2:] + LONG_STAGES[2:]
 # #91 review: the L4 smoke runs alone first, so its long-trace replay peak is read before any A100 time is spent
 PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3],
-         'plan-ablation.json': ABL_STAGES}
+         'plan-ablation.json': ABL_STAGES, 'plan-long-pilot.json': LONG_PILOT_STAGES, 'plan-long.json': LONG_STAGES}
 # #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
 # reversed); a dev-read STOP still blocks the held-out replay.
 NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
          'census-dev': {'cont-dev'}, 'gen-heldout': {'census-dev'}, 'cont-heldout': {'gen-heldout'},
          'census-heldout': {'cont-heldout'}, 'replay-dev': {'census-dev'}, 'dev-read': {'replay-dev'},
          'replay-heldout': {'census-heldout', 'replay-dev', 'dev-read'}, 'report': {'replay-heldout'}, 'reread': {'report'},
-         'ablation-smoke': {'setup', 'census-dev'}, 'ablation': {'ablation-smoke'}}
+         'ablation-smoke': {'setup', 'census-dev'}, 'ablation': {'ablation-smoke'},
+         'gen-long-pilot': {'setup'}, 'gen-long': {'setup'}, 'census-long': {'gen-long'},
+         'ablation-long-smoke': {'setup', 'census-long'}, 'ablation-long': {'ablation-long-smoke'}}
 
 
 def _git(cwd, *args):
@@ -126,11 +131,17 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
     assert plan['max_cu'] >= plan['rate_guess'] * plan['max_minutes'] / 60 - 0.05
 
 
+# #108: batch 6 at 118K prompt tokens (generate.cont_batch_fits allows 8 on 80 GiB; 6 leaves the DeltaNet states and the
+# allocator slack room); LONGBENCH makes setup assert LongBench v2; ARMS is read by the two ablation-long stages only
+LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='stage', LONGBENCH='1', ARMS='E3S,E1b,A12')
+
+
 @pytest.mark.parametrize('name, gpu, env, rate', [
     ('plan-a100.json', 'A100', dict(CARD='A100', BATCH='40', CONT_BATCH='16', MIN_MIB='70000', FIT='stage'), 13.1),
     ('plan-l4.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
-    ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73)])
+    ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
+    ('plan-long-pilot.json', 'A100', LONG_ENV, 13.1), ('plan-long.json', 'A100', LONG_ENV, 13.1)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -270,7 +281,8 @@ def test_slice_6_keeps_its_commit_check_and_slice_5_its_fresh_restart():
 
 def test_resumable_stages_follow_the_stage_order():
     assert B.RESUMABLE == ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev',
-                           'dev-read', 'replay-heldout', 'report', 'reread', 'ablation-smoke', 'ablation')
+                           'dev-read', 'replay-heldout', 'report', 'reread', 'ablation-smoke', 'ablation', 'gen-long-pilot',
+                           'gen-long', 'census-long', 'ablation-long-smoke', 'ablation-long')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
@@ -1268,3 +1280,46 @@ def test_the_105_readme_scopes_e1b_and_names_the_103_reread_commit():
     for want in ('within-session', 'same prefill', 'same process', 'cross-session', '2846'):
         assert want in e1b, want                       # a 0 floor does not clear #103's cross-session drift on row 2846
     assert '411d107' in sec and "#103's" in sec        # #103's summaries fail the new CACHE_C schema: re-read at 411d107
+
+
+# --- #108: the long-context stages --------------------------------------------------------------------------------------------
+
+def test_gen_long_refuses_an_unset_or_empty_cap_long_before_anything_runs():
+    body = [ln.strip() for ln in _branch('gen-long').splitlines() if ln.strip() and not ln.strip().startswith('#')]
+    assert body[0].startswith('CAP_LONG=${CAP_LONG:?')                  # ':?' refuses unset and empty alike, exit 1
+    assert '--cap-long $CAP_LONG' in _joined('gen-long')
+    for name in ('plan-long.json', 'plan-long-pilot.json'):
+        assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])   # PR 1: set from the pilot, later
+
+
+def test_the_long_generation_stages_call_longctx_with_the_cards_memory():
+    for stage, sub in (('gen-long-pilot', 'pilot'), ('gen-long', 'gen')):
+        b = _joined(stage)
+        assert f'$LONGCTX {sub} --model "$(model)" --out $O --batch-size $BATCH --card $CARD' in b
+        assert '--card-gib $(card_gib)' in b and 'kernels_rec' in b
+    assert '$LONGCTX census --gen-long $OUT/gen-long --out $O/census' in _joined('census-long')
+
+
+def test_the_long_ablation_reads_the_long_census_ids_and_the_arms():
+    for stage in ('ablation-long-smoke', 'ablation-long'):
+        b = _joined(stage)
+        assert '--census $OUT/census-long/census/longbench2-dev.json --census-ids' in b
+        assert '${ARMS:+--arms "$ARMS"}' in b and 'commit_once' in b
+    assert '--longest' in _joined('ablation-long-smoke') and '--longest' not in _joined('ablation-long')
+    assert '$ABLATION --report $O/ablation --out $O/report' in _joined('ablation-long')
+
+
+def test_setup_asserts_longbench_only_when_the_plan_sets_it():
+    assert _joined('setup').count('${LONGBENCH:+--long}') == 2              # the first try and the torch-fallback retry
+    for name in PLANS:
+        assert all(('LONGBENCH' in s['env']) == name.startswith('plan-long') for s in _plan(name)['stages'])
+
+
+@pytest.mark.parametrize('name, budgets, minutes, cu', [
+    ('plan-long-pilot.json', dict(preflight=5, setup=60, **{'gen-long-pilot': 45}), 120, 26.2),
+    ('plan-long.json', dict(preflight=5, setup=60, **{'gen-long': 300, 'census-long': 5, 'ablation-long-smoke': 20,
+                                                      'ablation-long': 120}), 520, 113.54)])
+def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes, cu):
+    plan = _plan(name)
+    assert {s['name']: s['budget_min'] for s in plan['stages']} == budgets
+    assert plan['max_minutes'] == minutes == sum(budgets.values()) + B.MARGIN_MIN and plan['max_cu'] == cu

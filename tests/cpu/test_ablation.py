@@ -1883,3 +1883,17 @@ def test_the_misses_leave_out_step_0_end_to_end(tmp_path, capsys):
                             sel_A12=np.tile(np.arange(32, dtype=np.int16), (2, 2, 1)))
     rep = ablation.write_report(d, tmp_path / 'r')
     assert rep['verdict_108']['decision'][48]['misses_median'] == 0.0 and rep['verdict_108']['design_c'] == 48
+
+
+def test_the_cli_takes_the_ids_from_the_census_gate_list_with_census_ids(tmp_path, monkeypatch):
+    cen = dict(_census([_row(100, 612, '2152'), _row(900, 1412, '2361'), _row(300, 812, '7')]), gate_ids=['2361', '2152'])
+    (tmp_path / 'c.json').write_text(json.dumps(cen))
+    seen = {}
+    monkeypatch.setattr(ablation, 'load_model', lambda path, device: None)
+    monkeypatch.setattr(ablation, 'run', lambda model, rows, tokens_of, out, **kw: seen.update(rows=[r['id'] for r in rows]))
+    argv = ['--model', 'm', '--census', str(tmp_path / 'c.json'), '--out', str(tmp_path / 'o'), '--card', 'A100', '--commit',
+            'abc', '--census-ids']
+    assert ablation.main(argv) == 0 and seen['rows'] == ['2361', '2152']
+    assert ablation.main(argv + ['--longest']) == 0 and seen['rows'] == ['2361']
+    with pytest.raises(SystemExit):
+        ablation.parse_args(argv + ['--ids', '2152'])                    # one source of ids

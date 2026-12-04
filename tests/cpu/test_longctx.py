@@ -1,4 +1,7 @@
 """#108: the long-context pool (LongBench v2 at 72K / 118K prompt tokens), its census, and its generation stages."""
+import re
+
+import numpy as np
 import pytest
 
 from phase1a import longctx as LC
@@ -113,16 +116,10 @@ class Tok:
     def __call__(self, text, add_special_tokens=False, split_special_tokens=False):
         assert add_special_tokens is False
         self.texts.append(text)
-        ids, i = [], 0
-        while i < len(text):
-            hit = next((t for t in self.added if text.startswith(t, i)
-                        and not (split_special_tokens and t in self.special)), None)
-            if hit:
-                ids.append(self.added[hit])
-                i += len(hit)
-            else:
-                ids.append(100 + ord(text[i]))
-                i += 1
+        keep = [t for t in self.added if not (split_special_tokens and t in self.special)]
+        ids = []
+        for part in re.split('(' + '|'.join(map(re.escape, keep)) + ')', text):
+            ids += [self.added[part]] if part in keep else [100 + ord(c) for c in part]
         return {'input_ids': ids}
 
     def convert_tokens_to_ids(self, t):
@@ -248,7 +245,6 @@ def rec(qid, rank, target, think, *, finish='stop', loop=False, extra=10):
 
 
 def tokens(r):
-    import numpy as np
     t = np.zeros(r['n_prompt'] + r['n_gen'], dtype=np.int32)
     if r['think_end'] is not None:
         t[r['think_end']] = THINK
@@ -308,3 +304,128 @@ def test_a_gap_in_a_targets_hash_order_or_a_prompt_off_its_target_is_refused():
 def test_fewer_than_9_in_a_bin_registers_what_there_is_and_says_so():
     cen = _census({118_000: [rec('d0', 0, 118_000, 2_000)], 72_000: []})
     assert cen['gate_ids'] == ['d0'] and 'decision 1 of 9' in cen['reason'] and 'context 0 of 9' in cen['reason']
+
+
+# --- the generation stages (#108 part 5) --------------------------------------------------------------------------------------
+
+class GenModel:
+    class generation_config:
+        eos_token_id = 2
+
+
+class GenTok(Tok):
+    eos_token_id, pad_token_id = 2, 0
+
+    def convert_tokens_to_ids(self, t):
+        return {'</think>': THINK}[t]
+
+
+def doc_for(target):
+    """A document long enough for `target` and short of the next one (the Tok is one id per character)."""
+    return 'x' * (target + 500)
+
+
+def fake_generate(think_of, calls):
+    """A batch_generate stand-in: row with prompt length n gets `think_of[id]` tokens of thought, </think>, an answer, EOS;
+    None: capped inside <think>. Records (ids by prompt, gc.max_new_tokens, gc.prefill_chunk_size)."""
+    def gen(model, prompts, gc):
+        calls.append((len(prompts), gc.max_new_tokens, gc.prefill_chunk_size, [len(p) for p in prompts]))
+        out = []
+        for p in prompts:
+            k = think_of[p[-1]]                           # the row's tag: its last prompt id (see gen_env)
+            fill = np.random.default_rng(p[-1]).integers(20, 60_000, size=gc.max_new_tokens if k is None else k).tolist()
+            out.append(fill if k is None else fill + [THINK, 6, 2])      # random ids: no loop for first_loop to find
+        return out
+    return gen
+
+
+def tagged(rows_spec):
+    """[(id, target, think)] -> load_dev-shaped rows and {tag: think}; each row's prompt ends in a unique tag id."""
+    rows, think_of = [], {}
+    for qid, target, think in rows_spec:
+        rows.append((qid, item(qid, ctx=doc_for(target))))
+        think_of[qid] = think
+    return rows, think_of
+
+
+@pytest.fixture
+def gen_env(monkeypatch):
+    """generate.batch_generate faked; each prompt's last id is replaced by a per-row tag the fake reads its think length from."""
+    from phase1a import generate
+    calls, state = [], {}
+
+    def run(rows_spec):
+        rows, think_of = tagged(rows_spec)
+        tags = {qid: 10_000 + j for j, (qid, _, _) in enumerate(rows_spec)}
+        real = LC.long_prompts
+
+        def long_prompts(tok, rows_, log=print, targets=LONG_TARGETS):
+            for qid, t, ids in real(tok, rows_, log=log, targets=targets):
+                yield qid, t, ids[:-1] + [tags[qid]]
+        monkeypatch.setattr(LC, 'long_prompts', long_prompts)
+        monkeypatch.setattr(generate, 'batch_generate',
+                            fake_generate({tags[q]: k for q, k in think_of.items()}, calls))
+        state['rows'] = rows
+        return rows
+    return run, calls
+
+
+def test_the_pilot_generates_the_first_6_rows_at_118k_with_the_cap_to_131072_and_prints_its_summary(gen_env, tmp_path, capsys):
+    run, calls = gen_env
+    spec = [('a', 118_000, 3_000), ('b', 72_000, 1_000), ('c', 118_000, 200), ('d', 118_000, None),
+            ('e', 118_000, 9_000), ('f', 118_000, 1_200), ('g', 118_000, 2_100), ('h', 118_000, 2_200)]
+    rows = run(spec)
+    recs = LC.run_pilot(GenModel(), GenTok(), rows, out=tmp_path, batch_size=6, card='A100')
+    assert [r['id'] for r in recs] == ['a', 'c', 'd', 'e', 'f', 'g']                 # 6 rows of the 118K target, hash order
+    assert calls == [(6, 131_072 - 118_000, LC.GEN_PREFILL_CHUNK, [118_000] * 6)]
+    out = capsys.readouterr().out
+    assert "a n_prompt 118000 think 3000 finish stop loop no gate yes bin decision" in out
+    assert "c n_prompt 118000 think 200 finish stop loop no gate no bin -" in out      # the window reaches the prompt
+    assert "d n_prompt 118000 think capped finish length loop no gate no bin -" in out
+    assert "gate rate 4 / 6; think length median 2100, max 9000 (of 5 rows that closed </think>)" in out
+    assert (tmp_path / 'pilot-summary.txt').read_text(encoding='utf-8').strip().splitlines()[-1] in out
+
+
+def test_gen_runs_each_target_until_9_gated_rows_land_in_its_bin_with_the_cap_long_bound(gen_env, tmp_path):
+    run, calls = gen_env
+    dec = [(f'd{i}', 118_000, 300 if i == 1 else 2_500) for i in range(14)]          # d1 not gated
+    ctx = [(f'c{i}', 72_000, 1_000) for i in range(12)]
+    rows = run(dec + ctx)
+    LC.run_gen(GenModel(), GenTok(), rows, out=tmp_path, batch_size=2, card='A100', cap_long=20_000)
+    got = {t: [r['id'] for r in LC.read_target(tmp_path, t)] for t in LONG_TARGETS}
+    assert got[118_000] == [f'd{i}' for i in range(10)]                               # 9 gated in the decision bin
+    assert got[72_000] == [f'c{i}' for i in range(10)]                                # 5 batches of 2: the 9th lands in the 5th
+    assert {c[1] for c in calls if c[3][0] == 118_000} == {131_072 - 118_000}         # min(CAP_LONG, 131,072 - n_prompt)
+    assert {c[1] for c in calls if c[3][0] == 72_000} == {20_000}
+    cen = LC.build_census({t: LC.read_target(tmp_path, t) for t in LONG_TARGETS}, lambda r: np.load(r['tok']))
+    assert len(cen['gate_ids']) == 18
+
+
+def test_gen_refuses_a_missing_or_empty_cap_long_before_any_model_load(tmp_path):
+    loaded = []
+    base = ['gen', '--model', 'm', '--out', str(tmp_path), '--card', 'A100', '--batch-size', '2']
+    for extra in ([], ['--cap-long', ''], ['--cap-long', '0']):
+        with pytest.raises(SystemExit) as e:
+            LC.main(base + extra, load_model=lambda *a: loaded.append(1))
+        assert e.value.code not in (0, None)
+    assert loaded == []
+
+
+def test_gen_refuses_a_batch_whose_derived_peak_does_not_fit_the_card(tmp_path):
+    loaded = []
+    argv = ['gen', '--model', 'm', '--out', str(tmp_path), '--card', 'A100', '--batch-size', '12', '--cap-long', '9000',
+            '--card-gib', '80']
+    with pytest.raises(SystemExit, match='does not fit'):
+        LC.main(argv, load_model=lambda *a: loaded.append(1) or (GenModel(), GenTok()), loader=lambda *a: fixture_rows(),
+                weights_bytes=lambda m: 8 * 2 ** 30)
+
+
+def test_the_census_cli_writes_the_long_census(gen_env, tmp_path, capsys):
+    run, _ = gen_env
+    rows = run([(f'd{i}', 118_000, 2_500) for i in range(9)])
+    LC.run_gen(GenModel(), GenTok(), rows, out=tmp_path / 'gen-long', batch_size=3, card='A100', cap_long=5_000)
+    assert LC.main(['census', '--gen-long', str(tmp_path / 'gen-long'), '--out', str(tmp_path / 'census')]) == 0
+    import json
+    cen = json.loads((tmp_path / 'census' / 'longbench2-dev.json').read_text(encoding='utf-8'))
+    assert cen['gate_ids'] == [f'd{i}' for i in range(9)] and cen['decision'] == 'long'
+    assert 'decision 9 of 9' in capsys.readouterr().out
