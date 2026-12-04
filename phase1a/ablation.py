@@ -72,8 +72,9 @@ ABL = {a.name: a for a in (
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
+T_128K = 2 ** 17                                  # Amendment 2: vram_frac extrapolated to T 131,072
 # #101's reading rules, printed as context with the readout, never a gate
-A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25
+A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25         # A6_WINS is Amendment 2's sign-test bar for every arm
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -100,17 +101,21 @@ def shadow(x, kind):
     return qdq(x, kind)
 
 
-def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent):
-    """Resident KV bits / (16·T) at the row's T, K and V alike (#101: DKV's target is below q4 KV, E3's 4.5 / 16).
+def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
+    """Resident KV bits / (16·T') at T' = `at` (default the row's T), K and V alike (#101: DKV's target is below q4 KV,
+    E3's 4.5 / 16). The row's layout fixes the bf16 part: sink + tail = T - eligible(T) tokens and the m·P staging stay as
+    at the row's T; at T' only the variable part grows, eligible = T' - (sink + tail) (Amendment 2's 128K extrapolation).
     - An arm that reads its resident cache for every token (dense, oracle, axis1; E1-E7, A1, A2, A3, A5): all T tokens at
       its kv format's bits (bf16 16, q8_0 8.5, q4_0 4.5).
     - The oracle at m > 0 on top of a shadow (A4): every exact key stays resident for the oracle, so it is not tierable:
       1 + eligible·b_shadow / (16·T).
     - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + 16·m·P) / (16·T); m·P is
       the bf16 staging of the selected pages. A8 keeps its shadow resident to select, so it equals A7.
-    eligible = pages.layout's eligible pages · P; sink + tail = T - eligible; m the arm's budget."""
+    eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
-    eligible = (max(first, (T - w_recent) // P) - first) * P
+    exact = T - (max(first, (T - w_recent) // P) - first) * P      # the row's sink + tail tokens
+    T = T if at is None else at
+    eligible = T - exact
     arm = _arm(name)[0]
     shadow_kind = getattr(arm, 'shadow', None)
     if shadow_kind is None:
@@ -286,6 +291,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
                    vram_frac={n: float(vram_frac(n, we, m[n], **kw)) for n in names},
+                   vram_frac_128k={n: float(vram_frac(n, we, m[n], **kw, at=T_128K)) for n in names},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -413,8 +419,10 @@ def build_report(rows):
                     'M > 0 also against E3S; vram_frac is resident KV bits / (16·T), ablation.vram_frac')
     rep['vram'] = {}
     for a in ran:
-        med = _median([r['vram_frac'][a] for r in rows])
-        rep['vram'][a] = dict(median=med, below_q4=med < Q4_FRAC)
+        v = [r['vram_frac'][a] for r in rows]
+        rep['vram'][a] = dict(median=_median(v), max=max(v), median_128k=_median([r['vram_frac_128k'][a] for r in rows]),
+                              below_q4=max(v) < Q4_FRAC)      # Amendment 2: on every row
+    rep['verdict'] = verdict(rows, ran)
     if dropped:
         rep['dropped'] = dropped
     if 'A3' in ran:
@@ -427,6 +435,26 @@ def build_report(rows):
     if churn:
         rep['churn'] = churn
     return rep
+
+
+def verdict(rows, ran):
+    """#101 Amendment 2, and nothing else: for every arm that ran except E3S (the comparator), (1) vram_frac < E3's
+    0.28125 on every row (the max over rows), (2) wins against E3S >= A6_WINS of the n rows (n as it is, not rescaled),
+    (3) the median across questions of the per-question mean misses <= G1_BUDGET (G1's form; an arm with no churn record
+    does not meet it). Adopted: of the arms meeting all three, the lowest median vram_frac; every arm tied there."""
+    out = {}
+    for a in (a for a in ran if a != 'E3S'):
+        vmax = max(r['vram_frac'][a] for r in rows)
+        wins = sign_test([r['kl_mean'][a] for r in rows], [r['kl_mean']['E3S'] for r in rows])['wins'] \
+            if 'E3S' in ran else None
+        key = f'{a.lower()}_misses_mean'
+        mis = _median([r[key] for r in rows]) if a in schema.CHURN_ARMS else None
+        out[a] = dict(vram_max=vmax, vram_met=vmax < Q4_FRAC, wins=wins, n=len(rows),
+                      sign_met=wins is not None and wins >= A6_WINS, misses_median=mis,
+                      misses_met=mis is not None and mis <= G1_BUDGET)
+    ok = [a for a, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
+    low = min((_median([r['vram_frac'][a] for r in rows]) for a in ok), default=None)
+    return dict(arms=out, adopted=[a for a in ok if _median([r['vram_frac'][a] for r in rows]) == low])
 
 
 def write_report(src, out):
@@ -457,9 +485,12 @@ def table(rep):
         for c in EXTRA_RATIOS.get(a, ()):
             if f'ratio_{c.lower()}_median' in r:
                 lines.append(f"{a} / {c} median KL ratio: {r[f'ratio_{c.lower()}_median']:.3f}")
-    lines.append(f'resident KV / bf16 KV, median across questions (CONTEXT, not a gate; below q4 = under E3\'s {Q4_FRAC})')
+    lines.append(f'resident KV / bf16 KV across questions (below q4 on every row = max under E3\'s {Q4_FRAC}); 128K: the '
+                 'same arm at T 131,072, the fixed bf16 part kept')
+    lines.append(f"{'arm':<4} {'median':>7} {'max':>7} {'128K med':>8}")
     for a, v in rep['vram'].items():
-        lines.append(f"{a:<4} {v['median']:>7.4f}  {'below q4' if v['below_q4'] else ''}".rstrip())
+        lines.append(f"{a:<4} {v['median']:>7.4f} {v['max']:>7.4f} {v['median_128k']:>8.4f}  "
+                     f"{'below q4 on every row' if v['below_q4'] else ''}".rstrip())
     for a, k in rep.get('dropped', {}).items():
         lines.append(f"{a} dropped: ran on {k} of {rep['n']} rows, not on every row")
     if 'a3_share_mean' in rep:
@@ -472,9 +503,18 @@ def table(rep):
             lines.append(f"{a:<4} {c['misses_mean_median']:>7.2f} {c['misses_med_median']:>7.2f} "
                          f"{c['misses_p90_median']:>7.2f} {c['budget']:>7.2f}  {'under' if c['under'] else 'over'} "
                          '(churn)')
-    lines.append(f'#101 reading rules (context, not a gate): A6 wins >= {A6_WINS} of {A6_ROWS} against E3S -> the q4-shadow + '
-                 f'bf16 refine is the redesign; A6 within {A6_NEAR_A4}x of A4 (median) -> the q4 selector is near-oracle; '
-                 'A6 loses against E3S -> the A4 gain came from the oracle or the bf16 sink and tail')
+    lines.append(f'#101 context (not a gate): A6 within {A6_NEAR_A4}x of A4 (median KL) -> the q4 selector is near-oracle')
+    lines.append(f'#101 verdict (Amendment 2): VRAM max over rows < {Q4_FRAC}; wins vs E3S >= {A6_WINS} of n; median of the '
+                 f'per-question mean misses <= {G1_BUDGET}')
+    def met(x):
+        return 'met' if x else 'not met'
+
+    for a, v in rep['verdict']['arms'].items():
+        sign = 'E3S did not run' if v['wins'] is None else f"{v['wins']}/{v['n']}"
+        mis = 'no misses record' if v['misses_median'] is None else f"{v['misses_median']:.2f}"
+        lines.append(f"{a:<4} VRAM {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} {met(v['sign_met'])}; "
+                     f"misses {mis} {met(v['misses_met'])}")
+    lines.append(f"Adopted: {', '.join(rep['verdict']['adopted']) or 'none'}")
     return '\n'.join(lines)
 
 

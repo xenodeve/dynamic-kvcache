@@ -227,15 +227,17 @@ The scope change adds a resident shadow smaller than q4, because A4 / A6 keep a 
 ```sh
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
 uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pulled C:/Strata-exp/dkv-p1a/run-a11d-dev --local C:/Strata-exp/dkv-p1a/run-ablation-2 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-2.json
-# then set "ARMS" in the ablation-smoke and ablation stages' env of plan-run-ablation-2.json (below), and run the driver on it
+# then set "ARMS": "E3,E3S,A4,A6,A7,A7b,A8" in the ablation-smoke and ablation stages' env of plan-run-ablation-2.json, and run the driver on it
 ```
+
+- The run's arm set is `ARMS=E3,E3S,A4,A6,A7,A7b,A8`: the priority set plus A8, 8 decodes (E1 included), about 126 min for 18 questions, inside the stage's 150.
 
 - `--pulled` lists only `run-a11d-dev`, the development gen, cont and census packs that `ablation-smoke` needs (`need setup census-dev`).
 - Never list a #99 pull folder in `--pulled`: `run-ab1a`, `run-ab1b`, or `run-ablation-1` (the plan's own `local`). `run-ab1a` holds #99's final `ablation-smoke.tar.gz`. `resume-plan` uploads it, setup restores its `ablation-smoke.ok`, and the smoke then exits "nothing to run" on #99's arms. A partial `ablation` pack of #99's would make `commit_once` refuse at this commit.
 - `--local` is a new folder. Packs are named `<stage>.tar.gz` inside the `--local` folder, so a new folder leaves #99's packs where they are.
 - On the VM, `--out $O/ablation` is inside the new session's `/content/dkv-out`, which holds only what setup restored from the uploads.
 
-**Cutting the arms.** Set `"ARMS": "E3,E3S,A4,A6,A7,A7b"` (the priority set) in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
+**Cutting the arms.** Set `"ARMS": "E3,E3S,A4,A6,A7,A7b,A8"` (the run's set: the priority set plus A8) in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
 - E1 always runs, as the reference.
 - A question already written without a requested arm is refused, not merged. Write a new arm set to a fresh output folder.
 
@@ -249,8 +251,10 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 - An arm that did not run is skipped, and a ratio whose comparator did not run is omitted.
 - Rows that ran different arm sets (a mid-run `--arms` cut, #97) are read on the arms every row has. Each dropped arm gets one line: `<arm> dropped: ran on k of n rows, not on every row`. Rows with no arm in common are refused.
 - It adds the sign tests of A6, A6b, A7, A7b and A8 against E3S, and the median KL ratios A6 / A4, A7 / A6 and A7 / A4.
-- It prints the median `vram_frac` per arm, flagged "below q4" when it is under E3's 0.28125.
-- #101's reading rules (≥ 13 wins of 18 against E3S; within 1.25× of A4) are printed as context, never as a gate.
+- It prints, per arm, the median and the max `vram_frac` across questions and the median `vram_frac_128k`, flagged "below q4 on every row" when the max is under E3's 0.28125.
+- `vram_frac_128k` (Amendment 2): the same arm at T 131,072, with the row's fixed bf16 part (sink + tail tokens and the M·P staging) kept and only the shadow or KV part grown. A7 at the T 37,236 row: 0.1792.
+- **The verdict (Amendment 2), the only adoption reading.** For every arm that ran except E3S, it prints three conditions with their numbers, each met / not met: VRAM, the max `vram_frac` over rows < 0.28125; the sign test against E3S, wins ≥ 13 of n rows (n as it is, not rescaled); the median across questions of the per-question mean misses ≤ G1's 5.05 (no churn record: not met). Then `Adopted: <arm>`: of the arms meeting all three, the lowest median `vram_frac`, every arm tied there named, or `Adopted: none`.
+- A6 within 1.25× of A4 (median KL) is printed as context only.
 
 **Time estimate.**
 - Measured on the #99 L4 run: `ablation olympiadbench-2152 T=34353 seconds=420.6 peak_gb=15.60` for 8 decodes (E1 + 7 arms). That is about 52.6 s per decode at T 34K.

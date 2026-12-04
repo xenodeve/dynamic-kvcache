@@ -48,6 +48,7 @@ ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
     'a3_M': _INT, 'a3_share': _opt(_FLOAT), 'invariants': (dict,), 'harness_commit': _STR, 'card': _STR, 'build': _STR,
     'vram_frac': (dict,),                # #101: per arm that ran, resident KV bits / (16·T)
+    'vram_frac_128k': (dict,),           # #101 Amendment 2: the same at T 131,072, the row's fixed bf16 part kept
 }
 
 
@@ -106,11 +107,14 @@ def validate_ablation(rec):
     churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
     _check(rec, {**ABLATION, **churn}, 'ablation summary')
     arms = set(rec['kl_mean'])
-    if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms:
-        raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])}, kl_p99 keys {sorted(rec['kl_p99'])} and "
-                         f"vram_frac keys {sorted(rec['vram_frac'])} are not one non-empty subset of {ABLATION_ARMS}")
-    if not all(isinstance(v, float) for v in rec['vram_frac'].values()):
-        raise ValueError(f"ablation summary: vram_frac {rec['vram_frac']} is not floats")
+    if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms \
+            or set(rec['vram_frac_128k']) != arms:
+        raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])}, kl_p99 keys {sorted(rec['kl_p99'])}, "
+                         f"vram_frac keys {sorted(rec['vram_frac'])} and vram_frac_128k keys {sorted(rec['vram_frac_128k'])} "
+                         f'are not one non-empty subset of {ABLATION_ARMS}')
+    for k in ('vram_frac', 'vram_frac_128k'):
+        if not all(isinstance(v, float) for v in rec[k].values()):
+            raise ValueError(f'ablation summary: {k} {rec[k]} is not floats')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')
