@@ -398,6 +398,8 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 ## #108 long context
 
 Registered on #108 before any run. Development rows only: LongBench v2's held-out half is never tokenized, generated or read.
+`datasets` still downloads the held-out rows' bytes, because the parquet comes whole. Only their `_id` is read, to count
+the split, and a spy test (`test_long_prompts_tokenize_no_held_out_row`) proves that no held-out row is tokenized.
 
 **The pool** (`phase1a/longctx.py`):
 - `zai-org/LongBench-v2` at 2b48e494. The split is counted from the `_id` column alone: 257 dev, 246 held-out.
@@ -431,6 +433,17 @@ Registered on #108 before any run. Development rows only: LongBench v2's held-ou
    - the misses with the warm-up excluded.
 6. Only when rule 1 holds and no C passes rule 4: "smallest C meeting misses: <c>, vram_frac <x>".
 
+**Which C can pass rule 4's VRAM half.** This is A12's `vram_frac` with a C-page cache (`ablation.vram_frac`): a k3v3
+shadow at 3.5 bits, the q8_0 refine at 8.5 bits, P 64, the sink 64 and W_recent 1,024. The bf16 part is
+T − eligible = 1,088 + (T − 1,024) mod 64 tokens. Then
+
+    vram_frac < 0.28125  ⇔  12.5 · (T − eligible) + 544 · C < T
+
+The first T that passes is 118,080 at C = 192, 135,488 at C = 224 and 152,896 at C = 256. The decision bin ends at
+T 131,072, so C = 224 and 256 can never pass there. C = 192 is the largest C that can, and it passes at every T in the
+bin, as every smaller C does. `test_rule_4s_vram_bound_reaches_c_192_and_never_224_or_256_in_the_decision_bin` pins this
+on the real function, over the whole bin. Rule 4 still lists 224 and 256 (registered); their lines read "not met".
+
 `report.json` of a long run carries `verdict_108` and no #103 / #105 `verdict`.
 
 Four plans, each one VM session (max_minutes <= 240, a Colab VM's deadline), on an A100 80 GB through the colab80
@@ -460,6 +473,20 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-long-abl.json \
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-abl-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 ```
+
+**`--pulled` must list every earlier pull of the plan's stages, oldest first** (`bundle.py resume-plan`, `resume_plan`).
+Per resumable stage it uploads the newest final pack it finds in those folders, else the newest partial one. It cannot
+know of a folder that is not listed. If one pull is left out:
+- When that pull holds the only pack of a stage (for example `run-long-gen-72-1` left out of the plan-long-abl step),
+  that stage is not restored. `census-long` then exits 1 at `need gen-long-118 gen-long-72`, after preflight and setup
+  were paid for. Nothing wrong is recorded, but the session is lost.
+- When an older pull of the same stage is listed, its older pack is restored instead, silently. A generation stage
+  regenerates the batches the left-out pull had already finished (the same seed and batch, so the same rows), and
+  `ablation-long` replays its rows again. Time and CU are lost, not data.
+- The printed `upload /content/resume-<stage>.tar.gz` lines name the stages, not the folders they came from.
+
+A cheap guard exists but is not built: print each pack's source folder next to its stage, or refuse when a stage that
+one of the plan's stages `need`s, and that the plan does not run itself, has no pack.
 
 **How a generation stage resumes.**
 - `resume-plan` uploads the newest final pack of the stage, or else the newest partial one, and setup restores it into

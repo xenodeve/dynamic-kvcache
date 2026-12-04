@@ -1742,6 +1742,19 @@ def test_the_cache_capacities_are_108s_nine():
     assert ablation.DESIGN_C == (48, 64, 96, 128, 160, 192, 224, 256)
 
 
+def test_rule_4s_vram_bound_reaches_c_192_and_never_224_or_256_in_the_decision_bin():
+    # A12: k3v3 shadow 3.5 bits, q8_0 refine 8.5, P 64, sink 64, W_recent 1,024. frac < 0.28125 <=> 12.5 (T - eligible) +
+    # 544 C < T, T - eligible = 1,088 + (T - 1,024) mod 64; the first T that passes: 118,080 at C 192, 135,488 at C 224
+    def frac(c, t):
+        return ablation.vram_frac('A12', t, ablation.M, w_recent=W_RECENT, cache=c)
+    assert frac(224, 131_072) >= ablation.Q4_FRAC and frac(192, 120_000) < ablation.Q4_FRAC
+    assert frac(192, 118_080) < ablation.Q4_FRAC <= frac(192, 118_079)
+    assert frac(224, 135_488) < ablation.Q4_FRAC <= frac(224, 135_487)
+    bin_ = range(120_000, 131_073)
+    assert all(frac(c, t) < ablation.Q4_FRAC for t in bin_ for c in (48, 64, 96, 128, 160, 192))
+    assert all(frac(c, t) >= ablation.Q4_FRAC for t in bin_ for c in (224, 256))
+
+
 DEC_T, CTX_T = 125_000, 80_000          # a window end in the decision bin, one in the context bin
 
 
