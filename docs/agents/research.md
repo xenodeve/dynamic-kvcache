@@ -176,6 +176,17 @@ MIP work runs on this PC in parallel with DKV, and DKV may use both cards as lon
 - **Time spent is the cost:** check a job a minute after it starts; stop a run the moment its question has an answer;
   measure a machine's speed on one row before giving it a queue; script what repeats.
 - **Run tracks in parallel** and never stop to wait for one.
+- **Stop a plan the moment it clearly will not meet its goal, then fix it** (dev 2026-12-04, #97). Waiting for a run to
+  finish when its outcome is already clear spends CU for nothing. On 2026-12-04 the Phase -1A dev replay read E4 vs E3
+  1-17 and E6/E7 0-18 after 18 of 37 questions, while an A100 (13.1 CU/h) and an L4 kept running toward a held-out replay.
+  - **Trigger:** partial results (a periodic pull, a partial pack) already decide the outcome against the plan, or the
+    remaining budget, time or rows cannot reach the goal. A pre-registered stop rule that is certain to fire counts.
+  - **Before stopping:** pull the latest partial packs, so nothing paid for is lost; keep held-out data unseen (pull it,
+    never read it).
+  - **Stop:** kill the driver and its pull loops, `colab stop` every session, and confirm `colab usage` shows rate 0.
+  - **Record** the reading that triggered the stop, on the issue and in `RESUME.md`, labelled exploratory when it is not a
+    gate.
+  - **Next:** a root-cause analysis and a fix plan registered before any new run, not a rerun of the same plan.
 - **The tracker holds the knowledge:** post at major progress; open an issue the moment a problem is found (language and
   `gh --repo`: `CLAUDE.md`, `docs/agents/issue-tracker.md`).
 - **Code from other projects:** permissive licences may be copied with the notice kept; copyleft never; a new dependency
