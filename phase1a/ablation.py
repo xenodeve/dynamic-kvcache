@@ -562,9 +562,10 @@ def build_report(rows, cache, warm=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    rep['verdict'] = verdict(rows, ran, cache, untrusted)
-    if rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:      # #108: the long-context rows' own reading
-        rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)
+    if rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:      # #108: the long-context rows' own reading,
+        rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
+    else:
+        rep['verdict'] = verdict(rows, ran, cache, untrusted)
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
@@ -702,11 +703,15 @@ def _lines_108(v):
                          + ('; passes rule 4' if name == 'decision' and c in v['rule4_pass'] else ''))
     fm = v['first_misses']
     lines.append(f"first C with misses <= {v['g1']:.2f}: decision {fm['decision'] or 'none'}, context {fm['context'] or 'none'}")
-    lines.append(f"Design C: {v['design_c'] or 'none'}")
-    if v['design_c'] is None:
+    if v['design_c'] is not None:
+        lines.append(f"Design C: {v['design_c']}")
+    elif not v['rule1']:                                # not met, or not trusted: rule 4 is not read for a design
+        lines.append('Design C: none: rule 1 not met')
+    else:                                               # rule 6 reads only this case
         c = fm['decision']
-        lines.append(f"smallest C meeting misses: {c}, vram_frac {v['decision'][c]['vram_max']:.4f}" if c is not None
-                     else 'smallest C meeting misses: none')
+        lines += ['Design C: none: no C passes rule 4',
+                  f"smallest C meeting misses: {c}, vram_frac {v['decision'][c]['vram_max']:.4f}" if c is not None
+                  else 'smallest C meeting misses: none']
     return lines
 
 
@@ -740,10 +745,11 @@ def write_report(src, out):
 
 
 def _jsonable(rep):
-    """report.json's form: (arm, C) pair keys as 'A9 C=64', C keys as strings."""
-    rep = dict(rep, cache={a: {str(c): v for c, v in d.items()} for a, d in rep['cache'].items()},
-               verdict=dict(pairs={f'{a} C={c}': v for (a, c), v in rep['verdict']['pairs'].items()},
-                            adopted=[f'{a} C={c}' for a, c in rep['verdict']['adopted']]))
+    """report.json's form: (arm, C) pair keys as 'A9 C=64', C keys as strings; a #108 report has no #103 / #105 verdict."""
+    rep = dict(rep, cache={a: {str(c): v for c, v in d.items()} for a, d in rep['cache'].items()})
+    if 'verdict' in rep:
+        rep['verdict'] = dict(pairs={f'{a} C={c}': v for (a, c), v in rep['verdict']['pairs'].items()},
+                              adopted=[f'{a} C={c}' for a, c in rep['verdict']['adopted']])
     return rep
 
 

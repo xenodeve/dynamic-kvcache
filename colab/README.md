@@ -423,12 +423,15 @@ Registered on #108 before any run. Development rows only: LongBench v2's held-ou
 4. For each C in 48, 64, 96, 128, 160, 192, 224, 256, on the decision-bin rows, both must hold:
    - the median per-question mean of LRU misses from step 1 is at most 5.05;
    - the largest `vram_frac` with the C-page cache, at the row's own T, is below 0.28125.
-   - **Design C** is the smallest C that passes, given rule 1. Otherwise it prints "Design C: none".
+   - **Design C** is the smallest C that passes, given rule 1. Otherwise the line names the cause: "Design C: none: rule 1
+     not met" (rule 1 failed or was not trusted), or "Design C: none: no C passes rule 4".
 5. Context only:
    - the same per-C figures on the context bin;
    - the first C whose misses meet 5.05 in each bin;
    - the misses with the warm-up excluded.
-6. With no design C: "smallest C meeting misses: <c>, vram_frac <x>".
+6. Only when rule 1 holds and no C passes rule 4: "smallest C meeting misses: <c>, vram_frac <x>".
+
+`report.json` of a long run carries `verdict_108` and no #103 / #105 `verdict`.
 
 Four plans, each one VM session (max_minutes <= 240, a Colab VM's deadline), on an A100 80 GB through the colab80
 stand-in. The two generation plans can run at once on two accounts. Each target has its own stage (`gen-long-118`,
