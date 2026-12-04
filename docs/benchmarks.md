@@ -97,6 +97,22 @@ T ≈ 128K; that is the open question of #108.
 - **The worth-it bar** (developer, 2026-12-05, #114; registered for #113 in [Amendment 1](https://github.com/xenodeve/dynamic-kvcache/issues/113#issuecomment-7425541644)): median KL ratio vs **E2** ≤ 1.5, `vram_frac` < 0.28125, and `mem_total` ≤ 0.60.
 - **No arm has met it.** E2 has no measured number yet, so no arm's KL vs E2 is known.
 
+### KL target and the gap to q8
+
+- **Target** (developer, 2026-12-05, #116): push KL as low as the design allows, because DKV pays more total memory than dense KV (A12 ≈ 0.80 vs q4 0.28 and q8 0.53).
+  - Among arms that meet the worth-it bar, the lowest median KL wins.
+  - The `mem_total` tie-break applies only within 5% of the best KL.
+- **Where the gap comes from** (reasoning, not measured):
+  - the M refined Pages carry q8_0's error;
+  - every other Page carries the 3.5-bit shadow's error;
+  - with every Page refined, A12 equals E2, so A12's gap to E2 is the shadow error on Pages that were not refined.
+- **Routes to close it** (#113):
+  - better selection: A15, A16;
+  - a better shadow: A17, A18;
+  - more refined Pages: A19, M = 96, which costs PCIe bandwidth;
+  - less memory paid for the same KL: A20.
+- **If E2 shows A12 far from q8** (for example > 3× E2), those arms are not expected to close the gap. The next step is a higher-precision shadow or a larger M, paid in VRAM or bandwidth, filed as its own issue.
+
 ### Build label
 
 Every result names weights · engine · machine (`docs/agents/research.md` §7). Every replay here is **4B bf16 · HF
@@ -157,6 +173,7 @@ once the outcome was clear; #105 stopped on its own registered rule (every candi
 | A12's KV VRAM is below q4 KV at 128K | `vram_frac_128k` is computed, not measured; at the rows' own T (19–37K) the computed `vram_frac` is 0.37, above q4. A12's misses and KL vs E3S at T ≈ 128K have no data; the miss extrapolation to 131K is a hypothesis | #108 ([#105 addendum][c105-add]) |
 | A12's Delta-Page Ring Buffer size C | Open; C = 48 withdrawn | #108 |
 | Plan G gates G1–G3 on the held-out gate set | Never read; A12 is not yet a plan-G arm ([#41 plan][c41]) | #54, #55 |
+| A12's KL vs dense q8_0 (E2), and the worth-it bar | E2 never measured; KL gap to q8 unknown | #113 |
 | Any held-out number | None exists; the held-out half is unseen | #54 |
 | Phase 0 (quality, needle and long reasoning on the engine, RFC §6) | Not started; no engine exists | `docs/master-plan.md` §6 |
 | Every RFC figure in `docs/master-plan.md` | A target or a premise, not a measurement | `docs/master-plan.md` |
