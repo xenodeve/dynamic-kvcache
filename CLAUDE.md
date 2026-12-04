@@ -23,6 +23,7 @@ UBIQUITOUS_LANGUAGE.md    canonical glossary (bilingual)
 PRODUCT.md                product brief: who it is for, what success means (bilingual)
 docs/OPEN-WORK-LEDGER.md  everything still open, tracked and untracked
 docs/ERRATA.md            claims withdrawn, corrected, unconfirmed or superseded
+docs/benchmarks.md        every Phase -1A measurement and the state of each arm (dev readings only)
 DONE.md                   ship log, newest on top
 Obsidian-dynamic-kvcache/ team memory vault; Home.md is the index
 docs/agents/              workflow, tracker, label, domain-doc and research rules

@@ -11,6 +11,7 @@
 - [[dkv-is-a-proposal]] — nothing is built or measured; RFC figures are targets or premises, never results
 
 ## reference — pointers to external resources
+- [benchmarks](../docs/benchmarks.md) — every Phase -1A measurement and arm status; exploratory dev readings only, no held-out number
 - [[mip-research]] — the downstream user of the engine; its requirements on DKV live in README.md
 
 ## user — who the developer is
