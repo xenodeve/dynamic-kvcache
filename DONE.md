@@ -6,6 +6,31 @@
 
 ---
 
+## The q8_0 refine, 3- / 4-bit KIVI shadows A11-A14, A6q and the E1b noise floor (2026-12-04), branch `feat/105-q8-refine`
+
+**Goal:** #105. #103's run found that V at 2 bits is the main error, and that bf16 refine and cache pages are too large for q4 VRAM. So refine and cache the selected pages at q8_0, which brings G1 back to the registered 5.05, and sweep the K and V bits.
+
+**Shipped:**
+- **`quant.kivi(k, v, b_k, b_v)`:** K per channel in page groups, V per token in 64-value groups. kivi2, k4v2 and q2g64 are thin wrappers and stay byte-identical.
+- **A q8_0 refine of the selected pages** (`AblArm.refine`), the same q8_0 rows as E2. Sink and tail stay bf16.
+- **Arms:** A6q (q4 shadow with the q8 refine) and A11-A14 (K/V bits (2,4), (3,3), (3,4), (4,3)). E1b is a separate dense bf16 decode, used as the noise floor.
+- **The q8 arms in the report:** their `vram_frac` counts the refine and cache at 8.5 bits per value, and their G1 is the q8_0 page (5.05). The bf16 arms keep 2.685.
+- **cache_sim:** C now covers 32, 48, 64, 96, 128 and 256.
+- **Report:**
+  - the verdict per #105;
+  - the noise-floor line: a sign test between arms within 2× of each other is not trusted when E1b reaches ≥ 0.3× E3S;
+  - the early cut, with "the run can stop";
+  - the V-vs-K attribution lines.
+- **README:** the #105 run, with `ARMS=E3,E3S,E1b,A6q,A11,A12,A13,A14` and `--local run-ablation-4`, about 142 min.
+
+**Validation:** red then green for each part.
+- **Locks:** every earlier lock holds, and `LOCKS_105` pins A9 / A10 at 411d107.
+- **Tests:** numpy bit-match tests for the generalised kivi; the selected rows equal E2's q8_0 rows; a spy shows E1b runs its own decode; vram values pinned by hand. A13 and A14 at C 96 come to 0.28143, just over q4.
+- **Review:** independent; its should-fixes land as follow-up commits.
+- **Checks:** ruff, `pytest -q tests/cpu`, check-docs and `bash -n`.
+
+---
+
 ## KIVI-style shadows A9 / A10, the selection log and the page-cache simulation (2026-12-04), branch `feat/103-kivi-shadow`
 
 **Goal:** #103. #101's run found two root causes. The first is `q2g64`, which groups K per token, so K's outlier channels set the scale for the whole group. The second is churn counted with no VRAM page cache. This slice tests a KIVI-style shadow and models an LRU page cache.

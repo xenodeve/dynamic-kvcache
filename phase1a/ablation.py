@@ -24,6 +24,13 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
 - A9 / A10: A6 with the kivi2 / k4v2 shadow in place of q4_0, for selection and for the cold rows; M = M_PLAN.
 A6, A7, A9 and A10 log their selected page ids per (step, layer) to the npz (`sel_<arm>`, int16) for the page-cache
 simulation (phase1a.cache_sim).
+
+#105 refines the selected pages at q8_0 instead of bf16 (`refine`): their K and V rows are E2's, quant.qdq(·, 'q8_0') of the
+prefill cache's post-RoPE rows, built at the window start as E2 builds its cache; the sink and the tail stay bf16:
+- A6q: A6 with the q8_0 refine (the refine's control).
+- A11 / A12 / A13 / A14: A6 with the k2v4 / k3v3 / k3v4 / k4v3 shadow (quant.kivi) and the q8_0 refine.
+- E1b: E1 again, its own decode through E1's arm and path: KL(E1, E1b) is the run's noise floor.
+The q8 arms log their selection as A6 does; the page cache adds C = 48 and 96 and holds a q8 arm's pages at 8.5 bits.
 Each question also records vram_frac per arm (resident KV bits / 16·T, `vram_frac`) and, for the shadow-selected arms with
 M > 0, the churn (misses per layer-step, B = M).
 
@@ -45,8 +52,19 @@ import numpy as np
 import torch
 
 from phase1a import arms, cache_sim, foveated, pages, rope, schema
-from phase1a.constants import BUILD_LABEL, PAGE_BYTES_BF16, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P, g1_miss_budget
-from phase1a.quant import BITS, G2, KIVI_K_BITS, kivi_k, q2g64, qdq
+from phase1a.constants import (
+    BUILD_LABEL,
+    PAGE_BYTES_BF16,
+    PAGE_BYTES_Q8_0,
+    SINK,
+    SPARSITY,
+    STOP_EXIT,
+    WINDOW,
+    M,
+    P,
+    g1_miss_budget,
+)
+from phase1a.quant import BITS, G2, KIVI, kivi_k, kivi_v, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
@@ -68,6 +86,7 @@ class AblArm:
                                  # rows and / or 'mix'
     agg: str | None = None
     kv: str = 'bf16'
+    refine: str = 'bf16'         # #105: 'bf16' | 'q8_0': the format the selected pages are attended (and cached) in
 
 
 ABL = {a.name: a for a in (
@@ -75,7 +94,9 @@ ABL = {a.name: a for a in (
     AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
     AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
     AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
-    AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'))}
+    AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'),
+    *(AblArm(n, 'shadow', select='mix', shadow=sh, refine='q8_0')
+      for n, sh in (('A6q', 'q4_0'), ('A11', 'k2v4'), ('A12', 'k3v3'), ('A13', 'k3v4'), ('A14', 'k4v3'))))}
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
@@ -85,6 +106,35 @@ A6_NEAR_A4 = 1.25                                 # #101: A6 within 1.25x of A4 
 # #103's reading rules (registered before any run): the sign-test bar against E3S of the 18 rows, the A9 / A7 ratio that
 # confirms the K-per-channel root cause, and the early cut
 WINS, ROWS, A9_A7_CONFIRMS, CUT_LOSSES = 13, 18, 0.5, 5
+# #105's reading rules (registered before any run): the noise floor trips at median KL(E1b) >= 0.3 x median KL(E3S), and
+# then an arm within 2x of E3S's median KL (0.5x to 2x, inclusive) has its sign test vs E3S not trusted; the candidates
+# the early cut reads; the V vs K pairs (each: the same total bits, K and V bits swapped)
+NOISE_FLOOR, NOISE_WITHIN = 0.3, 2.0
+CANDIDATES = ('A11', 'A12', 'A13', 'A14')
+ATTRIBUTION = {'K2V4 vs K3V3': ('A11', 'A12'), 'K3V4 vs K4V3': ('A13', 'A14')}
+PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0}     # a selected page's bytes, per refine format
+G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16}      # G1 at that page: plan G's 5.05, Amendment 3's 2.685
+PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16'}
+
+
+def _refine(name):
+    return getattr(_arm(name)[0], 'refine', 'bf16')
+
+
+def page_bytes(name):
+    """#105: the bytes of one selected page as the arm fetches and caches it (its refine format)."""
+    return PAGE_BYTES[_refine(name)]
+
+
+def g1(name):
+    """#105: the arm's cache-miss bound, G1 at its page: 5.05 for a q8_0 refine, 2.685 for a bf16 one."""
+    return G1_AT[page_bytes(name)]
+
+
+def refine_bits(name):
+    """#105: resident bits per value of an arm's selected (staged or cached) pages: 16 for a bf16 refine, 8.5 for q8_0."""
+    r = _refine(name)
+    return 16 if r == 'bf16' else BITS[r]
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -112,12 +162,14 @@ def shadow(x, kind):
 
 
 def shadow_kv(k, v, kind, P):
-    """(K, V) shadows of fp32 [n_kv, T, D]: per tensor through `shadow` for q4_0 / q2g64; for kivi2 / k4v2 (#103) K per
-    channel in groups of one page of P tokens on the absolute grid (quant.kivi_k), V exactly A7's (shadow(v, 'q2g64'), per
-    token in 64-value groups along D at head_dim 256). The prefix [0, t0) may end in a partial page, its own group; it is
-    never eligible: ArmAttention refuses a window whose last eligible page reaches past the prefill."""
-    if kind in KIVI_K_BITS:
-        return kivi_k(k, KIVI_K_BITS[kind], P), shadow(v, 'q2g64')
+    """(K, V) shadows of fp32 [n_kv, T, D]: per tensor through `shadow` for q4_0 / q2g64; for the KIVI formats (#103, #105)
+    K b_k-bit per channel in groups of one page of P tokens on the absolute grid (quant.kivi_k), V b_v-bit in 64 consecutive
+    values in row-major order as `shadow`'s q2g64 (per token along D at head_dim 256; at b_v = 2 exactly A7's V).
+    The prefix [0, t0) may end in a partial page, its own group; it is never eligible: ArmAttention
+    refuses a window whose last eligible page reaches past the prefill."""
+    if kind in KIVI:
+        b_k, b_v = KIVI[kind]
+        return kivi_k(k, b_k, P), kivi_v(v.reshape(-1, G2), b_v).reshape(v.shape)
     return shadow(k, kind), shadow(v, kind)
 
 
@@ -130,10 +182,11 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
       its kv format's bits (bf16 16, q8_0 8.5, q4_0 4.5).
     - The oracle at m > 0 on top of a shadow (A4): every exact key stays resident for the oracle, so it is not tierable:
       1 + eligible·b_shadow / (16·T).
-    - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + 16·m·P) / (16·T); m·P is
-      the bf16 staging of the selected pages. A8 keeps its shadow resident to select, so it equals A7.
+    - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + b_refine·m·P) / (16·T);
+      m·P is the staging of the selected pages at the arm's refine bits (refine_bits: 16 bf16, #105's q8_0 8.5). A8 keeps
+      its shadow resident to select, so it equals A7.
     - With a VRAM page cache of C pages (#103, a shadow-selected arm with C >= m): (16·(sink + tail) + b_shadow·eligible +
-      16·C·P) / (16·T). The cache replaces the m·P staging, since the selected pages are inserted before attention and
+      b_refine·C·P) / (16·T). The cache replaces the m·P staging, since the selected pages are inserted before attention and
       C >= m; at C = m it equals the arm's vram_frac. At T' (`at`) C stays fixed, as the sink and the tail do.
     eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
@@ -151,7 +204,7 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
         return (16 if arm.kv == 'bf16' else BITS[arm.kv]) / 16
     if arm.select == 'oracle' and m > 0:
         return 1 + eligible * BITS[shadow_kind] / (16 * T)
-    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + 16 * m * P) / (16 * T)
+    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + refine_bits(name) * m * P) / (16 * T)
 
 
 def page_sums(k_pre, v, ids, P):
@@ -198,7 +251,11 @@ class AblationAttention(arms.ArmAttention):
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
-        self.k_pre, self.v_pre, self.sums, self.sh = pre.k_pre, pre.v, {}, {}
+        self.k_pre, self.v_pre, self.sums, self.sh, self.ref = pre.k_pre, pre.v, {}, {}, {}
+        if arm.refine != 'bf16':                 # #105: the prefix at q8_0 once, at the window start, exactly as E2's cache
+            for ly in pre.k_pre:
+                k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
+                self.ref[ly] = qdq(k.float(), arm.refine), qdq(v.float(), arm.refine)
         if arm.cold == 'subset':
             if self.P % arm.p_sel:
                 raise ValueError(f'P_sel {arm.p_sel} does not divide P {self.P}')
@@ -236,12 +293,25 @@ class AblationAttention(arms.ArmAttention):
         self.res.selected.setdefault(layer, []).append(chosen)
         if self.check:
             check_cover(T, exact, cold)          # A5: the exact set is sink + selected + tail, the rest dropped by design
-        ke, ve = k.index_select(1, exact), v.index_select(1, exact)
+        ke, ve = self._exact_rows(layer, k, v, exact, tail)
         if self.arm.cold == 'drop':
             return attend(q, ke, ve, scaling)
         sk, sv = self.sh[layer]
         return attend(q, ke, ve, scaling, sk.index_select(1, cold), sv.index_select(1, cold),
                       torch.zeros(cold.numel(), device=k.device))
+
+    def _exact_rows(self, layer, k, v, exact, tail):
+        """The exact rows' K and V: the cache's, except a q8_0 refine's selected pages (#105), whose rows are the prefix's
+        q8_0 rows in fp32. `exact` is the sink, the selected pages and [tail, T): its positions in [sink, tail) are the
+        selected pages' tokens, all prefill tokens."""
+        ke, ve = k.index_select(1, exact), v.index_select(1, exact)
+        if self.arm.refine == 'bf16':
+            return ke, ve
+        sel = (exact >= self.sink) & (exact < tail)
+        rows = exact[sel]
+        ke, ve = ke.float(), ve.float()          # fresh tensors (index_select copies), so writing them leaves the cache alone
+        ke[:, sel], ve[:, sel] = (x.index_select(1, rows) for x in self.ref[layer])
+        return ke, ve
 
     def _subset(self, layer, q, k, v, w, ids, tail, scaling):
         T, P, ps, n = k.shape[1], self.P, self.arm.p_sel, len(ids)
@@ -263,10 +333,10 @@ class AblationAttention(arms.ArmAttention):
 
 
 def _arm(name):
-    """(arm, attention class): A3 is E4's own arm and path at its budget."""
+    """(arm, attention class): A3 is E4's own arm and path at its budget; E1b (#105) is E1's, decoded again."""
     if name in ABL:
         return ABL[name], AblationAttention
-    return arms.ARMS['E4' if name == 'A3' else name], arms.ArmAttention
+    return arms.ARMS[{'A3': 'E4', 'E1b': 'E1'}.get(name, name)], arms.ArmAttention
 
 
 def a3_share(selected, t0, P, sink, w_recent):
@@ -484,7 +554,27 @@ def build_report(rows, cache, warm=None):
     for a in (a for a in logged if warm and a in warm):        # context only: excludes the warm-up; the verdict never reads it
         for c in schema.CACHE_C:
             rep['cache'][a][c]['misses_warm_mean_median'] = _median(warm[a][c])
-    rep['verdict'] = verdict(rows, ran, cache)
+    untrusted, tripped = set(), False                # #105: a tripped floor distrusts a sign test between arms within 2x
+    if 'E1b' in ran and 'E3S' in ran:
+        rep['noise_floor'] = noise_floor(rows)
+        tripped = rep['noise_floor']['tripped']
+        if tripped:
+            e3s = rep['noise_floor']['e3s_median']
+            untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
+    rep['verdict'] = verdict(rows, ran, cache, untrusted)
+    cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
+    if cands:
+        rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
+                                        state=_cut_state(out[a]['sign_e3s']), trusted=a not in untrusted) for a in cands}
+        rep['can_stop'] = all(e['state'] != 'open' and e['trusted'] for e in rep['early_cut_105'].values())
+    pairs = {k: (x, y) for k, (x, y) in ATTRIBUTION.items() if x in ran and y in ran}
+    if pairs:
+        rep['attribution'] = {}
+        for k, (x, y) in pairs.items():
+            mx, my = _median(kl(x)), _median(kl(y))
+            rep['attribution'][k] = dict(a=x, b=y, ratio_median=ratio(x, y), sign=sign_test(kl(x), kl(y)),
+                                         lower=x if mx < my else y if my < mx else None,
+                                         trusted=not (tripped and _within(mx, my)))
     if 'A9' in ran and 'A7' in ran:
         med = ratio('A9', 'A7')
         rep['a9_a7'] = dict(median=med, confirms=med < A9_A7_CONFIRMS)
@@ -511,21 +601,40 @@ def _v128(rows, a, c):
     return [r['vram_frac_cache_128k'][a][str(c)] for r in rows]
 
 
-def verdict(rows, ran, cache):
-    """#103's adoption rule (with its Amendment 1), and nothing else: for every logged arm that ran (A6, A7, A9, A10) and
-    every C in CACHE_C, (1) VRAM: vram_frac with the C-page cache at T 131,072 (vram_frac_cache_128k) < E3's 0.28125 on
-    every row (the max over rows); (2) wins against E3S >= 13 of the n rows (n as it is, not rescaled); (3) the median
-    across questions of the per-question mean cache misses <= G1_BF16, G1 at a bf16 page (2.685). Adopted: of the pairs
-    meeting all three, the lowest median vram_frac_cache_128k; every pair tied there."""
+def noise_floor(rows):
+    """#105: median KL(E1b) / median KL(E3S), a ratio of the medians across questions; tripped at >= NOISE_FLOOR, compared
+    multiplicatively (E1b may be exactly 0 on a deterministic card)."""
+    e1b, e3s = (_median([r['kl_mean'][a] for r in rows]) for a in ('E1b', 'E3S'))
+    return dict(e1b_median=e1b, e3s_median=e3s, ratio=e1b / e3s if e3s else math.inf, tripped=e1b >= NOISE_FLOOR * e3s)
+
+
+def _within(x, ref):
+    """x within NOISE_WITHIN x of ref, both ways, inclusive: ref / 2 <= x <= 2 ref."""
+    return ref <= NOISE_WITHIN * x and x <= NOISE_WITHIN * ref
+
+
+def _cut_state(st):
+    """#105's early cut of a candidate against E3S: more than CUT_LOSSES losses is cut, at least WINS wins decided."""
+    return 'cut' if st['losses'] > CUT_LOSSES else 'decided' if st['wins'] >= WINS else 'open'
+
+
+def verdict(rows, ran, cache, untrusted=()):
+    """#103's adoption rule (with its Amendment 1) and #105's: for every logged arm that ran and every C in CACHE_C,
+    (1) VRAM: vram_frac with the C-page cache at T 131,072 (vram_frac_cache_128k) < E3's 0.28125 on every row (the max
+    over rows); (2) wins against E3S >= 13 of the n rows (n as it is, not rescaled), counted as not met for an arm in
+    `untrusted` (#105's noise floor); (3) the median across questions of the per-question mean cache misses <= G1 at the
+    arm's page (g1: 5.05 for a q8_0 refine, 2.685 for a bf16 one). Adopted: of the pairs meeting all three, the lowest
+    median vram_frac_cache_128k; every pair tied there."""
     out = {}
     for a in (a for a in schema.SEL_ARMS if a in ran):
         wins = sign_test([r['kl_mean'][a] for r in rows], [r['kl_mean']['E3S'] for r in rows])['wins'] \
             if 'E3S' in ran else None
+        trusted, bound = a not in untrusted, g1(a)
         for c in schema.CACHE_C:
             v, mis = _v128(rows, a, c), _median(cache[a][c])
             out[(a, c)] = dict(vram_max=max(v), vram_met=max(v) < Q4_FRAC, wins=wins, n=len(rows),
-                               sign_met=wins is not None and wins >= WINS, misses_median=mis, misses_met=mis <= G1_BF16,
-                               vram_median=_median(v))
+                               sign_met=trusted and wins is not None and wins >= WINS, misses_median=mis,
+                               misses_met=mis <= bound, vram_median=_median(v), g1=bound, sign_trusted=trusted)
     ok = [k for k, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
     low = min((out[k]['vram_median'] for k in ok), default=None)
     return dict(pairs=out, adopted=[k for k in ok if out[k]['vram_median'] == low])
@@ -626,18 +735,36 @@ def table(rep):
         lines.append(f"{a} vs E3S: {e['losses']} losses, {'cut' if e['cut'] else 'not cut'} (> {CUT_LOSSES} losses)")
     if rep.get('neither_wins'):
         lines.append('neither A9 nor A10 wins vs E3S: next round sweeps 3-bit K and pre-RoPE K')
-    lines.append(f'#103 verdict (with Amendment 1): VRAM = vram_frac_128k with the cache, max over rows < {Q4_FRAC}; wins vs '
-                 f'E3S >= {WINS} of n; median cache misses <= {G1_BF16:.3f} bf16 pages (G1 at a bf16 page)')
+    for a, e in rep.get('early_cut_105', {}).items():
+        lines.append(f"{a} vs E3S: {e['wins']} wins, {e['losses']} losses: {e['state']} (cut > {CUT_LOSSES} losses, decided "
+                     f">= {WINS} wins){'' if e['trusted'] else '; not trusted (noise floor)'}")
+    if rep.get('can_stop'):
+        lines.append('every candidate cut or decided: the run can stop')
+    for k, e in rep.get('attribution', {}).items():
+        st = e['sign']
+        lines.append(f"{k}: {e['a']} / {e['b']} median KL ratio {e['ratio_median']:.3f}; {e['a']} vs {e['b']}: {st['wins']} "
+                     f"wins, {st['losses']} losses, {st['ties']} ties, p {st['p']:.4f}; lower median KL: "
+                     f"{e['lower'] or 'neither (equal)'}{'' if e['trusted'] else '; sign test not trusted (noise floor)'}")
+    if 'noise_floor' in rep:
+        nf = rep['noise_floor']
+        lines.append(f"noise floor: median KL(E1b) / median KL(E3S) {nf['ratio']:.3f} ({nf['e1b_median']:.3g} / "
+                     f"{nf['e3s_median']:.3g}){'; measurement problem first' if nf['tripped'] else ''}; rule: at >= "
+                     f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
+                     f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
+    lines.append(f'#103 verdict (with Amendment 1) and #105\'s: VRAM = vram_frac_128k with the cache, max over rows < '
+                 f'{Q4_FRAC}; wins vs E3S >= {WINS} of n; median cache misses <= G1 at the arm\'s page ({G1_BUDGET} q8_0 '
+                 f'pages for a q8_0 refine, {G1_BF16:.3f} bf16 pages for a bf16 one)')
 
     def met(x):
         return 'met' if x else 'not met'
 
     for (a, c), v in rep['verdict']['pairs'].items():
         sign = 'E3S did not run' if v['wins'] is None else f"{v['wins']}/{v['n']}"
+        verdict_ = met(v['sign_met']) if v['sign_trusted'] else 'not trusted (noise floor)'
         note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}"
         lines.append(f"{a:<4} C={c:<3} VRAM (vram_frac_128k) {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} "
-                     f"{met(v['sign_met'])}{note}; cache misses {v['misses_median']:.2f} <= {G1_BF16:.3f} bf16 pages "
-                     f"{met(v['misses_met'])}")
+                     f"{verdict_}{note}; cache misses {v['misses_median']:.2f} <= {v['g1']:.3f} "
+                     f"{PAGE_NAME[page_bytes(a)]} pages {met(v['misses_met'])}")
     lines.append(f"Adopted: {', '.join(f'{a} C={c}' for a, c in rep['verdict']['adopted']) or 'none'}")
     return '\n'.join(lines)
 
