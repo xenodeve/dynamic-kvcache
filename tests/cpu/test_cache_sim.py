@@ -66,3 +66,20 @@ def test_question_stats_per_capacity():
     q = cache_sim.question_stats(sel)
     assert set(q) == set(cache_sim.CAPACITIES)
     assert all(q[c] == (0.5, 0.5, pytest.approx(np.percentile([1, 0, 1, 0], 90))) for c in cache_sim.CAPACITIES)
+
+
+# --- context only: cache misses after the warm-up (the first ceil(C / M) steps), not used by the verdict -------------------
+
+def test_the_warm_up_is_ceil_c_over_m_steps():
+    assert [cache_sim.warm_steps(c, 32) for c in cache_sim.CAPACITIES] == [1, 2, 4, 8]
+    assert cache_sim.warm_steps(33, 32) == 2 and cache_sim.warm_steps(2, 1) == 2
+
+
+def test_the_warm_up_excluded_stats_by_hand():
+    # C 2, M 1: misses 1, 1, 1, 1, 0 (1 evicted by 3). From step 1: 1, 1, 1, 0. After the warm-up (steps > 2): 1, 0
+    sel = _sel([[1], [2], [3], [1], [1]])
+    assert cache_sim.lru_misses(sel, 2)[:, 0].tolist() == [1, 1, 1, 1, 0]
+    assert cache_sim.stats(cache_sim.lru_misses(sel, 2))[0] == 0.75
+    w = cache_sim.warm_stats(sel, (2, 4))
+    assert w[2] == (0.5, 0.5, pytest.approx(0.9))
+    assert all(np.isnan(x) for x in w[4])                                       # steps > 4: none left in 5 steps

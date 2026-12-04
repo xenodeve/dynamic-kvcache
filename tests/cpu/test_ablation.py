@@ -2,6 +2,7 @@
 
 Small P / sink / W_recent so a 300-token tiny trace has eligible pages; the code is the same at the plan's values."""
 import json
+import math
 import re
 from types import SimpleNamespace
 
@@ -1257,3 +1258,29 @@ def test_the_report_reads_the_cache_misses_from_the_selection_logs(tmp_path, cap
     np.savez_compressed(d / 'olympiadbench-1.npz', kl=np.zeros(1))
     with pytest.raises(ValueError, match='selection log'):
         ablation.write_report(d, tmp_path / 'rep3')
+
+
+def test_the_warm_up_excluded_misses_are_context_and_the_verdict_ignores_them():
+    rows, cache = _pairs_rows(dict(A9=14), dict(A9=(6, 3.0, 2.0, 1)))
+    warm = {'A9': {c: [m] * 18 for c, m in zip(schema.CACHE_C, (1.0, 1.0, 9.0, 9.0), strict=True)}}
+    rep = ablation.build_report(rows, cache, warm)
+    out = ablation.table(rep)
+    assert rep['cache']['A9'][64]['misses_warm_mean_median'] == 1.0 and rep['cache']['A9'][64]['misses_mean_median'] == 3.0
+    p = rep['verdict']['pairs']
+    assert p[('A9', 64)]['misses_met'] is False and p[('A9', 128)]['misses_met'] is True    # from step 1, as registered
+    assert rep['verdict']['adopted'] == [('A9', 128)]
+    assert 'context, excludes warm-up; not used by the verdict' in out
+    rep = ablation.build_report(rows, cache)                                     # no warm-up figures: the column is '-'
+    assert 'misses_warm_mean_median' not in rep['cache']['A9'][64]
+
+
+def test_the_report_reads_the_warm_up_excluded_misses_from_the_logs(tmp_path):
+    # A9 cycles 4 steps of two new pages (8 pages, 40 steps, 2 layers): from step 1, 2 misses at steps 1-3 then none;
+    # after the warm-up (C 32 / M 2 = 16 steps) none; at C 128 / 256 (64 / 128 steps) no step is left: NaN
+    rows, _ = _pairs_rows(dict(A9=14), dict(A9=(0,) * 4), n=3)
+    cyc = np.array([[2 * (t % 4), 2 * (t % 4) + 1] for t in range(40)], np.int16)[:, None, :].repeat(2, 1)
+    d = _write(tmp_path / 'w', rows, sels={(r['id'], 'A9'): cyc for r in rows})
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    c = rep['cache']['A9']
+    assert c[32]['misses_mean_median'] == pytest.approx(6 / 39) and c[32]['misses_warm_mean_median'] == 0.0
+    assert c[64]['misses_warm_mean_median'] == 0.0 and math.isnan(c[128]['misses_warm_mean_median'])
