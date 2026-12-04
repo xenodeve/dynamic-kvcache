@@ -6,6 +6,22 @@
 
 ---
 
+## `docs/benchmarks.md`: every Phase -1A measurement and the state of each arm (2026-12-05), branch `docs/110-benchmarks`
+
+**Goal:** #110. The proven results lived only in issue comments (#48, #99, #101, #103, #105). One file now holds them, with their setup, and says which arm stands.
+
+**Shipped:**
+- **`docs/benchmarks.md`**, laid out like mip-research's:
+  - a summary table, one row per arm ever registered (E1-E7, E1b, E3S, A1-A14, A6b, A6q), with its best result, n and comparator, and its status;
+  - the method: the replay, the sign test vs E3S and the early cut, the E1b noise floor (within-session only), the ring-buffer miss simulation and G1, `vram_frac` and the q4 line, the build label;
+  - results per round (#48's dev reading, #99, #101, #103, #105), each with its registered rule, verdict, numbers, harness commit and card; #108 as rule only, pending;
+  - what is not proven: A12 below q4 at 128K (#108), plan G on held-out (#54, #55), Phase 0.
+- **Pointers** from `README.md` (both languages), `CLAUDE.md` (repo layout) and `Obsidian-dynamic-kvcache/Home.md`, and a ledger row.
+
+**Validation:** every number links to the comment it came from and was checked against it; the harness commits and cards of #48's dev reading, #101 and #103 come from the local run folders' preflight logs, and the file says so. `scripts/check-docs.sh` passes.
+
+---
+
 ## Long-context development rows (LongBench v2), chunked replay prefill and the #108 verdict, PR 1 of 2 (2026-12-04), branch `feat/108-long-context`
 
 **Goal:** #108. A12 is settled, but its page-cache size C is not. Misses grow with T, and the VRAM claim is made at long context. This PR builds the pipeline to measure A12 vs E3S, and the LRU misses over a C grid, on development rows at T 64K–131K. The pilot measures the natural thinking length before `CAP_LONG` is set in PR 2.
