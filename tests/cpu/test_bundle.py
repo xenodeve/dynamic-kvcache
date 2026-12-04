@@ -363,6 +363,24 @@ def test_commit_once_records_the_first_commit_then_refuses_another(tmp_path):
     assert call('abc').returncode == 1                 # an empty record is not a match
 
 
+ARMS_OPT = '${ARMS:+--arms "$ARMS"}'                   # #101: the plan's env may cut the arms (the fast-cut rule, #97)
+
+
+@pytest.mark.parametrize('stage', ['ablation-smoke', 'ablation'])
+def test_an_ablation_stage_passes_arms_only_from_the_env(stage):
+    calls = [ln for ln in _joined(stage).splitlines() if '$ABLATION --census' in ln]
+    assert calls and all(ln.rstrip().endswith(ARMS_OPT) for ln in calls)
+    assert all('ARMS' not in s['env'] for s in _plan('plan-ablation.json')['stages'])     # every arm by default
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+@pytest.mark.parametrize('env, want', [(None, []), ('', []), ('E3,A4,E3S,A6,A6b', ['--arms', 'E3,A4,E3S,A6,A6b'])])
+def test_the_arms_option_expands_only_for_a_non_empty_arms(env, want):
+    script = 'set -u; ' + ('' if env is None else f"ARMS='{env}'; ") + f'printf "%s\\n" x {ARMS_OPT}'
+    r = subprocess.run([_bash(), '-c', script], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split() == ['x', *want], r.stdout + r.stderr
+
+
 def _pulled(d, *files):
     d.mkdir(parents=True)
     for f in files:
