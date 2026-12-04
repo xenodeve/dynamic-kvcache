@@ -398,10 +398,14 @@ def test_the_cli_defaults_to_the_registered_ids():
 
 # --- the report --------------------------------------------------------------------------------------------------------------
 
-def _summary(qid, kl, a3_share=0.2, commit='abc'):
-    return dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
-                a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
-                harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4')
+def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
+    s = dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
+             a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
+             harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4')
+    for a in ('A6', 'A6b'):                                          # churn (mean, med, p90), only for an arm that ran
+        if a in kl:
+            s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
+    return s
 
 
 def _kl(e3, e4, a):
@@ -568,8 +572,9 @@ def test_resume_refuses_a_written_question_that_lacks_a_requested_arm(tiny, tmp_
 def test_the_schema_takes_any_non_empty_subset_of_the_known_arms():
     s = _summary('1', dict(E3=1.0, E3S=0.9, A6=0.5), a3_share=None)
     schema.validate_ablation(s)
+    no_a6 = {k: v for k, v in s.items() if k != 'a6_misses_p90'}
     for broken in (dict(s, kl_mean={}, kl_p99={}), dict(s, kl_mean={'A9': 1.0}, kl_p99={'A9': 1.0}),
-                   dict(s, kl_p99={'E3': 1.0})):
+                   dict(s, kl_p99={'E3': 1.0}), no_a6, dict(s, a6b_misses_mean=1.0)):
         with pytest.raises(ValueError):
             schema.validate_ablation(broken)
 
@@ -602,3 +607,112 @@ def test_the_report_refuses_mixed_arm_sets(tmp_path):
     d = _write(tmp_path / 'm', [_summary('1', dict(E3=1.0, A6=0.5)), _summary('2', dict(E3=1.0, A4=0.5))])
     with pytest.raises(ValueError, match='arm'):
         ablation.write_report(d, tmp_path / 'rep')
+
+
+# --- #101 add-on: A6 / A6b churn (misses per layer-step, B = M, as E6 / E7) -----------------------------------------------
+
+# sha256 of E3S / A6 / A6b decode logits at ef5f996 (before the churn bookkeeping), at the LOCKS settings, one thread
+LOCKS_101 = {
+    'E3S': 'aec4b6a53c69bc14bef1cb2922e45c294af94c8ed93d9a71a6b78e99ad8991fd',
+    'A6': '43e993d49658beee123c28292f70fa3b0d9b71f77e165a7abfd5f9e2e7b5aecb',
+    'A6b': '1dca6764e7154a96d5f27de940d7e95fa3595ec689db82ee1d3469053de201ae',
+}
+
+
+def test_e3s_a6_a6b_logits_are_unchanged_by_the_churn_bookkeeping():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_101:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_101
+
+
+def test_a6_misses_are_the_new_pages_against_the_previous_step(tiny):
+    r = _decode(tiny, ablation.ABL['A6'], M=3, attention=ablation.AblationAttention)
+    assert set(r.misses) == set(r.selected) == {3, 7}
+    for ly in r.misses:
+        sel, mis = r.selected[ly], r.misses[ly]
+        assert len(sel) == len(mis) == STEPS and mis[0] is None          # step 0: no previous selection
+        assert mis[1:] == [len(set(sel[i]) - set(sel[i - 1])) for i in range(1, STEPS)]
+    assert any(m for ly in r.misses for m in r.misses[ly][1:])        # the selection churns: not vacuous
+
+
+def test_a6_misses_count_pages_new_to_the_selection_not_pages_dropped_from_it(tiny):
+    """At M above the eligible count every eligible page is selected; when a page becomes eligible, |sel \\ prev| = 1 and
+    |prev \\ sel| = 0. At a fixed |sel| = M the two are equal, so this is the case that pins the direction."""
+    r = _decode(tiny, ablation.ABL['A6'], M=10_000, attention=ablation.AblationAttention)
+    assert set(r.misses) == {3, 7}
+    for ly in r.misses:
+        sel, mis = r.selected[ly], r.misses[ly]
+        grew = [i for i in range(1, STEPS) if len(sel[i]) > len(sel[i - 1])]
+        assert grew                                                       # a page became eligible inside the window
+        for i in grew:
+            assert len(set(sel[i]) - set(sel[i - 1])) == 1 and len(set(sel[i - 1]) - set(sel[i])) == 0
+            assert mis[i] == 1
+
+
+def test_the_churn_fields_summarise_every_layer_from_step_1(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, arms=('A6', 'A6b'))
+    schema.validate_ablation(s)
+    for a in ('A6', 'A6b'):
+        mis = arr[f'misses_{a}']
+        assert mis.shape == (24, 2) and (mis[0] == -1).all()            # [steps, layers]; step 0 excluded, as E6 / E7
+        cells = mis[1:].ravel()
+        p = a.lower()
+        assert s[f'{p}_misses_mean'] == pytest.approx(float(np.mean(cells)))
+        assert s[f'{p}_misses_med'] == pytest.approx(float(np.median(cells)))
+        assert s[f'{p}_misses_p90'] == pytest.approx(float(np.percentile(cells, 90)))
+    m = ablation.budget('A6', 264, 32, P=16, sink=16, M=3)
+    with_step0 = np.concatenate([np.full(2, m), arr['misses_A6'][1:].ravel()])     # step 0 counted as |sel| = M
+    assert s['a6_misses_mean'] != pytest.approx(float(np.mean(with_step0)))
+    assert 'a6_misses_mean' not in ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu',
+                                                         commit='abc', build='tiny', small=RUN_SMALL, arms=('A4',))[0]
+
+
+def test_resume_refuses_a_written_a6_question_without_its_churn(tiny, tmp_path):
+    model, tokens, _ = tiny
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('A6',), **kw)
+    f = tmp_path / 'olympiadbench-7.json'
+    old = {k: v for k, v in json.loads(f.read_text()).items() if not k.startswith('a6_misses')}   # written before #101's churn
+    f.write_text(json.dumps(old))
+    with pytest.raises(SystemExit, match='A6 churn'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, arms=('A6',), **kw)
+
+
+def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, capsys):
+    from phase1a.report import G1_BUDGET
+    churn = [(2.0, 1.0, 4.0), (6.0, 5.0, 9.0), (3.0, 2.0, 7.0)]
+    rows = [_summary(str(i), dict(E3=1.0, E3S=0.8, A6=0.5, A6b=0.6), a3_share=None, churn=c) for i, c in enumerate(churn)]
+    d = _write(tmp_path / 'c', rows)
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    assert rep['churn']['A6'] == dict(misses_mean_median=3.0, misses_med_median=2.0, misses_p90_median=7.0,
+                                      budget=G1_BUDGET, under=True)
+    ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if 'churn' in ln.lower()]
+    assert any('CONTEXT, not a gate' in ln for ln in lines)
+    assert any(ln.startswith('A6 ') and '5.05' in ln and 'under' in ln for ln in lines), lines
+    assert any(ln.startswith('A6b ') for ln in lines)
+    d2 = _write(tmp_path / 'n', [_summary(str(i), dict(E3=1.0, A4=0.5)) for i in range(3)])
+    rep2 = ablation.write_report(d2, tmp_path / 'rep3')
+    assert 'churn' not in rep2
+    ablation.main(['--report', str(d2), '--out', str(tmp_path / 'rep4')])
+    assert 'churn' not in capsys.readouterr().out.lower()
