@@ -422,7 +422,9 @@ def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
     s = dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
              a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
              harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl},
-             vram_frac_128k={a: 0.4 for a in kl})
+             vram_frac_128k={a: 0.4 for a in kl},
+             vram_frac_cache={a: {str(c): 0.5 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
+             vram_frac_cache_128k={a: {str(c): 0.4 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl})
     for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
         if a in kl:
             s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
@@ -1182,3 +1184,48 @@ def test_resume_refuses_a_question_whose_npz_lacks_a_requested_selection_log(tin
     np.savez_compressed(npz, **kept)
     with pytest.raises(SystemExit, match='A9 selection log'):
         ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3S', 'A9'), **kw)
+
+
+# --- #103: vram_frac with the page cache ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name, b', [('A6', 4.5), ('A7', 2.5), ('A9', 2.5), ('A10', 3.5)])
+def test_vram_frac_with_a_cache_replaces_the_m_p_staging_by_c_p(name, b):
+    kw = dict(P=64, sink=64, w_recent=1_024)
+    assert ablation.vram_frac(name, 37_236, 32, cache=32, **kw) == ablation.vram_frac(name, 37_236, 32, **kw)   # C = M
+    for c in (64, 128, 256):
+        assert ablation.vram_frac(name, 37_236, 32, cache=c, **kw) == pytest.approx(
+            (16 * (1_140 + c * 64) + b * 36_096) / (16 * 37_236))
+        assert ablation.vram_frac(name, 37_236, 32, cache=c, at=131_072, **kw) == pytest.approx(
+            (16 * (1_140 + c * 64) + b * (131_072 - 1_140)) / (16 * 131_072))           # sink, tail and C fixed at 128K
+
+
+def test_the_kivi_arms_vram_frac_by_hand():
+    kw = dict(P=64, sink=64, w_recent=1_024)
+    want = {'A9': ((0.2371, 0.2921, 0.4021, 0.6221), (0.1792, 0.1948, 0.2261, 0.2886)),
+            'A10': ((0.2977, 0.3527, 0.4627, 0.6827), (0.2412, 0.2568, 0.2880, 0.3505))}
+    for name, (row, k128) in want.items():
+        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, **kw), 4) for c in schema.CACHE_C] == list(row)
+        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, at=131_072, **kw), 4) for c in schema.CACHE_C] == list(k128)
+
+
+def test_a_cache_smaller_than_m_or_on_an_arm_without_a_selector_is_refused():
+    kw = dict(P=64, sink=64, w_recent=1_024)
+    with pytest.raises(ValueError, match='cache'):
+        ablation.vram_frac('A9', 37_236, 32, cache=16, **kw)
+    for name in ('E3', 'A4', 'E3S'):
+        with pytest.raises(ValueError, match='cache'):
+            ablation.vram_frac(name, 37_236, 32, cache=64, **kw)
+
+
+def test_the_summary_records_vram_frac_per_cache_capacity_for_the_logged_arms(tiny):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, names=('E3S', 'A9'))
+    kw = dict(P=16, sink=16, w_recent=32)
+    assert s['vram_frac_cache'] == {'A9': {str(c): ablation.vram_frac('A9', 264, 3, cache=c, **kw) for c in schema.CACHE_C}}
+    assert s['vram_frac_cache_128k'] == {'A9': {str(c): ablation.vram_frac('A9', 264, 3, cache=c, at=ablation.T_128K, **kw)
+                                                for c in schema.CACHE_C}}
+    for broken in (dict(s, vram_frac_cache={}), dict(s, vram_frac_cache={'A9': {'32': 0.3}}),
+                   dict(s, vram_frac_cache_128k={'A9': {str(c): 1 for c in schema.CACHE_C}})):
+        with pytest.raises(ValueError):
+            schema.validate_ablation(broken)
