@@ -2,6 +2,7 @@
 
 Small P / sink / W_recent so a 300-token tiny trace has eligible pages; the code is the same at the plan's values."""
 import json
+import math
 import re
 from types import SimpleNamespace
 
@@ -719,7 +720,8 @@ def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, cap
     assert any('CONTEXT, not a gate' in ln for ln in lines)
     assert any(ln.startswith('A6 ') and '5.05' in ln and 'yes' in ln and 'no' in ln for ln in lines), lines
     assert '<= G1 (5.05 q8_0 pages)' in out and '<= bf16-page equivalent' in out
-    assert f'the verdict uses G1 as registered ({G1_BUDGET} q8_0 pages); the bf16 fetch budget is {bf16:.2f}' in out
+    assert f'the verdict uses the bf16-page bound per Amendment 3 ({bf16:.3f} bf16 pages); G1 as registered is {G1_BUDGET} ' \
+        'q8_0 pages' in out
     assert any(ln.startswith('A6b ') for ln in lines)
     d2 = _write(tmp_path / 'n', [_summary(str(i), dict(E3=1.0, A4=0.5)) for i in range(3)])
     rep2 = ablation.write_report(d2, tmp_path / 'rep3')
@@ -948,12 +950,12 @@ def _verdict(tmp_path, rows, name='v'):
 
 
 def test_the_verdict_adopts_the_one_arm_meeting_all_three(tmp_path):
-    rows = _verdict_rows(dict(A6=14, A7=14, A4=18), dict(A6=0.358, A7=0.237, A4=1.27), dict(A6=3.0, A7=3.0))
+    rows = _verdict_rows(dict(A6=14, A7=14, A4=18), dict(A6=0.358, A7=0.237, A4=1.27), dict(A6=2.0, A7=2.0))
     rep, out = _verdict(tmp_path, rows)
     v = rep['verdict']
     assert set(v['arms']) == {'E3', 'A4', 'A6', 'A7'}                    # E3S is the comparator; E1 is not an arm here
-    assert v['arms']['A7'] == dict(vram_max=0.237, vram_met=True, wins=14, n=18, sign_met=True, misses_median=3.0,
-                                   misses_met=True)
+    assert v['arms']['A7'] == dict(vram_max=0.237, vram_met=True, wins=14, n=18, sign_met=True, misses_median=2.0,
+                                   misses_budget=ablation.G1_BF16, misses_met=True)
     assert v['arms']['A6']['vram_met'] is False and v['arms']['A6']['sign_met'] is True
     assert v['arms']['A4']['misses_median'] is None and v['arms']['A4']['misses_met'] is False    # no churn record
     assert v['arms']['E3']['vram_met'] is False                          # 0.28125 is not below itself
@@ -962,9 +964,9 @@ def test_the_verdict_adopts_the_one_arm_meeting_all_three(tmp_path):
 
 
 def test_two_arms_meeting_all_three_adopt_the_lower_vram_frac(tmp_path):
-    rows = _verdict_rows(dict(A7=14, A8=13), dict(A7=0.237, A8=0.236), dict(A7=3.0, A8=5.05))
+    rows = _verdict_rows(dict(A7=14, A8=13), dict(A7=0.237, A8=0.236), dict(A7=2.0, A8=ablation.G1_BF16))
     rep, out = _verdict(tmp_path, rows)
-    assert rep['verdict']['adopted'] == ['A8'] and 'Adopted: A8' in out   # 13 wins is enough; 5.05 is within G1
+    assert rep['verdict']['adopted'] == ['A8'] and 'Adopted: A8' in out   # 13 wins is enough; the bf16 bound itself is met
 
 
 def test_an_arm_over_q4_on_one_row_fails_the_vram_condition(tmp_path):
@@ -978,23 +980,40 @@ def test_an_arm_over_q4_on_one_row_fails_the_vram_condition(tmp_path):
 
 def test_no_arm_adopted_when_each_misses_one_condition(tmp_path):
     at_line = [0.237] * 17 + [0.28125]                                    # equal to E3's on one row: not below
-    rows = _verdict_rows(dict(A6=18, A7=18, A8=12), dict(A6=0.25, A7=at_line, A8=0.2), dict(A6=5.06, A7=1.0, A8=1.0))
+    rows = _verdict_rows(dict(A6=18, A7=18, A8=12), dict(A6=0.25, A7=at_line, A8=0.2), dict(A6=3.0, A7=1.0, A8=1.0))
     rep, out = _verdict(tmp_path, rows)
     v = rep['verdict']['arms']
-    assert v['A6']['misses_met'] is False                                # 5.06 > G1's 5.05
+    assert v['A6']['misses_met'] is False                                # 3.0 > the bf16 bound 2.685, though <= 5.05
     assert v['A7']['vram_met'] is False                                  # < is strict
     assert v['A8']['sign_met'] is False and v['A8']['wins'] == 12
     assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
 
 
 def test_the_verdict_names_every_arm_tied_on_vram(tmp_path):
-    rows = _verdict_rows(dict(A7=14, A8=14), dict(A7=0.237, A8=0.237), dict(A7=3.0, A8=3.0))
+    rows = _verdict_rows(dict(A7=14, A8=14), dict(A7=0.237, A8=0.237), dict(A7=2.0, A8=2.0))
     rep, out = _verdict(tmp_path, rows)
     assert rep['verdict']['adopted'] == ['A7', 'A8'] and 'Adopted: A7, A8' in out
 
 
 def test_the_verdict_skips_arms_that_did_not_run_and_keeps_n_unscaled(tmp_path):
-    rows = _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=3.0), n=16)
+    rows = _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0), n=16)
     rep, out = _verdict(tmp_path, rows)
     assert set(rep['verdict']['arms']) == {'E3', 'A7'}
     assert rep['verdict']['arms']['A7']['n'] == 16 and rep['verdict']['adopted'] == ['A7'] and '13/16' in out
+
+
+def test_amendment_3_the_tiered_arms_churn_bound_is_g1_at_a_bf16_page(tmp_path):
+    from phase1a.constants import PAGE_BYTES_BF16, g1_miss_budget
+    from phase1a.report import G1_BUDGET
+    bf16 = g1_miss_budget(PAGE_BYTES_BF16)
+    assert ablation.G1_BF16 == bf16 == pytest.approx(2.685, abs=1e-3)
+    below = math.nextafter(bf16, 0.0)
+    rows = _verdict_rows(dict(A6=18, A7=18, A8=18), dict(A6=0.25, A7=0.237, A8=0.236), dict(A6=4.0, A7=bf16, A8=below))
+    rep, out = _verdict(tmp_path, rows)
+    v = rep['verdict']['arms']
+    assert G1_BUDGET > 4.0 > bf16 and v['A6']['misses_met'] is False     # between 2.685 and 5.05: not met
+    assert v['A7']['misses_met'] is True and v['A8']['misses_met'] is True   # at the bound and just below it: met
+    assert {v[a]['misses_budget'] for a in ('A6', 'A7', 'A8')} == {bf16}
+    assert rep['verdict']['adopted'] == ['A8']
+    line = next(ln for ln in out.splitlines() if ln.startswith('A6 ') and 'VRAM' in ln)
+    assert f'<= {bf16:.3f} bf16 pages' in line and f'G1 {G1_BUDGET} q8_0 pages' in line and line.endswith('not met')
