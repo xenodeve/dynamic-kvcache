@@ -19,4 +19,8 @@ Beating q4 on KL alone is not the goal.
 - A design goes to plan G and held-out only after some arm meets the bar.
 - Registered on #113 (comment 7425541644) and #114.
 
+**KL as low as possible (#116).**
+- Among arms that meet the bar, the lowest KL wins.
+- A12's gap to q8 is the shadow error on Pages it did not refine. It is closed by better selection, a better shadow or a larger M (`docs/benchmarks.md`).
+
 Related: [[dkv-is-a-proposal]].

@@ -11,7 +11,8 @@ few enough misses per step for the target configuration?
 **Goal raised (developer, 2026-12-05, #114).** Beating dense Q4 is necessary, not sufficient. Before a design goes to the
 plan-G gates and the held-out run, it must meet the worth-it bar: median KL ratio vs dense `q8_0` (E2) ≤ 1.5,
 `vram_frac` < 0.28125, and total memory `mem_total` (VRAM + RAM) ≤ 0.60 of bf16 (E2 is 0.53). Registered for the next
-round on #113 (Amendment 1); `CLAUDE.md` and `PRODUCT.md` carry the same bar.
+round on #113 (Amendment 1); `CLAUDE.md` and `PRODUCT.md` carry the same bar. Among arms that meet it, the lowest KL wins (#116): DKV pays more total
+memory than dense KV, so KL is pushed as low as the design allows; `docs/benchmarks.md` names where the gap to q8 comes from.
 
 **Architecture:**
 1. Generate each question's answer once.

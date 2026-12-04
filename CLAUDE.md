@@ -15,7 +15,8 @@ figure as a measured fact; `README.md` names two premises that are already in do
 dense q8_0 (median per-question KL ratio vs E2 ≤ 1.5, not merely better than q4); VRAM below q4 (`vram_frac` < 0.28125);
 and total memory (VRAM + RAM, `mem_total`) about q8_0 dense or less (≤ 0.60, E2 is 0.53). A full q8_0 copy in RAM beside a
 sub-q4 VRAM shadow (A12, `mem_total` ≈ 0.80) fails the third. Report `mem_total` and KL vs E2 for every arm; prefer designs
-that remove redundancy (#113 Amendment 1, A20).
+that remove redundancy (#113 Amendment 1, A20). Because DKV pays more total memory than dense KV, push KL as low as the
+design allows: among arms that meet the bar, the lowest KL wins (#116).
 
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 
