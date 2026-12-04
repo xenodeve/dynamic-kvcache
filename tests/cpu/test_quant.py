@@ -392,4 +392,60 @@ def test_kivi_keeps_shape_dtype_and_input_and_rejects_bad_input():
     with pytest.raises(ValueError, match='fp16'):
         quant.kivi_k(torch.full((64, 4), 7e4), 2)
     with pytest.raises(ValueError, match='bits'):
-        quant.kivi_k(randn(64, 4), 3)
+        quant.kivi_k(randn(64, 4), 5)                                    # #105: 2, 3 and 4 bits are formats
+
+
+# --- #105: the general KIVI-style shadow kivi(k, v, b_k, b_v): K per channel per page, V per token in groups of 64 -------
+
+def test_the_105_formats_cost_their_layouts_bits():
+    # K (b_k·64 + 32) / 64 = b_k + 0.5, V likewise, the mean of the two
+    assert quant.KIVI == {'kivi2': (2, 2), 'k4v2': (4, 2), 'k2v4': (2, 4), 'k3v3': (3, 3), 'k3v4': (3, 4), 'k4v3': (4, 3)}
+    assert {f: quant.BITS[f] for f in ('k2v4', 'k3v3', 'k3v4', 'k4v3')} == {'k2v4': 3.5, 'k3v3': 3.5, 'k3v4': 4.0, 'k4v3': 4.0}
+    assert quant.BITS['kivi2'] == 2.5 and quant.BITS['k4v2'] == 3.5
+
+
+def test_kivi2_and_k4v2_are_the_general_kivi_at_2_2_and_4_2():
+    k, v = randn(2, 150, 256, seed=20), randn(2, 150, 256, seed=21, scale=4.0)
+    for fmt, (bk, bv) in ((quant.kivi2, (2, 2)), (quant.k4v2, (4, 2))):
+        got, want = fmt(k, v), quant.kivi(k, v, bk, bv)
+        assert same_bits(got[0], want[0]) and same_bits(got[1], want[1])
+
+
+@pytest.mark.parametrize('case', ['edges', 'random'])
+def test_kivi_v_at_2_bits_is_q2g64_bit_for_bit(case):
+    x = _q2g64_edges() if case == 'edges' else torch.cat([randn(64, 256, seed=s, scale=c) for s, c in ((5, 1.0), (6, 300.0))])
+    assert same_bits(quant.kivi_v(x, 2), quant.q2g64(x))
+
+
+def _kivi_v_numpy(x, bits):
+    """The spec in numpy fp32, apart from quant: groups of 64 consecutive values along the last dim, L = 2^bits - 1."""
+    import numpy as np
+    b = x.float().numpy().reshape(-1, 64)
+    L = np.float32(2 ** bits - 1)
+    m = b.min(1, keepdims=True).astype(np.float16).astype(np.float32)
+    s = ((b.max(1, keepdims=True) - m) / L).astype(np.float16).astype(np.float32)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        q = np.where(s == 0, np.float32(0), np.clip(np.floor((b - m) / s + np.float32(0.5)), 0, L)).astype(np.float32)
+    return torch.from_numpy((m + q * s).reshape(x.shape))
+
+
+@pytest.mark.parametrize('bits', [3, 4])
+@pytest.mark.parametrize('case', ['edges', 'random'])
+def test_kivi_v_matches_the_spec_bit_for_bit(bits, case):
+    x = _q2g64_edges() if case == 'edges' else torch.cat([randn(64, 256, seed=s, scale=c) for s, c in ((7, 1.0), (8, 300.0))])
+    assert same_bits(quant.kivi_v(x, bits), _kivi_v_numpy(x, bits))
+
+
+@pytest.mark.parametrize('case', ['edges', 'random'])
+def test_kivi_k_at_3_bits_matches_the_spec_bit_for_bit(case):
+    x = _kivi_edges() if case == 'edges' else torch.cat([randn(2, 200, 256, seed=s, scale=c) for s, c in ((9, 1.0), (10, 300.0))])
+    assert same_bits(quant.kivi_k(x, 3), _kivi_k_numpy(x, 3))
+
+
+def test_the_general_kivi_takes_each_half_from_its_own_bits():
+    k, v = randn(2, 130, 256, seed=22), randn(2, 130, 256, seed=23)
+    for bk, bv in ((2, 4), (3, 3), (3, 4), (4, 3)):
+        kh, vh = quant.kivi(k, v, bk, bv)
+        assert same_bits(kh, _kivi_k_numpy(k, bk)) and same_bits(vh, _kivi_v_numpy(v, bv))
+    with pytest.raises(ValueError, match='multiple of 64'):
+        quant.kivi_v(randn(2, 96), 3)
