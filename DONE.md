@@ -6,6 +6,21 @@
 
 ---
 
+## Root-cause ablation arms A1-A5 (2026-12-04), branch `feat/ablation`
+
+**Goal:** #99: build the ablation registered on #48 (comment 7401180452) on the 18 development gate rows: why does E4 lose to E3?
+
+**Shipped:**
+- **`phase1a/ablation.py`:** a subclass behind the `ArmAttention` seam, reached through one default-preserving hook in `arms.decode`.
+- **The arms:** A1 (token-level oracle) and A2 (P_sel 16). For both, the cold tokens are summarised per 64-token page over the unselected tokens. A3 (budget at 20% of T). A4 (cold pages exact from q4_0). A5 (cold pages dropped). E1, E3 and E4 are run as controls.
+- **The CLI:** per-question json and npz, resumable, and fail-closed on the partition invariant.
+- **The registered readout:** the median KL ratio against E3 and against E4, and the sign test against E3.
+- **`colab/plan-ablation.json`:** preflight, setup, ablation-smoke (the longest row, T 37,236), ablation.
+
+**Validation:** red then green; E1-E7 logits pinned identical through the hook; ruff, pytest, check-docs.
+
+---
+
 ## A100 generation, L4 replay, capped non-loop rows continued (2026-12-04), branch `feat/a100-gen`
 
 **Goal:** #91 (advisor-directed): generate both halves on a Colab A100 80 GB at batch 40, replay on an L4, and continue capped non-loop rows to the L4 replay limit with their own seed.
