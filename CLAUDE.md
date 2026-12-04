@@ -11,6 +11,12 @@ measured yet.** The first stage is **Phase -1**, an offline Q/K/V trace replay, 
 Every number in the RFC is a target or a premise until a record measures it. Never repeat an RFC
 figure as a measured fact; `README.md` names two premises that are already in doubt.
 
+**The worth-it bar (developer, 2026-12-05, #114).** A design is worth building only when it has all three: KL close to
+dense q8_0 (median per-question KL ratio vs E2 ≤ 1.5, not merely better than q4); VRAM below q4 (`vram_frac` < 0.28125);
+and total memory (VRAM + RAM, `mem_total`) about q8_0 dense or less (≤ 0.60, E2 is 0.53). A full q8_0 copy in RAM beside a
+sub-q4 VRAM shadow (A12, `mem_total` ≈ 0.80) fails the third. Report `mem_total` and KL vs E2 for every arm; prefer designs
+that remove redundancy (#113 Amendment 1, A20).
+
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 
 ## Repo layout
