@@ -230,7 +230,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 # then set "ARMS": "E3,E3S,A4,A6,A7,A7b,A8" in the ablation-smoke and ablation stages' env of plan-run-ablation-2.json, and run the driver on it
 ```
 
-- The run's arm set is `ARMS=E3,E3S,A4,A6,A7,A7b,A8`: the priority set plus A8, 8 decodes (E1 included), about 126 min for 18 questions, inside the stage's 150.
+- The run's arm set is `ARMS=E3,E3S,A4,A6,A7,A7b,A8`: the priority set plus A8, 8 decodes (E1 included), about 126 min for 18 questions, inside the stage's 150. The stages sum 5 + 60 + 15 + 150 = 230 of max_minutes 240.
 
 - `--pulled` lists only `run-a11d-dev`, the development gen, cont and census packs that `ablation-smoke` needs (`need setup census-dev`).
 - Never list a #99 pull folder in `--pulled`: `run-ab1a`, `run-ab1b`, or `run-ablation-1` (the plan's own `local`). `run-ab1a` holds #99's final `ablation-smoke.tar.gz`. `resume-plan` uploads it, setup restores its `ablation-smoke.ok`, and the smoke then exits "nothing to run" on #99's arms. A partial `ablation` pack of #99's would make `commit_once` refuse at this commit.
@@ -245,7 +245,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 **The summary.** A summary holds only the arms that ran. `a3_M` is always recorded, and `a3_share` is `null` unless A3 ran.
 - `vram_frac` per arm: resident KV bits / (16·T) at the row's T (`ablation.vram_frac`). E3 is 0.28125. A shadow-selected arm counts its sink and tail in bf16, its eligible tokens at the shadow's bits, and the bf16 staging of its M pages.
 - At T 37,236 (`ablation.vram_frac`; P 64, sink 64, W 1,024; A6b / A7b at a3_M 100): E3 0.28125, A7 0.2371 (below q4), A8 0.2371, E3S 0.3033, A7b 0.3540, A6 0.3583, A6b 0.4751, A4 1.2726.
-- `vram_frac_128k`, the same rows at T 131,072: E3 0.28125, A7 0.1792, A8 0.1792, A7b 0.2124, E3S 0.2875, A6 0.3031, A6b 0.3363, A4 1.2788.
+- `vram_frac_128k`, the same rows at T 131,072: E3 0.28125, A7 0.1792, A8 0.1792, E3S 0.2875, A6 0.3031, A7b 0.3555, A6b 0.4794, A4 1.2788. A6b / A7b take A3's M at 128K, a3_m = 393 pages, not the row's 100.
 - Summaries written before #101 (#99's run-ab1a / run-ab1b) carry no `vram_frac` and fail the schema now, so they are re-read at #99's harness, 433df39.
 
 **Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05), with yes / no for "<= G1 (5.05 q8_0 pages)" and for "<= bf16-page equivalent": G1's formula at a bf16 page (`constants.PAGE_BYTES_BF16`, 262,144 B against q8_0's 139,264), 2.685 pages per layer-step, since the tiered arms fetch bf16 pages. The table is CONTEXT, not a gate; the verdict applies the bf16-page bound (Amendment 3) and the report shows both values.
@@ -255,7 +255,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 - Rows that ran different arm sets (a mid-run `--arms` cut, #97) are read on the arms every row has. Each dropped arm gets one line: `<arm> dropped: ran on k of n rows, not on every row`. Rows with no arm in common are refused.
 - It adds the sign tests of A6, A6b, A7, A7b and A8 against E3S, and the median KL ratios A6 / A4, A7 / A6 and A7 / A4.
 - It prints, per arm, the median and the max `vram_frac` across questions and the median `vram_frac_128k`, flagged "below q4 on every row" when the max is under E3's 0.28125.
-- `vram_frac_128k` (Amendment 2): the same arm at T 131,072, with the row's fixed bf16 part (sink + tail tokens and the M·P staging) kept and only the shadow or KV part grown. A7 at the T 37,236 row: 0.1792.
+- `vram_frac_128k` (Amendment 2): the same arm at T 131,072, with the row's sink + tail tokens and M·P staging kept in bf16 and only the shadow or KV part grown; A6b / A7b's M is A3's budget recomputed at 131,072. A7 at the T 37,236 row: 0.1792.
 - **The verdict (Amendment 2), the only adoption reading.** For every arm that ran except E3S, it prints three conditions with their numbers, each met / not met: VRAM, the max `vram_frac` over rows < 0.28125; the sign test against E3S, wins ≥ 13 of n rows (n as it is, not rescaled); the median across questions of the per-question mean misses ≤ 2.685 bf16 pages, G1 at the bf16 page the tiered arms fetch (Amendment 3; `ablation.G1_BF16`; the line also shows G1's 5.05 q8_0 pages; no churn record: not met). Then `Adopted: <arm>`: of the arms meeting all three, the lowest median `vram_frac`, every arm tied there named, or `Adopted: none`.
 - A6 within 1.25× of A4 (median KL) is printed as context only.
 

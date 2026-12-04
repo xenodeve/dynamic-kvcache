@@ -104,8 +104,9 @@ def shadow(x, kind):
 
 def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
     """Resident KV bits / (16·T') at T' = `at` (default the row's T), K and V alike (#101: DKV's target is below q4 KV,
-    E3's 4.5 / 16). The row's layout fixes the bf16 part: sink + tail = T - eligible(T) tokens and the m·P staging stay as
-    at the row's T; at T' only the variable part grows, eligible = T' - (sink + tail) (Amendment 2's 128K extrapolation).
+    E3's 4.5 / 16). The row's layout fixes the bf16 part: sink + tail = T - eligible(T) tokens stay as at the row's T; at
+    T' the variable part grows, eligible = T' - (sink + tail) (Amendment 2's 128K extrapolation). The m·P staging stays,
+    except for an arm at A3's budget (A6b, A7b), whose m is a3_m at T' since it scales with T (round-3 review).
     - An arm that reads its resident cache for every token (dense, oracle, axis1; E1-E7, A1, A2, A3, A5): all T tokens at
       its kv format's bits (bf16 16, q8_0 8.5, q4_0 4.5).
     - The oracle at m > 0 on top of a shadow (A4): every exact key stays resident for the oracle, so it is not tierable:
@@ -115,7 +116,8 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
     eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
     exact = T - (max(first, (T - w_recent) // P) - first) * P      # the row's sink + tail tokens
-    T = T if at is None else at
+    if at is not None:
+        T, m = at, a3_m(at, w_recent, P, sink) if name in A3_BUDGET else m
     eligible = T - exact
     arm = _arm(name)[0]
     shadow_kind = getattr(arm, 'shadow', None)
@@ -517,8 +519,9 @@ def table(rep):
 
     for a, v in rep['verdict']['arms'].items():
         sign = 'E3S did not run' if v['wins'] is None else f"{v['wins']}/{v['n']}"
+        note = '' if v['n'] == A6_ROWS else f"; n = {v['n']}, not the registered {A6_ROWS}"
         mis = 'no misses record' if v['misses_median'] is None else f"{v['misses_median']:.2f}"
-        lines.append(f"{a:<4} VRAM {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} {met(v['sign_met'])}; "
+        lines.append(f"{a:<4} VRAM {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} {met(v['sign_met'])}{note}; "
                      f"misses {mis} <= {v['misses_budget']:.3f} bf16 pages (G1 {G1_BUDGET} q8_0 pages) "
                      f"{met(v['misses_met'])}")
     lines.append(f"Adopted: {', '.join(rep['verdict']['adopted']) or 'none'}")
