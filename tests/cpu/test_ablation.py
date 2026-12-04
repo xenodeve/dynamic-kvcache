@@ -1,0 +1,316 @@
+"""The root-cause ablation (#99, registered on #48): arms A1-A5 behind the ArmAttention seam, the CLI and its report.
+
+Small P / sink / W_recent so a 300-token tiny trace has eligible pages; the code is the same at the plan's values."""
+import json
+import re
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from phase1a import ablation, arms, foveated, pages, replay, rope, schema
+from phase1a.constants import STOP_EXIT, W_RECENT
+from phase1a.quant import qdq
+from phase1a.tiny import tiny_config, tiny_model
+
+SMALL = dict(P=16, sink=16, w_recent=32)
+T0, STEPS = 240, 24
+RUN_SMALL = dict(P=16, sink=16, w_recent=32, M=3, steps=24)
+
+
+@pytest.fixture(scope='module')
+def tiny():
+    model = tiny_model(seed=5)
+    tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+    return model, tokens, arms.prefill(model, tokens, T0)
+
+
+def _decode(tiny, arm, **kw):
+    model, tokens, pre = tiny
+    return arms.decode(model, pre, tokens, STEPS, arm, **{**SMALL, **kw})
+
+
+def _abl(tiny, name, M):
+    return _decode(tiny, ablation.ABL[name], M=M, attention=ablation.AblationAttention).logits
+
+
+# --- the seam: E1-E7 unchanged ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name', list(arms.ARMS))
+def test_the_attention_hook_leaves_every_existing_arm_identical(tiny, name):
+    got = _decode(tiny, arms.ARMS[name], M=3, attention=arms.ArmAttention).logits
+    assert torch.equal(got, _decode(tiny, arms.ARMS[name], M=3).logits)
+
+
+# --- the arms ----------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name', ['A1', 'A2'])
+def test_a_subset_arm_selecting_every_eligible_token_equals_dense(tiny, name):
+    dense = _decode(tiny, arms.ARMS['E1']).logits
+    assert torch.allclose(_abl(tiny, name, 10_000), dense, atol=2e-4)
+
+
+@pytest.mark.parametrize('name', ['A4', 'A5'])
+def test_a4_and_a5_with_every_page_selected_equal_e4(tiny, name):
+    e4 = _decode(tiny, arms.ARMS['E4'], M=10_000).logits
+    assert torch.allclose(_abl(tiny, name, 10_000), e4, atol=2e-4)
+
+
+@pytest.mark.parametrize('name, m', [('A1', 48), ('A2', 3), ('A4', 2), ('A5', 2)])
+def test_each_ablation_arm_at_a_small_budget_moves_the_logits_but_stays_close(tiny, name, m):
+    dense = _decode(tiny, arms.ARMS['E1']).logits
+    d = (_abl(tiny, name, m) - dense).abs().max()
+    assert 0 < d < 5
+
+
+def test_a1_differs_from_e4_at_the_same_token_budget(tiny):
+    """Token-level selection is a different arm from page-level selection, not E4 again."""
+    e4 = _decode(tiny, arms.ARMS['E4'], M=3).logits
+    assert not torch.allclose(_abl(tiny, 'A1', 3 * SMALL['P']), e4, atol=1e-4)
+
+
+def test_a4_with_no_page_selected_is_q4_0_on_the_eligible_tokens_and_bf16_elsewhere(tiny):
+    model, _, pre = tiny
+    inv = rope.inv_freq(model.config)
+    att = ablation.AblationAttention(ablation.ABL['A4'], pre, inv, t_end=T0 + 1, M=0, **SMALL)
+    layer = 3
+    k, v = pre.cache.layers[layer].keys, pre.cache.layers[layer].values          # [1, n_kv, T0, D]
+    n_kv, d = k.shape[1], k.shape[-1]
+    g = torch.Generator().manual_seed(7)
+    key = torch.cat([k, torch.randn(1, n_kv, 1, d, generator=g)], 2)
+    value = torch.cat([v, torch.randn(1, n_kv, 1, d, generator=g)], 2)
+    q = torch.randn(1, 4 * n_kv, 1, d, generator=g)
+    out, _ = att(SimpleNamespace(layer_idx=layer), q, key, value, None, scaling=d ** -0.5)
+    ids, _ = pages.layout(T0 + 1, SMALL['w_recent'], SMALL['P'], SMALL['sink'])
+    elig = pages.page_tokens(ids, SMALL['P']).flatten()
+    km, vm = key[0].float().clone(), value[0].float().clone()
+    km[:, elig], vm[:, elig] = qdq(k[0].float(), 'q4_0')[:, elig], qdq(v[0].float(), 'q4_0')[:, elig]
+    want, _ = arms._dense(q[0, :, 0], km, vm, d ** -0.5)
+    bf16, _ = arms._dense(q[0, :, 0], key[0], value[0], d ** -0.5)
+    assert len(elig) and not torch.allclose(want, bf16, atol=1e-4)                 # the shadow is not vacuous
+    assert torch.allclose(out[0, 0], want, atol=1e-5)
+
+
+def _synthetic(seed=0, n_kv=2, T=96, d=32):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(n_kv, T, d, generator=g), torch.randn(n_kv, T, d, generator=g)
+
+
+def test_a_subset_summary_with_no_selected_token_is_e4s_summary():
+    k_pre, v = _synthetic()
+    inv = rope.inv_freq(tiny_config())
+    ids = torch.arange(1, 5)
+    sums = ablation.page_sums(k_pre, v, ids, 16)
+    ks, vs, count = ablation.subset_summaries(*sums, k_pre, v, ids, torch.empty(0, dtype=torch.long), 16, inv)
+    want_k, want_v = foveated.summaries(k_pre, v, ids, inv, 16)
+    assert torch.equal(count, torch.full((4,), 16))
+    assert torch.allclose(ks, want_k, atol=1e-6) and torch.allclose(vs, want_v, atol=1e-6)
+
+
+def test_a_subset_summary_is_the_mean_over_its_pages_unselected_tokens():
+    k_pre, v = _synthetic(1)
+    inv = rope.inv_freq(tiny_config())
+    ids = torch.arange(1, 5)
+    sel = torch.tensor([16, 17, 40, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63])   # page 3 all selected
+    ks, vs, count = ablation.subset_summaries(*ablation.page_sums(k_pre, v, ids, 16), k_pre, v, ids, sel, 16, inv)
+    assert count.tolist() == [14, 15, 0, 16]
+    for j, p in enumerate(ids.tolist()):
+        rest = [t for t in range(p * 16, p * 16 + 16) if t not in set(sel.tolist())]
+        if not rest:
+            continue
+        km = rope.rotate(k_pre[:, rest].mean(1, keepdim=True), torch.tensor([p * 16 + 8]), inv)[:, 0]
+        assert torch.allclose(ks[:, j], km, atol=1e-5) and torch.allclose(vs[:, j], v[:, rest].mean(1), atol=1e-5)
+
+
+def test_the_cover_check_refuses_a_position_counted_twice_or_never():
+    ok = torch.arange(10)
+    ablation.check_cover(10, ok[:6], ok[6:])
+    for exact, cold in ((ok[:7], ok[6:]), (ok[:5], ok[6:])):
+        with pytest.raises(ValueError, match='^Strict Partition Invariant'):
+            ablation.check_cover(10, exact, cold)
+
+
+def test_a3s_budget_scales_with_t_at_the_real_constants():
+    # M = ceil(0.20 T / 64) - (SINK + W_recent) // 64: ceil(51.03) - 17 at T 16,331; ceil(116.36) - 17 at T 37,236
+    assert ablation.a3_m(16_331, W_RECENT) == 35
+    assert ablation.a3_m(37_236, W_RECENT) == 100
+    assert ablation.a3_m(5 * 64 * 18, W_RECENT) == 1                    # an exact multiple: no float tip-over to 2
+    assert ablation.a3_m(1_100, W_RECENT) == 1                          # at least 1
+
+
+def test_a3s_share_counts_the_sink_its_selected_pages_and_the_tail():
+    # T = t0 + i + 1 at step i; P 16, sink 16, W_recent 32: T 241 -> eligible 1..12, tail from 208 (33 tokens)
+    sel = {3: [[1, 2], [4, 5]], 7: [[1, 2], [4, 5]]}
+    got = ablation.a3_share(sel, 240, 16, 16, 32)
+    assert got == pytest.approx(((16 + 32 + 33) / 241 + (16 + 32 + 34) / 242) / 2)
+
+
+# --- the run -----------------------------------------------------------------------------------------------------------------
+
+REGISTERED = ('2152', '2361', '2422', '2527', '2604', '2644', '2649', '2670', '2680', '2706', '2722', '2825', '2827', '2846',
+              '2854', '2892', '2893', '2979')
+
+
+def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
+    assert ablation.REGISTERED_IDS == REGISTERED
+    assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5')
+
+
+def test_the_arm_table_derives_each_budget_from_the_plan_constants():
+    assert ablation.budget('A1', 37_236, W_RECENT) == 2_048
+    assert ablation.budget('A2', 37_236, W_RECENT) == 128
+    assert ablation.budget('A3', 37_236, W_RECENT) == 100
+    assert {ablation.budget(n, 37_236, W_RECENT) for n in ('E3', 'E4', 'A4', 'A5')} == {32}
+
+
+def _row(ws, we, qid='7', stratum='gate'):
+    return dict(pool='olympiadbench', id=qid, half='dev', rank=0, stratum=stratum, window_start=ws, window_end=we,
+                l_bin='<16K', ngram8_ratio=0.9, exercised_1024=True, exercised_512=True, tok=f'gen/tok/olympiadbench-{qid}.npy')
+
+
+def test_one_question_yields_a_valid_summary_and_the_per_step_kl(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL)
+    schema.validate_ablation(s)
+    assert all(s['invariants'].values()), s['invariants']
+    assert all(np.isfinite(x) and x > 0 for x in s['kl_mean'].values()), s['kl_mean']
+    assert s['a3_M'] == 1 and 0 < s['a3_share'] < 1
+    assert arr['kl'].shape == (7, 24) and list(arr['arms']) == list(ablation.ORDER)
+    assert np.allclose(arr['kl'].mean(1), [s['kl_mean'][a] for a in ablation.ORDER], rtol=1e-5)
+
+
+def test_run_writes_one_file_per_question_resumes_and_prints_its_line(tiny, tmp_path, capsys):
+    model, tokens, _ = tiny
+    rows = [_row(240, 264, qid=q) for q in 'ab']
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == ['a', 'b']
+    for q in 'ab':
+        schema.validate_ablation(json.loads((tmp_path / f'olympiadbench-{q}.json').read_text()))
+        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (7, 24)
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith('ablation '))
+    assert re.fullmatch(r'ablation olympiadbench-a T=264 seconds=\d+\.\d peak_gb=\d+\.\d\d reserved_gb=\d+\.\d\d', line), line
+    assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == []
+
+
+def test_a_partition_failure_stops_fail_closed_and_writes_no_summary(tiny, tmp_path, monkeypatch):
+    model, tokens, _ = tiny
+
+    def bad(*a, **k):
+        raise ValueError('Strict Partition Invariant: forced')
+    monkeypatch.setattr(ablation, 'check_cover', bad)
+    with pytest.raises(replay.Stop):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, w_recent=1024, card='cpu', commit='abc',
+                     build='tiny', small=RUN_SMALL)
+    assert 'partition' in (tmp_path / 'STOP').read_text()
+    assert not (tmp_path / 'olympiadbench-7.json').exists()
+
+
+def test_another_error_in_an_arm_is_a_crash_not_a_stop(tiny, tmp_path, monkeypatch):
+    model, tokens, _ = tiny
+
+    def bad(*a, **k):
+        raise ValueError('something else')
+    monkeypatch.setattr(ablation, 'check_cover', bad)
+    with pytest.raises(ValueError, match='something else'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, w_recent=1024, card='cpu', commit='abc',
+                     build='tiny', small=RUN_SMALL)
+    assert not (tmp_path / 'STOP').exists()
+
+
+def _census(rows):
+    return schema.validate_census(dict(rows=rows, w_recent=1024, decision='keep-1024', r=0.5, r_prime=None, gate_ids=[],
+                                       reason='test'))
+
+
+def test_the_rows_come_from_the_census_in_the_ids_order_and_the_longest_is_by_window_end():
+    cen = _census([_row(100, 612, '2152'), _row(900, 1412, '2361'), _row(300, 812, '9', 'capped')])
+    assert [r['id'] for r in ablation.select_rows(cen, ['2361', '2152'])] == ['2361', '2152']
+    assert [r['id'] for r in ablation.select_rows(cen, ['2152', '2361'], longest=True)] == ['2361']
+
+
+@pytest.mark.parametrize('ids', [['2152', '404'], ['9']])
+def test_an_id_not_in_the_census_or_not_a_gate_row_is_refused(ids):
+    cen = _census([_row(100, 612, '2152'), _row(300, 812, '9', 'capped')])
+    with pytest.raises(SystemExit):
+        ablation.select_rows(cen, ids)
+
+
+def test_a_census_gate_list_also_bounds_the_rows():
+    cen = dict(_census([_row(100, 612, '2152'), _row(900, 1412, '2361')]), gate_ids=['2152'])
+    with pytest.raises(SystemExit):
+        ablation.select_rows(cen, ['2361'])
+
+
+def test_the_cli_reads_the_census_w_recent_and_exits_stop_exit_on_a_stop(tmp_path, monkeypatch):
+    cen = _census([_row(100, 612, '2152')])
+    (tmp_path / 'c.json').write_text(json.dumps(cen))
+    seen = {}
+
+    def fake_run(model, rows, tokens_of, out, **kw):
+        seen.update(rows=[r['id'] for r in rows], **kw)
+        raise replay.Stop('forced')
+    monkeypatch.setattr(ablation, 'load_model', lambda path, device: None)
+    monkeypatch.setattr(ablation, 'run', fake_run)
+    argv = ['--model', 'm', '--census', str(tmp_path / 'c.json'), '--out', str(tmp_path / 'o'), '--card', 'L4', '--commit',
+            'abc', '--ids', '2152']
+    with pytest.raises(SystemExit) as e:
+        ablation.main(argv)
+    assert e.value.code == STOP_EXIT
+    assert seen['rows'] == ['2152'] and seen['w_recent'] == 1024 and seen['commit'] == 'abc' and seen['card'] == 'L4'
+
+
+def test_the_cli_defaults_to_the_registered_ids():
+    a = ablation.parse_args(['--model', 'm', '--census', 'c', '--out', 'o', '--card', 'L4', '--commit', 'x'])
+    assert tuple(a.ids) == REGISTERED
+
+
+# --- the report --------------------------------------------------------------------------------------------------------------
+
+def _summary(qid, kl, a3_share=0.2, commit='abc'):
+    return dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
+                a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
+                harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4')
+
+
+def _kl(e3, e4, a):
+    return dict(E3=e3, E4=e4, A1=a, A2=a, A3=a, A4=a, A5=a)
+
+
+def test_the_report_reads_the_registered_readout(tmp_path):
+    rows = [_summary('1', _kl(1.0, 2.0, 0.5), 0.2), _summary('2', _kl(1.0, 4.0, 2.0), 0.3), _summary('3', _kl(2.0, 2.0, 1.0), 0.4)]
+    for r in rows:
+        (tmp_path / f"olympiadbench-{r['id']}.json").write_text(json.dumps(r))
+    rep = ablation.write_report(tmp_path, tmp_path / 'rep')
+    assert json.loads((tmp_path / 'rep' / 'report.json').read_text()) == rep
+    assert rep['n'] == 3 and set(rep['arms']) == {'E4', 'A1', 'A2', 'A3', 'A4', 'A5'}
+    a1 = rep['arms']['A1']
+    assert a1['n'] == 3
+    assert a1['ratio_e3_median'] == pytest.approx(0.5)              # 0.5, 2.0, 0.5
+    assert a1['ratio_e4_median'] == pytest.approx(0.5)              # 0.25, 0.5, 0.5
+    assert (a1['sign_e3']['wins'], a1['sign_e3']['losses'], a1['sign_e3']['ties']) == (2, 1, 0)
+    assert a1['sign_e3']['p'] == pytest.approx(0.5)
+    assert rep['arms']['E4']['ratio_e4_median'] == 1.0
+    assert rep['a3_share_mean'] == pytest.approx(0.3)
+
+
+def test_the_report_refuses_a_failed_invariant_or_two_commits(tmp_path):
+    bad = _summary('1', _kl(1.0, 2.0, 0.5))
+    bad['invariants']['partition'] = False
+    for rows in ([bad], [_summary('1', _kl(1, 2, 1)), _summary('2', _kl(1, 2, 1), commit='def')]):
+        d = tmp_path / str(len(rows))
+        d.mkdir()
+        for r in rows:
+            (d / f"olympiadbench-{r['id']}.json").write_text(json.dumps(r))
+        with pytest.raises(ValueError):
+            ablation.write_report(d, d / 'rep')
+
+
+def test_the_schema_refuses_a_missing_arm_or_invariant():
+    s = _summary('1', _kl(1.0, 2.0, 0.5))
+    schema.validate_ablation(s)
+    for broken in (dict(s, kl_mean={k: v for k, v in s['kl_mean'].items() if k != 'A5'}),
+                   dict(s, invariants={k: v for k, v in s['invariants'].items() if k != 'partition'})):
+        with pytest.raises(ValueError):
+            schema.validate_ablation(broken)
