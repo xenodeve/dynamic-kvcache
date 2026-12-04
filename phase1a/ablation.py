@@ -30,6 +30,7 @@ prefill cache's post-RoPE rows, built at the window start as E2 builds its cache
 - A6q: A6 with the q8_0 refine (the refine's control).
 - A11 / A12 / A13 / A14: A6 with the k2v4 / k3v3 / k3v4 / k4v3 shadow (quant.kivi) and the q8_0 refine.
 - E1b: E1 again, its own decode through E1's arm and path: KL(E1, E1b) is the run's noise floor.
+The q8 arms log their selection as A6 does; the page cache adds C = 48 and 96 and holds a q8 arm's pages at 8.5 bits.
 Each question also records vram_frac per arm (resident KV bits / 16·T, `vram_frac`) and, for the shadow-selected arms with
 M > 0, the churn (misses per layer-step, B = M).
 
