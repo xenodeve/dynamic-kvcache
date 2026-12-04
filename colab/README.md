@@ -581,11 +581,23 @@ preflight. max_minutes is the stage budgets plus
   CPU tests prove the chunked prefill only against the torch fallback for DeltaNet. On the A100 it runs through fla's
   `chunk_gated_delta_rule` and `causal_conv1d`, so the smoke compares it there with the one-shot prefill, over the
   first 16,000 tokens of its row (7 chunks of 2,048 and a ragged 1,664).
-  - Gated: max|Δ| / max|ref| of k_pre and of v at the first two full-attention layers (3 and 7), each at most
-    `PREFILL_CHECK_TOL` = 0.15. The derivation is in the constant's comment: the CPU bf16 noise there is at most 0.021,
-    and three broken prefills give 0.73 or more.
-  - Printed, not gated: every full layer and the last logits. Deeper layers carry compounded bf16 rounding, and there
-    the noise and the broken prefills overlap.
+  - The fault in scope is the DeltaNet state carry across chunks. Gated, as max|Δ| / max|ref|, with the layers read
+    from the config:
+    - k_pre and v at the first full-attention layer (3), each at most `PREFILL_CHECK_TOL` = 0.15;
+    - the final recurrent state of the first linear-attention layer (0), at most `PREFILL_CHECK_STATE_TOL` = 0.02.
+  - Printed, not gated: every full layer's k_pre and v, every linear layer's conv and recurrent state, and the last
+    logits.
+  - The tolerances were measured on CPU in bf16, on a deep tiny Qwen3.5 carrying Qwen3.5-4B's real state decay (each
+    linear layer's A_log and dt_bias, `tests/cpu/fixtures/qwen35_4b_decay.json`). The tiny model's own init forgets its
+    state within about a token, which would hide a carry fault.
+  - Over 12 cases, the noise is at most 0.014 at layer 3 and 2.7e-7 on layer 0's state. Four broken carries (no cache,
+    conv and recurrent reset, conv only, recurrent only) give at least 0.76 and 0.118 there. The table is in the
+    constants' comment.
+  - A top-left chunk mask is a fault in our own `_sdpa_chunk`, not a GPU kernel's. A CPU test covers it exactly, so it is
+    out of this gate's scope.
+  - **The tolerances are a CPU lower bound.** GPU kernels reorder the reductions, so GPU noise is likely larger. A GPU
+    failure is fail-closed: it costs one smoke session, and `prefill_check.json` holds every layer's numbers. Kernel noise
+    is small and even across layers; a carry failure is large from the first layers on.
   - The result goes to `ablation-long-smoke/ablation/prefill_check.json`. A failure exits 3 before any replay, so
     `ablation-long` does not run.
 
