@@ -17,7 +17,7 @@
 - **The registered readout:** the median KL ratio against E3 and against E4, and the sign test against E3.
 - **`colab/plan-ablation.json`:** preflight, setup, ablation-smoke (the longest row, T 37,236), ablation.
 
-**Validation:** red then green; E1-E7 logits pinned identical through the hook; ruff, pytest, check-docs.
+**Validation:** red then green; E1-E7 logits pinned identical to the pre-hook decode; a direct fp64 reference from #99's definitions kills the ln(count) and A5-drop mutants; independent review (no blocking, should-fixes applied); ruff, pytest (593), check-docs, `bash -n` from a clean worktree.
 
 ---
 
