@@ -1031,7 +1031,8 @@ def test_a9_a10_are_a6_with_the_kivi_shadows_at_m_plan():
     assert ablation.ABL['A9'] == ablation.AblArm('A9', 'shadow', select='mix', shadow='kivi2')
     assert ablation.ABL['A10'] == ablation.AblArm('A10', 'shadow', select='mix', shadow='k4v2')
     assert ablation.budget('A9', 37_236, W_RECENT) == ablation.budget('A10', 37_236, W_RECENT) == 32
-    assert {'A9', 'A10'} <= set(schema.CHURN_ARMS) and schema.SEL_ARMS == ('A6', 'A7', 'A9', 'A10')
+    assert {'A9', 'A10'} <= set(schema.CHURN_ARMS)
+    assert schema.SEL_ARMS == ('A6', 'A7', 'A9', 'A10', 'A6q', 'A11', 'A12', 'A13', 'A14')   # #105 adds the q8 arms
 
 
 def test_the_kivi_shadow_groups_k_by_page_and_shares_a7s_v(tiny):
@@ -1088,7 +1089,7 @@ def test_a9_selects_the_page_a7s_per_token_shadow_flattens():
 
 def test_the_selection_log_is_int16_steps_by_layers_by_m_for_a6_a7_a9_a10(tiny):
     model, tokens, pre = tiny
-    names = ('E3S', 'A6', 'A7', 'A9', 'A10')
+    names = ('E3S', 'A6', 'A7', 'A9', 'A10', 'A6q', 'A11', 'A12', 'A13', 'A14')      # #105: the q8 arms are logged too
     s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
                                    small=RUN_SMALL, names=names)
     assert 'sel_E3S' not in arr
@@ -1137,8 +1138,9 @@ def test_the_kivi_arms_vram_frac_by_hand():
     want = {'A9': ((0.2371, 0.2921, 0.4021, 0.6221), (0.1792, 0.1948, 0.2261, 0.2886)),
             'A10': ((0.2977, 0.3527, 0.4627, 0.6827), (0.2412, 0.2568, 0.2880, 0.3505))}
     for name, (row, k128) in want.items():
-        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, **kw), 4) for c in schema.CACHE_C] == list(row)
-        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, at=131_072, **kw), 4) for c in schema.CACHE_C] == list(k128)
+        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, **kw), 4) for c in (32, 64, 128, 256)] == list(row)
+        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, at=131_072, **kw), 4) for c in (32, 64, 128, 256)] == \
+            list(k128)
 
 
 def test_a_cache_smaller_than_m_or_on_an_arm_without_a_selector_is_refused():
@@ -1170,6 +1172,15 @@ V128 = {'A6': (0.303, 0.319, 0.350, 0.413), 'A7': (0.179, 0.195, 0.226, 0.289), 
         'A10': (0.241, 0.257, 0.288, 0.351)}                    # vram_frac_cache_128k at C = 32 / 64 / 128 / 256 (by hand)
 
 
+def _per_c(t, fill):
+    """{C: value} from a tuple over every C in CACHE_C, or over #103's four (32, 64, 128, 256), #105's 48 and 96 then
+    `fill` (a failing value, so #103's readings are unchanged)."""
+    if len(t) == len(schema.CACHE_C):
+        return dict(zip(schema.CACHE_C, t, strict=True))
+    d = dict(zip((32, 64, 128, 256), t, strict=True))
+    return {c: d.get(c, fill) for c in schema.CACHE_C}
+
+
 def _pairs_rows(wins, misses, n=18, v128=None, vrow=None, kl=None):
     """n rows with E3, E3S and the arms of `wins` ({arm: rows where it beats E3S}); vram_frac_cache_128k from v128 ({arm:
     per-C tuple, or per-C tuple of per-row lists}, default V128); the cache dict {arm: {C: [per-question mean misses]}}
@@ -1182,10 +1193,9 @@ def _pairs_rows(wins, misses, n=18, v128=None, vrow=None, kl=None):
         for key, src in (('vram_frac_cache_128k', v128), ('vram_frac_cache', vrow)):
             for a in r[key]:
                 if a in src:
-                    r[key][a] = {str(c): float(v[i] if isinstance(v, list) else v)
-                                 for c, v in zip(schema.CACHE_C, src[a], strict=True)}
+                    r[key][a] = {str(c): float(v[i] if isinstance(v, list) else v) for c, v in _per_c(src[a], 0.5).items()}
         rows.append(r)
-    cache = {a: {c: [float(m)] * n for c, m in zip(schema.CACHE_C, misses[a], strict=True)} for a in wins if a in schema.SEL_ARMS}
+    cache = {a: {c: [float(m)] * n for c, m in _per_c(misses[a], 99.0).items()} for a in wins if a in schema.SEL_ARMS}
     return rows, cache
 
 
@@ -1289,7 +1299,7 @@ def test_the_report_reads_the_cache_misses_from_the_selection_logs(tmp_path, cap
 
 def test_the_warm_up_excluded_misses_are_context_and_the_verdict_ignores_them():
     rows, cache = _pairs_rows(dict(A9=14), dict(A9=(6, 3.0, 2.0, 1)))
-    warm = {'A9': {c: [m] * 18 for c, m in zip(schema.CACHE_C, (1.0, 1.0, 9.0, 9.0), strict=True)}}
+    warm = {'A9': {c: [m] * 18 for c, m in _per_c((1.0, 1.0, 9.0, 9.0), 9.0).items()}}
     rep = ablation.build_report(rows, cache, warm)
     out = ablation.table(rep)
     assert rep['cache']['A9'][64]['misses_warm_mean_median'] == 1.0 and rep['cache']['A9'][64]['misses_mean_median'] == 3.0
@@ -1493,3 +1503,34 @@ def test_a_q8_arms_run_records_kl_vram_and_churn(tiny):
     assert all(s['invariants'].values()) and set(s['kl_mean']) == {'E3S', 'A6q', 'A12'}
     assert s['vram_frac']['A6q'] == ablation.vram_frac('A6q', 264, 3, P=16, sink=16, w_recent=32)
     assert {'a6q_misses_mean', 'a12_misses_mean'} <= set(s) and 'misses_A6q' in arr
+
+
+# --- #105: the page cache at C = 48 and 96, q8_0 cache bytes -----------------------------------------------------------------
+
+def test_the_cache_capacities_add_48_and_96():
+    assert schema.CACHE_C == (32, 48, 64, 96, 128, 256)
+
+
+def test_the_q8_arms_cache_vram_at_128k_by_hand_at_t_37236():
+    # sink + tail 1,140, eligible 129,932 at 128K; the C·P cache at 8.5 bits (q8_0), at 16 for a bf16 refine
+    kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
+    want = {('A6q', 48): 0.2999525, ('A11', 48): 0.2379961, ('A12', 48): 0.2379961, ('A13', 96): 0.2814255,
+            ('A14', 96): 0.2814255, ('A6', 48): 0.3109388}
+    for (name, c), v in want.items():
+        assert ablation.vram_frac(name, 37_236, 32, cache=c, **kw) == pytest.approx(v, abs=1e-7), (name, c)
+    # by hand: (16·1,140 + 4.0·129,932 + 8.5·96·64) / (16·131,072) = 590,192 / 2,097,152, just over E3's line
+    assert ablation.vram_frac('A13', 37_236, 32, cache=96, **kw) == pytest.approx(590_192 / 2_097_152)
+    assert ablation.vram_frac('A13', 37_236, 32, cache=96, **kw) > ablation.Q4_FRAC
+    assert ablation.vram_frac('A13', 37_236, 32, cache=64, **kw) < ablation.Q4_FRAC
+
+
+def test_the_summary_records_the_q8_arms_cache_vram_at_every_c(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, names=('E3S', 'A6q', 'A13'))
+    kw = dict(P=16, sink=16, w_recent=32)
+    for a in ('A6q', 'A13'):
+        assert s['vram_frac_cache'][a] == {str(c): ablation.vram_frac(a, 264, 3, cache=c, **kw) for c in schema.CACHE_C}
+        assert s['vram_frac_cache_128k'][a] == {str(c): ablation.vram_frac(a, 264, 3, cache=c, at=ablation.T_128K, **kw)
+                                                for c in schema.CACHE_C}
+        assert arr[f'sel_{a}'].shape == (24, 2, 3)
