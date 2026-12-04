@@ -890,3 +890,10 @@ def test_the_report_reads_the_intersection_of_a_cut_arm_set(tmp_path, capsys):
     assert ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')]) == 0     # exit 0: vm.sh then writes .ok
     out = capsys.readouterr().out
     assert 'A7 dropped: ran on 1 of 3 rows, not on every row' in out
+
+
+@pytest.mark.parametrize('name', ['A1', 'A2'])
+def test_a_subset_arm_at_m_0_still_runs_its_own_path(tiny, name):
+    # E3S's M 0 shortcut skips the scoring pass; a subset arm has no shadow, so it must not take it
+    r = _decode(tiny, ablation.ABL[name], M=0, attention=ablation.AblationAttention)
+    assert torch.isfinite(r.logits).all() and r.logits.shape[0] == STEPS
