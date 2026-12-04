@@ -165,7 +165,8 @@ def test_rejects_non_finite_input(kind, bad):
 
 def test_q2g64_is_not_a_kv_kind_and_costs_2_5_bits():
     assert 'q2g64' not in quant.KINDS                                   # E2 / E3 / E6 / E7 cannot take it
-    assert quant.G2 == 64 and quant.BITS == {'q8_0': 8.5, 'q4_0': 4.5, 'q2g64': 2.5}   # (64·2 + 16 + 16) / 64
+    assert quant.G2 == 64 and quant.BITS['q2g64'] == 2.5                 # (64·2 + 16 + 16) / 64
+    assert {k: quant.BITS[k] for k in ('q8_0', 'q4_0', 'q2g64')} == {'q8_0': 8.5, 'q4_0': 4.5, 'q2g64': 2.5}
 
 
 def test_q2g64_levels_round_trip_exactly():
@@ -266,3 +267,129 @@ def test_q2g64_matches_the_spec_bit_for_bit(case):
     if case == 'edges':
         assert want[0, 2:5].tolist() == [1.0, 2.0, 3.0]
         assert want[1, 0] == 1000.5 and want[2, 0] < 1000.5             # the clamp at 0 / the descending levels
+
+
+# --- #103: KIVI-style shadows; K per channel in groups of 64 tokens (one page), V per token as q2g64 ----------------------
+
+def test_the_kivi_formats_cost_2_5_and_3_5_bits():
+    # kivi2: K and V each 64 2-bit codes + fp16 scale and min per group; k4v2: K 4-bit (4.5), V 2-bit (2.5), the mean 3.5
+    assert quant.BITS['kivi2'] == (64 * 2 + 32) / 64 == 2.5
+    assert quant.BITS['k4v2'] == ((64 * 4 + 32) / 64 + (64 * 2 + 32) / 64) / 2 == 3.5
+    assert 'kivi2' not in quant.KINDS and 'k4v2' not in quant.KINDS
+
+
+def _kivi_k_numpy(k, bits, group=64):
+    """The spec, in numpy fp32, written apart from quant: for each run of `group` tokens on the absolute grid [g·group,
+    (g+1)·group) (the last one shorter when T is not a multiple) and each channel: m = fp16(min), s = fp16((max - m) / L),
+    L = 2^bits - 1, q = clamp(floor((x - m) / s + 0.5), 0, L), 0 where s == 0, x_hat = m + q·s, fp32."""
+    import numpy as np
+    x = k.float().numpy()
+    out = np.empty_like(x)
+    L = np.float32(2 ** bits - 1)
+    T = x.shape[-2]
+    for g0 in range(0, T, group):
+        b = x[..., g0:g0 + group, :]
+        m = b.min(-2, keepdims=True).astype(np.float16).astype(np.float32)
+        s = ((b.max(-2, keepdims=True) - m) / L).astype(np.float16).astype(np.float32)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            q = np.where(s == 0, np.float32(0), np.clip(np.floor((b - m) / s + np.float32(0.5)), 0, L)).astype(np.float32)
+        out[..., g0:g0 + group, :] = m + q * s
+    return torch.from_numpy(out)
+
+
+def _kivi_edges():
+    """q2g64's edge rows as K channels: one 64-token page, each column a channel (half-way ties, m above the min so the clamp
+    holds it, m above the max so s < 0, m = fp16(0.1), s = fp16(1/3)), plus a constant channel exact in fp16 (s == 0)."""
+    cols = list(_q2g64_edges()) + [torch.full((64,), 0.75)]
+    return torch.stack(cols, -1)                                          # [64 tokens, 6 channels]
+
+
+@pytest.mark.parametrize('bits', [2, 4])
+@pytest.mark.parametrize('case', ['edges', 'random'])
+def test_kivi_k_matches_the_spec_bit_for_bit(bits, case):
+    x = _kivi_edges() if case == 'edges' else torch.cat([randn(2, 192, 256, seed=s, scale=c) for s, c in ((5, 1.0), (6, 300.0))])
+    want = _kivi_k_numpy(x, bits)
+    assert same_bits(quant.kivi_k(x, bits), want)
+    if case == 'edges':
+        assert torch.equal(want[:, 5], x[:, 5])                           # s == 0: the constant channel is exact
+        if bits == 2:
+            assert want[0, 1] == 1000.5 and want[0, 2] < 1000.5          # the clamp at 0 / s < 0, descending levels
+
+
+def test_kivi2_and_k4v2_quantise_v_per_token_exactly_as_q2g64():
+    k, v = randn(2, 128, 256, seed=8), randn(2, 128, 256, seed=9)
+    for fmt, bits in ((quant.kivi2, 2), (quant.k4v2, 4)):
+        kh, vh = fmt(k, v)
+        assert same_bits(vh, quant.q2g64(v)) and same_bits(kh, quant.kivi_k(k, bits))
+        assert same_bits(kh, _kivi_k_numpy(k, bits))
+
+
+@pytest.mark.parametrize('bits', [2, 4])
+def test_kivi_k_levels_round_trip_exactly(bits):
+    # each channel of a page is b + c·{0..L} in some order, b and c exact in fp16: m = b, s = c, every value a level
+    L, g = 2 ** bits - 1, torch.Generator().manual_seed(4)
+    b = torch.tensor([-1.5, 0.0, 3.25, -40.0, 0.125, 7.0, -0.75, 1024.0])
+    c = torch.tensor([0.25, 1.0, 0.5, 8.0, 0.0625, 2.0, 0.375, 16.0])
+    lv = torch.arange(L + 1.0).repeat(64 // (L + 1))
+    x = torch.stack([b[i] + c[i] * lv[torch.randperm(64, generator=g)] for i in range(8)], -1)   # [64 tokens, 8 channels]
+    assert torch.equal(quant.kivi_k(x, bits), x)
+
+
+@pytest.mark.parametrize('r', [1, 5, 63])
+@pytest.mark.parametrize('n', [0, 2])
+def test_a_partial_last_page_is_its_own_group(n, r):
+    # T = 64n + r: the last r tokens are one group, scale and min over those rows only; the full pages are unchanged
+    if n == 0 and r == 0:
+        return
+    x = randn(2, 64 * n + r, 32, seed=10 + r, scale=3.0)
+    y = quant.kivi_k(x, 2)
+    assert same_bits(y, _kivi_k_numpy(x, 2))
+    assert same_bits(y[:, 64 * n:], quant.kivi_k(x[:, 64 * n:].clone(), 2))
+    if n:
+        assert same_bits(y[:, :64 * n], quant.kivi_k(x[:, :64 * n].clone(), 2))
+    if r == 1:
+        assert ((y[:, -1] - x[:, -1]).abs() <= 1e-3 * x[:, -1].abs() + 1e-6).all()   # one row: m = fp16(x)
+
+
+@pytest.mark.parametrize('bits', [2, 4])
+def test_kivi_k_error_is_within_half_a_step_plus_fp16_slack(bits):
+    L = 2 ** bits - 1
+    x = randn(4, 512, 64, seed=12, scale=5.0)
+    err = (x.double() - quant.kivi_k(x, bits).double()).abs()
+    g = x.double().reshape(4, 8, 64, 64)                                  # [n_kv, page, token, channel]
+    lo, hi = g.min(2, keepdim=True).values, g.max(2, keepdim=True).values
+    m = lo.float().half().double()
+    s = ((hi.float() - m.float()) / L).half().double()
+    slack = (m - lo).abs() + L * (s - (hi - m) / L).abs() + 1e-6 * torch.maximum(lo.abs(), hi.abs())
+    assert (err.reshape(4, 8, 64, 64) <= s / 2 + slack).all()
+
+
+def test_kivi_k_keeps_an_outlier_channel_out_of_the_others_scale():
+    # #101's root cause: one K channel far out of the others' range. Per token (q2g64) it sets the step of every group it is
+    # in, so that group's other channels collapse to its lowest level; per channel (kivi2) their own range sets their step.
+    # The outlier channel is offset, as K's massive channels are: 100 + N(0, 1)
+    base = randn(2, 256, 256, seed=13)
+    x = base.clone()
+    x[..., 7] += 100
+    other = torch.zeros(256, dtype=torch.bool)
+    other[:64] = True                                                     # channel 7's q2g64 group, less channel 7
+    other[7] = False
+    assert torch.equal(quant.kivi_k(x, 2)[..., other], quant.kivi_k(base, 2)[..., other])   # channels are independent
+    e_kivi = (quant.kivi_k(x, 2) - x)[..., other].abs().mean()
+    e_q2 = (quant.q2g64(x) - x)[..., other].abs().mean()
+    e_q2_base = (quant.q2g64(base) - base)[..., other].abs().mean()
+    assert e_kivi < 0.5 and e_q2 > 4 * e_kivi and e_q2 > 4 * e_q2_base, (float(e_kivi), float(e_q2), float(e_q2_base))
+
+
+def test_kivi_keeps_shape_dtype_and_input_and_rejects_bad_input():
+    k, v = randn(3, 70, 256, seed=14).to(torch.bfloat16), randn(3, 70, 256, seed=15).to(torch.bfloat16)
+    before = k.clone(), v.clone()
+    kh, vh = quant.kivi2(k, v)
+    assert kh.shape == k.shape and kh.dtype == k.dtype and vh.shape == v.shape and vh.dtype == v.dtype
+    assert torch.equal(k, before[0]) and torch.equal(v, before[1])
+    with pytest.raises(ValueError, match='non-finite'):
+        quant.kivi_k(torch.full((64, 4), float('nan')), 2)
+    with pytest.raises(ValueError, match='fp16'):
+        quant.kivi_k(torch.full((64, 4), 7e4), 2)
+    with pytest.raises(ValueError, match='bits'):
+        quant.kivi_k(randn(64, 4), 3)

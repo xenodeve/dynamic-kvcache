@@ -19,6 +19,11 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
 - A6b: A6 at A3's budget.
 - A7 / A7b: A6 / A6b with the 2.5-bit q2g64 shadow (quant.q2g64) in place of q4_0, for selection and for the cold rows.
 - A8: A7's selection (q2g64-mix mass); the unselected eligible pages dropped, as A5: the shadow only selects.
+
+#103 adds KIVI-style shadows (quant.kivi2 / quant.k4v2: K per channel in groups of one page, V per token as q2g64):
+- A9 / A10: A6 with the kivi2 / k4v2 shadow in place of q4_0, for selection and for the cold rows; M = M_PLAN.
+A6, A7, A9 and A10 log their selected page ids per (step, layer) to the npz (`sel_<arm>`, int16) for the page-cache
+simulation (phase1a.cache_sim).
 Each question also records vram_frac per arm (resident KV bits / 16·T, `vram_frac`) and, for the shadow-selected arms with
 M > 0, the churn (misses per layer-step, B = M).
 
@@ -39,9 +44,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from phase1a import arms, foveated, pages, rope, schema
+from phase1a import arms, cache_sim, foveated, pages, rope, schema
 from phase1a.constants import BUILD_LABEL, PAGE_BYTES_BF16, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P, g1_miss_budget
-from phase1a.quant import BITS, G2, q2g64, qdq
+from phase1a.quant import BITS, G2, KIVI_K_BITS, kivi_k, q2g64, qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
@@ -59,7 +64,8 @@ class AblArm:
     p_sel: int | None = None     # 'subset': the selection chunk in tokens
     select: str = 'oracle'       # 'oracle' (bf16 weights) | 'mix' (#101: weights against the shadow mix); ArmAttention reads
                                  # select, agg and kv
-    shadow: str | None = None    # 'q4_0' | 'q2g64': the eligible prefill tokens' shadow, for the cold rows and / or 'mix'
+    shadow: str | None = None    # 'q4_0' | 'q2g64' | 'kivi2' | 'k4v2': the eligible prefill tokens' shadow, for the cold
+                                 # rows and / or 'mix'
     agg: str | None = None
     kv: str = 'bf16'
 
@@ -68,14 +74,17 @@ ABL = {a.name: a for a in (
     AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'shadow', shadow='q4_0'), AblArm('A5', 'drop'),
     AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
     AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
-    AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'))}
+    AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
+    AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'))}
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
 T_128K = 2 ** 17                                  # Amendment 2: vram_frac extrapolated to T 131,072
 G1_BF16 = g1_miss_budget(PAGE_BYTES_BF16)          # Amendment 3: G1's bandwidth at a bf16 page, the tiered arms' churn bound
-# #101's reading rules, printed as context with the readout, never a gate
-A6_WINS, A6_ROWS, A6_NEAR_A4 = 13, 18, 1.25         # A6_WINS is Amendment 2's sign-test bar for every arm
+A6_NEAR_A4 = 1.25                                 # #101: A6 within 1.25x of A4 (median KL) reads near-oracle; context only
+# #103's reading rules (registered before any run): the sign-test bar against E3S of the 18 rows, the A9 / A7 ratio that
+# confirms the K-per-channel root cause, and the early cut
+WINS, ROWS, A9_A7_CONFIRMS, CUT_LOSSES = 13, 18, 0.5, 5
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -102,7 +111,17 @@ def shadow(x, kind):
     return qdq(x, kind)
 
 
-def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
+def shadow_kv(k, v, kind, P):
+    """(K, V) shadows of fp32 [n_kv, T, D]: per tensor through `shadow` for q4_0 / q2g64; for kivi2 / k4v2 (#103) K per
+    channel in groups of one page of P tokens on the absolute grid (quant.kivi_k), V exactly A7's (shadow(v, 'q2g64'), per
+    token in 64-value groups along D at head_dim 256). The prefix [0, t0) may end in a partial page, its own group; it is
+    never eligible: ArmAttention refuses a window whose last eligible page reaches past the prefill."""
+    if kind in KIVI_K_BITS:
+        return kivi_k(k, KIVI_K_BITS[kind], P), shadow(v, 'q2g64')
+    return shadow(k, kind), shadow(v, kind)
+
+
+def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
     """Resident KV bits / (16·T') at T' = `at` (default the row's T), K and V alike (#101: DKV's target is below q4 KV,
     E3's 4.5 / 16). The row's layout fixes the bf16 part: sink + tail = T - eligible(T) tokens stay as at the row's T; at
     T' the variable part grows, eligible = T' - (sink + tail) (Amendment 2's 128K extrapolation). The m·P staging stays,
@@ -113,6 +132,9 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
       1 + eligible·b_shadow / (16·T).
     - A shadow-selected arm (E3S, A6, A6b, A7, A7b, A8): (16·(sink + tail) + b_shadow·eligible + 16·m·P) / (16·T); m·P is
       the bf16 staging of the selected pages. A8 keeps its shadow resident to select, so it equals A7.
+    - With a VRAM page cache of C pages (#103, a shadow-selected arm with C >= m): (16·(sink + tail) + b_shadow·eligible +
+      16·C·P) / (16·T). The cache replaces the m·P staging, since the selected pages are inserted before attention and
+      C >= m; at C = m it equals the arm's vram_frac. At T' (`at`) C stays fixed, as the sink and the tail do.
     eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
     exact = T - (max(first, (T - w_recent) // P) - first) * P      # the row's sink + tail tokens
@@ -121,6 +143,10 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
     eligible = T - exact
     arm = _arm(name)[0]
     shadow_kind = getattr(arm, 'shadow', None)
+    if cache is not None:
+        if getattr(arm, 'select', None) != 'mix' or cache < m:
+            raise ValueError(f'{name}: a cache of {cache} pages needs a shadow-selected arm and C >= M ({m})')
+        m = cache
     if shadow_kind is None:
         return (16 if arm.kv == 'bf16' else BITS[arm.kv]) / 16
     if arm.select == 'oracle' and m > 0:
@@ -180,7 +206,7 @@ class AblationAttention(arms.ArmAttention):
         elif arm.shadow:                         # eligible tokens are prefill tokens only: the prefix's shadow covers them
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
-                self.sh[ly] = (shadow(k.float(), arm.shadow), shadow(v.float(), arm.shadow))
+                self.sh[ly] = shadow_kv(k.float(), v.float(), arm.shadow, self.P)
 
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
@@ -269,7 +295,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share, churn = {}, True, None, {}
+    kl, partition, share, churn, sels = {}, True, None, {}, {}
     for name in names:
         arm, attention = _arm(name)
         try:
@@ -286,6 +312,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
         if name in schema.CHURN_ARMS:
             churn[name] = misses_array(r.misses)
+        if name in schema.SEL_ARMS:
+            sels[name] = selection_array(r.selected, m[name])
         del r
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
@@ -295,6 +323,10 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
                    vram_frac={n: float(vram_frac(n, we, m[n], **kw)) for n in names},
                    vram_frac_128k={n: float(vram_frac(n, we, m[n], **kw, at=T_128K)) for n in names},
+                   vram_frac_cache={n: {str(c): float(vram_frac(n, we, m[n], **kw, cache=c)) for c in schema.CACHE_C}
+                                    for n in names if n in schema.SEL_ARMS},
+                   vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **kw, at=T_128K, cache=c))
+                                             for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -302,13 +334,25 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         summary.update(zip(schema.churn_keys(name), churn_stats(churn[name]) if name in churn else (math.nan,) * 3,
                            strict=True))
     arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy(),
-               **{f'misses_{n}': mis for n, mis in churn.items()})
+               **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()})
     return schema.validate_ablation(summary), arr
 
 
 def misses_array(misses):
     """{layer: [steps] misses, None at step 0} -> int array [steps, layers] in layer order, -1 where there is no count."""
     return np.array([[-1 if m is None else m for m in misses[ly]] for ly in sorted(misses)], dtype=np.int64).T
+
+
+def selection_array(selected, m):
+    """{layer: [steps][m] page ids} (host lists, as arms.decode returns them) -> int16 [steps, layers, m] in layer order.
+    Refuses a step with other than m ids (the stack would be ragged) and an id outside int16."""
+    lys = sorted(selected)
+    if any(len(s) != m for ly in lys for s in selected[ly]):
+        raise ValueError(f'a step selected other than {m} page ids')
+    a = np.array([selected[ly] for ly in lys], dtype=np.int64).reshape(len(lys), -1, m)
+    if a.size and (a.min() < 0 or a.max() > np.iinfo(np.int16).max):
+        raise ValueError(f'page ids {a.min()}..{a.max()} do not fit int16')
+    return a.transpose(1, 0, 2).astype(np.int16)
 
 
 def churn_stats(mis):
@@ -329,9 +373,13 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
             have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
-            missing = [a for a in names if a not in have['kl_mean']] + ([] if 'vram_frac' in have else ['vram_frac'])
+            missing = [a for a in names if a not in have['kl_mean']]
+            missing += [k for k in ('vram_frac', 'vram_frac_cache') if k not in have]
             missing += [f'{a} churn' for a in names if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
+            npz = out / f'{stem}.npz'
+            logs = set(np.load(npz).files) if npz.exists() else set()
+            missing += [f'{a} selection log' for a in names if a in schema.SEL_ARMS and f'sel_{a}' not in logs]
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')
@@ -370,13 +418,15 @@ def select_rows(cen, ids, longest=False):
 
 # --- the report --------------------------------------------------------------------------------------------------------------
 
-def build_report(rows):
+def build_report(rows, cache, warm=None):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
     sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
-    median vram_frac per arm with a below-q4 flag, the churn table; A3's mean exact share. A comparison whose comparator
-    did not run is omitted. Refuses an empty set, a failed invariant, a repeated id, mixed runs, or arm sets with no arm
-    in common; rows with different arm sets (a mid-run --arms cut) are read on the arms every row has, each dropped arm
-    counted in rep['dropped']."""
+    median vram_frac per arm with a below-q4 flag, the no-cache churn table (context); A3's mean exact share; #103's page
+    cache per (arm, C) from `cache` ({arm: {C: [per-question mean misses]}}, cache_misses; `warm` the same after the
+    warm-up, context only), its verdict, the A9 / A7 ratio
+    and the early cut. A comparison whose comparator did not run is omitted. Refuses an empty set, a failed invariant, a
+    repeated id, mixed runs, or arm sets with no arm in common; rows with different arm sets (a mid-run --arms cut) are
+    read on the arms every row has, each dropped arm counted in rep['dropped']."""
     if not rows:
         raise ValueError('no ablation summaries')
     for k in ('pool', 'harness_commit', 'card', 'build'):
@@ -425,7 +475,23 @@ def build_report(rows):
         v = [r['vram_frac'][a] for r in rows]
         rep['vram'][a] = dict(median=_median(v), max=max(v), median_128k=_median([r['vram_frac_128k'][a] for r in rows]),
                               below_q4=max(v) < Q4_FRAC)      # Amendment 2: on every row
-    rep['verdict'] = verdict(rows, ran)
+    logged = [a for a in schema.SEL_ARMS if a in ran]
+    if [a for a in logged if a not in cache]:
+        raise ValueError(f'no cache misses (selection log) for {[a for a in logged if a not in cache]}')
+    rep['cache'] = {a: {c: dict(misses_mean_median=_median(cache[a][c]), vram_128k_max=max(_v128(rows, a, c)),
+                                vram_max=max(r['vram_frac_cache'][a][str(c)] for r in rows)) for c in schema.CACHE_C}
+                    for a in logged}
+    for a in (a for a in logged if warm and a in warm):        # context only: excludes the warm-up; the verdict never reads it
+        for c in schema.CACHE_C:
+            rep['cache'][a][c]['misses_warm_mean_median'] = _median(warm[a][c])
+    rep['verdict'] = verdict(rows, ran, cache)
+    if 'A9' in ran and 'A7' in ran:
+        med = ratio('A9', 'A7')
+        rep['a9_a7'] = dict(median=med, confirms=med < A9_A7_CONFIRMS)
+    if 'E3S' in ran and [a for a in ('A9', 'A10') if a in ran]:
+        rep['early_cut'] = {a: dict(losses=out[a]['sign_e3s']['losses'], cut=out[a]['sign_e3s']['losses'] > CUT_LOSSES)
+                            for a in ('A9', 'A10') if a in ran}
+        rep['neither_wins'] = all(out[a]['sign_e3s']['wins'] < WINS for a in rep['early_cut'])
     if dropped:
         rep['dropped'] = dropped
     if 'A3' in ran:
@@ -441,33 +507,64 @@ def build_report(rows):
     return rep
 
 
-def verdict(rows, ran):
-    """#101 Amendments 2 and 3, and nothing else: for every arm that ran except E3S (the comparator), (1) vram_frac <
-    E3's 0.28125 on every row (the max over rows), (2) wins against E3S >= A6_WINS of the n rows (n as it is, not
-    rescaled), (3) the median across questions of the per-question mean misses <= G1_BF16, G1 at the bf16 page the tiered
-    arms fetch (Amendment 3, 2.685; an arm with no churn record does not meet it). Adopted: of the arms meeting all
-    three, the lowest median vram_frac; every arm tied there."""
+def _v128(rows, a, c):
+    return [r['vram_frac_cache_128k'][a][str(c)] for r in rows]
+
+
+def verdict(rows, ran, cache):
+    """#103's adoption rule (with its Amendment 1), and nothing else: for every logged arm that ran (A6, A7, A9, A10) and
+    every C in CACHE_C, (1) VRAM: vram_frac with the C-page cache at T 131,072 (vram_frac_cache_128k) < E3's 0.28125 on
+    every row (the max over rows); (2) wins against E3S >= 13 of the n rows (n as it is, not rescaled); (3) the median
+    across questions of the per-question mean cache misses <= G1_BF16, G1 at a bf16 page (2.685). Adopted: of the pairs
+    meeting all three, the lowest median vram_frac_cache_128k; every pair tied there."""
     out = {}
-    for a in (a for a in ran if a != 'E3S'):
-        vmax = max(r['vram_frac'][a] for r in rows)
+    for a in (a for a in schema.SEL_ARMS if a in ran):
         wins = sign_test([r['kl_mean'][a] for r in rows], [r['kl_mean']['E3S'] for r in rows])['wins'] \
             if 'E3S' in ran else None
-        key = f'{a.lower()}_misses_mean'
-        mis = _median([r[key] for r in rows]) if a in schema.CHURN_ARMS else None
-        out[a] = dict(vram_max=vmax, vram_met=vmax < Q4_FRAC, wins=wins, n=len(rows),
-                      sign_met=wins is not None and wins >= A6_WINS, misses_median=mis, misses_budget=G1_BF16,
-                      misses_met=mis is not None and mis <= G1_BF16)
-    ok = [a for a, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
-    low = min((_median([r['vram_frac'][a] for r in rows]) for a in ok), default=None)
-    return dict(arms=out, adopted=[a for a in ok if _median([r['vram_frac'][a] for r in rows]) == low])
+        for c in schema.CACHE_C:
+            v, mis = _v128(rows, a, c), _median(cache[a][c])
+            out[(a, c)] = dict(vram_max=max(v), vram_met=max(v) < Q4_FRAC, wins=wins, n=len(rows),
+                               sign_met=wins is not None and wins >= WINS, misses_median=mis, misses_met=mis <= G1_BF16,
+                               vram_median=_median(v))
+    ok = [k for k, v in out.items() if v['vram_met'] and v['sign_met'] and v['misses_met']]
+    low = min((out[k]['vram_median'] for k in ok), default=None)
+    return dict(pairs=out, adopted=[k for k in ok if out[k]['vram_median'] == low])
+
+
+def cache_misses(src, rows):
+    """({arm: {C: [per-question mean cache misses from step 1]}}, the same over step > ceil(C / M), context only) for
+    every logged arm every row ran, from each row's npz selection log (`sel_<arm>`), by cache_sim; a row without a log
+    its arm needs is refused."""
+    arms_ = [a for a in schema.SEL_ARMS if all(a in r['kl_mean'] for r in rows)]
+    out = {a: {c: [] for c in schema.CACHE_C} for a in arms_}
+    warm = {a: {c: [] for c in schema.CACHE_C} for a in arms_}
+    for r in rows:
+        npz = Path(src) / f"{r['pool']}-{r['id']}.npz"
+        logs = np.load(npz) if npz.exists() else {}
+        for a in arms_:
+            if f'sel_{a}' not in logs:
+                raise ValueError(f'{npz}: no {a} selection log (sel_{a})')
+            for c, st in cache_sim.question_stats(logs[f'sel_{a}']).items():
+                out[a][c].append(st[0])
+            for c, st in cache_sim.warm_stats(logs[f'sel_{a}']).items():
+                warm[a][c].append(st[0])
+    return out, warm
 
 
 def write_report(src, out):
     rows = [schema.validate_ablation(json.loads(p.read_text(encoding='utf-8'))) for p in sorted(Path(src).glob('*.json'))]
-    rep = build_report(rows)
+    rep = build_report(rows, *cache_misses(src, rows))
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(out / 'report.json', rep)
+    write_json_atomic(out / 'report.json', _jsonable(rep))
+    return rep
+
+
+def _jsonable(rep):
+    """report.json's form: (arm, C) pair keys as 'A9 C=64', C keys as strings."""
+    rep = dict(rep, cache={a: {str(c): v for c, v in d.items()} for a, d in rep['cache'].items()},
+               verdict=dict(pairs={f'{a} C={c}': v for (a, c), v in rep['verdict']['pairs'].items()},
+                            adopted=[f'{a} C={c}' for a, c in rep['verdict']['adopted']]))
     return rep
 
 
@@ -501,10 +598,8 @@ def table(rep):
     if 'a3_share_mean' in rep:
         lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
     if 'churn' in rep:
-        lines.append(f"churn, misses per layer-step (B = M), medians across questions (CONTEXT, not a gate; G1's form is the "
-                     f"median of per-question means <= {G1_BUDGET})")
-        lines.append(f'the verdict uses the bf16-page bound per Amendment 3 ({G1_BF16:.3f} bf16 pages); G1 as registered is '
-                     f'{G1_BUDGET} q8_0 pages, the same bandwidth at a q8_0 page')
+        lines.append(f"churn with no cache, |sel \\ prev| per layer-step (B = M), medians across questions (CONTEXT, not a gate; "
+                     f"G1's form is the median of per-question means <= {G1_BUDGET} q8_0 pages, {G1_BF16:.3f} at a bf16 page)")
         g1h, bfh = f'<= G1 ({G1_BUDGET} q8_0 pages)', f'<= bf16-page equivalent ({G1_BF16:.3f})'
         lines.append(f"{'arm':<4} {'mean':>7} {'med':>7} {'p90':>7} {'budget':>7}  {g1h}  {bfh}")
         for a, c in rep['churn'].items():
@@ -512,19 +607,38 @@ def table(rep):
                          f"{c['misses_p90_median']:>7.2f} {c['budget']:>7.2f}  {'yes' if c['under_g1'] else 'no':<{len(g1h)}}  "
                          f"{'yes' if c['under_bf16'] else 'no':<{len(bfh)}}  (churn)")
     lines.append(f'#101 context (not a gate): A6 within {A6_NEAR_A4}x of A4 (median KL) -> the q4 selector is near-oracle')
-    lines.append(f'#101 verdict (Amendments 2, 3): VRAM max over rows < {Q4_FRAC}; wins vs E3S >= {A6_WINS} of n; median of '
-                 f'the per-question mean misses <= {G1_BF16:.3f} bf16 pages (G1 at a bf16 page)')
+    if rep['cache']:
+        lines.append('page cache (LRU), C pages per layer; cache misses per layer-step from step 1: the median across questions '
+                     'of the per-question means; vram_frac with the cache at the rows\' T (max) and at 128K (max)')
+        lines.append('warm-excl: the same median after the first ceil(C / M) steps (context, excludes warm-up; not used by '
+                     'the verdict)')
+        lines.append(f"{'arm':<4} {'C':>4} {'misses':>7} {'warm-excl':>9} {'vram max':>9} {'128K max':>9}")
+        for a, d in rep['cache'].items():
+            for c, v in d.items():
+                w = v.get('misses_warm_mean_median')
+                lines.append(f"{a:<4} {c:>4} {v['misses_mean_median']:>7.2f} {'-' if w is None else format(w, '.2f'):>9} "
+                             f"{v['vram_max']:>9.4f} {v['vram_128k_max']:>9.4f}")
+    if 'a9_a7' in rep:
+        r = rep['a9_a7']
+        lines.append(f"A9 / A7 median KL ratio {r['median']:.3f} (< {A9_A7_CONFIRMS}): "
+                     f"{'confirms' if r['confirms'] else 'does not confirm'} the K-per-channel root cause")
+    for a, e in rep.get('early_cut', {}).items():
+        lines.append(f"{a} vs E3S: {e['losses']} losses, {'cut' if e['cut'] else 'not cut'} (> {CUT_LOSSES} losses)")
+    if rep.get('neither_wins'):
+        lines.append('neither A9 nor A10 wins vs E3S: next round sweeps 3-bit K and pre-RoPE K')
+    lines.append(f'#103 verdict (with Amendment 1): VRAM = vram_frac_128k with the cache, max over rows < {Q4_FRAC}; wins vs '
+                 f'E3S >= {WINS} of n; median cache misses <= {G1_BF16:.3f} bf16 pages (G1 at a bf16 page)')
+
     def met(x):
         return 'met' if x else 'not met'
 
-    for a, v in rep['verdict']['arms'].items():
+    for (a, c), v in rep['verdict']['pairs'].items():
         sign = 'E3S did not run' if v['wins'] is None else f"{v['wins']}/{v['n']}"
-        note = '' if v['n'] == A6_ROWS else f"; n = {v['n']}, not the registered {A6_ROWS}"
-        mis = 'no misses record' if v['misses_median'] is None else f"{v['misses_median']:.2f}"
-        lines.append(f"{a:<4} VRAM {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} {met(v['sign_met'])}{note}; "
-                     f"misses {mis} <= {v['misses_budget']:.3f} bf16 pages (G1 {G1_BUDGET} q8_0 pages) "
+        note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}"
+        lines.append(f"{a:<4} C={c:<3} VRAM (vram_frac_128k) {v['vram_max']:.4f} {met(v['vram_met'])}; vs E3S {sign} "
+                     f"{met(v['sign_met'])}{note}; cache misses {v['misses_median']:.2f} <= {G1_BF16:.3f} bf16 pages "
                      f"{met(v['misses_met'])}")
-    lines.append(f"Adopted: {', '.join(rep['verdict']['adopted']) or 'none'}")
+    lines.append(f"Adopted: {', '.join(f'{a} C={c}' for a, c in rep['verdict']['adopted']) or 'none'}")
     return '\n'.join(lines)
 
 

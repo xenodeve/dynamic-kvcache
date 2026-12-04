@@ -161,10 +161,20 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     k0, v0 = pre.cache.layers[layer].keys[0].float(), pre.cache.layers[layer].values[0].float()
     if name in ('A7', 'A7b', 'A8'):                             # #101: the 2.5-bit shadow; 64 consecutive values a group
         kq, vq = (quant.q2g64(x.reshape(-1, 64)).reshape(x.shape).double() for x in (k0, v0))
+    elif name in ('A9', 'A10'):                                 # #103: K per channel per page (2 / 4 bits), V as A7's
+        L = 3 if name == 'A9' else 15
+        kq = k0.clone()
+        for p0 in range(0, k0.shape[1], P):                     # each page's rows; a partial last page on its own rows
+            b = k0[:, p0:p0 + P]
+            m = b.amin(1, keepdim=True).half().float()
+            st = ((b.amax(1, keepdim=True) - m) / L).half().float()
+            lv = torch.where(st == 0, 0.0, ((b - m) / torch.where(st == 0, 1.0, st) + 0.5).floor().clamp(0, L))
+            kq[:, p0:p0 + P] = m + lv * st
+        kq, vq = kq.double(), quant.q2g64(v0.reshape(-1, 64)).reshape(v0.shape).double()
     else:
         kq, vq = qdq(k0, 'q4_0').double(), qdq(v0, 'q4_0').double()
     Ks = K.clone()
-    if name in ('A6', 'A6b', 'A7', 'A7b', 'A8'):                # #101: scores against the shadow mix (eligible from it)
+    if name in ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10'):   # #101: scores against the shadow mix (eligible from it)
         Ks[:, elig] = kq[:, elig]
     weights = [torch.softmax(Ks[h // rep] @ qh[h] * scale, 0) for h in range(n_q)]
     chunk = P if p_sel is None else p_sel
@@ -179,7 +189,7 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
         g = h // rep
         logits = [K[g, t] @ qh[h] * scale for t in exact]
         vals = [V[g, t] for t in exact]
-        if name in ('A4', 'E3S', 'A6', 'A6b', 'A7', 'A7b'):     # cold eligible tokens exact from the shadow KV
+        if name in ('A4', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A9', 'A10'):   # cold eligible tokens exact from the shadow KV
             logits += [kq[g, t] @ qh[h] * scale for t in cold]
             vals += [vq[g, t] for t in cold]
         elif name in ('A1', 'A2'):                              # one row per 64-token page over its unselected tokens
@@ -205,7 +215,9 @@ def _reference(name, q, key, value, pre, layer, inv, *, P, sink, w_recent, M, p_
     ('E3S', SMALL, 0),                                           # #101: A4 at M 0
     ('A6', SMALL, 3),                                            # #101: q4-mix selection, 3 of 12 pages
     ('A7', SMALL, 3),                                            # #101: q2g64-mix selection, q2g64 cold
-    ('A8', SMALL, 3)])                                           # #101: q2g64-mix selection, cold dropped
+    ('A8', SMALL, 3),                                            # #101: q2g64-mix selection, cold dropped
+    ('A9', SMALL, 3),                                            # #103: kivi2-mix selection, kivi2 cold
+    ('A10', SMALL, 3)])                                          # #103: k4v2-mix selection, k4v2 cold
 def test_one_step_matches_a_direct_reference_from_the_definitions(tiny, name, layout, M):
     model, _, pre = tiny
     inv = rope.inv_freq(model.config)
@@ -291,7 +303,7 @@ def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
     assert ablation.REGISTERED_IDS == REGISTERED
     # #101 adds E3S, A6 and A6b after #99's seven
     assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7',
-                                                      'A7b', 'A8')
+                                                      'A7b', 'A8', 'A9', 'A10')   # #103 adds A9, A10
     assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
@@ -315,7 +327,7 @@ def test_one_question_yields_a_valid_summary_and_the_per_step_kl(tiny):
     assert all(s['invariants'].values()), s['invariants']
     assert all(np.isfinite(x) and x > 0 for x in s['kl_mean'].values()), s['kl_mean']
     assert s['a3_M'] == 1 and 0 < s['a3_share'] < 1
-    assert arr['kl'].shape == (13, 24) and list(arr['arms']) == list(ablation.ORDER)
+    assert arr['kl'].shape == (15, 24) and list(arr['arms']) == list(ablation.ORDER)
     assert np.allclose(arr['kl'].mean(1), [s['kl_mean'][a] for a in ablation.ORDER], rtol=1e-5)
 
 
@@ -326,7 +338,7 @@ def test_run_writes_one_file_per_question_resumes_and_prints_its_line(tiny, tmp_
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == ['a', 'b']
     for q in 'ab':
         schema.validate_ablation(json.loads((tmp_path / f'olympiadbench-{q}.json').read_text()))
-        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (13, 24)
+        assert np.load(tmp_path / f'olympiadbench-{q}.npz')['kl'].shape == (15, 24)
     line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith('ablation '))
     assert re.fullmatch(r'ablation olympiadbench-a T=264 seconds=\d+\.\d peak_gb=\d+\.\d\d reserved_gb=\d+\.\d\d', line), line
     assert ablation.run(model, rows, lambda r: tokens, tmp_path, **kw) == []
@@ -410,7 +422,9 @@ def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
     s = dict(pool='olympiadbench', id=qid, window_start=1000, window_end=1512, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
              a3_share=a3_share, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
              harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl},
-             vram_frac_128k={a: 0.4 for a in kl})
+             vram_frac_128k={a: 0.4 for a in kl},
+             vram_frac_cache={a: {str(c): 0.5 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
+             vram_frac_cache_128k={a: {str(c): 0.4 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl})
     for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
         if a in kl:
             s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
@@ -561,7 +575,7 @@ def test_the_arms_option_keeps_the_canonical_order_and_refuses_an_unknown_arm():
     base = ['--model', 'm', '--census', 'c', '--out', 'o', '--card', 'L4', '--commit', 'x']
     assert ablation.parse_args(base).arms == ablation.ORDER
     assert ablation.parse_args(base + ['--arms', 'A6b,E3,A4']).arms == ('E3', 'A4', 'A6b')
-    for bad in ('E3,A9', 'E1', ''):
+    for bad in ('E3,A99', 'E1', ''):
         with pytest.raises(SystemExit):
             ablation.parse_args(base + ['--arms', bad])
 
@@ -579,16 +593,21 @@ def test_the_schema_takes_any_non_empty_subset_of_the_known_arms():
     s = _summary('1', dict(E3=1.0, E3S=0.9, A6=0.5), a3_share=None)
     schema.validate_ablation(s)
     no_a6 = {k: v for k, v in s.items() if k != 'a6_misses_p90'}
-    for broken in (dict(s, kl_mean={}, kl_p99={}), dict(s, kl_mean={'A9': 1.0}, kl_p99={'A9': 1.0}),
+    for broken in (dict(s, kl_mean={}, kl_p99={}), dict(s, kl_mean={'A99': 1.0}, kl_p99={'A99': 1.0}),
                    dict(s, kl_p99={'E3': 1.0}), no_a6, dict(s, a6b_misses_mean=1.0)):
         with pytest.raises(ValueError):
             schema.validate_ablation(broken)
 
 
-def _write(d, rows):
+def _write(d, rows, sels=None):
+    """Each summary as json, and its npz with a selection log per logged arm that ran: `sels` {(id, arm): int16 [steps,
+    layers, M]}, else 4 steps x 2 layers of pages 1, 2 (no miss after the cold fill)."""
     d.mkdir()
     for r in rows:
         (d / f"olympiadbench-{r['id']}.json").write_text(json.dumps(r))
+        logs = {f'sel_{a}': (sels or {}).get((r['id'], a), np.tile(np.array([1, 2], np.int16), (4, 2, 1)))
+                for a in schema.SEL_ARMS if a in r['kl_mean']}
+        np.savez_compressed(d / f"olympiadbench-{r['id']}.npz", kl=np.zeros(1), **logs)
     return d
 
 
@@ -720,8 +739,7 @@ def test_the_report_prints_the_churn_against_g1s_budget_as_context(tmp_path, cap
     assert any('CONTEXT, not a gate' in ln for ln in lines)
     assert any(ln.startswith('A6 ') and '5.05' in ln and 'yes' in ln and 'no' in ln for ln in lines), lines
     assert '<= G1 (5.05 q8_0 pages)' in out and '<= bf16-page equivalent' in out
-    assert f'the verdict uses the bf16-page bound per Amendment 3 ({bf16:.3f} bf16 pages); G1 as registered is {G1_BUDGET} ' \
-        'q8_0 pages' in out
+    assert 'no cache' in out and 'Amendment 3' not in out                     # #103: the verdict reads the cache misses
     assert any(ln.startswith('A6b ') for ln in lines)
     d2 = _write(tmp_path / 'n', [_summary(str(i), dict(E3=1.0, A4=0.5)) for i in range(3)])
     rep2 = ablation.write_report(d2, tmp_path / 'rep3')
@@ -757,7 +775,7 @@ def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
 
 
 def test_a7_and_a8_record_churn_and_e3s_does_not():
-    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8')        # shadow-selected arms with M > 0
+    assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10')   # shadow-selected arms with M > 0
 
 
 @pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])
@@ -929,96 +947,6 @@ def test_vram_frac_at_128k_keeps_the_rows_fixed_bf16_part():
         'A7', 37_236, 32, P=64, sink=64, w_recent=1_024, at=37_236)        # at the row's own T: the row's value
 
 
-def _verdict_rows(arms_kl, vram, churn_mean, n=18):
-    """n rows; arms_kl: {arm: number of rows where it beats E3S (KL 0.5 vs E3S 1.0; else 1.5)}; vram: {arm: [per-row
-    vram_frac] or one value}; churn_mean: {arm: per-question mean misses} for the churn arms."""
-    rows = []
-    for i in range(n):
-        kl = {'E3': 1.2, 'E3S': 1.0, **{a: (0.5 if i < w else 1.5) for a, w in arms_kl.items()}}
-        r = _summary(str(i), kl, a3_share=None)
-        r['vram_frac'] = {a: (v[i] if isinstance(v, list) else v) for a, v in {'E3': 0.28125, 'E3S': 0.3, **vram}.items()}
-        r['vram_frac_128k'] = dict(r['vram_frac'])
-        for a, mean in churn_mean.items():
-            r[f'{a.lower()}_misses_mean'] = mean
-        rows.append(r)
-    return rows
-
-
-def _verdict(tmp_path, rows, name='v'):
-    rep = ablation.write_report(_write(tmp_path / name, rows), tmp_path / f'{name}-rep')
-    return rep, ablation.table(rep)
-
-
-def test_the_verdict_adopts_the_one_arm_meeting_all_three(tmp_path):
-    rows = _verdict_rows(dict(A6=14, A7=14, A4=18), dict(A6=0.358, A7=0.237, A4=1.27), dict(A6=2.0, A7=2.0))
-    rep, out = _verdict(tmp_path, rows)
-    v = rep['verdict']
-    assert set(v['arms']) == {'E3', 'A4', 'A6', 'A7'}                    # E3S is the comparator; E1 is not an arm here
-    assert v['arms']['A7'] == dict(vram_max=0.237, vram_met=True, wins=14, n=18, sign_met=True, misses_median=2.0,
-                                   misses_budget=ablation.G1_BF16, misses_met=True)
-    assert v['arms']['A6']['vram_met'] is False and v['arms']['A6']['sign_met'] is True
-    assert v['arms']['A4']['misses_median'] is None and v['arms']['A4']['misses_met'] is False    # no churn record
-    assert v['arms']['E3']['vram_met'] is False                          # 0.28125 is not below itself
-    assert v['adopted'] == ['A7']
-    assert 'Adopted: A7' in out and 'no misses record' in out and '14/18' in out
-
-
-def test_two_arms_meeting_all_three_adopt_the_lower_vram_frac(tmp_path):
-    rows = _verdict_rows(dict(A7=14, A8=13), dict(A7=0.237, A8=0.236), dict(A7=2.0, A8=ablation.G1_BF16))
-    rep, out = _verdict(tmp_path, rows)
-    assert rep['verdict']['adopted'] == ['A8'] and 'Adopted: A8' in out   # 13 wins is enough; the bf16 bound itself is met
-
-
-def test_an_arm_over_q4_on_one_row_fails_the_vram_condition(tmp_path):
-    over = [0.237] * 17 + [0.29]                                          # median 0.237, one row above E3's line
-    rows = _verdict_rows(dict(A7=18), dict(A7=over), dict(A7=1.0))
-    rep, out = _verdict(tmp_path, rows)
-    a7 = rep['verdict']['arms']['A7']
-    assert a7['vram_max'] == 0.29 and a7['vram_met'] is False and a7['sign_met'] and a7['misses_met']
-    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
-
-
-def test_no_arm_adopted_when_each_misses_one_condition(tmp_path):
-    at_line = [0.237] * 17 + [0.28125]                                    # equal to E3's on one row: not below
-    rows = _verdict_rows(dict(A6=18, A7=18, A8=12), dict(A6=0.25, A7=at_line, A8=0.2), dict(A6=3.0, A7=1.0, A8=1.0))
-    rep, out = _verdict(tmp_path, rows)
-    v = rep['verdict']['arms']
-    assert v['A6']['misses_met'] is False                                # 3.0 > the bf16 bound 2.685, though <= 5.05
-    assert v['A7']['vram_met'] is False                                  # < is strict
-    assert v['A8']['sign_met'] is False and v['A8']['wins'] == 12
-    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
-
-
-def test_the_verdict_names_every_arm_tied_on_vram(tmp_path):
-    rows = _verdict_rows(dict(A7=14, A8=14), dict(A7=0.237, A8=0.237), dict(A7=2.0, A8=2.0))
-    rep, out = _verdict(tmp_path, rows)
-    assert rep['verdict']['adopted'] == ['A7', 'A8'] and 'Adopted: A7, A8' in out
-
-
-def test_the_verdict_skips_arms_that_did_not_run_and_keeps_n_unscaled(tmp_path):
-    rows = _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0), n=16)
-    rep, out = _verdict(tmp_path, rows)
-    assert set(rep['verdict']['arms']) == {'E3', 'A7'}
-    assert rep['verdict']['arms']['A7']['n'] == 16 and rep['verdict']['adopted'] == ['A7'] and '13/16' in out
-
-
-def test_amendment_3_the_tiered_arms_churn_bound_is_g1_at_a_bf16_page(tmp_path):
-    from phase1a.constants import PAGE_BYTES_BF16, g1_miss_budget
-    from phase1a.report import G1_BUDGET
-    bf16 = g1_miss_budget(PAGE_BYTES_BF16)
-    assert ablation.G1_BF16 == bf16 == pytest.approx(2.685, abs=1e-3)
-    below = math.nextafter(bf16, 0.0)
-    rows = _verdict_rows(dict(A6=18, A7=18, A8=18), dict(A6=0.25, A7=0.237, A8=0.236), dict(A6=4.0, A7=bf16, A8=below))
-    rep, out = _verdict(tmp_path, rows)
-    v = rep['verdict']['arms']
-    assert G1_BUDGET > 4.0 > bf16 and v['A6']['misses_met'] is False     # between 2.685 and 5.05: not met
-    assert v['A7']['misses_met'] is True and v['A8']['misses_met'] is True   # at the bound and just below it: met
-    assert {v[a]['misses_budget'] for a in ('A6', 'A7', 'A8')} == {bf16}
-    assert rep['verdict']['adopted'] == ['A8']
-    line = next(ln for ln in out.splitlines() if ln.startswith('A6 ') and 'VRAM' in ln)
-    assert f'<= {bf16:.3f} bf16 pages' in line and f'G1 {G1_BUDGET} q8_0 pages' in line and line.endswith('not met')
-
-
 def test_vram_frac_at_128k_recomputes_the_a3_budget_for_a6b_and_a7b():
     # round-3 review: A6b / A7b take A3's M, which grows with T: a3_m(131,072) = ceil(0.20·131,072 / 64) - 17 = 393 pages
     kw = dict(P=64, sink=64, w_recent=1_024, at=131_072)
@@ -1033,9 +961,326 @@ def test_vram_frac_at_128k_recomputes_the_a3_budget_for_a6b_and_a7b():
     assert ablation.vram_frac('A7b', 37_236, 100, P=64, sink=64, w_recent=1_024) == pytest.approx(0.3540, abs=1e-4)
 
 
-def test_the_verdict_notes_a_row_count_other_than_the_registered_18(tmp_path):
-    _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0), n=16), name='n16')
-    line = next(ln for ln in out.splitlines() if ln.startswith('A7 ') and 'VRAM' in ln)
-    assert '13/16 met' in line and 'n = 16, not the registered 18' in line
-    _, out = _verdict(tmp_path, _verdict_rows(dict(A7=13), dict(A7=0.237), dict(A7=2.0)), name='n18')
-    assert 'not the registered' not in out
+# --- #103: KIVI-style shadow arms A9 / A10, the selection log, the page cache ------------------------------------------------
+
+# sha256 of A7 / A7b / A8 decode logits at 33de578 (before #103), at the LOCKS settings, one thread
+LOCKS_103 = {
+    'A7': 'a59d9e5ebd1c695dd91c8d76c7f78e88ca34f3268c5d48645d3c79e414acd95c',
+    'A7b': '8b04b7cb820bd988116d35d207db24d0f551df375d718278df539b41e396c339',
+    'A8': '50f9436bc33af9f050926047af09ec4aef034d4f711bb6aee22f7d699c033076',
+}
+
+
+def test_a7_a7b_a8_logits_are_unchanged_by_103():
+    import hashlib
+    import platform
+    import sys
+    if (torch.__version__, sys.platform, platform.machine()) != LOCK_PLATFORM:
+        pytest.skip(f'the locks were recorded on {LOCK_PLATFORM}; {RERECORD}')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = tiny_model(seed=5)
+        tokens = torch.randint(0, 512, (T0 + STEPS,), generator=torch.Generator().manual_seed(3))
+        pre = arms.prefill(model, tokens, T0)
+        got = {}
+        for name in LOCKS_103:
+            arm, att = ablation._arm(name)
+            m = ablation.budget(name, T0 + STEPS, SMALL['w_recent'], P=16, sink=16, M=3)
+            lg = arms.decode(model, pre, tokens, STEPS, arm, M=m, attention=att, **SMALL).logits
+            got[name] = hashlib.sha256(lg.numpy().tobytes()).hexdigest()
+    finally:
+        torch.set_num_threads(threads)
+    assert got == LOCKS_103
+
+
+@pytest.mark.parametrize('name', ['A9', 'A10'])
+def test_a9_and_a10_with_every_page_selected_equal_e4(tiny, name):
+    e4 = _decode(tiny, arms.ARMS['E4'], M=10_000).logits
+    assert torch.allclose(_abl(tiny, name, 10_000), e4, atol=1e-5)
+
+
+def test_a9_a10_are_a6_with_the_kivi_shadows_at_m_plan():
+    assert ablation.ABL['A9'] == ablation.AblArm('A9', 'shadow', select='mix', shadow='kivi2')
+    assert ablation.ABL['A10'] == ablation.AblArm('A10', 'shadow', select='mix', shadow='k4v2')
+    assert ablation.budget('A9', 37_236, W_RECENT) == ablation.budget('A10', 37_236, W_RECENT) == 32
+    assert {'A9', 'A10'} <= set(schema.CHURN_ARMS) and schema.SEL_ARMS == ('A6', 'A7', 'A9', 'A10')
+
+
+def test_the_kivi_shadow_groups_k_by_page_and_shares_a7s_v(tiny):
+    model, _, pre = tiny
+    inv = rope.inv_freq(model.config)
+    a7 = ablation.AblationAttention(ablation.ABL['A7'], pre, inv, t_end=T0 + 1, M=3, **SMALL)
+    for name, bits in (('A9', 2), ('A10', 4)):
+        att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=3, **SMALL)
+        for ly, (sk, sv) in att.sh.items():
+            k0 = pre.cache.layers[ly].keys[0].float()
+            assert torch.equal(sk, quant.kivi_k(k0, bits, SMALL['P']))         # one group per 16-token page here
+            assert torch.equal(sv, a7.sh[ly][1])                               # V exactly A7's: A9 vs A7 is a K comparison
+
+
+def test_a_kivi_page_is_never_eligible_before_all_its_rows_are_in_the_prefill(tiny):
+    # the shadow is built once from the prefill [0, t0); an eligible page must lie wholly inside it, else its per-channel
+    # K would depend on rows not yet written. ArmAttention refuses such a window at construction (fail closed)
+    model, tokens, _ = tiny
+    pre = arms.prefill(model, tokens, 245)                                    # 245 = 15·16 + 5: a partial last page
+    inv = rope.inv_freq(model.config)
+    att = ablation.AblationAttention(ablation.ABL['A9'], pre, inv, t_end=245 + 19, M=3, **SMALL)
+    assert (int(att.ids_all[-1]) + 1) * SMALL['P'] <= 240                     # the partial page [240, 245) is tail only
+    with pytest.raises(ValueError, match='reaches past the prefill'):
+        ablation.AblationAttention(ablation.ABL['A9'], pre, inv, t_end=245 + 64, M=3, **SMALL)
+
+
+def _outlier_channel(t0=T0, n_kv=2, d=32):
+    """K channel 31 offset by 100 on every token (q is 0 there); page 2 carries a strong signal on channel 0, every other
+    token noise. q2g64's 64-value groups (two tokens' rows at d 32) take their step from the outlier and flatten channel 0;
+    kivi2's per-channel page groups keep page 2's signal."""
+    g = torch.Generator().manual_seed(0)
+    k = torch.randn(1, n_kv, t0 + 1, d, generator=g) * 0.1
+    v = torch.randn(1, n_kv, t0 + 1, d, generator=g)
+    k[..., 31] += 100.0
+    k[..., 32:48, 0] = 3.0
+    q = torch.zeros(1, 4 * n_kv, 1, d)
+    q[..., 0] = 10.0
+    cache = SimpleNamespace(layers={3: SimpleNamespace(keys=k[:, :, :t0], values=v[:, :, :t0])})
+    return arms.Prefill(cache, {3: k[0, :, :t0]}, {3: v[0, :, :t0]}, t0), q, k, v
+
+
+def test_a9_selects_the_page_a7s_per_token_shadow_flattens():
+    pre, q, k, v = _outlier_channel()
+    inv = rope.inv_freq(tiny_config())
+    got = {}
+    for name in ('A4', 'A7', 'A9'):
+        att = ablation.AblationAttention(ablation.ABL[name], pre, inv, t_end=T0 + 1, M=1, **SMALL)
+        att(SimpleNamespace(layer_idx=3), q, k, v, None, scaling=32 ** -0.5)
+        got[name] = [s.tolist() for s in att.res.selected[3]]
+    assert got['A4'] == got['A9'] == [[2]] and got['A7'] != [[2]], got
+
+
+# --- #103: the selection log ---------------------------------------------------------------------------------------------
+
+def test_the_selection_log_is_int16_steps_by_layers_by_m_for_a6_a7_a9_a10(tiny):
+    model, tokens, pre = tiny
+    names = ('E3S', 'A6', 'A7', 'A9', 'A10')
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, names=names)
+    assert 'sel_E3S' not in arr
+    for name in schema.SEL_ARMS:
+        sel = arr[f'sel_{name}']
+        assert sel.dtype == np.int16 and sel.shape == (24, len(pre.k_pre), 3)
+        r = arms.decode(model, pre, tokens, 24, ablation.ABL[name], M=3, attention=ablation.AblationAttention, **SMALL)
+        want = np.array([r.selected[ly] for ly in sorted(r.selected)]).transpose(1, 0, 2)
+        assert np.array_equal(sel, want), name
+
+
+def test_the_selection_log_refuses_ids_past_int16_and_a_short_step():
+    assert ablation.selection_array({3: [[1, 2]], 7: [[3, 4]]}, 2).shape == (1, 2, 2)
+    with pytest.raises(ValueError, match='int16'):
+        ablation.selection_array({3: [[1, 40_000]]}, 2)
+    with pytest.raises(ValueError, match='ids'):
+        ablation.selection_array({3: [[1, 2], [3]]}, 2)
+
+
+def test_resume_refuses_a_question_whose_npz_lacks_a_requested_selection_log(tiny, tmp_path):
+    model, tokens, _ = tiny
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    assert ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3S', 'A9'), **kw) == ['7']
+    npz = tmp_path / 'olympiadbench-7.npz'
+    kept = {k: v for k, v in np.load(npz).items() if k != 'sel_A9'}
+    np.savez_compressed(npz, **kept)
+    with pytest.raises(SystemExit, match='A9 selection log'):
+        ablation.run(model, [_row(240, 264)], lambda r: tokens, tmp_path, names=('E3S', 'A9'), **kw)
+
+
+# --- #103: vram_frac with the page cache ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name, b', [('A6', 4.5), ('A7', 2.5), ('A9', 2.5), ('A10', 3.5)])
+def test_vram_frac_with_a_cache_replaces_the_m_p_staging_by_c_p(name, b):
+    kw = dict(P=64, sink=64, w_recent=1_024)
+    assert ablation.vram_frac(name, 37_236, 32, cache=32, **kw) == ablation.vram_frac(name, 37_236, 32, **kw)   # C = M
+    for c in (64, 128, 256):
+        assert ablation.vram_frac(name, 37_236, 32, cache=c, **kw) == pytest.approx(
+            (16 * (1_140 + c * 64) + b * 36_096) / (16 * 37_236))
+        assert ablation.vram_frac(name, 37_236, 32, cache=c, at=131_072, **kw) == pytest.approx(
+            (16 * (1_140 + c * 64) + b * (131_072 - 1_140)) / (16 * 131_072))           # sink, tail and C fixed at 128K
+
+
+def test_the_kivi_arms_vram_frac_by_hand():
+    kw = dict(P=64, sink=64, w_recent=1_024)
+    want = {'A9': ((0.2371, 0.2921, 0.4021, 0.6221), (0.1792, 0.1948, 0.2261, 0.2886)),
+            'A10': ((0.2977, 0.3527, 0.4627, 0.6827), (0.2412, 0.2568, 0.2880, 0.3505))}
+    for name, (row, k128) in want.items():
+        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, **kw), 4) for c in schema.CACHE_C] == list(row)
+        assert [round(ablation.vram_frac(name, 37_236, 32, cache=c, at=131_072, **kw), 4) for c in schema.CACHE_C] == list(k128)
+
+
+def test_a_cache_smaller_than_m_or_on_an_arm_without_a_selector_is_refused():
+    kw = dict(P=64, sink=64, w_recent=1_024)
+    with pytest.raises(ValueError, match='cache'):
+        ablation.vram_frac('A9', 37_236, 32, cache=16, **kw)
+    for name in ('E3', 'A4', 'E3S'):
+        with pytest.raises(ValueError, match='cache'):
+            ablation.vram_frac(name, 37_236, 32, cache=64, **kw)
+
+
+def test_the_summary_records_vram_frac_per_cache_capacity_for_the_logged_arms(tiny):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, names=('E3S', 'A9'))
+    kw = dict(P=16, sink=16, w_recent=32)
+    assert s['vram_frac_cache'] == {'A9': {str(c): ablation.vram_frac('A9', 264, 3, cache=c, **kw) for c in schema.CACHE_C}}
+    assert s['vram_frac_cache_128k'] == {'A9': {str(c): ablation.vram_frac('A9', 264, 3, cache=c, at=ablation.T_128K, **kw)
+                                                for c in schema.CACHE_C}}
+    for broken in (dict(s, vram_frac_cache={}), dict(s, vram_frac_cache={'A9': {'32': 0.3}}),
+                   dict(s, vram_frac_cache_128k={'A9': {str(c): 1 for c in schema.CACHE_C}})):
+        with pytest.raises(ValueError):
+            schema.validate_ablation(broken)
+
+
+# --- #103: the report, the (arm, C) verdict ------------------------------------------------------------------------------
+
+V128 = {'A6': (0.303, 0.319, 0.350, 0.413), 'A7': (0.179, 0.195, 0.226, 0.289), 'A9': (0.179, 0.195, 0.226, 0.289),
+        'A10': (0.241, 0.257, 0.288, 0.351)}                    # vram_frac_cache_128k at C = 32 / 64 / 128 / 256 (by hand)
+
+
+def _pairs_rows(wins, misses, n=18, v128=None, vrow=None, kl=None):
+    """n rows with E3, E3S and the arms of `wins` ({arm: rows where it beats E3S}); vram_frac_cache_128k from v128 ({arm:
+    per-C tuple, or per-C tuple of per-row lists}, default V128); the cache dict {arm: {C: [per-question mean misses]}}
+    from `misses` ({arm: per-C tuple})."""
+    v128, vrow, rows = {**V128, **(v128 or {})}, vrow or {}, []
+    for i in range(n):
+        k = {'E3': 1.2, 'E3S': 1.0, **{a: (0.5 if i < w else 1.5) for a, w in wins.items()},
+             **{a: f(i) for a, f in (kl or {}).items()}}
+        r = _summary(str(i), k, a3_share=None)
+        for key, src in (('vram_frac_cache_128k', v128), ('vram_frac_cache', vrow)):
+            for a in r[key]:
+                if a in src:
+                    r[key][a] = {str(c): float(v[i] if isinstance(v, list) else v)
+                                 for c, v in zip(schema.CACHE_C, src[a], strict=True)}
+        rows.append(r)
+    cache = {a: {c: [float(m)] * n for c, m in zip(schema.CACHE_C, misses[a], strict=True)} for a in wins if a in schema.SEL_ARMS}
+    return rows, cache
+
+
+def _read(rows, cache):
+    rep = ablation.build_report(rows, cache)
+    return rep, ablation.table(rep)
+
+
+def test_the_103_verdict_adopts_the_one_pair_meeting_all_three():
+    rows, cache = _pairs_rows(dict(A6=14, A7=3, A9=14, A10=14),
+                              dict(A6=(1, 1, 1, 1), A7=(9, 5, 2, 1), A9=(6, 3, 2.0, 1), A10=(6, 4, 3, 2)))
+    rep, out = _read(rows, cache)
+    v = rep['verdict']
+    assert set(v['pairs']) == {(a, c) for a in ('A6', 'A7', 'A9', 'A10') for c in schema.CACHE_C}
+    assert v['pairs'][('A9', 128)] == dict(vram_max=0.226, vram_met=True, wins=14, n=18, sign_met=True, misses_median=2.0,
+                                           misses_met=True, vram_median=0.226)
+    assert v['pairs'][('A9', 256)]['vram_met'] is False and v['pairs'][('A9', 64)]['misses_met'] is False
+    assert v['pairs'][('A6', 32)]['vram_met'] is False and v['pairs'][('A7', 128)]['sign_met'] is False
+    assert v['adopted'] == [('A9', 128)] and 'Adopted: A9 C=128' in out
+    assert 'vram_frac_128k' in out and 'Amendment 1' in out                  # the line names its VRAM basis
+
+
+def test_two_passing_pairs_adopt_the_lower_vram_and_a_tie_names_both():
+    rows, cache = _pairs_rows(dict(A9=14, A10=14), dict(A9=(6, 2, 2, 1), A10=(2, 2, 2, 2)))
+    rep, out = _read(rows, cache)
+    assert rep['verdict']['adopted'] == [('A9', 64)] and 'Adopted: A9 C=64' in out      # 0.195 < A10 C=32's 0.241
+    rows, cache = _pairs_rows(dict(A9=14, A10=14), dict(A9=(6, 2, 2, 1), A10=(2, 2, 2, 2)),
+                              v128=dict(A10=(0.195, 0.257, 0.288, 0.351)))
+    rep, out = _read(rows, cache)
+    assert rep['verdict']['adopted'] == [('A9', 64), ('A10', 32)] and 'Adopted: A9 C=64, A10 C=32' in out
+
+
+def test_a_pair_over_q4_at_128k_on_one_row_fails_vram():
+    one = [0.226] * 17 + [0.29]                                              # median 0.226, one row over E3's line
+    at = [0.226] * 17 + [0.28125]                                            # equal to E3's on one row: not below
+    rows, cache = _pairs_rows(dict(A9=18, A10=18), dict(A9=(9, 9, 2, 1), A10=(9, 9, 2, 1)),
+                              v128=dict(A9=(0.179, 0.195, one, 0.289), A10=(0.241, 0.257, at, 0.351)))
+    rep, out = _read(rows, cache)
+    p = rep['verdict']['pairs']
+    assert p[('A9', 128)]['vram_max'] == 0.29 and p[('A9', 128)]['vram_met'] is False and p[('A9', 128)]['misses_met']
+    assert p[('A10', 128)]['vram_met'] is False                              # < is strict
+    assert rep['verdict']['adopted'] == [] and 'Adopted: none' in out
+
+
+def test_amendment_1_the_vram_condition_is_128k_not_the_rows_t():
+    # A9 at C 64: over q4 at the rows' T (0.29), under it at 128K (0.195): met under Amendment 1
+    rows, cache = _pairs_rows(dict(A9=14), dict(A9=(6, 2, 2, 1)), vrow=dict(A9=(0.237, 0.292, 0.402, 0.622)))
+    rep, out = _read(rows, cache)
+    assert rep['verdict']['pairs'][('A9', 64)]['vram_met'] is True and rep['verdict']['adopted'] == [('A9', 64)]
+
+
+def test_the_cache_misses_bound_is_g1_at_a_bf16_page_and_n_is_noted():
+    rows, cache = _pairs_rows(dict(A9=13), dict(A9=(9, 2.7, ablation.G1_BF16, 1)), n=16)
+    rep, out = _read(rows, cache)
+    p = rep['verdict']['pairs']
+    assert p[('A9', 64)]['misses_met'] is False and p[('A9', 128)]['misses_met'] is True     # 2.7 > 2.685 >= itself
+    assert rep['verdict']['adopted'] == [('A9', 128)]
+    line = next(ln for ln in out.splitlines() if ln.startswith('A9 ') and 'C=128' in ln)
+    assert '13/16' in line and 'n = 16, not the registered 18' in line and '2.685 bf16 pages' in line
+
+
+def test_the_a9_over_a7_reading_and_the_early_cut():
+    rows, cache = _pairs_rows(dict(A7=0, A9=12, A10=13), dict(A7=(9,) * 4, A9=(9,) * 4, A10=(9,) * 4),
+                              kl=dict(A7=lambda i: 2.0))
+    rep, out = _read(rows, cache)
+    assert rep['a9_a7'] == dict(median=pytest.approx(0.25), confirms=True)   # 0.5 / 2.0 and 1.5 / 2.0: median 0.25
+    assert 'confirms the K-per-channel root cause' in out
+    assert rep['early_cut'] == {'A9': dict(losses=6, cut=True), 'A10': dict(losses=5, cut=False)}
+    assert 'A9 vs E3S: 6 losses, cut (> 5 losses)' in out and 'A10 vs E3S: 5 losses' in out
+    assert 'A10 vs E3S: 5 losses, cut' not in out
+    assert 'neither A9 nor A10 wins' not in out                              # A10 has 13
+    rows, cache = _pairs_rows(dict(A7=18, A9=12), dict(A7=(9,) * 4, A9=(9,) * 4), kl=dict(A7=lambda i: 0.9))
+    rep, out = _read(rows, cache)
+    assert rep['a9_a7']['confirms'] is False and 'does not confirm' in out    # 0.5 / 0.9 and 1.5 / 0.9
+    assert 'neither A9 nor A10 wins vs E3S: next round sweeps 3-bit K and pre-RoPE K' in out
+
+
+def test_the_103_lines_only_for_arms_that_ran():
+    rows, cache = _pairs_rows(dict(A6=14), dict(A6=(1, 1, 1, 1)))
+    rep, out = _read(rows, cache)
+    assert set(rep['verdict']['pairs']) == {('A6', c) for c in schema.CACHE_C}
+    assert 'a9_a7' not in rep and 'early_cut' not in rep and 'neither A9 nor A10' not in out and 'Adopted: none' in out
+
+
+def test_the_report_reads_the_cache_misses_from_the_selection_logs(tmp_path, capsys):
+    # A9's log: two new pages every step, never re-referenced: 2 misses a step at every C; A6's: the same two pages
+    rows, _ = _pairs_rows(dict(A6=14, A9=14), dict(A6=(0,) * 4, A9=(0,) * 4), n=3)
+    new = np.arange(8, dtype=np.int16).reshape(4, 1, 2).repeat(2, 1)        # [4 steps, 2 layers, 2]
+    d = _write(tmp_path / 'c', rows, sels={(r['id'], 'A9'): new for r in rows})
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    assert all(rep['cache']['A9'][c]['misses_mean_median'] == 2.0 for c in schema.CACHE_C)
+    assert all(rep['cache']['A6'][c]['misses_mean_median'] == 0.0 for c in schema.CACHE_C)
+    ablation.main(['--report', str(d), '--out', str(tmp_path / 'rep2')])
+    out = capsys.readouterr().out
+    assert 'page cache (LRU)' in out and 'no cache' in out
+    (d / 'olympiadbench-1.npz').unlink()
+    np.savez_compressed(d / 'olympiadbench-1.npz', kl=np.zeros(1))
+    with pytest.raises(ValueError, match='selection log'):
+        ablation.write_report(d, tmp_path / 'rep3')
+
+
+def test_the_warm_up_excluded_misses_are_context_and_the_verdict_ignores_them():
+    rows, cache = _pairs_rows(dict(A9=14), dict(A9=(6, 3.0, 2.0, 1)))
+    warm = {'A9': {c: [m] * 18 for c, m in zip(schema.CACHE_C, (1.0, 1.0, 9.0, 9.0), strict=True)}}
+    rep = ablation.build_report(rows, cache, warm)
+    out = ablation.table(rep)
+    assert rep['cache']['A9'][64]['misses_warm_mean_median'] == 1.0 and rep['cache']['A9'][64]['misses_mean_median'] == 3.0
+    p = rep['verdict']['pairs']
+    assert p[('A9', 64)]['misses_met'] is False and p[('A9', 128)]['misses_met'] is True    # from step 1, as registered
+    assert rep['verdict']['adopted'] == [('A9', 128)]
+    assert 'context, excludes warm-up; not used by the verdict' in out
+    rep = ablation.build_report(rows, cache)                                     # no warm-up figures: the column is '-'
+    assert 'misses_warm_mean_median' not in rep['cache']['A9'][64]
+
+
+def test_the_report_reads_the_warm_up_excluded_misses_from_the_logs(tmp_path):
+    # A9 cycles 4 steps of two new pages (8 pages, 40 steps, 2 layers): from step 1, 2 misses at steps 1-3 then none;
+    # after the warm-up (C 32 / M 2 = 16 steps) none; at C 128 / 256 (64 / 128 steps) no step is left: NaN
+    rows, _ = _pairs_rows(dict(A9=14), dict(A9=(0,) * 4), n=3)
+    cyc = np.array([[2 * (t % 4), 2 * (t % 4) + 1] for t in range(40)], np.int16)[:, None, :].repeat(2, 1)
+    d = _write(tmp_path / 'w', rows, sels={(r['id'], 'A9'): cyc for r in rows})
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    c = rep['cache']['A9']
+    assert c[32]['misses_mean_median'] == pytest.approx(6 / 39) and c[32]['misses_warm_mean_median'] == 0.0
+    assert c[64]['misses_warm_mean_median'] == 0.0 and math.isnan(c[128]['misses_warm_mean_median'])
