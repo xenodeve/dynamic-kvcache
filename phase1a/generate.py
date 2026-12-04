@@ -37,6 +37,7 @@ from phase1a.constants import (
     HF_REPO,
     HF_REV,
     L_FULL,
+    LONGBENCH2,
     N_KV_HEADS,
     N_Q_HEADS,
     PRIMARY,
@@ -54,7 +55,7 @@ from phase1a.loops import first_loop
 from phase1a.replay_attn import GQA, gqa_attention_used
 from phase1a.schema import HALVES, validate_census, validate_gen
 
-POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD}
+POOL_SPEC = {'olympiadbench': PRIMARY, 'aime': REREAD, 'longbench2': LONGBENCH2}   # #108: longbench2 loads via longctx
 QUESTION_FIELD = {'olympiadbench': 'question', 'aime': 'Question'}   # read at the repos' main, 2026-12-03
 THINK_CLOSE = '</think>'
 HF_SAMPLING = {k: v for k, v in SAMPLING.items() if k != 'presence_penalty'}   # HF generate has no presence_penalty
@@ -73,6 +74,8 @@ def _hf_load(repo, split, revision):
 
 def load_pool(pool, half, loader=_hf_load):
     """(id, question) of one half, in hash order. The split counts are asserted against SPLIT_COUNTS."""
+    if pool not in QUESTION_FIELD:
+        raise ValueError(f'{pool}: loaded by phase1a.longctx (development rows only, #108), not load_pool')
     repo, split, rev, id_field = POOL_SPEC[pool]
     rows = list(loader(repo, split, rev))
     if pool == 'aime':
@@ -440,7 +443,7 @@ def _continue_capped(a, load_model, log):
 def main(argv=None, load_model=_load_model, loader=_hf_load, cap=CAP, log=print):
     """Returns the exit code: 0 when the rows (or the half) are done or the stop held, STOP_EXIT when the census stopped."""
     ap = argparse.ArgumentParser(prog='python -m phase1a.generate')
-    ap.add_argument('--pool', required=True, choices=sorted(POOL_SPEC))
+    ap.add_argument('--pool', required=True, choices=sorted(QUESTION_FIELD))      # #108's pool runs through longctx
     ap.add_argument('--half', required=True, choices=sorted(HALVES))
     ap.add_argument('--limit', type=int, default=None, help='the first N rows of the half in hash order')
     ap.add_argument('--out', required=True)

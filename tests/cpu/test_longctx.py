@@ -105,9 +105,10 @@ class Tok:
         self.texts = []
 
     def apply_chat_template(self, conversation, add_generation_prompt, enable_thinking, tokenize):
-        assert (add_generation_prompt, enable_thinking, tokenize) == (True, True, False)
+        assert (add_generation_prompt, enable_thinking) == (True, True)
         assert [m['role'] for m in conversation] == ['user']            # no system prompt
-        return f"<S>user\n{conversation[0]['content']}<E>\n<S>assistant\n<think>\n"
+        text = f"<S>user\n{conversation[0]['content']}<E>\n<S>assistant\n<think>\n"
+        return {'input_ids': self(text)['input_ids']} if tokenize else text
 
     def __call__(self, text, add_special_tokens=False, split_special_tokens=False):
         assert add_special_tokens is False
@@ -202,5 +203,30 @@ def test_long_prompts_assign_each_row_its_target_and_log_the_exclusions():
 def test_long_prompts_tokenize_no_held_out_row():
     tok = Tok()
     rows = LC.load_dev(loader=lambda *a: fixture_rows())
-    list(LC.long_prompts(tok, rows[:5], log=lambda *_: None, targets=(10, 20)))
+    list(LC.long_prompts(tok, rows[:5], log=lambda *_: None, targets=(10 ** 9,)))   # tokenized, then too short
     assert tok.texts and not any('HELDOUT' in t for t in tok.texts)
+
+
+def test_the_setup_check_compares_the_pieces_with_the_whole_prompt_and_skips_special_token_documents():
+    rows = [('s', item('s', ctx='has <S> in it')), ('a', item('a')), ('b', item('b'))]
+    assert LC.check_pieces(Tok(), rows) == 2
+    with pytest.raises(AssertionError, match='fewer than 2'):
+        LC.check_pieces(Tok(), rows[:2])
+
+    class Off(Tok):                                                 # a tokenizer whose pieces do not concatenate
+        def apply_chat_template(self, conversation, **kw):
+            out = super().apply_chat_template(conversation, **kw)
+            return {'input_ids': out['input_ids'][1:]} if kw['tokenize'] else out
+
+    with pytest.raises(AssertionError, match='a: the token pieces'):
+        LC.check_pieces(Off(), rows)
+
+
+def test_generate_and_census_leave_the_long_pool_to_longctx():
+    from phase1a import census, generate
+    with pytest.raises(ValueError, match='longctx'):
+        generate.load_pool('longbench2', 'dev', loader=lambda *a: fixture_rows())
+    for main in (generate.main, census.main):
+        with pytest.raises(SystemExit):
+            main(['--pool', 'longbench2', '--half', 'dev', '--out', 'x', '--gen', 'y', '--batch-size', '1', '--card', 'c'])
+
