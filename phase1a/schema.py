@@ -92,8 +92,18 @@ def validate_replay(rec):
     return rec
 
 
+CHURN_ARMS = ('A6', 'A6b')             # #101: shadow-selected arms with M > 0, whose per-question churn is recorded
+CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
+
+
+def churn_keys(arm):
+    return tuple(f'{arm.lower()}_misses_{s}' for s in CHURN_STATS)
+
+
 def validate_ablation(rec):
-    _check(rec, ABLATION, 'ablation summary')
+    km = rec.get('kl_mean') if isinstance(rec, dict) else None
+    churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
+    _check(rec, {**ABLATION, **churn}, 'ablation summary')
     arms = set(rec['kl_mean'])
     if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms:
         raise ValueError(f"ablation summary: kl_mean keys {sorted(rec['kl_mean'])} and kl_p99 keys {sorted(rec['kl_p99'])} "

@@ -222,6 +222,8 @@ Three arms added behind the same seam, on the same 18 rows, E1 the reference:
 
 **The summary.** A summary holds only the arms that ran. `a3_M` is always recorded, and `a3_share` is `null` unless A3 ran.
 
+**Churn.** For A6 and A6b, each question also records `a6_misses_mean` / `_med` / `_p90` (and `a6b_…`): misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields existed is refused on resume for A6 / A6b, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05) with under / over. It is CONTEXT, not a gate.
+
 **The report.**
 - An arm that did not run is skipped, and a ratio whose comparator did not run is omitted. A folder with mixed arm sets is refused.
 - It adds the sign tests of A6 and A6b against E3S, and A6's median KL ratio to A4.

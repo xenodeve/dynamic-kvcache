@@ -39,7 +39,7 @@ from phase1a import arms, foveated, pages, rope, schema
 from phase1a.constants import BUILD_LABEL, SINK, SPARSITY, STOP_EXIT, WINDOW, M, P
 from phase1a.quant import qdq
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
-from phase1a.report import sign_test
+from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
 # comment 7401180452's abl-ids, in its order: the 18 development gate rows already replayed
 REGISTERED_IDS = ('2152', '2361', '2422', '2527', '2604', '2644', '2649', '2670', '2680', '2706', '2722', '2825', '2827',
@@ -152,7 +152,10 @@ class AblationAttention(arms.ArmAttention):
         sel = pages.oracle(pages.page_mass(w, ids, self.P), self.M)
         exact = pages.exact_index(T, ids, sel, tail, self.P, self.sink)
         cold = pages.page_tokens(ids[foveated.cold_mask(ids, sel)], self.P).flatten()
-        self.res.selected.setdefault(layer, []).append(ids[sel])
+        chosen, prev = ids[sel], self.prev.get(layer)   # churn as ArmAttention logs it for E6 / E7: |sel \ prev|, B = M
+        self.res.misses.setdefault(layer, []).append(None if prev is None else pages.misses_reuse(chosen, prev)[0])
+        self.prev[layer] = chosen
+        self.res.selected.setdefault(layer, []).append(chosen)
         if self.check:
             check_cover(T, exact, cold)          # A5: the exact set is sink + selected + tail, the rest dropped by design
         ke, ve = k.index_select(1, exact), v.index_select(1, exact)
@@ -214,7 +217,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share = {}, True, None
+    kl, partition, share, churn = {}, True, None, {}
     for name in names:
         arm, attention = _arm(name)
         try:
@@ -229,6 +232,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         kl[name] = _kl_flip_s2(lp1, r.logits)[0]
         if name == 'A3':
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
+        if name in schema.CHURN_ARMS:
+            churn[name] = misses_array(r.misses)
         del r
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
@@ -239,8 +244,23 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
-    arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy())
+    for name in (n for n in names if n in schema.CHURN_ARMS):     # NaN for an arm a partition failure stopped, as its KL
+        summary.update(zip(schema.churn_keys(name), churn_stats(churn[name]) if name in churn else (math.nan,) * 3,
+                           strict=True))
+    arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy(),
+               **{f'misses_{n}': mis for n, mis in churn.items()})
     return schema.validate_ablation(summary), arr
+
+
+def misses_array(misses):
+    """{layer: [steps] misses, None at step 0} -> int array [steps, layers] in layer order, -1 where there is no count."""
+    return np.array([[-1 if m is None else m for m in misses[ly]] for ly in sorted(misses)], dtype=np.int64).T
+
+
+def churn_stats(mis):
+    """(mean, median, p90) over every (step >= 1, layer) cell: step 0 has no previous selection, as for E6 / E7."""
+    cells = mis[1:].ravel()
+    return float(np.mean(cells)), _median(cells), _pct(cells, 90)
 
 
 def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, arms=ORDER):
@@ -254,8 +274,11 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
     for row in rows:
         stem = f"{row['pool']}-{row['id']}"
         if (out / f'{stem}.json').exists():
-            have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))['kl_mean']
-            if missing := [a for a in arms if a not in have]:
+            have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
+            missing = [a for a in arms if a not in have['kl_mean']]
+            missing += [f'{a} churn' for a in arms if a in schema.CHURN_ARMS and a not in missing
+                        and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
+            if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')
             continue
@@ -339,6 +362,13 @@ def build_report(rows):
                     'numpy.median; the sign tests are report.sign_test against E3, and for A6 / A6b also against E3S')
     if 'A3' in ran:
         rep['a3_share_mean'] = float(np.mean([r['a3_share'] for r in rows]))
+    churn = {}
+    for a in (a for a in schema.CHURN_ARMS if a in ran):
+        c = {f'misses_{s}_median': _median([r[k] for r in rows]) for s, k in zip(schema.CHURN_STATS, schema.churn_keys(a),
+                                                                                 strict=True)}
+        churn[a] = dict(c, budget=G1_BUDGET, under=c['misses_mean_median'] <= G1_BUDGET)
+    if churn:
+        rep['churn'] = churn
     return rep
 
 
@@ -371,6 +401,14 @@ def table(rep):
             lines.append(f"{a} / A4 median KL ratio: {r['ratio_a4_median']:.3f}")
     if 'a3_share_mean' in rep:
         lines.append(f"A3 mean exact share of T: {rep['a3_share_mean']:.3f}")
+    if 'churn' in rep:
+        lines.append(f"churn, misses per layer-step (B = M), medians across questions (CONTEXT, not a gate; G1's form is the "
+                     f"median of per-question means <= {G1_BUDGET})")
+        lines.append(f"{'arm':<4} {'mean':>7} {'med':>7} {'p90':>7} {'budget':>7}")
+        for a, c in rep['churn'].items():
+            lines.append(f"{a:<4} {c['misses_mean_median']:>7.2f} {c['misses_med_median']:>7.2f} "
+                         f"{c['misses_p90_median']:>7.2f} {c['budget']:>7.2f}  {'under' if c['under'] else 'over'} "
+                         '(churn)')
     lines.append(f'#101 reading rules (context, not a gate): A6 wins >= {A6_WINS} of {A6_ROWS} against E3S -> the q4-shadow + '
                  f'bf16 refine is the redesign; A6 within {A6_NEAR_A4}x of A4 (median) -> the q4 selector is near-oracle; '
                  'A6 loses against E3S -> the A4 gain came from the oracle or the bf16 sink and tail')
