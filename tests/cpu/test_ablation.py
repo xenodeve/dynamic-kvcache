@@ -1897,3 +1897,27 @@ def test_the_cli_takes_the_ids_from_the_census_gate_list_with_census_ids(tmp_pat
     assert ablation.main(argv + ['--longest']) == 0 and seen['rows'] == ['2361']
     with pytest.raises(SystemExit):
         ablation.parse_args(argv + ['--ids', '2152'])                    # one source of ids
+
+
+def test_the_108_arm_set_runs_on_a_chunked_prefill_and_reports_the_108_verdict_end_to_end(tiny, tmp_path, capsys, monkeypatch):
+    # ablation-long's path on the tiny model: a longbench2 row, the plan's ARMS, a chunked prefill (threshold lowered), then
+    # --report; the tiny window end (264) is in neither bin, so the verdict reads no row in either and Design C is none
+    model, tokens, _ = tiny
+    monkeypatch.setattr(arms, 'PREFILL_CHUNK_ABOVE', 100)
+    monkeypatch.setattr(arms, 'PREFILL_CHUNK', 64)
+    seen = []
+    real = arms._prefill_chunked
+    monkeypatch.setattr(arms, '_prefill_chunked', lambda *a, **kw: seen.append(1) or real(*a, **kw))
+    rows = [dict(_row(240, 264, qid=q), pool='longbench2', tok=f'gen/tok/longbench2-{q}.npy') for q in 'ab']
+    kw = dict(w_recent=1024, card='cpu', commit='abc', build='tiny', small=RUN_SMALL)
+    names = ablation._arms('E3S,E1b,A12')
+    assert ablation.run(model, rows, lambda r: tokens, tmp_path / 'run', names=names, **kw) == ['a', 'b'] and seen
+    assert sorted(p.name for p in (tmp_path / 'run').iterdir()) == ['longbench2-a.json', 'longbench2-a.npz',
+                                                                    'longbench2-b.json', 'longbench2-b.npz']
+    capsys.readouterr()
+    assert ablation.main(['--report', str(tmp_path / 'run'), '--out', str(tmp_path / 'rep')]) == 0
+    out = capsys.readouterr().out
+    rep = json.loads((tmp_path / 'rep' / 'report.json').read_text())
+    v = rep['verdict_108']
+    assert (v['n'], v['n_decision'], v['n_context'], v['design_c']) == (2, 0, 0, None)
+    assert '#108 verdict' in out and 'Design C: none' in out and 'Adopted:' not in out

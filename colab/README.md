@@ -451,37 +451,48 @@ python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-
 - `LONGBENCH=1` makes setup assert LongBench v2's split, and that the token pieces equal the whole prompt on two real development rows.
 - `ARMS=E3S,E1b,A12` is set in every stage (one env per plan), and the two ablation stages read it.
 
-**A100 estimate per stage.** Measured on this repo's runs unless marked otherwise.
+**A100 estimate per stage.**
 
 Measured inputs:
-- **A100 generation** (#91/#92):
-  - the smoke's `gen batch=40 … a=0.0645` s a step at short T;
-  - cont-dev batch 16: 886.2 s for 11,264 steps at T 33K–44K, which is 0.0787 s a step with its 16 × 33K-token prefill included.
-- **A100 setup:** 167–218 s in five sessions, 1,057 s in one.
-- **L4 replay** (#103): seconds per 7 decodes ≈ 158 + 0.00765·T, fit on T 22K–37K.
+- **A100 decode step** (README Budget, #91): two points.
+  - 125.4 ms at batch 40, T 34K (#91's A100 probe);
+  - 78.7 ms at batch 16, T 33K–44K (run-a11d's cont-dev: 886.2 s for 11,264 steps, its 16 × 33K-token prefill included).
+  - A line through the KV bytes read per step (40 × 34K and 16 × 38.5K tokens × 32 KiB): 40.0 ms + 1.92 ms per GB. It gives
+    87 ms at batch 6, T 125K (24.6 GB), and 72 ms at batch 6, T 84K (16.5 GB). These are interpolated from measured points,
+    not measured at these T.
+- **Setup:** 169–218 s in nine DKV sessions; 1,057 s in one (run-dev-1).
+- **L4 replay** (#103): seconds per 7 decodes ≈ 158 + 0.00765·T, fit on T 22K–37K. No A100 replay has been timed: the
+  A100 smoke (run-a801a) wrote only a `gen` line to timing.txt.
+- **A100 rate:** 13.1 CU/h (README Budget).
 
 Assumed, not measured:
-- **Decode at T 118K–131K:** 0.08 s a step at batch 6. The KV read per step (6 × 125K tokens) is about cont-dev's (16 × 38K).
-- **Prefill:** up to 1 min per 118K row on the A100, in 4,096-token chunks.
-- **Tokenizing the development rows:** up to 10 min on CPU.
-- **A100 replay vs the L4:** 3× faster, the low end of an unmeasured 3–5×. The L4 line is also extrapolated 3.5× past its largest measured T (37,236).
-- **Rows needed:** a gated-and-in-bin rate of 0.5, so 18 rows (3 batches) per target. The pilot measures this rate.
-- **Context-target generation length:** CAP_LONG of 24,000, since the context bin ends at T 96,000 = 72,000 + 24,000.
+- **Prefill:** at most 1 min per 118K row in generation, in 4,096-token chunks.
+- **Tokenizing the development rows:** at most 10 min on CPU (at most 5 min for the pilot, which stops at its sixth 118K
+  row).
+- **A100 replay vs the L4:** 3× faster, the low end of an unmeasured 3–5×. The L4 line is also extrapolated 3.5× past its
+  largest measured T (37,236).
+- **Rows needed:** a gated-and-in-bin rate of 0.5, so 18 rows (3 batches of 6) per target. The pilot measures the rate for
+  the 118K target.
+- **Context target length:** CAP_LONG 24,000, since the context bin ends at T 96,000 = 72,000 + 24,000.
 
-| stage | estimate | arithmetic | budget_min |
-|---|---|---|---|
-| preflight | < 1 min | measured | 5 |
-| setup | 3–18 min | measured, plus LongBench v2's 177 MB download | 60 |
-| gen-long-pilot | ≈ 29 min | 6 × 1 min prefill + 13,072 × 0.08 s (17.4 min) + ≤ 5 min tokenizing | 45 |
-| gen-long | ≈ 190 min | 118K: 3 × (6 + 17.4) = 70 min; 72K: 3 × (3.7 + 24,000 × 0.08 s = 32) = 107 min; + ≤ 10 min tokenizing | 300 |
-| census-long | seconds | CPU | 5 |
-| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load and 64 prefill chunks | 20 |
-| ablation-long | ≈ 54 min | 18 rows at mean T ≈ 102,500 (9 near 125K, 9 near 80K): (158 + 784) × 4/7 = 538 s a row; 18 × 538 s = 161 min on the L4, ÷ 3 = 54 min | 120 |
+| stage | estimate | arithmetic | CU (estimate) | budget_min | CU (budget) |
+|---|---|---|---|---|---|
+| preflight | < 1 min | measured | 0.2 | 5 | 1.09 |
+| setup | 3–18 min | measured, plus LongBench v2's 177 MB download | 0.7–3.9 | 60 | 13.1 |
+| gen-long-pilot | ≈ 30 min | 6 × 1 min prefill + 13,072 × 87 ms (19.0 min) + ≤ 5 min tokenizing | 6.6 | 45 | 9.83 |
+| gen-long | ≈ 182 min | 118K: 3 × (6 + 19.0) = 75 min; 72K: 3 × (3.7 + 24,000 × 72 ms = 28.7) = 97 min; + ≤ 10 min tokenizing | 39.7 | 300 | 65.5 |
+| census-long | seconds | CPU | 0 | 5 | 1.09 |
+| ablation-long-smoke | ≈ 4 min | 4 decodes (E1, E3S, E1b, A12) at T 131,072: (158 + 0.00765 × 131,072) × 4/7 = 663 s on the L4, ÷ 3 = 221 s; plus the load and 64 prefill chunks | 0.9 | 20 | 4.37 |
+| ablation-long | ≈ 54 min | 18 rows at mean T ≈ 102,500 (9 near 125K, 9 near 80K): (158 + 784) × 4/7 = 538 s a row; 18 × 538 s = 161 min on the L4, ÷ 3 = 54 min | 11.8 | 120 | 26.2 |
 
 Margins and plan totals:
-- **gen-long:** the 300 min hold 4 batches per target, a rate down to about 0.4, before resuming.
-- **ablation-long:** the 120 min need a 1.35× A100 speed-up. It is resumable if the speed-up is less.
-- **plan-long-pilot.json:** 5 + 60 + 45 = 110, + 10 margin (`bundle.MARGIN_MIN`) = max_minutes 120. max_cu is 120 / 60 × 13.1 = 26.2.
+- **gen-long-pilot is one batch of 6**, so it is all or nothing. generate_rows writes the records when the batch ends, and
+  a cut at 45 min loses all six rows. 45 is 1.5× the estimate.
+- **gen-long:** the 300 min hold 4 batches per target (4 × 25 + 4 × 32.4 + 10 = 239 min). That covers a rate down to about
+  0.4, before the stage is resumed.
+- **ablation-long:** the 120 min need a 1.35× A100 speed-up over the L4 line. It is resumable if the speed-up is less.
+- **plan-long-pilot.json:** 5 + 60 + 45 = 110, + 10 margin (`bundle.MARGIN_MIN`) = max_minutes 120. max_cu is 120 / 60 ×
+  13.1 = 26.2.
 - **plan-long.json:** 5 + 60 + 300 + 5 + 20 + 120 = 510, + 10 = max_minutes 520. max_cu is 520 / 60 × 13.1 = 113.54.
 
 **The replay's prefill above 49,152 tokens** runs in 2,048-token chunks (`arms.PREFILL_CHUNK_ABOVE`, `arms.PREFILL_CHUNK`).
@@ -489,4 +500,4 @@ Margins and plan totals:
 - The worst case, SDPA's math kernel at T 131,072, is 8 GiB of scores and 8 GiB of softmax next to the replay's ~41 GiB.
 - `ablation-long-smoke` prints the measured peak.
 
-- #105's summaries (run-ae1a, run-ae1b, run-ae1d) predate the new `CACHE_C` (160, 192 and 224 added) and fail the schema now, so they are re-read at #105's harness, 7de9eba.
+- #105's summaries (run-ae1d; run-ae1a and run-ae1b hold none) predate the new `CACHE_C` (160, 192 and 224 added) and fail the schema now, so they are re-read at #105's harness, 7de9eba.
