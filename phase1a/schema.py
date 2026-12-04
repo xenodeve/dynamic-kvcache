@@ -31,8 +31,8 @@ CENSUS_ROW = {
     'l_bin': _opt(_STR), 'ngram8_ratio': _opt(_FLOAT), 'exercised_1024': _BOOL, 'exercised_512': _BOOL,
     'tok': _STR,                                      # #91: the token file the census read; replay loads exactly it
 }
-CENSUS = {
-    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop', 'unread'}),
+CENSUS = {                                            # decision 'long': #108's long census (phase1a.longctx)
+    'rows': (list,), 'w_recent': _opt(W_RECENTS), 'decision': frozenset({'keep-1024', 'fallback-512', 'stop', 'unread', 'long'}),
     'r': _FLOAT, 'r_prime': _opt(_FLOAT), 'gate_ids': (list,), 'reason': _STR,
 }
 REPLAY = {

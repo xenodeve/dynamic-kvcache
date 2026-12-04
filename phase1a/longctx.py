@@ -11,7 +11,8 @@
   decoded and re-encoded.
 - `target_of()`: 118K when the uncut prompt has at least 118,000 tokens, else 72K at 72,000, else the row is not used.
 """
-from phase1a.constants import LONG_TARGETS, LONGBENCH2, SPLIT_COUNTS
+from phase1a import census, schema
+from phase1a.constants import LONG_BINS, LONG_PER_BIN, LONG_TARGETS, LONGBENCH2, SPLIT_COUNTS, W_RECENT, WINDOW
 from phase1a.data import half_of, hash_order
 
 POOL = 'longbench2'
@@ -144,3 +145,59 @@ def long_prompts(tokenizer, rows, log=print, targets=LONG_TARGETS):
             log(f'{qid!r}: excluded: the prompt ({n} tokens) is shorter than the smallest target {min(targets)}')
             continue
         yield qid, t, truncate(pre, doc, post, t)
+
+
+# --- the census (#108 part 2) -------------------------------------------------------------------------------------------------
+
+TARGET_BIN = {72_000: 'context', 118_000: 'decision'}      # each target registers rows in its own bin only
+
+
+def long_bin(T):
+    """The bin of T = think_end: 'context' [64,000, 96,000), 'decision' [120,000, 131,072], else None (unused)."""
+    for name, lo, hi, inclusive in LONG_BINS:
+        if lo <= T and (T <= hi if inclusive else T < hi):
+            return name
+    return None
+
+
+def gated(rec):
+    """The census gate: census.exercised at W_recent 1,024, and the whole window [think_end - 512, think_end) generated."""
+    return census.exercised(rec, W_RECENT) and rec['think_end'] - rec['n_prompt'] >= WINDOW
+
+
+def _prefix(target, recs):
+    """A target's records in hash order (rank); refuses a gap (an earlier row of the target not generated), since 'the first
+    9 gated in hash order' is a registration only over a whole prefix, and a prompt that is not the target's length."""
+    recs = sorted(recs, key=lambda r: r['rank'])
+    ranks = [r['rank'] for r in recs]
+    if ranks != list(range(len(recs))):
+        raise ValueError(f'target {target}: a gap in the hash order (ranks {ranks[:12]}...); every earlier row of the target '
+                         'must be generated')
+    off = [r['id'] for r in recs if r['n_prompt'] != target or r['pool'] != POOL]
+    if off:
+        raise ValueError(f'target {target}: records whose prompt is not the target ({off[:5]})')
+    return recs
+
+
+def census_row(rec, tokens):
+    """census.census_row at W_recent 1,024, with a row the gate refuses (its window reaches into the prompt) not a gate row."""
+    row = census.census_row(rec, tokens, W_RECENT)
+    if row['stratum'] == 'gate' and not gated(rec):
+        row = dict(row, stratum='other', window_start=None, window_end=None, l_bin=None, ngram8_ratio=None)
+    return schema.validate_census_row(row)
+
+
+def build_census(by_target, tokens_of):
+    """The long census over {target: records}: every record a census row; gate_ids the registered rows, per target (118K's
+    decision bin first, then 72K's context bin) its first LONG_PER_BIN gated rows in hash order whose T is in its bin."""
+    rows, ids, counts = [], [], []
+    for target in sorted(by_target, reverse=True):
+        recs = _prefix(target, by_target[target])
+        rows += [census_row(r, tokens_of(r)) for r in recs]
+        reg = [r['id'] for r in recs if gated(r) and long_bin(r['think_end']) == TARGET_BIN[target]][:LONG_PER_BIN]
+        ids += reg
+        counts.append(f'{TARGET_BIN[target]} {len(reg)} of {LONG_PER_BIN} (target {target}, {len(recs)} rows generated)')
+    gate = sum(r['stratum'] == 'gate' for r in rows)
+    return schema.validate_census(dict(
+        rows=rows, w_recent=W_RECENT, decision='long', r=gate / len(rows) if rows else 0.0, r_prime=None, gate_ids=ids,
+        reason=f"#108: registered {'; '.join(counts)}; r is the gated share of the rows generated"))
