@@ -240,7 +240,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 **Cutting the arms.** Set `"ARMS": "E3,E3S,A4,A6,A7,A7b,A8"` (the run's set: the priority set plus A8) in the plan's stage `env`. Both ablation stages then pass `--arms "$ARMS"`. With `ARMS` unset or empty they pass nothing, and every arm runs. `plan-ablation.json` sets no `ARMS`.
 - E1 always runs, as the reference.
 - A question already written without a requested arm is refused, not merged. `vm.sh` always writes to `--out $O/ablation`, so a new arm set needs a fresh `--local` run folder and a new plan copy that points at it.
-- Set `ARMS` in both the `ablation-smoke` and `ablation` stages' `env` of the run's plan copy. With `ARMS` unset, `ablation-smoke` decodes all 14 at T ≈ 37K, about 13-14 min of its 15.
+- Set `ARMS` in both the `ablation-smoke` and `ablation` stages' `env` of the run's plan copy. With `ARMS` unset, `ablation-smoke` decodes all 16 (E1 and 15 arms since #103) at T ≈ 37K, about 15 min, its whole budget.
 
 **The summary.** A summary holds only the arms that ran. `a3_M` is always recorded, and `a3_share` is `null` unless A3 ran.
 - `vram_frac` per arm: resident KV bits / (16·T) at the row's T (`ablation.vram_frac`). E3 is 0.28125. A shadow-selected arm counts its sink and tail in bf16, its eligible tokens at the shadow's bits, and the bf16 staging of its M pages.
@@ -248,7 +248,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 - `vram_frac_128k`, the same rows at T 131,072: E3 0.28125, A7 0.1792, A8 0.1792, E3S 0.2875, A6 0.3031, A7b 0.3555, A6b 0.4794, A4 1.2788. A6b / A7b take A3's M at 128K, a3_m = 393 pages, not the row's 100.
 - Summaries written before #101 (#99's run-ab1a / run-ab1b) carry no `vram_frac` and fail the schema now, so they are re-read at #99's harness, 433df39.
 
-**Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05), with yes / no for "<= G1 (5.05 q8_0 pages)" and for "<= bf16-page equivalent": G1's formula at a bf16 page (`constants.PAGE_BYTES_BF16`, 262,144 B against q8_0's 139,264), 2.685 pages per layer-step, since the tiered arms fetch bf16 pages. The table is CONTEXT, not a gate; the verdict applies the bf16-page bound (Amendment 3) and the report shows both values.
+**Churn.** For A6, A6b, A7, A7b and A8 (every shadow-selected arm with M > 0, so not E3S), each question also records `<arm>_misses_mean` / `_med` / `_p90`, e.g. `a6_misses_mean`: misses per layer-step, |selected \ previous| with B = M, over every step ≥ 1 and layer, logged as `ArmAttention` logs E6 / E7. They are written only when the arm ran. A question written before these fields (or `vram_frac`) existed is refused on resume, like a missing arm. The report prints, per arm, the medians across questions of the three, next to G1's budget (`report.G1_BUDGET`, 5.05), with yes / no for "<= G1 (5.05 q8_0 pages)" and for "<= bf16-page equivalent": G1's formula at a bf16 page (`constants.PAGE_BYTES_BF16`, 262,144 B against q8_0's 139,264), 2.685 pages per layer-step, since the tiered arms fetch bf16 pages. The table is CONTEXT, not a gate, labelled "no cache" since #103, whose verdict reads the page cache's misses instead.
 
 **The report.**
 - An arm that did not run is skipped, and a ratio whose comparator did not run is omitted.
@@ -256,7 +256,7 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 - It adds the sign tests of A6, A6b, A7, A7b and A8 against E3S, and the median KL ratios A6 / A4, A7 / A6 and A7 / A4.
 - It prints, per arm, the median and the max `vram_frac` across questions and the median `vram_frac_128k`, flagged "below q4 on every row" when the max is under E3's 0.28125.
 - `vram_frac_128k` (Amendment 2): the same arm at T 131,072, with the row's sink + tail tokens and M·P staging kept in bf16 and only the shadow or KV part grown; A6b / A7b's M is A3's budget recomputed at 131,072. A7 at the T 37,236 row: 0.1792.
-- **The verdict (Amendment 2), the only adoption reading.** For every arm that ran except E3S, it prints three conditions with their numbers, each met / not met: VRAM, the max `vram_frac` over rows < 0.28125; the sign test against E3S, wins ≥ 13 of n rows (n as it is, not rescaled); the median across questions of the per-question mean misses ≤ 2.685 bf16 pages, G1 at the bf16 page the tiered arms fetch (Amendment 3; `ablation.G1_BF16`; the line also shows G1's 5.05 q8_0 pages; no churn record: not met). Then `Adopted: <arm>`: of the arms meeting all three, the lowest median `vram_frac`, every arm tied there named, or `Adopted: none`.
+- #101's printed verdict (its Amendments 2 and 3: per arm, `vram_frac` < 0.28125 on every row, ≥ 13 wins against E3S, median misses ≤ 2.685) is superseded by #103's (arm, C) verdict below; the report no longer prints it.
 - A6 within 1.25× of A4 (median KL) is printed as context only.
 
 **Time estimate.**
@@ -268,7 +268,55 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 | `E3,E3S,A4,A6,A7,A7b` (priority) | 7 | 368 s | 110 min | within |
 | priority + `A8` | 8 | 421 s | 126 min | within |
 | priority + `A8,A6b` | 9 | 473 s | 142 min | within, 8 min spare |
-| unset (every arm) | 14 | 736 s | 221 min | **over by 71 min** |
+| unset (every arm, 15 since #103) | 16 | 842 s | 253 min | **over by 103 min** |
 
 - With `ARMS` unset the CLI runs every arm, and the stage overruns its 150-minute budget. The #101 run MUST set `ARMS`, to the priority set or one of the two rows below it. `plan-ablation.json` sets no `ARMS`, so set it in the run's copy.
 - On the CPU tiny model (T 4,064, 64 steps, P 64, M 32, best of 3, 4 threads), relative to A4: A6 1.06×, A7 1.07×, A7b 1.04× (M 11 at this T), A8 1.01×, E3S 0.97×. A7 / A8 add no cost that the table's per-decode count misses.
+
+### KIVI-style shadows and the page cache (#103)
+
+#101's run was cut after 2 rows (readout: #101 comment 7407072859). The q4-shadow selector (A6) matched the oracle, but the 2-bit shadow failed (A7 10-13× worse than E3S) and the no-cache churn was 6-21 pages per layer-step. #103 tests the two root causes.
+
+**Shadow formats** (`phase1a/quant.py`; q8_0, q4_0 and q2g64 are unchanged):
+- **kivi2:** K 2-bit asymmetric per channel, in groups of 64 tokens on the absolute page grid, so one fp16 scale and min per (page, channel) (`quant.kivi_k`). V 2-bit per token in groups of 64 along head_dim, exactly q2g64. 2.5 bits a value.
+- **k4v2:** K as kivi2 but 4-bit (levels 0-15), V as kivi2. 3.5 bits a value (K 4.5, V 2.5).
+- The level math is q2g64's, shared (`quant._asym`): m = fp16(min), s = fp16((max − m) / (2^b − 1)), q = clamp(floor((x − m) / s + 0.5), 0, 2^b − 1), x̂ = m + q·s in fp32.
+- When the prefill does not end on a page boundary, its last K group is the partial page's own rows. That page is never eligible: `ArmAttention` refuses a window whose last eligible page reaches past the prefill, so every eligible page's per-channel K comes from its complete 64 rows.
+
+**Arms:**
+- **A9:** A6 with the kivi2 shadow, for the selection and for the cold rows. P 64, M 32.
+- **A10:** A6 with the k4v2 shadow.
+- A9's V shadow is bit-identical to A7's, so A9 against A7 compares K grouping only.
+
+**Selection log.** A6, A7, A9 and A10 write their selected page ids per (step, layer) to the question's npz as `sel_<arm>`, int16 [steps, full layers, M], about 262 KB per arm per row. A resumed question whose npz lacks a requested arm's log is refused.
+
+**The page cache** (`phase1a/cache_sim.py`, CPU only, run by the report). Per layer, an LRU cache of C ∈ {32, 64, 128, 256} pages. At each step S, the selected pages: misses = |S \ cache|; every page of S becomes most recent (in ascending page id within the step); the missing pages go in; the least-recent pages not in S are evicted until the cache holds ≤ C. Step 0, the cold fill, is left out, as for #101's churn, which this equals at C = M = 32.
+- `vram_frac` with the cache: (16·(sink + tail) + b_shadow·eligible + 16·C·P) / (16·T). The cache replaces the M·P staging, since C ≥ M. Each question records `vram_frac_cache` and `vram_frac_cache_128k` per logged arm and C.
+- Computed (`ablation.vram_frac(cache=C)`) at the T 37,236 row, C = 32 / 64 / 128 / 256: A9 0.2371 / 0.2921 / 0.4021 / 0.6221, A10 0.2977 / 0.3527 / 0.4627 / 0.6827. At 128K, sink, tail and C fixed: A9 0.1792 / 0.1948 / 0.2261 / 0.2886, A10 0.2412 / 0.2568 / 0.2880 / 0.3505.
+
+**The report** (`--report`, on the CPU, reads the json summaries and the npz logs):
+- The no-cache churn table stays, labelled "no cache".
+- A page-cache table per (arm, C): the median across questions of the per-question mean cache misses, and the max `vram_frac` with the cache at the rows' T and at 128K.
+- **The verdict (#103 with its Amendment 1), the only adoption reading.** For each (arm, C) of A6, A7, A9 and A10 that ran: VRAM, the max over rows of `vram_frac_128k` with the cache < 0.28125 (Amendment 1: at the dev rows' T the fixed bf16 parts ruled out every pair but A9 at C = 32); wins against E3S ≥ 13 of n (n not rescaled, a note when n ≠ 18); the median cache misses ≤ 2.685 bf16 pages (G1 at a bf16 page). Then `Adopted: <arm> C=<c>`, the lowest median `vram_frac_128k` among the pairs meeting all three, every tied pair named, or `Adopted: none`.
+- A9 / A7, the median over rows of the KL ratio: < 0.5 "confirms the K-per-channel root cause", otherwise "does not confirm".
+- The early cut: A9's and A10's losses against E3S, "cut" when > 5.
+- When neither A9 nor A10 has ≥ 13 wins against E3S: "neither A9 nor A10 wins vs E3S: next round sweeps 3-bit K and pre-RoPE K".
+
+**Running #103.** A new `--local`, and only the development packs pulled:
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pulled C:/Strata-exp/dkv-p1a/run-a11d-dev --local C:/Strata-exp/dkv-p1a/run-ablation-3 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-3.json
+# then set "ARMS": "E3,E3S,A6,A7,A9,A10" in both the `ablation-smoke` and `ablation` stages' env of plan-run-ablation-3.json
+```
+
+- Set `"ARMS": "E3,E3S,A6,A7,A9,A10"` in both the `ablation-smoke` and `ablation` stages' `env` of the run's plan copy. `plan-ablation.json` sets no `ARMS`.
+- Never list a #99 or #101 pull folder in `--pulled` (`run-ab1a`, `run-ab1b`, `run-ablation-1`, `run-ablation-2`, `run-ac1a`), for the reason given for #101.
+- `p1a-cache_sim.py` is in every plan's uploads.
+
+**Time.**
+- 52.6 s per decode at T 34K (#99's L4 run), E1 included: 7 decodes (E1 + E3, E3S, A6, A7, A9, A10) ≈ 368 s per question, ≈ 110 min for 18 questions, within the `ablation` stage's 150.
+- `ablation-smoke`: the same 7 decodes on the longest row, about 6 min plus the prefill, within its 15.
+- The stages sum 5 + 60 + 15 + 150 = 230 of max_minutes 240.
+- CPU tiny model (T 4,000, 64 steps, P 64, M 32, 4 threads, best of 3), relative to A6: A9 0.99×, A10 0.99×, A7 0.99×, E3S 0.87×. The kivi shadow is built once per question, at the prefill.
+- `cache_sim` at the real log size (18 rows × 4 arms × 4 C, logs [512 steps, 8 layers, 32]): 16 s on this PC's CPU.
