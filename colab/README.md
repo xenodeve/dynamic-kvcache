@@ -321,3 +321,72 @@ uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pull
 - The stages sum 5 + 60 + 15 + 150 = 230 of max_minutes 240.
 - CPU tiny model (T 4,000, 64 steps, P 64, M 32, 4 threads, best of 3), relative to A6: A9 0.99×, A10 0.99×, A7 0.99×, E3S 0.87×. The kivi shadow is built once per question, at the prefill.
 - `cache_sim` at the real log size (18 rows × 4 arms × 4 C, logs [512 steps, 8 layers, 32]): 16 s on this PC's CPU.
+
+### The q8_0 refine and 3- / 4-bit KIVI shadows (#105)
+
+#103's run was cut after 3 rows (readout: #103 comment 7409762699). V at 2 bits was the main remaining error: A10 (K4 per channel, V2) was 1.85× E3S, while A6 (K4, V4) was 0.46×. A bf16 page cache also needed C ≥ 96 for G1 at a bf16 page (2.685), which broke q4 VRAM. #105 refines and caches the selected pages at q8_0, and sweeps the K and V bits.
+
+**Shadow formats** (`phase1a/quant.py`):
+- `quant.kivi(k, v, b_k, b_v)`: K b_k-bit per channel in page groups (`kivi_k`), V b_v-bit per token in groups of 64 along head_dim (`kivi_v`). The level math is q2g64's, with 2^b − 1 levels.
+- kivi2 is kivi(2, 2) and k4v2 is kivi(4, 2). Both are thin wrappers and stay bit-identical; `kivi_v` at 2 bits is q2g64 bit for bit.
+- The new formats cost K's b_k + 0.5 and V's b_v + 0.5 bits, averaged: k2v4 3.5, k3v3 3.5, k3v4 4.0, k4v3 4.0.
+
+**The q8_0 refine.** The selected pages' K and V rows are E2's own: `quant.qdq(·, 'q8_0')` of the prefill cache's post-RoPE rows, built once at the window start as E2 builds its cache. The selection, the sink and the tail are unchanged (bf16, as A6).
+- The prefix is held at q8_0 in fp32 for the arm's decode. That adds about 2.4 GB at T 37,236: 8 layers × K and V × 4 heads × 256 × 4 B. #103's smoke peaked at 16.24 GB allocated (17.31 GB reserved) on the L4.
+
+**Arms.** A6's design throughout: shadow-mass top-M selection at M 32, sink and tail bf16, the other eligible pages from the shadow.
+- **A6q:** A6 (q4_0 shadow) with the q8_0 refine, the control for the refine.
+- **A11:** k2v4. **A12:** k3v3. **A13:** k3v4. **A14:** k4v3. Each has the q8_0 refine.
+- **E1b:** dense bf16 again, its own decode through E1's arm and path (not a copy). KL(E1, E1b) per question is the run's noise floor; it may be exactly 0 on a deterministic card.
+- A6q and A11-A14 log their selection (`sel_<arm>`) and record churn, as A6 does.
+
+**VRAM.** One formula: (16·(sink + tail) + b_shadow·eligible + b_refine·C·P) / (16·T). b_refine is 8.5 for a q8_0 refine and 16 for a bf16 one (`ablation.refine_bits`). The cache now simulates C ∈ {32, 48, 64, 96, 128, 256}, with warm-up ceil(C / M).
+
+Computed (`ablation.vram_frac(cache=C, at=131072)`) at the T 37,236 row, 128K, C = 32 / 48 / 64 / 96 / 128 / 256:
+- A6q 0.2958 / 0.3000 / 0.3041 / 0.3124 / 0.3207 / 0.3539
+- A11 0.2338 / 0.2380 / 0.2421 / 0.2504 / 0.2587 / 0.2920 (A12 the same)
+- A13 0.2648 / 0.2690 / 0.2731 / 0.2814 / 0.2897 / 0.3229 (A14 the same)
+- A13 / A14 at C = 96 is 590,192 / 2,097,152 = 0.28143, just over E3's 0.28125.
+
+**The report** adds:
+- **G1 per arm**, from the page bytes of its refine: ≤ 5.05 q8_0 pages for the q8 arms (139,264 B), and ≤ 2.685 bf16 pages for A6, A7, A9 and A10 (262,144 B).
+- **The verdict per (arm, C)**, for every logged arm that ran. A pair needs all three:
+  - the max over rows of `vram_frac_128k` < 0.28125;
+  - wins vs E3S ≥ 13 of n;
+  - median cache misses ≤ the arm's G1.
+
+  Then `Adopted:`, the lowest median `vram_frac_128k`, every tie named.
+- **The noise floor**: median KL(E1b) / median KL(E3S).
+  - At ≥ 0.3 the line reads "measurement problem first".
+  - Then the sign test vs E3S of an arm whose median KL is within 2x of E3S's (1/2 to 2 times, inclusive) is "not trusted (noise floor)" and counts as not met. The rule is printed in the line.
+- **The early cut** for A11-A14:
+  - more than 5 losses vs E3S is "cut";
+  - at least 13 wins is "decided";
+  - else "open".
+
+  When every candidate that ran is cut or decided: "every candidate cut or decided: the run can stop".
+- **V vs K**: "K2V4 vs K3V3" (A11 / A12) and "K3V4 vs K4V3" (A13 / A14). Each line shows the median of the per-question KL ratios and the sign test, then names only which arm has the lower median KL.
+- #103's lines stay, when their arms ran.
+
+**Running #105.** A new `--local`, and only the development packs pulled:
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+uv run python colab/bundle.py resume-plan --plan colab/plan-ablation.json --pulled C:/Strata-exp/dkv-p1a/run-a11d-dev --local C:/Strata-exp/dkv-p1a/run-ablation-4 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-4.json
+# then set "ARMS": "E3,E3S,E1b,A6q,A11,A12,A13,A14" in both the `ablation-smoke` and `ablation` stages' env of plan-run-ablation-4.json
+```
+
+- Set `"ARMS": "E3,E3S,E1b,A6q,A11,A12,A13,A14"` in both the `ablation-smoke` and `ablation` stages' `env` of the run's plan copy.
+- Never list an earlier pull folder in `--pulled`: `run-ab1a`, `run-ab1b`, `run-ablation-1`, `run-ablation-2`, `run-ac1a`, `run-ablation-3`, `run-ad1a`, `run-ad1b`.
+- No new module: the plans' uploads are unchanged.
+
+**Time.**
+- 9 decodes (E1 + E3, E3S, E1b, A6q, A11-A14) × 52.6 s (#99's L4 rate at T 34K) ≈ 473 s per question. That is ≈ 142 min for 18 questions, within the `ablation` stage's 150 with 8 min margin.
+- `ablation-smoke`: the same 9 decodes on the longest row, about 8 min plus the prefill, within its 15.
+- The stages sum 5 + 60 + 15 + 150 = 230 of max_minutes 240.
+- **Drop rule:** if the smoke shows more than about 55 s per decode, drop A6q first. That gives 8 decodes, ≈ 421 s per question, ≈ 126 min.
+- **Measured context (#103 on the L4):** 442.2 s for 7 decodes on the smoke row (T 37,236), which is 63.2 s a decode with the prefill included. Rows 2152 (T 34,353) and 2361 (T 22,202) took 421.2 s and 327.6 s.
+  - The smoke row is the longest, so its per-decode time sits above the 18-row mean (T 23,239). Read the 55 s against that.
+  - By a line through those three rows, 9 decodes over the 18 registered rows ≈ 129 min.
+- CPU tiny model (T 4,000, 64 steps, P 64, M 32, 4 threads, best of 3), relative to A6: A6q 0.99×, A11 1.02×, A12 1.02×, A13 1.02×, A14 1.01×, A10 0.98×, E3S 0.89×. The q8_0 prefix is built once per question per arm.
+- `cache_sim` at the real log size (18 rows × 5 arms × 6 C, logs [512 steps, 8 layers, 32]): 30 s on this PC's CPU.
