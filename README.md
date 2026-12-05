@@ -16,7 +16,7 @@ DKV attends **every token**, like full attention, but the precision of each toke
 - At each step, the tokens this query weights most are swapped to a **`q8_0`** copy fetched from RAM or NVMe.
 - One softmax then runs over all of them.
 
-**The formula is unchanged; the pattern is neither full attention (one precision for every token) nor sparse attention (only some tokens seen).** DKV did not invent it: SpeCache (2025) attends a 1–2-bit copy of every token with the top-k at 16-bit. DKV's choices within it are a 3.5-bit shadow, a `q8_0` refine, per-head 16-token units, an NVMe tier and a ring buffer. What it is, why it works and how a step runs: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**.
+**The formula is unchanged; the pattern is neither full attention (one precision for every token) nor sparse attention (only some tokens seen).** DKV did not invent it. **DKV is an engine implementation of Dynamic Precision Attention for consumer PCs and hybrid models, building on SpeCache (2025) and StrataFlux (2026)**; the matches and near-misses are in the [prior-art search](docs/research/2026-12-06-prior-art-dynamic-precision.md). What it is, why it works, how a step runs and what is DKV's own: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**.
 
 ## Status (2026-12-06)
 
@@ -40,7 +40,7 @@ DKV attends **every token**, like full attention, but the precision of each toke
   - Pruned mechanisms are in [`docs/ERRATA.md`](docs/ERRATA.md).
   - The Phase -1A arms that dropped unselected Pages (E4–E7, with the Foveated Summary) lost to dense Q4 and were cut.
 - **What it is not:** not a MIP module. It is an engine feature (attention kernel, KV memory, PCIe and NVMe transfer), developed apart from [mip-research](https://github.com/xenodeve/mip-research). MIP benefits from it as a user of the engine.
-- **Prior art it builds on:** Quest, ShadowKV, InfiniGen, ArkVale, SpeCache. Each is to be read before it is cited in detail.
+- **Prior art it builds on:** SpeCache and StrataFlux (the same attention pattern), then Quest, ShadowKV, InfiniGen and ArkVale. All are in the [prior-art search](docs/research/2026-12-06-prior-art-dynamic-precision.md).
 
 ## Notes carried from mip-research (2026-12-02)
 
@@ -71,7 +71,7 @@ DKV attend **ทุก token** เหมือน full attention แต่คว
 - ทุก step token ที่ query นี้ให้น้ำหนักมากที่สุดจะถูกสลับไปใช้สำเนา **`q8_0`** ที่ดึงมาจาก RAM หรือ NVMe
 - จากนั้น softmax ครั้งเดียวบนทุก token
 
-**สูตรเหมือนเดิม แต่รูปแบบไม่ใช่ทั้ง full attention (ทุก token ความแม่นเดียวกัน) และ sparse attention (เห็นแค่บาง token)** DKV ไม่ได้คิดรูปแบบนี้คนแรก SpeCache (2025) attend สำเนา 1–2 bit ของทุก token โดยให้ top-k เป็น 16 bit สิ่งที่ DKV เลือกเองในตระกูลนี้คือ shadow 3.5 bit, refine เป็น `q8_0`, unit 16 token ต่อ head, tier NVMe และ ring buffer อ่านว่าคืออะไร ทำไมได้ผล และหนึ่ง step ทำงานยังไง: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**
+**สูตรเหมือนเดิม แต่รูปแบบไม่ใช่ทั้ง full attention (ทุก token ความแม่นเดียวกัน) และ sparse attention (เห็นแค่บาง token)** DKV ไม่ได้คิดรูปแบบนี้ **DKV คือการนำ Dynamic Precision Attention มาทำเป็น engine สำหรับเครื่องผู้ใช้ทั่วไปและโมเดล hybrid โดยต่อยอดจาก SpeCache (2025) และ StrataFlux (2026)** งานที่ตรงและเกือบตรงอยู่ใน[ผลค้นงานก่อนหน้า](docs/research/2026-12-06-prior-art-dynamic-precision.md) อ่านว่าคืออะไร ทำไมได้ผล หนึ่ง step ทำงานยังไง และอะไรเป็นของ DKV เอง: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**
 
 ## สถานะ (2026-12-06)
 
@@ -95,7 +95,7 @@ DKV attend **ทุก token** เหมือน full attention แต่คว
   - กลไกที่ตัดออกแล้วอยู่ใน [`docs/ERRATA.md`](docs/ERRATA.md)
   - arm ของ Phase -1A ที่ทิ้ง Page ที่ไม่ถูกเลือก (E4–E7 ที่ใช้ Foveated Summary) แพ้ dense Q4 และถูกตัดไปแล้ว
 - **สิ่งที่ไม่ใช่:** ไม่ใช่ module ของ MIP เป็นฟีเจอร์ของ engine (attention kernel, หน่วยความจำ KV, การโอนข้อมูลผ่าน PCIe และ NVMe) พัฒนาแยกจาก [mip-research](https://github.com/xenodeve/mip-research) MIP ได้ประโยชน์ในฐานะผู้ใช้ engine
-- **งานก่อนหน้าที่ต่อยอด:** Quest, ShadowKV, InfiniGen, ArkVale, SpeCache แต่ละงานต้องอ่านก่อนอ้างอิงในรายละเอียด
+- **งานก่อนหน้าที่ต่อยอด:** SpeCache และ StrataFlux (รูปแบบ attention เดียวกัน) ตามด้วย Quest, ShadowKV, InfiniGen และ ArkVale ทั้งหมดอยู่ใน[ผลค้นงานก่อนหน้า](docs/research/2026-12-06-prior-art-dynamic-precision.md)
 
 ## สิ่งที่ MIP ต้องการจาก DKV (จาก mip-research, 2026-12-02)
 

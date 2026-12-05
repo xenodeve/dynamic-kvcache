@@ -10,9 +10,10 @@ to this query are read at high precision. The rest are read from a low-bit copy 
 `softmax(QKᵀ/√d)·V` over every token, one softmax over the whole context. What changes is *which version* of each
 K/V row goes into that formula. That choice is remade at every decode step, for every layer and every KV head.
 
-**DKV did not invent the pattern.** SpeCache (2025, below) already attends a 1–2-bit copy of every token, with the
-top-k tokens swapped to 16-bit. "Dynamic Precision Attention" is DKV's name for the family. DKV's own choices are
-listed under [Related work](#related-work).
+**DKV did not invent the pattern.** QAQ (2024), SpeCache (2025), ReadKV and StrataFlux (2026) already use it; StrataFlux
+is the closest to DKV ([prior-art search](research/2026-12-06-prior-art-dynamic-precision.md)). "Dynamic Precision
+Attention" is DKV's name for the family. DKV is an engine implementation of it for consumer PCs and hybrid models,
+building on SpeCache and StrataFlux. What is DKV's own is listed under [Related work](#related-work).
 
 ## Three attention patterns
 
@@ -20,7 +21,7 @@ listed under [Related work](#related-work).
 |---|---|---|---|
 | Full attention (dense KV at bf16, q8_0 or q4_0) | every token | the same for every token | memory (bf16, q8_0) or quality everywhere (q4_0) |
 | Sparse attention (Quest, eviction, top-k) | only the selected tokens | the same | everything outside the selection is invisible |
-| **Dynamic Precision Attention (DKV, SpeCache)** | **every token** | **varies per token, chosen by the query** | only fine detail on tokens this query barely uses |
+| **Dynamic Precision Attention (SpeCache, StrataFlux, DKV)** | **every token** | **varies per token, chosen by the query** | only fine detail on tokens this query barely uses |
 
 Sparse attention decides *whether* a token is seen. Dynamic Precision Attention decides *how sharply* it is seen.
 It keeps every token, so DKV is not a sparse method and is not called sparse attention (#119). "Sparse attention"
@@ -96,19 +97,26 @@ Measured on 18 held-out rows at T 64–131K (#121, Phase -1A offline replay, bf1
 
 - **Quest** selects Pages by query-aware bounds and attends only the selected ones, so it is sparse.
 - **ShadowKV** keeps a low-rank K in VRAM and fetches the selected V. It is also sparse at attention time.
-- **SpeCache** ([arXiv 2503.16163](https://arxiv.org/abs/2503.16163)) uses the same pattern.
-  - It keeps a 1–2-bit copy of K and V in VRAM and the 16-bit KV in CPU RAM.
+- **SpeCache** ([arXiv 2503.16163](https://arxiv.org/abs/2503.16163), ICML'25) uses the same pattern.
+  - It keeps a 1–2-bit copy of K and V in VRAM and the full 16-bit KV in CPU RAM.
   - It attends all tokens with the top-k swapped to 16-bit (its Eq. 1).
-  - It chooses the top-k per token, from a speculative next token's scores, so the fetch can be issued a step early.
+  - It chooses the top-k from a speculative next token's scores, so the fetch is issued a step early.
+- **StrataFlux** ([arXiv 2611.08363](https://arxiv.org/abs/2611.08363), 2026-11) uses the same pattern, and is the closest
+  to DKV.
+  - It selects with the current query on resident 2–3-bit keys.
+  - It fetches only nested refinement bits, from host RAM or from SSD behind a RAM cache.
+  - A miss stays low-bit while a background read fills the cache.
+  - Total memory is below dense.
+- QAQ (2024) and ReadKV (2026) are the other matches. The full list of matches and near-misses is in
+  [the prior-art search](research/2026-12-06-prior-art-dynamic-precision.md).
 
-DKV's own choices within the family:
-- a 3.5-bit shadow, which the q8-level quality above rests on;
-- a q8_0 refine rather than 16-bit, so the copy outside VRAM is half the size;
-- per-KV-head 16-token units as the fetch grain;
-- NVMe as the refine tier, with SSD not counted as memory;
-- a Delta-Page Ring Buffer in VRAM.
+What is DKV's own, as of that search:
+- measured on a hybrid model (Gated DeltaNet plus 8 full-attention layers) at 64–131K, by KL against a fair q8_0;
+- a Delta-Page Ring Buffer in VRAM, with per-KV-head 16-token units;
+- the target: a consumer-PC engine on NVFP4 W4A8, with SSD not counted as memory.
 
-These differences are design choices, not a new pattern.
+DKV's q8_0 refine copy is likely weaker than StrataFlux's nested refinement bits, which are the same idea as DKV's A20
+residual. That comparison is the next study.
 
 Terms (Page, Delta-Page Ring Buffer, Tier) are defined in [`UBIQUITOUS_LANGUAGE.md`](../UBIQUITOUS_LANGUAGE.md).
 
@@ -124,9 +132,10 @@ Terms (Page, Delta-Page Ring Buffer, Tier) are defined in [`UBIQUITOUS_LANGUAGE.
 และใช้ softmax เดียวทั้ง context สิ่งที่เปลี่ยนคือ K/V แต่ละแถว*ใช้ฉบับไหน*เข้าสูตร การเลือกนี้ทำใหม่ทุก step ของ decode
 ทุกชั้น และทุก KV head
 
-**DKV ไม่ได้เป็นผู้คิดรูปแบบนี้คนแรก** SpeCache (2025, ดูด้านล่าง) attend สำเนา 1–2 bit ของทุก token อยู่แล้ว โดยสลับ
-token ที่อยู่ใน top-k เป็น 16 bit "Dynamic Precision Attention" คือชื่อที่ DKV ใช้เรียกตระกูลนี้ ส่วนสิ่งที่ DKV เลือกเอง
-อยู่ใน [งานที่เกี่ยวข้อง](#งานที่เกี่ยวข้อง)
+**DKV ไม่ได้เป็นผู้คิดรูปแบบนี้** QAQ (2024), SpeCache (2025), ReadKV และ StrataFlux (2026) ใช้รูปแบบนี้มาก่อนแล้ว และ
+StrataFlux ใกล้ DKV ที่สุด ([ผลค้นงานก่อนหน้า](research/2026-12-06-prior-art-dynamic-precision.md)) "Dynamic Precision
+Attention" คือชื่อที่ DKV ใช้เรียกตระกูลนี้ DKV คือการนำรูปแบบนี้มาทำเป็น engine สำหรับเครื่องผู้ใช้ทั่วไปและโมเดล hybrid
+โดยต่อยอดจาก SpeCache และ StrataFlux สิ่งที่เป็นของ DKV เองอยู่ใน [งานที่เกี่ยวข้อง](#งานที่เกี่ยวข้อง)
 
 ## รูปแบบ attention สามแบบ
 
@@ -134,7 +143,7 @@ token ที่อยู่ใน top-k เป็น 16 bit "Dynamic Precision A
 |---|---|---|---|
 | Full attention (dense KV ที่ bf16, q8_0 หรือ q4_0) | ทุก token | เท่ากันทุก token | memory (bf16, q8_0) หรือคุณภาพทั้งหมด (q4_0) |
 | Sparse attention (Quest, eviction, top-k) | เฉพาะ token ที่เลือก | เท่ากัน | ทุกอย่างนอกที่เลือกมองไม่เห็นเลย |
-| **Dynamic Precision Attention (DKV, SpeCache)** | **ทุก token** | **ต่างกันตาม token และ query เป็นตัวเลือก** | แค่รายละเอียดของ token ที่ query นี้แทบไม่ใช้ |
+| **Dynamic Precision Attention (SpeCache, StrataFlux, DKV)** | **ทุก token** | **ต่างกันตาม token และ query เป็นตัวเลือก** | แค่รายละเอียดของ token ที่ query นี้แทบไม่ใช้ |
 
 Sparse attention ตัดสินว่าจะ*เห็นหรือไม่เห็น* token ส่วน Dynamic Precision Attention ตัดสินว่าจะ*เห็นชัดแค่ไหน* token
 ยังอยู่ครบทุกตัว DKV จึงไม่ใช่วิธีแบบ sparse และไม่เรียกว่า sparse attention (#119) ส่วนคำว่า "sparse attention"
@@ -207,18 +216,24 @@ Sparse attention ตัดสินว่าจะ*เห็นหรือไ�
 
 - **Quest** เลือก Page ด้วย bound ที่รู้ query แล้ว attend เฉพาะ Page ที่เลือก จึงเป็น sparse
 - **ShadowKV** เก็บ K แบบ low-rank ใน VRAM แล้วดึง V ที่เลือก ตอน attend ก็เป็น sparse เช่นกัน
-- **SpeCache** ([arXiv 2503.16163](https://arxiv.org/abs/2503.16163)) ใช้รูปแบบเดียวกัน
-  - เก็บสำเนา K และ V แบบ 1–2 bit ใน VRAM และเก็บ KV 16 bit ไว้ใน CPU RAM
+- **SpeCache** ([arXiv 2503.16163](https://arxiv.org/abs/2503.16163), ICML'25) ใช้รูปแบบเดียวกัน
+  - เก็บสำเนา K และ V แบบ 1–2 bit ใน VRAM และเก็บ KV 16 bit เต็มไว้ใน CPU RAM
   - attend ทุก token โดยสลับ top-k เป็น 16 bit (สมการที่ 1 ของ paper)
-  - เลือก top-k ทีละ token จากคะแนนของ speculative token ถัดไป เพื่อสั่งดึงข้อมูลล่วงหน้าได้หนึ่ง step
+  - เลือก top-k จากคะแนนของ speculative token ถัดไป จึงสั่งดึงข้อมูลล่วงหน้าได้หนึ่ง step
+- **StrataFlux** ([arXiv 2611.08363](https://arxiv.org/abs/2611.08363), 2026-11) ใช้รูปแบบเดียวกัน และใกล้ DKV ที่สุด
+  - เลือกด้วย query ปัจจุบันบน key 2–3 bit ที่อยู่ใน GPU
+  - ดึงแค่ bit ส่วนเติม จาก host RAM หรือจาก SSD ที่มี RAM cache คั่น
+  - ถ้า miss ใช้ค่าบิตต่ำไปก่อน แล้วอ่านเติม cache เบื้องหลัง
+  - memory รวมน้อยกว่า dense
+- QAQ (2024) และ ReadKV (2026) เป็นงานที่ตรงรูปแบบอีกสองงาน รายการทั้งหมด รวมถึงงานที่เกือบตรง อยู่ใน
+  [ผลค้นงานก่อนหน้า](research/2026-12-06-prior-art-dynamic-precision.md)
 
-สิ่งที่ DKV เลือกเองในตระกูลนี้:
-- shadow 3.5 bit ซึ่งเป็นฐานของคุณภาพระดับ q8 ด้านบน
-- refine เป็น q8_0 ไม่ใช่ 16 bit สำเนานอก VRAM จึงมีขนาดครึ่งเดียว
-- ใช้ unit 16 token ต่อ KV head เป็นหน่วยในการดึง
-- ใช้ NVMe เป็น tier ของ refine โดยไม่นับ SSD เป็น memory
-- มี Delta-Page Ring Buffer ใน VRAM
+สิ่งที่เป็นของ DKV เอง ณ วันที่ค้น:
+- วัดบนโมเดล hybrid (Gated DeltaNet กับ full attention 8 ชั้น) ที่ 64–131K ด้วย KL เทียบ q8_0 แบบยุติธรรม
+- Delta-Page Ring Buffer ใน VRAM ที่ใช้ unit 16 token ต่อ KV head
+- เป้าหมายเป็น engine สำหรับเครื่องผู้ใช้ทั่วไปบน NVFP4 W4A8 โดยไม่นับ SSD เป็น memory
 
-ความต่างเหล่านี้เป็นการเลือก design ไม่ใช่รูปแบบใหม่
+สำเนา refine แบบ q8_0 ของ DKV น่าจะสู้ bit ส่วนเติมของ StrataFlux ไม่ได้ วิธีของเขาเป็นแนวเดียวกับ residual ของ A20
+งานเปรียบเทียบนี้คือขั้นถัดไป
 
 ศัพท์ (Page, Delta-Page Ring Buffer, Tier) นิยามไว้ใน [`UBIQUITOUS_LANGUAGE.md`](../UBIQUITOUS_LANGUAGE.md)
