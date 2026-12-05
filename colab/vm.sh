@@ -83,6 +83,15 @@ commit_once() {   # #99: a stage records its harness commit at its first run; a 
   [ "$rec" = "$COMMIT" ] || { echo "$STAGE started at $rec, this upload is $COMMIT: refusing (one stage, one commit)"; exit 1; }
   echo "harness commit $COMMIT: MATCH $STAGE's record"
 }
+same_commit_as() {   # #121: a held-out stage runs at the harness commit its held-out inputs were made at (one frozen read)
+  local s rec
+  for s in "$@"; do
+    rec=$(cat $OUT/$s/COMMIT 2>/dev/null) || { echo "MISSING: $OUT/$s/COMMIT"; exit 1; }
+    [ -n "$rec" ] || { echo "MISSING: an empty $OUT/$s/COMMIT"; exit 1; }
+    [ "$rec" = "$COMMIT" ] || { echo "$s ran at $rec, this upload is $COMMIT: refusing (held-out is read once, at one commit)"; exit 1; }
+    echo "harness commit $COMMIT: MATCH $s's"
+  done
+}
 # #91: which DeltaNet kernels ran, recorded per card by each GPU stage's first run; setup compares every later session on
 # this card with these (another card's records are not compared)
 kernels_rec() { [ -f $O/kernels-$CARD.txt ] || cp $W/kernels.txt $O/kernels-$CARD.txt; }
@@ -392,6 +401,54 @@ ablation-113)   # #113: the registered long rows (#108's census gate_ids), resum
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT     --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
+  run $O/report.log $ABLATION --report $O/ablation --out $O/report
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+gen-long-118-ho)   # #121: #108's gen-long-118 on LongBench v2's held-out half, the one registration that reads it; its own
+  # session (plan-long-gen-118-ho.json), resumed as #108's; its commit recorded, so the census and ablation run at it
+  CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan (25000, as #108)}
+  need setup; restored; rm -f $O/gen-long-118-ho.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
+    --target 118000 --half heldout --heldout-issue 121 --card-gib $(card_gib)
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+gen-long-72-ho)   # #121: #108's gen-long-72 on the held-out half; plan-long-gen-72-ho.json, as gen-long-118-ho
+  CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan (25000, as #108)}
+  need setup; restored; rm -f $O/gen-long-72-ho.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
+    --target 72000 --half heldout --heldout-issue 121 --card-gib $(card_gib)
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+census-long-ho)   # #121: the held-out long census (CPU), #108's rules (the gate, the bins, 9 gated rows per bin), at the
+  # generations' commit; both targets' packs restored by setup (plan-long-121.json)
+  need gen-long-118-ho gen-long-72-ho; restored; rm -f $O/census-long-ho.ok
+  same_commit_as gen-long-118-ho gen-long-72-ho
+  commit_once
+  run $O/census.log $LONGCTX census --gen-long $OUT/gen-long-118-ho $OUT/gen-long-72-ho --out $O/census --half heldout \
+    --heldout-issue 121
+  ok ;;
+ablation-121-smoke)   # #121: the prefill check first (as #108's smoke), then E1 and the plan's ARMS on the longest held-out
+  # registered row: its peak and each arm's seconds. A16 at C = 64, A12 and A20 at 48 (#121's registration)
+  need setup census-long-ho; restored; rm -f $O/ablation-121-smoke.ok; vram_on
+  kernels_rec
+  same_commit_as census-long-ho
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 121 \
+    --ring-c A12=48,A16=64,A20=48 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation --longest \
+    ${ARMS:+--arms "$ARMS"} --prefill-check 16000
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation-121)   # #121: the held-out registered rows (up to 9 per bin), resumable row by row; then #121's readout (verdict_121)
+  need ablation-121-smoke; restored; rm -f $O/ablation-121.ok; vram_on
+  kernels_rec
+  same_commit_as census-long-ho
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 121 \
+    --ring-c A12=48,A16=64,A20=48 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;

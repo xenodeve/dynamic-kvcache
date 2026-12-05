@@ -711,3 +711,99 @@ per-arm split, so #113's 10 decodes a row (E1 + 9 arms) are bounded two ways:
 - Account a's 49 CU cannot hold a full 240-minute session, but it holds the estimate.
 - A run cut at its budget resumes in a second session: `ablation-113` is resumable row by row. A split by row is that
   resume. A split by arm group would separate the arms from their A12 and E1b, so it is not proposed.
+
+## #121 the held-out run (LongBench v2's held-out half)
+
+Registered on #121 before any held-out row was read. The rules are #108's on the other half: CAP_LONG 25,000, the targets
+118K and 72K, the bins by T, the first 9 gated rows per bin in the census. It is the only registration that reads the long
+pool's held-out half.
+
+**The guard.**
+- `longctx gen` and `longctx census` read held-out only with `--half heldout --heldout-issue 121`. Without the issue they
+  refuse, and a dev stage that carries `--heldout-issue` refuses too.
+- `ablation` refuses a held-out census without `--heldout-issue 121`, a dev census with it, mixed halves, and any row whose
+  id hashes (`data.half_of`) to the other half. It refuses before the model loads.
+- The held-out stages (`gen-long-118-ho`, `gen-long-72-ho`, `census-long-ho`, `ablation-121-smoke`, `ablation-121`) are named
+  apart from #108's and #113's, so no `.ok`, `COMMIT` or pack is shared with a development stage. No other stage carries
+  `--heldout-issue` (`test_only_121s_stages_touch_the_long_pools_held_out_half`).
+- One commit: each generation records its harness commit, and `census-long-ho` and both ablation stages refuse an upload at
+  another commit (`same_commit_as`). Held-out is read once, at one commit.
+
+**The arms** (`ARMS=E2,E2S,E1b,E3S,A12,A16,A20`, E1 the reference):
+- **E2S**: E2 (dense q8_0) with the sink and the W_recent tail in bf16, as E3S is to E3.
+- **The ring C per arm** (`--ring-c A12=48,A16=64,A20=48`): A16 at C = 64 (1,024 units, 16 x 64), A12 and A20 at 48. Each
+  summary records its `ring_c`; the ring VRAM, `mem_total` on both tiers, the misses, the I/O and the RAM cache (C + R) use
+  the arm's own C. A row written at another C is refused on resume.
+
+**The readout** (`ablation-121`'s report, `verdict_121` in `report.json`; refused on rows that are not held-out, without A12,
+or at a ring C other than #121's):
+- **Noise floor** (#105's, fail-closed): median KL(E1b) / median KL(E3S) >= 0.3 trips it. H1 is then not trusted, and not
+  met, when A12's median KL is within 2x of E3S's.
+- **H1:** A12 vs E3S, at least 13 wins of 18 and fewer losses than wins; with fewer than 18 rows, the one-sided sign test
+  p < 0.05.
+- **H2:** the median KL(A12) / KL(E2) <= 1.5; the max ring VRAM on the decision bin < 0.28125; the max NVMe-tier
+  `mem_total` there <= 0.60. KL(A12) / KL(E2S) is printed beside it, not gated.
+- **H3:** A12's median ring misses on the decision bin (LRU, C = 48, from step 1) <= 5.05.
+- **PRIMARY** is H1, H2 and H3 together.
+- **S1 and S2** are read only on a primary pass, and every line says "chosen on dev rows already seen":
+  - S1: A16 at C = 64 replaces A12 on 13 of 18 (and p < 0.05), its misses <= 5.05 (units / 16), its ring VRAM < 0.28125
+    and its NVMe-tier `mem_total` <= 0.60. Its 4 KiB I/O beside A12's is printed.
+  - S2: A20 is non-inferior when its median KL / A12 <= 1.10 and the one-sided sign test of A12 beating A20 has p >= 0.05.
+- **Reported, never gated:** io_bytes_per_token (and at 4 KiB), p95 / p99 per bin, the RAM-cache table (R = 80 / 144 / 208,
+  exclusive and inclusive), and h = median (KL(A12) - KL(E2S)) / KL(A12) per bin. b needs A19, which is not a #121 arm, so
+  it is not computed.
+
+**The plans**, each one A100 session through the colab80 stand-in. The two generation plans can run at once on two accounts:
+- `plan-long-gen-118-ho.json`: preflight, setup, `gen-long-118-ho`.
+- `plan-long-gen-72-ho.json`: preflight, setup, `gen-long-72-ho`.
+- `plan-long-121.json`: preflight, setup, `census-long-ho`, `ablation-121-smoke`, `ablation-121`. It restores only the two
+  held-out generation packs; nothing from a development pull.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+# 1. each target in its own session, in parallel (each plan's "local": run-long-gen-118-ho-1, run-long-gen-72-ho-1)
+python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-gen-118-ho.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-gen-72-ho.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# 2. a target cut before 9 gated rows landed in its bin: its plan again, from its own earlier pulls (oldest first)
+uv run python colab/bundle.py resume-plan --plan colab/plan-long-gen-118-ho.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-gen-118-ho-2.json
+# 3. both targets finished: the held-out census and the ablation, from both held-out generation pulls only
+uv run python colab/bundle.py resume-plan --plan colab/plan-long-121.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-121-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-121-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-121-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# 4. a session cut inside ablation-121: the same plan again, its own pull added last (rows written are kept)
+uv run python colab/bundle.py resume-plan --plan colab/plan-long-121.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1 \
+  C:/Strata-exp/dkv-p1a/run-long-121-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-121-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-121-2.json
+```
+
+All harness changes must be committed before step 1: every held-out stage runs at the commit the generations recorded.
+
+**A100 estimate**, from #113's run-t1131d (measured, `  <arm> seconds=` per arm). There a decision row took about 615 s
+(604-624 s) for 10 decodes, and a context row 506-522 s. Per arm on a decision row: prefill 27-29 s, E1 31, E1b 31, E2 37,
+A12 66, A16 81-82, A20 66. E3S is about 36 s (run-labl1a: 190 s a decision row for E3S, E1b and A12). E2S is not measured:
+37 s like E2 up to 66 s like A12. #121 has 8 decodes (E1 + 7 arms):
+- decision row 414-443 s; context row about 0.84 of it (#113's ratio), 347-372 s;
+- 18 rows: 114-122 min; the report about 2 min (the ring simulations at C and C + R).
+- A16 at C = 64 against 48 changes only the ring simulation, not the replay.
+
+| plan | stage | estimate | budget_min |
+|---|---|---|---|
+| all | preflight | < 1 min | 5 |
+| all | setup | 4 min | 60 |
+| gen-118-ho | gen-long-118-ho | about 56 min (#108's gen-long-118) | 165 |
+| gen-72-ho | gen-long-72-ho | about 90 min (#108's gen-long-72) | 165 |
+| 121 | census-long-ho | about 1 min (CPU) | 5 |
+| 121 | ablation-121-smoke | 8-9 min: one decision row (414-443 s) and the prefill check (about 45 s) | 15 |
+| 121 | ablation-121 | 116-124 min: 18 rows and the report | 145 |
+
+- Every plan: max_minutes 240 (the stage budgets 230 plus 10), max_cu 52.4 (240 / 60 x 13.1).
+- The estimates: gen-118-ho about 61 min (13 CU), gen-72-ho about 95 min (21 CU), plan-long-121 128-138 min (28-30 CU).
+  The ablation fits one session with about 100 min of margin, so it is not split by bin. A cut is a resume by row.
+- The held-out rows are other questions: their lengths, and so the generation times, may differ from #108's dev rows.
