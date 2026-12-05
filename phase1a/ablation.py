@@ -184,6 +184,13 @@ CLIP_SIGMAS = 2.5                                 # A18: the K3 per-channel rang
 # headroom: fla's chunked recurrence reorders the fp32 accumulation. Both come from CPU noise, which is only a lower bound
 # on GPU noise. A GPU failure is fail-closed: it costs one smoke session, and prefill_check.json holds every layer's numbers
 # to tell kernel noise (uniform and small across layers) from a carry failure (large from the first layers on).
+# #113's reading rules (registered on the issue before any run, with Amendment 1; #116): the candidates against A12 and
+# A20's not-worse bound (2c); the worth-it bar against E2 (2b); rule 4's tie-break; the noise floor as #105's, against A12
+CANDIDATES_113 = ('A15', 'A16', 'A17', 'A18', 'A20')
+NEW_113 = ('E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')
+A20_LOSSES, A20_RATIO = 5, 1.10
+BAR_E2, BAR_MEM = 1.5, 0.60
+TIE_KL = 1.05                                     # rule 4: within 5% of the best median KL, the lowest mem_total
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -788,7 +795,7 @@ def prefill_check(model, tokens, n, out):
     return res
 
 
-def build_report(rows, cache, warm=None):
+def build_report(rows, cache, warm=None, ring=None):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
     sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
     median vram_frac per arm with a below-q4 flag, the no-cache churn table (context); A3's mean exact share; #103's page
@@ -861,7 +868,9 @@ def build_report(rows, cache, warm=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:      # #108: the long-context rows' own reading,
+    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
+        rep['verdict_113'] = verdict_113(rows, ring or {})
+    elif rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:    # #108: the long-context rows' own reading,
         rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
     else:
         rep['verdict'] = verdict(rows, ran, cache, untrusted)
@@ -978,6 +987,184 @@ def verdict_108(rows, cache, warm=None, untrusted=()):
     return out
 
 
+def _pairs(rows, a, c):
+    """The (KL(a), KL(c)) pairs and their row indices over the rows holding both (an arm cut from later rows is read on the
+    rows it ran)."""
+    idx = [i for i, r in enumerate(rows) if a in r['kl_mean'] and c in r['kl_mean']]
+    return idx, [rows[i]['kl_mean'][a] for i in idx], [rows[i]['kl_mean'][c] for i in idx]
+
+
+def _ratio_med(rows, a, c):
+    _, x, y = _pairs(rows, a, c)
+    return float(np.median([p / q for p, q in zip(x, y, strict=True)])) if x else None
+
+
+def _dec(rows, idx):
+    return [i for i in idx if longctx.long_bin(rows[i]['window_end']) == 'decision']
+
+
+def verdict_113(rows, ring):
+    """#113's reading rule (registered before any run, with Amendment 1 and #116), on the long-context rows; every arm read
+    on the rows it ran. `ring`: {arm: [per-question mean ring misses, page-equivalents, None where it did not run]} aligned
+    with rows (ring_misses).
+    - noise floor: median KL(E1b) / median KL(A12) >= NOISE_FLOOR trips it; then a candidate whose median KL is within
+      NOISE_WITHIN x of A12's is not trusted (fail-closed: not adopted).
+    - 2a (A15-A18): wins vs A12 >= WINS of n (n as it is); 2c (A20): losses vs A12 <= A20_LOSSES and the median per-question
+      KL ratio vs A12 <= A20_RATIO. The early cut: more than CUT_LOSSES losses.
+    - rule 3: on the decision bin, the median of the per-question ring misses <= g1 at the arm's unit, and the max
+      vram_frac_ring (C = RING_C, the row's own T) < Q4_FRAC. Adopted: 2a or 2c, trusted, and rule 3.
+    - 2b, the worth-it bar, for A12 and each adopted arm: the median per-question KL ratio vs E2 (all its rows) <= BAR_E2, the
+      max mem_total on the decision bin <= BAR_MEM, and the max vram_frac_ring there < Q4_FRAC.
+    - rule 4 (registered) among the adopted arms: the lowest median KL ratio vs A12; within TIE_KL of it, the lowest max
+      mem_total on the decision bin. #116's design: the same choice among the arms meeting the bar (A12 and the adopted), or
+      none: the design goes to plan G only once an arm meets it.
+    - diagnostics per bin and over all rows: h = median of (KL(A12) - KL(E2)) / KL(A12), b = median of (KL(A12) - KL(A19)) /
+      (KL(A12) - KL(E2)) over the rows where KL(A12) != KL(E2), and 1 - b."""
+    def kl(a):
+        return [r['kl_mean'][a] for r in rows if a in r['kl_mean'] and 'A12' in r['kl_mean']]
+
+    out = dict(n=len(rows))
+    have = [a for a in ('E1b', *NEW_113, 'A12') if any(a in r['kl_mean'] for r in rows)]
+    untrusted = set()
+    if 'E1b' in have:
+        e1b, a12 = _median(kl('E1b')), _median(kl('A12'))
+        nf = dict(e1b_median=e1b, a12_median=a12, ratio=e1b / a12 if a12 else math.inf, tripped=e1b >= NOISE_FLOOR * a12)
+        out['noise_floor'] = nf
+        if nf['tripped']:
+            untrusted = {a for a in CANDIDATES_113 if a in have and _within(_median(kl(a)), a12)}
+    table = {}
+    for a in (x for x in ('E1b', 'E2', 'A12', *NEW_113[1:]) if x in have):
+        idx = [i for i, r in enumerate(rows) if a in r['kl_mean']]
+        dec = _dec(rows, idx)
+        table[a] = dict(n=len(idx), kl_median=_median([rows[i]['kl_mean'][a] for i in idx]),
+                        ratio_a12_median=_ratio_med(rows, a, 'A12'), ratio_e2_median=_ratio_med(rows, a, 'E2'),
+                        mem_total_median=_median([rows[i]['mem_total'][a] for i in idx]),
+                        mem_total_max=max((rows[i]['mem_total'][a] for i in dec), default=None),
+                        vram_max=max((rows[i]['vram_frac_ring'].get(a, rows[i]['vram_frac'][a]) for i in dec), default=None),
+                        misses_median=_median([ring[a][i] for i in dec]) if a in ring and dec else None)
+    out['table'] = table
+    res = {}
+    for a in (x for x in CANDIDATES_113 if x in have):
+        idx, x, y = _pairs(rows, a, 'A12')
+        st = sign_test(x, y)
+        dec = _dec(rows, idx)
+        mis = [ring[a][i] for i in dec] if a in ring else []
+        e = dict(n=len(idx), wins=st['wins'], losses=st['losses'], ties=st['ties'], p=st['p'],
+                 ratio_a12_median=table[a]['ratio_a12_median'], ratio_e2_median=table[a]['ratio_e2_median'],
+                 trusted=a not in untrusted, g1=g1(a), misses_median=_median(mis) if mis else None,
+                 vram_max=table[a]['vram_max'], n_decision=len(dec))
+        e['misses_met'] = e['misses_median'] is not None and e['misses_median'] <= e['g1']
+        e['vram_met'] = e['vram_max'] is not None and e['vram_max'] < Q4_FRAC
+        if a == 'A20':
+            e['rule_2c'] = e['losses'] <= A20_LOSSES and e['ratio_a12_median'] <= A20_RATIO
+            rule = e['rule_2c']
+            e['cut'] = 'cut' if e['losses'] > CUT_LOSSES else 'open'
+        else:
+            e['rule_2a'] = e['wins'] >= WINS
+            rule = e['rule_2a']
+            e['cut'] = _cut_state(st)
+        e['adopted'] = rule and e['trusted'] and e['misses_met'] and e['vram_met']
+        res[a] = e
+    out['arms'] = res
+    out['adopted'] = [a for a in CANDIDATES_113 if a in res and res[a]['adopted']]
+    out['can_stop'] = bool(res) and all(e['cut'] != 'open' and e['trusted'] for e in res.values())
+    bar = {}
+    for a in (x for x in ('A12', *out['adopted']) if x in table):
+        t = table[a]
+        b = dict(ratio_e2_median=t['ratio_e2_median'], mem_total_max=t['mem_total_max'], vram_max=t['vram_max'])
+        b['kl_met'] = b['ratio_e2_median'] is not None and b['ratio_e2_median'] <= BAR_E2
+        b['mem_met'] = b['mem_total_max'] is not None and b['mem_total_max'] <= BAR_MEM
+        b['vram_met'] = b['vram_max'] is not None and b['vram_max'] < Q4_FRAC
+        b['met'] = b['kl_met'] and b['mem_met'] and b['vram_met']
+        bar[a] = b
+    out['bar'] = bar
+
+    def pick(names):
+        if not names:
+            return None
+        ratio = {a: 1.0 if a == 'A12' else table[a]['ratio_a12_median'] for a in names}
+        best = min(names, key=lambda a: (ratio[a], names.index(a)))
+        near = [a for a in names if ratio[a] <= TIE_KL * ratio[best]]
+        return dict(best=best, within_5pct=near,
+                    winner=min(near, key=lambda a: (table[a]['mem_total_max'], ratio[a], names.index(a))))
+    out['rule4'] = pick(out['adopted'])
+    d = pick([a for a in bar if bar[a]['met']])
+    out['design'] = d['winner'] if d else None
+    diag = {}
+    for name in ('decision', 'context', 'all'):
+        idx = [i for i, r in enumerate(rows) if all(a in r['kl_mean'] for a in ('A12', 'E2'))
+               and (name == 'all' or longctx.long_bin(r['window_end']) == name)]
+        k12 = [rows[i]['kl_mean']['A12'] for i in idx]
+        k2 = [rows[i]['kl_mean']['E2'] for i in idx]
+        h = [(p - q) / p for p, q in zip(k12, k2, strict=True) if p]
+        bi = [i for i in idx if 'A19' in rows[i]['kl_mean'] and rows[i]['kl_mean']['A12'] != rows[i]['kl_mean']['E2']]
+        b = [(rows[i]['kl_mean']['A12'] - rows[i]['kl_mean']['A19']) / (rows[i]['kl_mean']['A12'] - rows[i]['kl_mean']['E2'])
+             for i in bi]
+        bm = _median(b) if b else None
+        diag[name] = dict(n=len(idx), n_b=len(b), h=_median(h) if h else None, b=bm,
+                          selection=None if bm is None else 1 - bm)
+    out['diagnostics'] = diag
+    return out
+
+
+def _lines_113(v):
+    def f(x, spec):
+        return '-' if x is None else format(x, spec)
+
+    def met(x):
+        return 'met' if x else 'not met'
+    note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}; the bar stays {WINS}"
+    lines = [f"#113 readout (registered, with Amendment 1 and #116): {v['n']} rows{note}; per arm on the rows it ran; decision "
+             'bin = T in [120,000, 131,072]',
+             f"{'arm':<4} {'n':>3} {'KL med':>9} {'KL/A12 med':>10} {'KL/E2 med':>9} {'mem_total med':>13} "
+             f"{'mem_total max(dec)':>18} {'VRAM max(dec)':>13} {'ring misses(dec)':>16}"]
+    for a, t in v['table'].items():
+        lines.append(f"{a:<4} {t['n']:>3} {t['kl_median']:>9.4g} {f(t['ratio_a12_median'], '>10.3f')} "
+                     f"{f(t['ratio_e2_median'], '>9.3f')} {t['mem_total_median']:>13.4f} {f(t['mem_total_max'], '>18.4f')} "
+                     f"{f(t['vram_max'], '>13.4f')} {f(t['misses_median'], '>16.2f')}")
+    if 'noise_floor' in v:
+        nf = v['noise_floor']
+        lines.append(f"noise floor: median KL(E1b) / median KL(A12) {nf['ratio']:.3f}{'; tripped' if nf['tripped'] else ''} "
+                     f'(at >= {NOISE_FLOOR}, a candidate within {NOISE_WITHIN:g}x of A12\'s median KL is not trusted: '
+                     'not adopted)')
+    for a, e in v['arms'].items():
+        trust = '' if e['trusted'] else '; not trusted (noise floor)'
+        if a == 'A20':
+            lines.append(f"A20 rule 2c (not worse): {e['losses']} losses vs A12 (<= {A20_LOSSES} losses) and median KL / A12 "
+                         f"{f(e['ratio_a12_median'], '.3f')} (<= {A20_RATIO}) {met(e['rule_2c'])}{trust}")
+        else:
+            lines.append(f"{a} rule 2a: {e['wins']} wins of {e['n']} vs A12 (>= {WINS}) {met(e['rule_2a'])}{trust}")
+        lines.append(f"{a} rule 3 on the decision bin ({e['n_decision']} rows): ring misses {f(e['misses_median'], '.2f')} <= "
+                     f"G1 {e['g1']:.2f} {met(e['misses_met'])}; VRAM (ring) max {f(e['vram_max'], '.4f')} < {Q4_FRAC} "
+                     f"{met(e['vram_met'])}; early cut: {e['wins']} wins, {e['losses']} losses, {e['ties']} ties: "
+                     f"{e['cut']}; {'adopted' if e['adopted'] else 'not adopted'}")
+    lines.append(f"adopted: {', '.join(v['adopted']) or 'none'}")
+    if v['can_stop']:
+        lines.append('every candidate cut or decided: the run can stop')
+    lines.append(f'rule 2b, the worth-it bar (A12 and each adopted arm): median KL / E2 <= {BAR_E2}, mem_total max on the '
+                 f'decision bin <= {BAR_MEM}, VRAM max there < {Q4_FRAC}')
+    for a, b in v['bar'].items():
+        lines.append(f"{a}: KL / E2 {f(b['ratio_e2_median'], '.3f')} {met(b['kl_met'])}; mem_total "
+                     f"{f(b['mem_total_max'], '.4f')} {met(b['mem_met'])}; VRAM {f(b['vram_max'], '.4f')} "
+                     f"{met(b['vram_met'])}")
+        if b['met']:
+            lines.append(f'{a} meets the bar')
+        elif a != 'A12':                                # 2b's record; A20 is adopted as not worse (2c), not better
+            lines.append(f"{a}: {'not worse than' if a == 'A20' else 'better than'} A12, not worth its memory")
+    r4 = v['rule4']
+    if r4:
+        lines.append(f"rule 4: lowest median KL / A12 {r4['best']}; within {TIE_KL - 1:.0%}: {', '.join(r4['within_5pct'])}; "
+                     f"lowest mem_total among them: winner {r4['winner']}")
+    lines.append(f"design (#116, the lowest KL among the arms meeting the bar): {v['design']}" if v['design'] else
+                 'design (#116): none: no arm meets the bar, the design does not go to plan G')
+    lines.append('diagnostics (read, never adopted): headroom h = median (KL(A12) - KL(E2)) / KL(A12); budget share b = '
+                 'median (KL(A12) - KL(A19)) / (KL(A12) - KL(E2)); selection share 1 - b')
+    for name, d in v['diagnostics'].items():
+        lines.append(f"{name:<8} n {d['n']}: h {f(d['h'], '.3f')}, b {f(d['b'], '.3f')} (n {d['n_b']}), 1 - b "
+                     f"{f(d['selection'], '.3f')}")
+    return lines
+
+
 def _lines_108(v):
     def met(x):
         return 'met' if x else 'not met'
@@ -1034,10 +1221,25 @@ def cache_misses(src, rows):
     return out, warm
 
 
+def ring_misses(src, rows):
+    """#113: {ring arm: [per-question mean misses from step 1 at its ring (ring_units, LRU), in page-equivalent bytes; None
+    where the row did not run it]} for every RING_ARMS arm some row ran, from each row's selection log (A16: units / 16)."""
+    out = {a: [None] * len(rows) for a in schema.RING_ARMS if any(a in r['kl_mean'] for r in rows)}
+    for i, r in enumerate(rows):
+        npz = Path(src) / f"{r['pool']}-{r['id']}.npz"
+        logs = np.load(npz) if npz.exists() else {}
+        for a in (a for a in out if a in r['kl_mean']):
+            if f'sel_{a}' not in logs:
+                raise ValueError(f'{npz}: no {a} selection log (sel_{a})')
+            out[a][i] = cache_sim.stats(cache_sim.lru_misses(logs[f'sel_{a}'], ring_units(a)))[0] * m_pages(a, 1)
+    return out
+
+
 def write_report(src, out):
     rows = [schema.validate_ablation(json.loads(p.read_text(encoding='utf-8'))) for p in sorted(Path(src).glob('*.json'))
             if p.name != PREFILL_CHECK_JSON]
-    rep = build_report(rows, *cache_misses(src, rows))
+    ring = ring_misses(src, rows) if any(a in r['kl_mean'] for r in rows for a in NEW_113) else None
+    rep = build_report(rows, *cache_misses(src, rows), ring)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out / 'report.json', _jsonable(rep))
@@ -1129,6 +1331,8 @@ def table(rep):
                      f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
     if 'verdict_108' in rep:                            # #108's rows: its verdict in place of #103's and #105's
         return '\n'.join(lines + _lines_108(rep['verdict_108']))
+    if 'verdict_113' in rep:
+        return '\n'.join(lines + _lines_113(rep['verdict_113']))
     lines.append(f'#103 verdict (with Amendment 1) and #105\'s: VRAM = vram_frac_128k with the cache, max over rows < '
                  f'{Q4_FRAC}; wins vs E3S >= {WINS} of n; median cache misses <= G1 at the arm\'s page ({G1_BUDGET} q8_0 '
                  f'pages for a q8_0 refine, {G1_BF16:.3f} bf16 pages for a bf16 one)')

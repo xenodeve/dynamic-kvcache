@@ -453,7 +453,7 @@ def test_the_113_report_end_to_end_reads_the_ring_from_the_selection_logs(tmp_pa
     v = rep['verdict_113']
     assert v['arms']['A15']['misses_median'] == pytest.approx(32 / 3)              # steps 1-3: 0, 32, 0 pages
     assert v['arms']['A16']['misses_median'] == pytest.approx(512 / 3 / 16)        # units / 16: page-equivalent bytes
-    assert v['arms']['A19']['misses_median'] == pytest.approx(96 / 3)
+    assert v['table']['A19']['misses_median'] == pytest.approx(96 / 3)                 # A19 read as context
     assert json.loads((tmp_path / 'rep' / 'report.json').read_text())['verdict_113']['adopted'] == v['adopted']
     assert 'verdict_108' not in rep and 'verdict' not in rep
 
