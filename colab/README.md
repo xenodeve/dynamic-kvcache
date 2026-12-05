@@ -628,6 +628,11 @@ read.
 - `ram_frac` = refine bits × eligible / (16 T): 8.5 for a q8_0 refine, 5 for A20, 0 for a dense arm.
 - `mem_total` = the ring's VRAM (else `vram_frac`) + `ram_frac`.
 - At T 125,000: A12 0.239 + 0.527 = 0.765; A20 0.233 + 0.310 = 0.543; E2 0.531.
+- **Two tiers (Amendment 2).** `mem_total` is resident VRAM + resident Host RAM; SSD is not counted as memory.
+  - RAM tier: `mem_total` as above.
+  - NVMe tier (`mem_total_nvme`): the ring's VRAM + `bounce_frac`, a fixed 32 MiB pinned buffer / bf16 KV bytes at T
+    (32,768 B a token over the 8 full layers). At T 125,000: A12 0.239 + 0.008 = 0.247; A20 0.233 + 0.008 = 0.241.
+  - `ssd_frac` = refine-copy bytes / bf16 KV bytes, the copy `ram_frac` holds on the RAM tier (8.5/16, A20 5/16).
 
 **The readout** (`ablation-113`'s report, `verdict_113` in `report.json`; every arm read on the rows it ran):
 - **Noise floor:** median KL(E1b) / median KL(A12) ≥ 0.3 trips it. A candidate within 2× of A12's median KL is then not
@@ -648,7 +653,21 @@ read.
   - h = median (KL(A12) − KL(E2)) / KL(A12);
   - b = median (KL(A12) − KL(A19)) / (KL(A12) − KL(E2)), over the rows where they differ;
   - 1 − b.
-- The table prints KL / A12, KL / E2, `mem_total`, the ring VRAM and the ring misses for every arm.
+- The table prints KL / A12, KL / E2, `mem_total` on both tiers, the ring VRAM, `ssd_frac`, the ring misses and
+  `io_bytes_per_token` for every arm.
+- **2b on both tiers (Amendment 2):** the bar and the #116 design are read once with the RAM-tier `mem_total` and once
+  with the NVMe tier's. On the NVMe tier the binding conditions are KL / E2 ≤ 1.5 and the VRAM < 0.28125.
+- **I/O, computed, never measured (Amendments 2-3):**
+  - `io_bytes_per_token` = the median ring misses on the decision bin × the refine bytes per Page (q8_0 139,264 B, A20's
+    residual 81,920 B, A16's units at equal bytes) × 8 layers; also at 4 KiB sectors, where A16's 8,704-B unit reads
+    12,288 B (+41%).
+  - p95 and p99 of the per layer-step I/O bytes, each question's over every (step ≥ 1, layer), the median per bin.
+  - RAM-cache sizing for the 48-Page ring arms (not A19): a RAM LRU of R = 80 / 144 / 208 Pages sends NVMe the misses of
+    an LRU of 48 + R (C = 128 / 192 / 256). Each R is given as an exclusive (victim) cache of R Pages and an inclusive one
+    of 48 + R, with its RAM bytes (× 8 layers) and the NVMe-tier `mem_total` plus the cache. A12 at R = 80: 85 MiB
+    exclusive, 136 MiB inclusive.
+- **What this round cannot claim:** decode latency, tokens/s or the NVMe stall; the hit rate of a cross-layer prefetch
+  through the DeltaNet layers; SSD write cost at prefill. The readout says so; Phase 0 measures reads with Direct I/O.
 
 **The plan** (`plan-long-113.json`, one A100 session): preflight, setup, census-long (restored), `ablation-113-smoke`,
 `ablation-113`. `ARMS=E2,E1b,A12,A15,A16,A17,A18,A19,A20` is set in every stage. The stage names differ from #108's, so
@@ -684,8 +703,8 @@ per-arm split, so #113's 10 decodes a row (E1 + 9 arms) are bounded two ways:
 | preflight | < 1 min | 5 |
 | setup | 4 min (run-labl1a: 4.0) | 60 |
 | census-long | restored | 5 |
-| ablation-113-smoke | 7–9 min: one decision row (365–480 s), plus the prefill check (≈ 45 s in run-labl1a) | 20 |
-| ablation-113 | 105–134 min, plus the report (CPU, the ring simulations: minutes) | 140 |
+| ablation-113-smoke | 7–9 min: one decision row (365–480 s), plus the prefill check (≈ 45 s in run-labl1a) | 15 |
+| ablation-113 | 105–134 min, plus the report: the ring simulations at C = 48, 128, 192, 256 (≈ 6 s a row on a laptop CPU, A16 4 s of it; ≈ 2 min) | 145 |
 
 - max_minutes is 240 (the stage budgets plus 10), and max_cu is 52.4 (240 / 60 × 13.1).
 - The estimate is 120–150 min, 26–33 CU, so the run fits one session even at its upper bound.

@@ -943,6 +943,8 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
     if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
+        if not any('A12' in r['kl_mean'] for r in rows):                                     # every rule reads vs A12
+            raise ValueError('#113 readout: no row ran A12, the arm every candidate is read against')
         rep['verdict_113'] = verdict_113(rows, ring or {}, io or {})
     elif rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:    # #108: the long-context rows' own reading,
         rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict

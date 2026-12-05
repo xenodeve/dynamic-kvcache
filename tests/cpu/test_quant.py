@@ -573,8 +573,10 @@ def test_the_113_shadow_formats_keep_k3v3s_bits_and_the_residual_costs_5():
 def test_the_fp16_rounded_shadow_scale_pushes_the_residual_past_s_over_2_by_at_most_the_fp16_rounding(seed):
     # The shadow's min and step are rounded to fp16, so the end level can sit short of the group's max by up to
     # L·|ds| + |dm| (each <= 2^-11 relative); the clamp to [0, 31] bounds the refine error by s/64 plus that same excess.
-    x = randn(2, 192, 256, seed=seed, scale=37.0) + 301.0                  # an offset and a wide range: fp16 rounding shows
+    x = randn(2, 192, 256, seed=seed, scale=0.1) + 1000.0                  # a narrow group far from 0: fp16 rounding of the
+                                                                            # min (ulp 0.5 at 1,000) is larger than s/2
     for xh, s in (quant.kivi_k_steps(x, 3, 64), quant.kivi_v_steps(x, 3)):
         excess = (7 * s + x.abs().max()) * 2.0 ** -11 + 1e-6                # L·|ds| + |dm|, |m| <= max |x|
+        assert ((x - xh).abs() > s / 2).any()                               # the case this test is for is reached
         assert ((x - xh).abs() <= s / 2 + excess).all()
         assert ((quant.residual_refine(x, xh, s) - x).abs() <= s / 64 + excess).all()

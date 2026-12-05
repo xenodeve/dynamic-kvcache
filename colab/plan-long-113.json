@@ -164,7 +164,7 @@
    "name": "ablation-113-smoke",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-113-smoke",
    "out": "/content/dkv-out/ablation-113-smoke",
-   "budget_min": 20,
+   "budget_min": 15,
    "env": {
     "CARD": "A100",
     "BATCH": "6",
@@ -179,7 +179,7 @@
    "name": "ablation-113",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-113",
    "out": "/content/dkv-out/ablation-113",
-   "budget_min": 140,
+   "budget_min": 145,
    "env": {
     "CARD": "A100",
     "BATCH": "6",
