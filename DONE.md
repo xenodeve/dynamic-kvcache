@@ -6,6 +6,10 @@
 
 ---
 
+## #113 results recorded in benchmarks (2026-12-05), branch `docs/113-benchmarks`
+
+**Goal:** #113. On 15 long dev rows: no new arm adopted. A12 meets the worth-it bar on the NVMe tier (KL/E2 1.262, `mem_total` 0.2478; RAM tier 0.7657 fails). A16 KL 0.826× A12 but misses 5.60 > G1 at C = 48. A20 tied A12 with 41% less I/O. E2 is not a true floor (it quantises sink and tail); E2S runs in #121. Readout #113 c7435947542, addendum c7435991112. 36.07 CU, Colab A100-80.
+
 ## #108 readout recorded (2026-12-05), branch `docs/108-readout`
 
 **Goal:** #108. A12 vs E3S on 18 long-context rows (T 64-131K): 18 wins / 0 losses, median KL ratio 0.384; Design C = 48 (decision-bin misses 4.35, `vram_frac` <= 0.2394 computed). Readout: #108 c7427185959. 15.09 CU on Colab A100-80.
