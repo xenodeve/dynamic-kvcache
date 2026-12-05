@@ -154,3 +154,39 @@ def test_the_report_reads_each_rows_recorded_ring_c(tmp_path):
     with pytest.raises(ValueError, match='ring C'):
         ablation.ring_c_of(rows, 'A16')
     assert ablation.ring_c_of(rows, 'A12') == 48
+
+
+# --- the held-out guard on the replay ---------------------------------------------------------------------------------------
+
+def _ids(half, n, prefix='q'):
+    from phase1a.data import half_of
+    out, i = [], 0
+    while len(out) < n:
+        if half_of(f'{prefix}{i}') == half:
+            out.append(f'{prefix}{i}')
+        i += 1
+    return out
+
+
+def test_the_replay_reads_held_out_rows_only_under_121_and_121_reads_only_held_out():
+    dev = [_row(0, 512, q) for q in _ids('dev', 2)]
+    held = [_row(0, 512, q, 'heldout') for q in _ids('heldout', 2)]
+    assert ablation.check_half(dev, None) == 'dev' and ablation.check_half(held, 121) == 'heldout'
+    for rows, issue in ((held, None), (held, 113), (dev, 121), (dev + held, 121), (dev + held, None)):
+        with pytest.raises(SystemExit, match='held-out'):
+            ablation.check_half(rows, issue)
+    lying = [dict(held[0], id=_ids('dev', 1, 'z')[0])]                   # a row whose id hashes to the other half
+    with pytest.raises(SystemExit, match='hashes'):
+        ablation.check_half(lying, 121)
+
+
+def test_a_dev_ablation_stage_refuses_a_held_out_census_before_the_model_loads(tmp_path, monkeypatch):
+    held = [_row(0, 512, q, 'heldout') for q in _ids('heldout', 2)]
+    cen = dict(rows=held, w_recent=1024, decision='long', r=1.0, r_prime=None, gate_ids=[r['id'] for r in held], reason='x')
+    (tmp_path / 'c.json').write_text(json.dumps(cen))
+    monkeypatch.setattr(ablation, 'load_model', lambda *a: pytest.fail('the model loaded'))
+    base = ['--model', 'm', '--census', str(tmp_path / 'c.json'), '--census-ids', '--out', str(tmp_path / 'o'),
+            '--card', 'A100', '--commit', 'x']
+    with pytest.raises(SystemExit, match='held-out'):
+        ablation.main(base)
+    assert ablation.parse_args(base + ['--heldout-issue', '121']).heldout_issue == 121

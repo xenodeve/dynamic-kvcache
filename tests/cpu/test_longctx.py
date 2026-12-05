@@ -463,3 +463,84 @@ def test_the_census_cli_reads_each_targets_stage_folder(gen_env, tmp_path):
     import json
     cen = json.loads((tmp_path / 'census' / 'longbench2-dev.json').read_text(encoding='utf-8'))
     assert cen['gate_ids'] == [f'd{i}' for i in range(9)] + [f'c{i}' for i in range(9)]
+
+
+# --- #121: the held-out half, for #121's stages only ----------------------------------------------------------------------
+
+def ids_of(half, n, prefix='h'):
+    """n ids whose hash puts them in `half`, in a stable order."""
+    out, i = [], 0
+    while len(out) < n:
+        if half_of(f'{prefix}{i}') == half:
+            out.append(f'{prefix}{i}')
+        i += 1
+    return out
+
+
+def fixture_rows_heldout():
+    """fixture_rows mirrored: each development row is a Trap, so a held-out load reads no development content."""
+    out = []
+    for r in fixture_rows():
+        qid = dict.__getitem__(r, '_id')
+        out.append(Trap(item(qid, ctx='DEV ' * 4)) if half_of(qid) == 'dev' else item(qid))
+    return out
+
+
+def test_121_is_the_one_registration_that_opens_longbench2s_held_out_half():
+    from phase1a import constants
+    assert constants.LONG_HELDOUT_ISSUE == 121
+    got = LC.load_pool('heldout', loader=lambda *a: fixture_rows_heldout(), heldout_issue=121)
+    ids = [q for q, _ in got]
+    assert len(ids) == SPLIT_COUNTS['longbench2'][1] and ids == hash_order(ids) and all(half_of(q) == 'heldout' for q in ids)
+    for issue in (None, 113, 0):
+        with pytest.raises(ValueError, match='held-out'):
+            LC.load_pool('heldout', loader=lambda *a: fixture_rows_heldout(), heldout_issue=issue)
+    with pytest.raises(ValueError, match='#121'):                      # the registration opens held-out, never dev
+        LC.load_pool('dev', loader=lambda *a: fixture_rows(), heldout_issue=121)
+
+
+def test_a_dev_stage_cannot_read_the_held_out_half(tmp_path):
+    loaded = []
+    base = ['gen', '--model', 'm', '--out', str(tmp_path), '--card', 'A100', '--batch-size', '2', '--cap-long', '9000']
+    for extra in (['--half', 'heldout'], ['--half', 'heldout', '--heldout-issue', '113'], ['--heldout-issue', '121']):
+        with pytest.raises(SystemExit):
+            LC.main(base + extra, load_model=lambda *a: loaded.append(1))
+    assert loaded == []                                                # refused before the model or the data loads
+    seen = {}
+    LC.main(base, load_model=lambda *a: (GenModel(), GenTok()), loader=lambda *a: fixture_rows(),
+            run=lambda m, t, rows, **kw: seen.update(kw, rows=rows))
+    assert seen['half'] == 'dev' and all(half_of(q) == 'dev' for q, _ in seen['rows'])     # a dev stage: dev rows only
+    LC.main(base + ['--half', 'heldout', '--heldout-issue', '121'], load_model=lambda *a: (GenModel(), GenTok()),
+            loader=lambda *a: fixture_rows_heldout(), run=lambda m, t, rows, **kw: seen.update(kw, rows=rows))
+    assert seen['half'] == 'heldout' and all(half_of(q) == 'heldout' for q, _ in seen['rows'])
+
+
+def test_held_out_generation_and_census_are_written_apart_and_a_dev_census_does_not_see_them(gen_env, tmp_path, capsys):
+    run, _ = gen_env
+    dec, ctx = ids_of('heldout', 9, 'hd'), ids_of('heldout', 9, 'hc')
+    rows = run([(q, 118_000, 2_500) for q in dec] + [(q, 72_000, 1_000) for q in ctx])
+    for t, d in ((118_000, 'gen-long-118-ho'), (72_000, 'gen-long-72-ho')):
+        LC.run_gen(GenModel(), GenTok(), rows, out=tmp_path / d, batch_size=9, card='A100', cap_long=5_000, targets=(t,),
+                   half='heldout')
+        assert (tmp_path / d / f't{t}' / 'gen' / 'longbench2-heldout.jsonl').exists()
+        assert LC.read_target(tmp_path / d, t) == [] and len(LC.read_target(tmp_path / d, t, 'heldout')) == 9
+    folders = [str(tmp_path / 'gen-long-118-ho'), str(tmp_path / 'gen-long-72-ho')]
+    with pytest.raises(SystemExit):                                    # a held-out census needs the registration
+        LC.main(['census', '--gen-long', *folders, '--out', str(tmp_path / 'c0'), '--half', 'heldout'])
+    assert LC.main(['census', '--gen-long', *folders, '--out', str(tmp_path / 'c'), '--half', 'heldout',
+                    '--heldout-issue', '121']) == 0
+    import json
+    cen = json.loads((tmp_path / 'c' / 'longbench2-heldout.json').read_text(encoding='utf-8'))
+    assert cen['gate_ids'] == dec + ctx and {r['half'] for r in cen['rows']} == {'heldout'}
+    assert LC.main(['census', '--gen-long', *folders, '--out', str(tmp_path / 'd')]) == 0    # dev: sees no held-out row
+    assert json.loads((tmp_path / 'd' / 'longbench2-dev.json').read_text(encoding='utf-8'))['rows'] == []
+
+
+def test_generation_refuses_a_row_of_the_other_half(gen_env, tmp_path):
+    run, _ = gen_env
+    rows = run([(q, 118_000, 2_500) for q in ids_of('dev', 2, 'x')])
+    with pytest.raises(ValueError, match='half'):
+        LC.run_gen(GenModel(), GenTok(), rows, out=tmp_path, batch_size=2, card='A100', cap_long=5_000, targets=(118_000,),
+                   half='heldout')
+    with pytest.raises(ValueError, match='half'):
+        LC.build_census({118_000: [dict(id=ids_of('dev', 1, 'y')[0], half='heldout')]}, lambda r: None, half='heldout')
