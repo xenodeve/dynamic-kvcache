@@ -43,7 +43,7 @@ by #48 (18 rows), #99 (6 rows) and #105 (13 rows); only #105's counts were read 
 | A9 | A6 with a `kivi2` shadow (K2 per channel, V2 per token) | vs E3S median 3.28; A9/A7 0.30 (2 rows) [#103][c103] | cut (#103): V at 2 bits fails |
 | A10 | A6 with a `k4v2` shadow (K4 per channel, V2 per token) | vs E3S median 1.85 (2 rows) [#103][c103] | cut (#103): V at 2 bits fails |
 | A11 | K2 per channel / V4 per token shadow, q8_0 refine | vs E3S ≈ 1.27, 3 wins / 10 losses (13 rows) [#105][c105] | cut (#105): K below 3 bits fails |
-| **A12** | **K3 per channel / V3 per token shadow (3.5 bit), shadow-mass top-32, q8_0 refine, sink and tail bf16** | **vs E3S ≈ 0.55, 13 wins / 0 losses (13 rows)** [#105][c105] | **adopted (arm)**; C open; VRAM below q4 at 128K **not proven** (#108) |
+| **A12** | **K3 per channel / V3 per token shadow (3.5 bit), shadow-mass top-32, q8_0 refine, sink and tail bf16** | **vs E3S ≈ 0.55, 13 / 0 (13 rows, T 19–37K)** [#105][c105]; **vs E3S 0.384, 18 / 0 (18 rows, T 64–131K)** [#108][c108] | **adopted (arm), Design C = 48** (#108): `vram_frac` ≤ 0.2394 (computed) on the decision bin; worth-it bar vs E2 not yet read (#113) |
 | A13 | K3 / V4 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.51, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 | A14 | K4 / V3 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.48, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 
@@ -53,6 +53,12 @@ at T 16–37K while VRAM was computed at 128K. At the rows' own T (19–37K), A1
 ([#105][c105]). **Every `vram_frac` in this file, at any T, is computed** from the arm's layout and bit widths
 (`ablation.vram_frac`); no VRAM byte has been measured in Phase -1A. A12's misses and its KL vs E3S have no data at
 T ≈ 128K; that is the open question of #108.
+
+**#108 answered it** ([readout][c108]). On 18 long-context rows (9 at T 64–96K, 9 at T 120–131K), A12 beat E3S on all 18;
+median KL ratio 0.384 (decision bin 0.394). The smallest C passing rule 4 on the decision bin is **48**: median misses 4.35
+≤ 5.05, `vram_frac` ≤ 0.2394 at the rows' own T (computed), ≈ 15% below q4's 0.28125. C = 48 is therefore the design
+value again, now by the rule DKV-12 asked for. It does not settle the worth-it bar (#114): E2 is unmeasured and A12's
+`mem_total` is ≈ 0.77–0.80 (a full q8_0 copy in RAM), above the 0.60 bar.
 
 ## Method
 
@@ -161,23 +167,26 @@ once the outcome was clear; #105 stopped on its own registered rule (every candi
 - **Limits stated in the readout:** n = 13, not 18; C 48's margin is thin (4.91 vs 5.05; worst row 7.64, [addendum][c105-add]); VRAM at the rows' own T is 0.37; dev rows only. ([readout][c105])
 - **Run:** harness `5dc0d53`, Colab L4, account d ([readout][c105]).
 
-### #108: long-context rows (LongBench v2, T 64K–131K): pending
+### #108: long-context rows (LongBench v2, T 64K–131K)
 
 - **Rule** ([#108 body](https://github.com/xenodeve/dynamic-kvcache/issues/108), registered before any run): up to 18 gated dev rows, 9 in a context bin (T 64–96K) and 9 in a decision bin (T 120–131,072). A12 wins its sign test vs E3S on ≥ 13 / 18; > 5 losses stops the run. Design C = the smallest C in {48, 64, 96, 128, 160, 192, 224, 256} whose decision-bin median misses are ≤ 5.05 q8_0 Pages **and** whose max `vram_frac` **at the row's own T** is < 0.28125. If no C passes, the q4 claim at M = 32 fails as specified.
-- **Status:** PR 1 of 2 merged (#109); **no readout posted on #108 as of 2026-12-05.**
+- **Run:** commit `7772530`, Colab A100-80; census-long registered 9 / 9 rows per bin; GPU prefill check passed (full layer 3 `k_pre` / `v` rel 0.013 vs 0.15; linear layer 0 state 0.000 vs 0.02; logits 0.006). 15.09 CU. ([readout][c108])
+- **Verdict:** rule 1 met, A12 vs E3S **18 wins / 0 losses**; noise floor E1b/E3S 0.000 (sign test trusted). Median per-question KL ratio A12/E3S **0.384** (range 0.091–0.554; decision bin 0.394, context bin 0.375). **Design C = 48.**
+- **Rule 4, decision bin** (median misses; max `vram_frac` at the row's own T, computed): C 48 4.35 / 0.2394; 64 2.66 / 0.2438; 96 1.40 / 0.2527; 128 0.96 / 0.2617; 160 0.79 / 0.2706; 192 0.75 / 0.2796 all pass; 224 (0.2886) and 256 (0.2975) fail on VRAM. Context bin: C ≤ 96 pass; C ≥ 128 above the q4 line.
 
 ## Not yet proven
 
 | Claim | State | Where |
 |---|---|---|
-| A12's KV VRAM is below q4 KV at 128K | `vram_frac_128k` is computed, not measured; at the rows' own T (19–37K) the computed `vram_frac` is 0.37, above q4. A12's misses and KL vs E3S at T ≈ 128K have no data; the miss extrapolation to 131K is a hypothesis | #108 ([#105 addendum][c105-add]) |
-| A12's Delta-Page Ring Buffer size C | Open; C = 48 withdrawn | #108 |
+| A12's KV VRAM is below q4 KV at 128K (C = 48: 0.2394 computed on the decision bin, [#108][c108]); no VRAM byte measured | `vram_frac_128k` is computed, not measured; at the rows' own T (19–37K) the computed `vram_frac` is 0.37, above q4. A12's misses and KL vs E3S at T ≈ 128K have no data; the miss extrapolation to 131K is a hypothesis | #108 ([#105 addendum][c105-add]) |
+| A12's Delta-Page Ring Buffer size C | C = 48, chosen by #108's rule 4 on long-context rows; a measured engine has no number | #108 |
 | Plan G gates G1–G3 on the held-out gate set | Never read; A12 is not yet a plan-G arm ([#41 plan][c41]) | #54, #55 |
 | A12's KL vs dense q8_0 (E2), and the worth-it bar | E2 never measured; KL gap to q8 unknown | #113 |
 | Any held-out number | None exists; the held-out half is unseen | #54 |
 | Phase 0 (quality, needle and long reasoning on the engine, RFC §6) | Not started; no engine exists | `docs/master-plan.md` §6 |
 | Every RFC figure in `docs/master-plan.md` | A target or a premise, not a measurement | `docs/master-plan.md` |
 
+[c108]: https://github.com/xenodeve/dynamic-kvcache/issues/108#issuecomment-7427185959
 [c41]: https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7415165985
 [c48-census]: https://github.com/xenodeve/dynamic-kvcache/issues/48#issuecomment-7397822186
 [c48-dev]: https://github.com/xenodeve/dynamic-kvcache/issues/48#issuecomment-7401165420
