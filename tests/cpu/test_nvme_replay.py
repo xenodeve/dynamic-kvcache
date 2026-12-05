@@ -224,3 +224,21 @@ def test_the_windows_backend_writes_and_reads_unbuffered_on_a_tiny_file(tmp_path
         r.close()
     io.remove(path)
     assert not path.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows unbuffered I/O')
+def test_the_windows_reader_reaps_completions_from_a_port_and_every_read_lands_its_own_bytes(tmp_path):
+    # #126 smoke: an event per slot and one WaitForMultipleObjects per completion capped Q 32 near 17k reads/s (Python
+    # per read). The reader reaps completions in batches from an I/O completion port; check=True verifies each read
+    from phase0 import winio
+    path = tmp_path / 'tiny.store'
+    io = winio.WinIO()
+    io.write_store(path, 32 * 4096, chunk=8192)
+    r = io.open(path, max_bytes=8192, q=4)
+    try:
+        assert r.port
+        offs = [4096 * i for i in (30, 2, 17, 9, 0, 25, 11, 6, 21, 14, 3, 28)]
+        assert r.read_batch(offs, 8192, 4, check=True) > 0 and r.read_batch(offs, 4096, 1, check=True) > 0
+    finally:
+        r.close()
+    io.remove(path)
