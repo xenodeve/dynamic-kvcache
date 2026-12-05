@@ -31,7 +31,7 @@ def test_lru_miss_ids_by_hand():
     assert [list(ids[t][0]) for t in range(3)] == [[1, 2], [3], [4]]
 
 
-# --- the arms, the units, the store ----------------------------------------------------------------------------------------------
+# --- the arms, the units, the store ---------------------------------------------------------------------------------------------
 
 def test_the_arms_of_the_issue_table():
     a = nr.ARMS
