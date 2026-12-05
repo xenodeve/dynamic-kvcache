@@ -20,6 +20,10 @@ def _asym_bits(b):
 # the KIVI formats (#103, #105): K and V each in groups of 64 (K per channel along tokens, V per token), the mean of the two
 BITS = {'q8_0': (QK * 8 + 16) / QK, 'q4_0': (QK * 4 + 16) / QK, 'q2g64': _asym_bits(2),
         **{f: (_asym_bits(kb) + _asym_bits(vb)) / 2 for f, (kb, vb) in KIVI.items()}}
+# #113: A17's V-only Hadamard shadow (k3v3h) and A18's clipped-K shadow (k3v3c) keep k3v3's layout, so its bits; A20's
+# residual is 5 bits per value with no scale of its own (it is derived from the shadow's step)
+BITS.update(k3v3h=BITS['k3v3'], k3v3c=BITS['k3v3'])
+RES_BITS = 5
 
 
 def _inv(d: torch.Tensor) -> torch.Tensor:
@@ -96,14 +100,20 @@ def _finite(x):
 def _asym(b: torch.Tensor, bits: int) -> torch.Tensor:
     """fp32 groups along the last dim of b, b-bit asymmetric, L = 2^bits - 1: m = fp16(min), s = fp16((max - m) / L) with
     m the fp16 value, q = clamp(floor((x - m) / s + 0.5), 0, L), q = 0 where s == 0, x_hat = m + q·s in fp32."""
+    return _asym_step(b, bits)[0]
+
+
+def _asym_step(b, bits, lo=None, hi=None):
+    """_asym's (x_hat, s [..., 1]); lo / hi replace the group's min / max (#113 A18's clip: values beyond them clamp)."""
     L = 2 ** bits - 1
-    lo, hi = b.amin(-1, keepdim=True), b.amax(-1, keepdim=True)
+    lo = b.amin(-1, keepdim=True) if lo is None else lo
+    hi = b.amax(-1, keepdim=True) if hi is None else hi
     m = lo.to(torch.float16).to(torch.float32)
     s = ((hi - m) / L).to(torch.float16).to(torch.float32)
     if not (torch.isfinite(m).all() and torch.isfinite(s).all()):
         raise ValueError('a group min or step overflows fp16')
     q = torch.where(s == 0, 0.0, ((b - m) / torch.where(s == 0, 1.0, s) + 0.5).floor().clamp(0, L))   # a true division
-    return m + q * s
+    return m + q * s, s
 
 
 def kivi_k(k: torch.Tensor, bits: int, group: int = G2) -> torch.Tensor:
@@ -121,6 +131,90 @@ def kivi_k(k: torch.Tensor, bits: int, group: int = G2) -> torch.Tensor:
     if T > full:
         parts.append(_asym(x[..., full:, :].transpose(-1, -2), bits).transpose(-1, -2))
     return torch.cat(parts, -2).to(k.dtype)
+
+
+def _k_groups(k, group, fn):
+    """fn(fp32 [..., n, D, rows]) -> a tuple of [..., n, D, rows] tensors, applied per channel to the token groups of k [..., T,
+    D] on the absolute grid [g·group, (g+1)·group) (the last group the remaining rows); each result back as [..., T, D]."""
+    x = k.to(torch.float32)
+    T, full = x.shape[-2], x.shape[-2] // group * group
+    parts = []
+    if full:
+        g = x[..., :full, :].reshape(*x.shape[:-2], full // group, group, x.shape[-1]).transpose(-1, -2)
+        parts.append(tuple(y.expand_as(g).transpose(-1, -2).reshape(*x.shape[:-2], full, x.shape[-1]) for y in fn(g)))
+    if T > full:
+        g = x[..., full:, :].transpose(-1, -2)
+        parts.append(tuple(y.expand_as(g).transpose(-1, -2) for y in fn(g)))
+    return tuple(torch.cat(ys, -2) for ys in zip(*parts, strict=True))
+
+
+def kivi_k_steps(k: torch.Tensor, bits: int, group: int = G2) -> tuple[torch.Tensor, torch.Tensor]:
+    """#113 A20: (kivi_k's fp32 shadow, its step s per element, one per (group, channel))."""
+    _check_bits(bits)
+    _finite(k)
+    return _k_groups(k, group, lambda g: _asym_step(g, bits))
+
+
+def kivi_k_clip(k: torch.Tensor, bits: int, group: int = G2, sigmas: float = 2.5) -> torch.Tensor:
+    """#113 A18: kivi_k with each (group, channel)'s range clipped to [max(min, mu - sigmas·sd), min(max, mu + sigmas·sd)],
+    mu and sd the group's mean and population standard deviation; values beyond clamp to the end levels."""
+    _check_bits(bits)
+    _finite(k)
+
+    def clip(g):
+        mu, sd = g.mean(-1, keepdim=True), g.std(-1, unbiased=False, keepdim=True)
+        lo = torch.maximum(g.amin(-1, keepdim=True), mu - sigmas * sd)
+        hi = torch.minimum(g.amax(-1, keepdim=True), mu + sigmas * sd)
+        return (_asym_step(g, bits, lo, hi)[0],)
+    return _k_groups(k, group, clip)[0].to(k.dtype)
+
+
+def kivi_v_steps(v: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """#113: (kivi_v's fp32 shadow of v [..., D] per token in groups of 64 along D, its step s per element)."""
+    _check_bits(bits)
+    if v.shape[-1] % G2:
+        raise ValueError(f'last dim {v.shape[-1]} is not a multiple of {G2}')
+    _finite(v)
+    b = v.to(torch.float32).reshape(*v.shape[:-1], -1, G2)
+    xh, s = _asym_step(b, bits)
+    return xh.reshape(v.shape), s.expand_as(b).reshape(v.shape)
+
+
+def kivi_v_token_scale(v: torch.Tensor, bits: int) -> torch.Tensor:
+    """#113 A15: a token's V scale [..., T] from v [..., T, D]: the root mean square of its V3 group steps (head_dim 256
+    holds 4 groups of 64 per token; RMS so the scale tracks the token's expected error norm)."""
+    s = kivi_v_steps(v, bits)[1].reshape(*v.shape[:-1], -1, G2)[..., 0]
+    return s.pow(2).mean(-1).sqrt()
+
+
+def hadamard(d: int, device=None) -> torch.Tensor:
+    """#113 A17: the orthonormal Sylvester Hadamard matrix d x d (d a power of 2), fp32, entries +-1/sqrt(d)."""
+    if d < 1 or d & (d - 1):
+        raise ValueError(f'd {d} is not a power of 2')
+    h = torch.ones(1, 1, device=device)
+    while h.shape[0] < d:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h / d ** 0.5
+
+
+def kivi_v_rot(v: torch.Tensor, bits: int) -> torch.Tensor:
+    """#113 A17: V's shadow through the V-only Hadamard: dequant(Q_bits(v·H)) · H^T, H = hadamard(head_dim); Q is kivi_v on
+    64 consecutive values in row-major order, as the plain V shadow (per token along D at head_dim 256)."""
+    h = hadamard(v.shape[-1], device=v.device)
+    vh = v.to(torch.float32) @ h
+    return (kivi_v(vh.reshape(-1, G2), bits).reshape(v.shape) @ h.T).to(v.dtype)
+
+
+def residual_refine(x: torch.Tensor, x_hat: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """#113 A20: the refined value x_hat + dequant(r), r = x - x_hat coded at RES_BITS bits, symmetric midrise over
+    [-s/2, s/2] with step s / 2^RES_BITS (s the shadow's own step, so no scale is stored): q = clamp(floor((r + s/2) /
+    step), 0, 2^RES_BITS - 1), r_hat = -s/2 + (q + 1/2)·step; |r - r_hat| <= step / 2 = s / 64 while |r| <= s / 2. A
+    zero step (a constant group) refines nothing. fp32."""
+    n = 2 ** RES_BITS
+    x, x_hat, s = (t.to(torch.float32) for t in (x, x_hat, s))
+    step = s / n
+    q = ((x - x_hat + s / 2) / torch.where(step == 0, 1.0, step)).floor().clamp(0, n - 1)
+    return x_hat + torch.where(step == 0, 0.0, -s / 2 + (q + 0.5) * step)
 
 
 def kivi(k: torch.Tensor, v: torch.Tensor, b_k: int, b_v: int, group: int = G2) -> tuple[torch.Tensor, torch.Tensor]:
