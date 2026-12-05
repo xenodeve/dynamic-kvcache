@@ -286,7 +286,7 @@ def test_the_registered_rule_reads_a16s_smallest_mem_total_at_p95_within_12_2_ms
 
 
 def _run(mem, p95, **kw):
-    return dict(mem_total=mem, token_ms=dict(p95=p95), coalesce=False, **kw)
+    return dict(dict(mem_total=mem, token_ms=dict(p95=p95), coalesce=False), **kw)
 
 
 def test_amendment_2_a_pick_must_be_monotone_in_size_or_the_rule_is_unresolved():
@@ -298,6 +298,20 @@ def test_amendment_2_a_pick_must_be_monotone_in_size_or_the_rule_is_unresolved()
     assert r['met'] and not r['unresolved'] and r['choice']['mem_total'] == 0.270
     text = hw.stage2_table([], hw.rule({'A16': [_run(0.258, 12.05), _run(0.270, 15.3), _run(0.291, 9.3)]}))
     assert 'unresolved' in text and 'meets the rule' not in text
+
+
+def test_round_3_monotonicity_is_judged_inside_each_group_the_observed_case():
+    # rerun2, Hot-only coalesced: H+W 32 passed at 12.05 ms, 80 failed at 15.34; another group passing at 80 must not hide it
+    runs = [_run(0.2579, 12.05, coalesce=True, predictors=[]), _run(0.2704, 15.34, coalesce=True, predictors=[]),
+            _run(0.2579, 13.6, predictors=[]), _run(0.2704, 11.46, predictors=[])]
+    r = hw.rule({'A16': runs})
+    assert not r['met'] and r['unresolved'] and 'unresolved between 0.2579 and 0.2704' in r['line']
+    ok = [_run(0.2579, 13.6, coalesce=True, predictors=[]), _run(0.2704, 11.0, coalesce=True, predictors=[]),
+          _run(0.2579, 12.1, predictors=['cross'], bg='process'), _run(0.2704, 12.0, predictors=['cross'], bg='process'),
+          _run(0.2579, 12.15, predictors=['cross'], bg='thread', prefetch_dropped=3),
+          _run(0.2704, 12.0, predictors=['cross'], bg='thread')]
+    r = hw.rule({'A16': ok})
+    assert r['met'] and r['choice']['mem_total'] == 0.2579 and r['choice']['bg'] == 'process'
 
 
 def test_the_stage_2_table_lists_hot_only_per_level_and_never_names_a_smallest_one():
@@ -331,6 +345,116 @@ def test_bg_both_runs_each_cross_config_in_a_thread_and_in_a_process_and_hot_onl
         ((), False, 'thread'), ((), True, 'thread'),
         (('cross',), False, 'thread'), (('cross',), True, 'thread'), (('cross',), False, 'process'),
         (('cross',), True, 'process')]
+
+
+def _cli_rows(tmp_path):
+    dev = _ids('dev', 2)
+    _write_rows(tmp_path / 'r', dev, arms=('A16',), steps=20, m=None)
+    out = tmp_path / 'out'
+    assert hw.main(['sweep', '--rows', str(tmp_path / 'r'), '--out', str(out), '--workers', '1', '--arms', 'A16',
+                    '--levels', '0,32,80,160']) == 0
+    return out, ['replay', '--stage1', str(out / 'stage1.json'), '--rows', str(tmp_path / 'r'), '--out', str(out),
+                 '--step-every', '8', '--arms', 'A16']
+
+
+@pytest.mark.parametrize('extra, why', [(['--levels', '32,80,160', '--pace', '0.001', '--interleave', '5'], 'paced'),
+                                        (['--levels', '32,80', '--pace', '0', '--interleave', '5'], 'levels'),
+                                        (['--levels', '32,80,160', '--pace', '0'], 'round-robin'),
+                                        (['--levels', '32,80,160', '--pace', '0', '--interleave', '4'], 'round-robin')])
+def test_round_3_only_a_complete_unpaced_round_robin_run_prints_a_verdict(tmp_path, extra, why):
+    out, base = _cli_rows(tmp_path)
+    assert hw.main(base + extra + ['--tag', 't'], io=FakeIO()) == 0
+    res = json.loads((out / 'stage2-t.json').read_text(encoding='utf-8'))
+    assert res['rule']['line'].startswith('no readout') and why in res['rule']['line'] and not res['rule'].get('met')
+    text = (out / 'stage2-t.md').read_text(encoding='utf-8')
+    assert 'no readout' in text and 'meets the rule' not in text and 'unresolved between' not in text
+
+
+def test_round_3_a_complete_run_prints_the_verdict(tmp_path):
+    out, base = _cli_rows(tmp_path)
+    assert hw.main(base + ['--levels', '32,80,160', '--pace', '0', '--interleave', '5', '--tag', 't'], io=FakeIO()) == 0
+    res = json.loads((out / 'stage2-t.json').read_text(encoding='utf-8'))
+    assert not res['rule']['line'].startswith('no readout') and res['rule']['readout']
+
+
+class _BadReader:
+    def read_reqs(self, reqs, q):
+        raise OSError('disk gone')
+
+
+def test_round_3_a_failed_background_thread_raises_instead_of_hanging_or_counting_drops():
+    bg = hw._ThreadBG(_BadReader(), 1)
+    assert bg.submit([(0, 4096)])
+    bg.th.join(10)
+    assert not bg.th.is_alive()
+    with pytest.raises(OSError, match='disk gone'):
+        for _ in range(hw.BG_QUEUE + 2):                                # the error surfaces, never a silent drop
+            bg.submit([(0, 4096)])
+    with pytest.raises(OSError, match='disk gone'):
+        bg.finish()
+
+
+class _FgFails:
+    def read_reqs(self, reqs, q):
+        raise ValueError('foreground broke')
+
+
+class _BgFinishFails:
+    def submit(self, reqs):
+        return True
+
+    def finish(self):
+        raise OSError('background broke')
+
+
+def test_round_3_a_background_failure_at_finish_does_not_mask_the_foregrounds():
+    sel = _sel(steps=10, m=32, ids=2000)
+    cfg = dict(arm='A12', ram_pages=80, split=0.5, predictors=('cross',))
+    sims, steps_of = hw._sims(cfg, [dict(id='r', T=125_000, sel=sel)], 4)
+    with pytest.raises(ValueError, match='foreground broke'):
+        hw._replay_on(_FgFails(), _BgFinishFails, cfg, sims, steps_of, 4, 1, False, 0)
+    with pytest.raises(OSError, match='background broke'):                  # alone, it surfaces
+        hw._replay_on(FakeIO().open('x', 1, 4), _BgFinishFails, cfg, sims, steps_of, 4, 1, False, 0)
+
+
+def test_round_3_bg_process_really_uses_the_process_reader(tmp_path, monkeypatch):
+    made = []
+
+    class _FakeProc:
+        def __init__(self, path, max_bytes, q):
+            made.append((str(path), max_bytes, q))
+
+        def submit(self, reqs):
+            return True
+
+        def finish(self):
+            return 0
+    monkeypatch.setattr(hw, '_ProcBG', _FakeProc)
+    rows = [dict(id='r', T=125_000, sel=_sel(steps=20, m=32, ids=2000, seed=5))]
+    cfg = dict(arm='A12', ram_pages=80, split=0.5, predictors=('cross',))
+    hw.replay_arm(FakeIO(), [dict(cfg, coalesce_runs=(False,))], rows, tmp_path, repeats=1, step_every=8, log=lambda *_: None,
+                  pace=0, bg_mode='process')
+    assert len(made) == 1
+    hw.replay_interleaved(FakeIO(), [dict(cfg, coalesce=False, bg='process'), dict(cfg, coalesce=False, bg='thread')], rows,
+                          tmp_path, repeats=2, step_every=8, pace=0, log=lambda *_: None)
+    assert len(made) == 3                                                    # the process config, both passes; not the thread
+    out, base = _cli_rows(tmp_path)
+    made.clear()
+    assert hw.main(base + ['--levels', '32', '--pace', '0', '--bg', 'process', '--tag', 'p'], io=FakeIO()) == 0
+    assert made
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows unbuffered I/O')
+def test_round_3_the_parent_waits_for_the_child_and_a_child_that_cannot_open_fails_the_parent(tmp_path):
+    with pytest.raises(OSError, match='did not start'):
+        hw._ProcBG(tmp_path / 'missing.store', 8192, 2)                  # the child sends 'failed'; the parent raises
+    from phase0 import winio
+    path = tmp_path / 'tiny.store'
+    winio.WinIO().write_store(path, 16 * 4096, chunk=8192)
+    bg = hw._ProcBG(path, 8192, 2)
+    assert bg.proc.is_alive() and bg.submit([(0, 4096), (8192, 8192)])
+    assert bg.finish() == 2 and not bg.proc.is_alive()
+    winio.WinIO().remove(path)                                               # no child holds the store open
 
 
 def test_the_replay_cli_interleaves_on_request(tmp_path):
@@ -385,6 +509,12 @@ def test_the_background_process_reads_its_jobs_on_its_own_handle(tmp_path):
     jobs, out = ctx.Queue(), ctx.Queue()
     proc = ctx.Process(target=hw._bg_worker, args=(str(path), 8192, 2, jobs, out))
     proc.start()
+    bad_out = ctx.Queue()
+    bad = ctx.Process(target=hw._bg_worker, args=(str(tmp_path / 'missing.store'), 8192, 2, ctx.Queue(), bad_out))
+    bad.start()
+    assert bad_out.get(timeout=60) == 'failed' and bad_out.get(timeout=60)['error']   # cannot open: 'failed', the error
+    bad.join(60)
+    assert bad.exitcode == 0
     assert out.get(timeout=60) == 'ready'                               # the store is open before the first job: the
     for job in ([(0, 4096), (8192, 8192)], [(4096 * 5, 4096)], None):   # parent waits for it, so spawn time drops nothing
         jobs.put(job)
