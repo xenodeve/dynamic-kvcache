@@ -390,6 +390,44 @@ def bounce_frac(name, T, m, *, P=P, sink=SINK, w_recent):
     return BOUNCE_BYTES / (KV_BYTES_BF16_PER_TOKEN * T)
 
 
+# #113 Amendment 3: Direct I/O reads whole 4,096-B sectors; a RAM LRU of R Pages behind the 48-Page ring (an inclusive LRU,
+# the stack property) leaves the misses of one LRU of 48 + R Pages to NVMe: the C sweep's 128 / 192 / 256.
+SECTOR = 4096
+RAM_R = (80, 144, 208)
+RAM_CACHE_ARMS = tuple(a for a in RING_C if RING_C[a] == 48)   # A19's ring is 3 x 48: not this sizing
+
+
+def units_per_page(name):
+    """Read units per page-equivalent: A16's 16 (64 tokens x 4 KV heads / 16-token, 1-head units), else 1."""
+    return round(1 / m_pages(name, 1))
+
+
+def read_unit_bytes(name):
+    """One read: a Page in the arm's refine format, or A16's unit at equal bytes (8,704 B)."""
+    return page_bytes(name) // units_per_page(name)
+
+
+def read_unit_bytes_4k(name):
+    """read_unit_bytes rounded up to whole 4 KiB sectors (A16: 12,288 B)."""
+    return -(-read_unit_bytes(name) // SECTOR) * SECTOR
+
+
+def ring_io_question(name, sel):
+    """#113 Amendments 2-3, one question's selection log at the arm's ring: mean misses from step 1 (page-equivalents), the
+    p95 and p99 of per layer-step I/O bytes over every (step >= 1, layer) cell, and for RAM_CACHE_ARMS {R: the same mean and
+    p95 at an LRU of 48 + R Pages} (None for the rest)."""
+    u, unit = units_per_page(name), read_unit_bytes(name)
+
+    def at(units):
+        cells = cache_sim.lru_misses(sel, units)[1:].ravel()
+        return float(np.mean(cells)) / u, _pct(cells * unit, 95), _pct(cells * unit, 99)
+    mis, p95, p99 = at(ring_units(name))
+    ram = None
+    if name in RAM_CACHE_ARMS:
+        ram = {R: dict(zip(('misses', 'p95'), at((RING_C[name] + R) * u)[:2], strict=True)) for R in RAM_R}
+    return dict(misses=mis, p95=p95, p99=p99, ram=ram)
+
+
 def mem_total_nvme(name, T, m, *, P=P, sink=SINK, w_recent):
     """#113 Amendment 2: mem_total on the NVMe tier, vram_frac (the ring's, for a ring arm) + bounce_frac."""
     kw = dict(P=P, sink=sink, w_recent=w_recent)
@@ -825,7 +863,7 @@ def prefill_check(model, tokens, n, out):
     return res
 
 
-def build_report(rows, cache, warm=None, ring=None):
+def build_report(rows, cache, warm=None, ring=None, io=None):
     """The registered readout per arm that ran: n, the median per-question kl_mean ratios against E3 and E4, the paired
     sign test against E3; #101's shadow-selected arms' sign tests against E3S, the ratios A6 / A4, A7 / A6 and A7 / A4, the
     median vram_frac per arm with a below-q4 flag, the no-cache churn table (context); A3's mean exact share; #103's page
@@ -899,7 +937,7 @@ def build_report(rows, cache, warm=None, ring=None):
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
     if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
-        rep['verdict_113'] = verdict_113(rows, ring or {})
+        rep['verdict_113'] = verdict_113(rows, ring or {}, io or {})
     elif rep['pool'] == longctx.POOL and 'A12' in ran and 'E3S' in ran:    # #108: the long-context rows' own reading,
         rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
     else:
@@ -1033,7 +1071,7 @@ def _dec(rows, idx):
     return [i for i in idx if longctx.long_bin(rows[i]['window_end']) == 'decision']
 
 
-def verdict_113(rows, ring):
+def verdict_113(rows, ring, io=None):
     """#113's reading rule (registered before any run, with Amendment 1 and #116), on the long-context rows; every arm read
     on the rows it ran. `ring`: {arm: [per-question mean ring misses, page-equivalents, None where it did not run]} aligned
     with rows (ring_misses).
@@ -1049,7 +1087,11 @@ def verdict_113(rows, ring):
       mem_total on the decision bin. #116's design: the same choice among the arms meeting the bar (A12 and the adopted), or
       none: the design goes to plan G only once an arm meets it.
     - diagnostics per bin and over all rows: h = median of (KL(A12) - KL(E2)) / KL(A12), b = median of (KL(A12) - KL(A19)) /
-      (KL(A12) - KL(E2)) over the rows where KL(A12) != KL(E2), and 1 - b."""
+      (KL(A12) - KL(E2)) over the rows where KL(A12) != KL(E2), and 1 - b.
+    - Amendments 2-3, computed and never adopted: io_bytes_per_token (and at 4 KiB sectors), from `io` ({arm: [ring_io_question
+      per row or None]}) the median per bin of each question's p95 / p99 per layer-step I/O bytes, and the RAM-cache sizing
+      {R: C = 48 + R, its RAM bytes, the median misses and p95 on the decision bin}."""
+    io = io or {}
     def kl(a):
         return [r['kl_mean'][a] for r in rows if a in r['kl_mean'] and 'A12' in r['kl_mean']]
 
@@ -1076,6 +1118,17 @@ def verdict_113(rows, ring):
                         misses_median=_median([ring[a][i] for i in dec]) if a in ring and dec else None)
         t = table[a]
         t['io_bytes_per_token'] = None if t['misses_median'] is None else t['misses_median'] * page_bytes(a) * IO_LAYERS
+        t['io_bytes_per_token_4k'] = None if t['misses_median'] is None else (
+            t['misses_median'] * units_per_page(a) * read_unit_bytes_4k(a) * IO_LAYERS)
+        q = io.get(a)
+        for k in ('p95', 'p99'):
+            t[f'io_{k}'] = None if q is None else {
+                b: _median(v) if (v := [q[i][k] for i in idx if q[i] is not None and longctx.long_bin(rows[i]['window_end'])
+                                        == b]) else None for b in ('decision', 'context')}
+        rq = [q[i]['ram'] for i in dec if q[i] is not None and q[i]['ram'] is not None] if q else []
+        t['ram_cache'] = {R: dict(C=RING_C[a] + R, ram_bytes=R * page_bytes(a) * IO_LAYERS,
+                                  misses_median=_median([x[R]['misses'] for x in rq]),
+                                  io_p95_median=_median([x[R]['p95'] for x in rq])) for R in RAM_R} if rq else None
     out['table'] = table
     res = {}
     for a in (x for x in CANDIDATES_113 if x in have):
@@ -1148,8 +1201,8 @@ def verdict_113(rows, ring):
 
 
 def _lines_113(v):
-    def f(x, spec):
-        return '-' if x is None else format(x, spec)
+    def f(x, spec):                                     # a missing value keeps its column's width
+        return format('-', '>' + spec.lstrip('>').split('.')[0]) if x is None else format(x, spec)
 
     def met(x):
         return 'met' if x else 'not met'
@@ -1168,6 +1221,18 @@ def _lines_113(v):
                  'vram_frac + bounce_frac (a 32 MiB pinned buffer); SSD is not counted as memory. ssd_frac = refine-copy bytes '
                  '/ bf16 KV bytes; io B/token = median ring misses (decision bin, page-equivalents) x refine bytes per Page x '
                  f'{IO_LAYERS} layers, computed, not measured')
+    lines.append("Amendment 3 (computed, never adopted): io B/token at 4 KiB sectors (Direct I/O; A16's 8,704-B unit reads "
+                 "12,288 B); p95 / p99 of per layer-step I/O bytes, each question's over every (step >= 1, layer), median per "
+                 'bin; RAM-cache sizing: a 48-Page VRAM ring + a RAM LRU of R Pages sends to NVMe the misses of one LRU of '
+                 '48 + R (an inclusive LRU, the stack property)')
+    lines.append(f"{'arm':<4} {'io B/token 4 KiB':>16} {'p95 dec':>11} {'p99 dec':>11} {'p95 ctx':>11} {'p99 ctx':>11}")
+    for a, t in v['table'].items():
+        p95, p99 = t['io_p95'] or {}, t['io_p99'] or {}
+        lines.append(f"{a:<4} {f(t['io_bytes_per_token_4k'], '>16.0f')} {f(p95.get('decision'), '>11.0f')} "
+                     f"{f(p99.get('decision'), '>11.0f')} {f(p95.get('context'), '>11.0f')} {f(p99.get('context'), '>11.0f')}")
+        for R, c in (t['ram_cache'] or {}).items():
+            lines.append(f"     R = {R} (C = {c['C']}): RAM {c['ram_bytes'] / 2 ** 20:.1f} MiB, NVMe misses (dec) "
+                         f"{c['misses_median']:.2f}, p95 {c['io_p95_median']:.0f} B")
     if 'noise_floor' in v:
         nf = v['noise_floor']
         lines.append(f"noise floor: median KL(E1b) / median KL(A12) {nf['ratio']:.3f}{'; tripped' if nf['tripped'] else ''} "
@@ -1275,9 +1340,9 @@ def cache_misses(src, rows):
     return out, warm
 
 
-def ring_misses(src, rows):
-    """#113: {ring arm: [per-question mean misses from step 1 at its ring (ring_units, LRU), in page-equivalent bytes; None
-    where the row did not run it]} for every RING_ARMS arm some row ran, from each row's selection log (A16: units / 16)."""
+def ring_io(src, rows):
+    """#113: {ring arm: [ring_io_question of the row's selection log; None where the row did not run it]} for every RING_ARMS
+    arm some row ran. Only the per-question numbers are kept; the per-step cells are not written."""
     out = {a: [None] * len(rows) for a in schema.RING_ARMS if any(a in r['kl_mean'] for r in rows)}
     for i, r in enumerate(rows):
         npz = Path(src) / f"{r['pool']}-{r['id']}.npz"
@@ -1285,15 +1350,22 @@ def ring_misses(src, rows):
         for a in (a for a in out if a in r['kl_mean']):
             if f'sel_{a}' not in logs:
                 raise ValueError(f'{npz}: no {a} selection log (sel_{a})')
-            out[a][i] = cache_sim.stats(cache_sim.lru_misses(logs[f'sel_{a}'], ring_units(a)))[0] * m_pages(a, 1)
+            out[a][i] = ring_io_question(a, logs[f'sel_{a}'])
     return out
+
+
+def ring_misses(src, rows):
+    """#113: {ring arm: [per-question mean misses from step 1 at its ring (ring_units, LRU), in page-equivalent bytes; None
+    where the row did not run it]} for every RING_ARMS arm some row ran, from each row's selection log (A16: units / 16)."""
+    return {a: [None if q is None else q['misses'] for q in v] for a, v in ring_io(src, rows).items()}
 
 
 def write_report(src, out):
     rows = [schema.validate_ablation(json.loads(p.read_text(encoding='utf-8'))) for p in sorted(Path(src).glob('*.json'))
             if p.name != PREFILL_CHECK_JSON]
-    ring = ring_misses(src, rows) if any(a in r['kl_mean'] for r in rows for a in NEW_113) else None
-    rep = build_report(rows, *cache_misses(src, rows), ring)
+    io = ring_io(src, rows) if any(a in r['kl_mean'] for r in rows for a in NEW_113) else None
+    ring = None if io is None else {a: [None if q is None else q['misses'] for q in v] for a, v in io.items()}
+    rep = build_report(rows, *cache_misses(src, rows), ring, io)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out / 'report.json', _jsonable(rep))
