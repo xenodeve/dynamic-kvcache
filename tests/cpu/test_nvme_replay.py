@@ -1,6 +1,7 @@
 """#126: the NVMe replay microbenchmark. The miss stream from the logged selections (cache_sim's LRU, ring_io's units), the
 refine store's layout and offsets, the stats, the replay against a fake I/O backend, the early-warning rule and the CLI.
 The Windows backend is exercised only on a tiny temp file; no other disk path is touched."""
+import ctypes
 import json
 import sys
 
@@ -89,9 +90,11 @@ def test_the_miss_stream_is_the_lru_at_c_then_at_c_plus_r():
         assert [[len(x) for x in s] for s in stream] == cache_sim.lru_misses(sel, cap).tolist()
 
 
-def test_the_sampled_tokens_start_at_step_1_every_k():
-    assert nr.sampled_steps(512, 16) == list(range(1, 512, 16))
-    assert nr.sampled_steps(5, 1) == [1, 2, 3, 4]
+def test_the_steady_state_sample_starts_at_step_2_and_step_1_is_the_cold_row():
+    # #126 review: step 1 (the first after the cold fill) is ~0.2% of all steps but was 3% of the timed ones, and inflated
+    # A16's p99 misses by ~33%; it is reported on its own
+    assert nr.sampled_steps(512, 16) == list(range(2, 512, 16)) and 1 not in nr.sampled_steps(512, 16)
+    assert nr.sampled_steps(5, 1) == [2, 3, 4] and nr.COLD_STEPS == [1]
 
 
 # --- the replay against a fake backend ------------------------------------------------------------------------------------------
@@ -182,11 +185,16 @@ def test_the_cli_runs_every_arm_r_and_q_writes_json_and_a_table_and_removes_each
             assert set(a['sets'][s]) == {str(R) for R in nr.R_PAGES}
             for R in nr.R_PAGES:
                 assert set(a['sets'][s][str(R)]) == {str(q) for q in nr.QS}
-                assert a['sets'][s][str(R)]['1']['n_tokens'] == (3 if s == 'dev' else 2) * len(nr.sampled_steps(20, 4))
+                x = a['sets'][s][str(R)]['1']
+                assert x['n_tokens'] == (3 if s == 'dev' else 2) * len(nr.sampled_steps(20, 4))
+                assert x['repeats'] == 3 and len(x['runs']) == 3 and set(x['spread']) == {'token_p50', 'token_p95'}
+                assert x['cold']['n_tokens'] == (3 if s == 'dev' else 2)
     assert [p for p, _ in io.created] == io.removed and len(io.created) == len(nr.ARMS)    # each store deleted
     assert 'I/O' in res['early_warning']['line'] and res['early_warning']['set'] in ('dev', 'heldout')
     table = (out / 'table.md').read_text(encoding='utf-8')
     assert 'A16r' in table and 'I/O only' in table and 'p99' in table and 'MB/s' in table and 'prefill write' in table
+    assert 'cold (step 1)' in table and 'repeats' in table and 'min-max' in table
+    assert 'per-call submission cost on one thread (mostly the kernel I/O stack)' in table
 
 
 def test_the_store_is_removed_even_when_the_replay_fails(tmp_path):
@@ -242,3 +250,113 @@ def test_the_windows_reader_reaps_completions_from_a_port_and_every_read_lands_i
     finally:
         r.close()
     io.remove(path)
+
+
+# --- #126 review: the cold row, repeats, the error paths, the probe -----------------------------------------------------------
+
+def test_step_1_is_timed_only_in_the_cold_row():
+    io = FakeIO()
+    hit = [np.array([5, 6, 7])] * 8
+    empty = [np.array([], dtype=np.int64)] * 8
+    stream = [empty, hit] + [empty] * 30                                  # misses only at step 1
+    steady = nr.summarize(nr.replay_tokens(io, 'A12', stream, nr.sampled_steps(32, 4), q=4))
+    cold = nr.summarize(nr.replay_tokens(io, 'A12', stream, nr.COLD_STEPS, q=4))
+    assert steady['token_ms']['p99'] == 0 and steady['reads'] == 0
+    assert cold['n_tokens'] == 1 and cold['token_ms']['p50'] > 0 and cold['reads'] == 24
+
+
+def _summ(p50, p95, p99=None):
+    return dict(n_tokens=10, token_ms=dict(p50=p50, p95=p95, p99=p99 or p95), layer_ms=dict(p50=p50 / 8, p95=p95 / 8,
+                p99=(p99 or p95) / 8), mb_s=100.0, reads=5, bytes=50, reads_per_layer_step=0.5)
+
+
+def test_repeats_are_summarized_by_their_median_with_the_spread():
+    a = nr.aggregate([_summ(5.0, 20.0), _summ(4.0, 30.0), _summ(9.0, 25.0)])
+    assert a['token_ms']['p50'] == 5.0 and a['token_ms']['p95'] == 25.0 and a['repeats'] == 3
+    assert a['spread'] == dict(token_p50=[4.0, 9.0], token_p95=[20.0, 30.0]) and len(a['runs']) == 3
+
+
+def test_the_best_q_is_the_lowest_median_p50_not_one_runs_minimum():
+    by_q = {1: nr.aggregate([_summ(20.0, 40.0)] * 3), 4: nr.aggregate([_summ(1.0, 9.0), _summ(8.0, 9.0), _summ(8.0, 9.0)]),
+            16: nr.aggregate([_summ(6.0, 9.0)] * 3), 32: nr.aggregate([_summ(7.0, 9.0)] * 3)}
+    w = nr.early_warning({'A16': {80: by_q}})
+    assert w['best_q'] == 16 and w['p50_ms'] == 6.0                     # Q 4's single 1.0 ms run does not choose it
+
+
+class FakeK32:
+    """kernel32 as the Reader calls it: reads complete in order through a fake port; fail_at: the 1-based ReadFile call that
+    fails at submission; short_at: the read that completes short. Records CancelIoEx, CloseHandle and VirtualFree."""
+    def __init__(self, fail_at=None, short_at=None, fail_alloc=False):
+        self.fail_at, self.short_at, self.fail_alloc = fail_at, short_at, fail_alloc
+        self.calls, self.pending, self.n_reads, self.log = 0, [], 0, []
+
+    def CreateFileW(self, *a):
+        return 11
+
+    def CreateIoCompletionPort(self, *a):
+        return 22
+
+    def VirtualAlloc(self, *a):
+        return 0 if self.fail_alloc else 4096 * 1000
+
+    def ReadFile(self, h, buf, n, _, ov):
+        self.calls += 1
+        if self.calls == self.fail_at:
+            ctypes.set_last_error(5)
+            return 0
+        self.pending.append((ctypes.addressof(ov._obj), n // 2 if self.calls == self.short_at else n))
+        ctypes.set_last_error(997)
+        return 0
+
+    def GetQueuedCompletionStatusEx(self, port, entries, count, got, timeout, alertable):
+        k = min(count, len(self.pending), 1)
+        for i in range(k):
+            addr, n = self.pending.pop(0)
+            entries[i].lpOverlapped, entries[i].dwNumberOfBytesTransferred = addr, n
+        got._obj.value = k
+        self.log.append(('reap', k))
+        return 1
+
+    def CancelIoEx(self, h, ov):
+        self.log.append(('cancel', len(self.pending)))
+        return 1
+
+    def CloseHandle(self, h):
+        self.log.append(('close', h))
+        return 1
+
+    def VirtualFree(self, *a):
+        self.log.append(('free', len(self.pending)))
+        return 1
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows ctypes structures and error text')
+@pytest.mark.parametrize('kw', [dict(fail_at=4), dict(short_at=1)])
+def test_a_read_batch_that_fails_mid_batch_cancels_and_drains_before_it_raises(kw):
+    from phase0 import winio
+    k = FakeK32(**kw)
+    r = winio.Reader(k, 'x', 4096, 4)
+    with pytest.raises(OSError):
+        r.read_batch([4096 * i for i in range(10)], 4096, 4)
+    assert any(e[0] == 'cancel' for e in k.log)
+    assert not k.pending                                                  # every in-flight read reaped before the raise
+    r.close()
+    assert ('free', 0) in k.log and ('close', 11) in k.log and ('close', 22) in k.log
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows ctypes structures and error text')
+def test_a_reader_whose_setup_fails_closes_what_it_opened():
+    from phase0 import winio
+    k = FakeK32(fail_alloc=True)
+    with pytest.raises(OSError):
+        winio.Reader(k, 'x', 4096, 4)
+    assert ('close', 11) in k.log and ('close', 22) in k.log
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows unbuffered I/O')
+def test_the_submission_probe_is_a_script_that_reports_each_size_and_q(tmp_path):
+    from phase0 import probe_submit
+    rows = probe_submit.probe(tmp_path / 'probe.store', size=64 * 4096, sizes=(4096, 8192), qs=(1, 4), n=16)
+    assert [(r['bytes'], r['q']) for r in rows] == [(4096, 1), (4096, 4), (8192, 1), (8192, 4)]
+    assert all(r['iops'] > 0 and 0 < r['submit_us'] <= r['total_us'] for r in rows)
+    assert not (tmp_path / 'probe.store').exists()
