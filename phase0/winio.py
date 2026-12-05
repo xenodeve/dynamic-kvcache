@@ -19,6 +19,7 @@ from ctypes import wintypes
 SECTOR = 4096
 GENERIC_READ, GENERIC_WRITE = 0x80000000, 0x40000000
 CREATE_ALWAYS, OPEN_EXISTING = 2, 3
+FILE_SHARE_READ = 0x1                      # #127: a background reader opens the same store
 FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED = 0x20000000, 0x40000000
 ERROR_IO_PENDING = 997
 MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE = 0x1000, 0x2000, 0x8000, 0x04
@@ -128,7 +129,7 @@ class Reader:
         self.k, self.q, self.max_bytes = k, q, max_bytes
         self.h = self.port = self.buf = None
         try:
-            h = k.CreateFileW(str(path), GENERIC_READ, 0, None, OPEN_EXISTING,
+            h = k.CreateFileW(str(path), GENERIC_READ, FILE_SHARE_READ, None, OPEN_EXISTING,
                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, None)
             if h == INVALID_HANDLE:
                 _fail(f'CreateFileW {path}')
@@ -146,25 +147,30 @@ class Reader:
     def read_batch(self, offsets, nbytes, q, check=False):
         """Read `nbytes` at each offset with up to `q` in flight; returns the seconds until the last one completed.
         check: compare every read with the bytes written there (pattern); the check runs inside the timing (tests only)."""
+        return self.read_reqs([(o, nbytes) for o in offsets], q, check=check)
+
+    def read_reqs(self, reqs, q, check=False):
+        """#127: read_batch for (offset, nbytes) requests of their own lengths (A16's coalesced head-units)."""
         if q > self.q:
             raise ValueError(f'Q {q} is more than the {self.q} slots this reader was opened with')
-        if nbytes > self.max_bytes:
-            raise ValueError(f'{nbytes} B is more than the slot size {self.max_bytes}')
-        _aligned(nbytes, *offsets)
+        big = [n for _, n in reqs if n > self.max_bytes]
+        if big:
+            raise ValueError(f'{big[0]} B is more than the slot size {self.max_bytes}')
+        _aligned(*(x for r in reqs for x in r))
         k, h, ov, buf, mb = self.k, self.h, self.ov, self.buf, self.max_bytes
-        nxt, n, busy, free, at = 0, len(offsets), 0, list(range(q)), {}
+        nxt, n, busy, free, at = 0, len(reqs), 0, list(range(q)), {}
         t0 = time.perf_counter()
         try:
             while nxt < n or busy:
                 while nxt < n and free:
                     s = free.pop()
-                    o, off = ov[s], offsets[nxt]
+                    o, (off, nbytes) = ov[s], reqs[nxt]
                     o.Internal = o.InternalHigh = 0
                     o.Offset, o.OffsetHigh = off & 0xFFFFFFFF, off >> 32
                     if not k.ReadFile(h, buf + s * mb, nbytes, None, ctypes.byref(o)) \
                             and ctypes.get_last_error() != ERROR_IO_PENDING:
                         _fail('ReadFile')
-                    at[s] = off
+                    at[s] = (off, nbytes)
                     nxt += 1
                     busy += 1
                 if not k.GetQueuedCompletionStatusEx(self.port, self.entries, busy, ctypes.byref(self.got), INFINITE,
@@ -174,11 +180,12 @@ class Reader:
                 busy -= got                                      # reaped: none of these is in flight any more
                 for e in self.entries[:got]:
                     s = self.slot_of[e.lpOverlapped]
+                    off, nbytes = at[s]
                     if e.dwNumberOfBytesTransferred != nbytes:
-                        raise OSError(f'a read at {at[s]} returned {e.dwNumberOfBytesTransferred} of {nbytes} B '
+                        raise OSError(f'a read at {off} returned {e.dwNumberOfBytesTransferred} of {nbytes} B '
                                       f'(status {e.Internal:#x})')
-                    if check and ctypes.string_at(buf + s * mb, nbytes) != pattern(at[s], nbytes):
-                        raise OSError(f'the read at {at[s]} does not hold the bytes written there')
+                    if check and ctypes.string_at(buf + s * mb, nbytes) != pattern(off, nbytes):
+                        raise OSError(f'the read at {off} does not hold the bytes written there')
                     free.append(s)
         except BaseException:
             self._drain(busy)
