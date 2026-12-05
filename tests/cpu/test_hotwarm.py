@@ -323,7 +323,8 @@ def test_the_background_process_reads_its_jobs_on_its_own_handle(tmp_path):
     jobs, out = ctx.Queue(), ctx.Queue()
     proc = ctx.Process(target=hw._bg_worker, args=(str(path), 8192, 2, jobs, out))
     proc.start()
-    for job in ([(0, 4096), (8192, 8192)], [(4096 * 5, 4096)], None):
+    assert out.get(timeout=60) == 'ready'                               # the store is open before the first job: the
+    for job in ([(0, 4096), (8192, 8192)], [(4096 * 5, 4096)], None):   # parent waits for it, so spawn time drops nothing
         jobs.put(job)
     got = out.get(timeout=60)
     proc.join(60)
