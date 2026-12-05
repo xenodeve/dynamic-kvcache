@@ -53,6 +53,7 @@ HEAVY_LABEL = ('heavy hitters, a stand-in: the units selected most often in the 
                'into Warm at step K (the rows carry no prefill attention)')
 PREFETCH_BW = 1.5e9                               # B/s: #126's A12 throughput at Q 4, about 1.5 GB/s
 READ_RATE = 26_000                                # reads/s: #126's A16 plateau on one thread (submission-bound)
+CAP_SPAN = {'A16': 4}                             # A16 prefetches go out coalesced: one request a span of a layer
 PACE = T_STEP                                     # stage 2: each token takes a decode step's compute before the next
 BG_Q, BG_QUEUE, FG_Q = 8, 4, 32                   # stage 2: the background reader's Q and queued tokens; the foreground Q
 DEV_FOLDERS = ('C:/Strata-exp/dkv-p1a/run-t1131d/ab/ablation-113/ablation',     # #113's 15 rows (A12, A16, A20)
@@ -74,8 +75,9 @@ def ring_units(arm):
 
 
 def cap_units(arm):
-    """The prefetch reads one token may issue: one decode step of what the reader delivers, by reads or by bytes."""
-    return int(T_STEP * min(READ_RATE, PREFETCH_BW / _spec(arm)['unit_bytes']))
+    """The prefetch requests one token may issue: one decode step of what the reader delivers, by requests or by bytes. A16's
+    request is a span's run of head-units (up to CAP_SPAN units), so the byte bound is taken at the full span."""
+    return int(T_STEP * min(READ_RATE, PREFETCH_BW / (_spec(arm)['unit_bytes'] * CAP_SPAN.get(arm, 1))))
 
 
 def split_units(arm, ram_pages, split):
@@ -121,11 +123,13 @@ def configs(arm, levels=None):
 
 # --- the simulator -------------------------------------------------------------------------------------------------------------
 
-def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, record=(), extra=None):
+def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, record=(), extra=None, span=None):
     """sel int [steps, layers, M] -> misses and warm_hits [steps, layers] (critical-path NVMe misses; Warm hits),
     prefetch_reads [steps] (cross + temporal + extra), heavy_reads, and for the steps in `record` the missed keys per layer
     ('critical') and the prefetch reads issued ('prefetch', (layer, key)). extra: {step: {layer: keys}} predictions
-    injected at a step's start (tests)."""
+    injected at a step's start (tests). cap: prefetch requests a token, split into one share per capped predictor (cross
+    and temporal; cross takes the remainder), so the one issued first cannot starve the other. span: a request is one span
+    (key // span) of a layer, charged once a token however many of its units are read (A16 coalesced)."""
     steps, layers, m = sel.shape
     if c < m:
         raise ValueError(f'C {c} < M {m}: a step must fit in the ring')
@@ -138,13 +142,14 @@ def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, re
     pre = np.zeros(steps, dtype=np.int64)
     record, rec, heavy_reads = set(record), {}, 0
     cross, temporal, heavy = ('cross' in predictors) and w, ('temporal' in predictors) and w, ('heavy' in predictors) and w
-    state = dict(left=0)
+    capped = [x for x, on in (('temporal', temporal), ('cross', cross)) if on]
+    left, charged = {}, set()
 
-    def fetch(ly, keys, expiry, capped, r):
+    def fetch(ly, keys, expiry, who, r):
         ring, hot, warm = rings[ly], hots[ly], warms[ly]
         n = 0
         for p in keys:
-            if capped and state['left'] <= 0:
+            if who and left[who] <= 0 and not span:
                 break
             if p in ring or p in hot:
                 continue
@@ -152,10 +157,16 @@ def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, re
                 warm[p] = max(expiry, warm[p])
                 warm.move_to_end(p)
                 continue
+            if who:
+                sk = (ly, p // span) if span else None
+                if sk is None or sk not in charged:
+                    if left[who] <= 0:
+                        continue
+                    left[who] -= 1
+                    if sk is not None:
+                        charged.add(sk)
             warm[p] = expiry
             n += 1
-            if capped:
-                state['left'] -= 1
             if r is not None:
                 r['prefetch'].append((ly, p))
             if len(warm) > w:
@@ -163,22 +174,25 @@ def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, re
         return n
 
     for t in range(steps):
-        state['left'] = _HUGE if cap is None else cap
+        total = _HUGE if cap is None else cap
+        for i, x in enumerate(capped):
+            left[x] = total if cap is None else total // len(capped) + (total % len(capped) if i == len(capped) - 1 else 0)
+        charged.clear()
         r = dict(critical=[], prefetch=[]) if t in record else None
         if r is not None:
             rec[t] = r
         if extra and t in extra:
             for ly, keys in extra[t].items():
-                pre[t] += fetch(ly, keys, t + ttl, False, r)
+                pre[t] += fetch(ly, keys, t + ttl, None, r)
         if heavy and t == heavy_k:
             for ly in range(layers):
                 cnt = Counter(p for s in sl[:heavy_k] for p in s[ly])
                 top = [p for p, _ in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:w]]
-                heavy_reads += fetch(ly, top, _HUGE, False, r)
+                heavy_reads += fetch(ly, top, _HUGE, None, r)
         if temporal and t:
             prev = sorted(set().union(*sl[t - 1]))
             for ly in range(layers):
-                pre[t] += fetch(ly, prev, t + ttl, True, r)
+                pre[t] += fetch(ly, prev, t + ttl, 'temporal', r)
         for ly in range(layers):
             ring, hot, warm = rings[ly], hots[ly], warms[ly]
             while warm:
@@ -211,7 +225,7 @@ def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, re
                 r['critical'].append(np.array(missed, dtype=np.int64))
             if cross:
                 for tgt in range(ly + 1, layers):
-                    pre[t] += fetch(tgt, sl[t][ly], t + ttl, True, r)
+                    pre[t] += fetch(tgt, sl[t][ly], t + ttl, 'cross', r)
     return dict(misses=misses, warm_hits=whits, prefetch_reads=pre, heavy_reads=heavy_reads, record=rec)
 
 
@@ -243,7 +257,8 @@ def run_config(cfg, rows):
     h, w = split_units(arm, cfg['ram_pages'], cfg['split'])
     ms = []
     for r in rows:
-        res = simulate(r['sel'], ring_units(arm), h, w, predictors=cfg['predictors'], cap=cap_units(arm))
+        res = simulate(r['sel'], ring_units(arm), h, w, predictors=cfg['predictors'], cap=cap_units(arm),
+                       span=CAP_SPAN.get(arm))
         ms.append(dict(row_metrics(res, arm), bin=longctx.long_bin(r['T'])))
     bins = {}
     for b in ('decision', 'context', 'all'):
@@ -363,6 +378,17 @@ def _reqs(arm, ly, keys, merge):
     return [(nr.offset(arm, ly, k), ub) for k in keys]
 
 
+def _prefetch_reqs(arm, pf):
+    """A token's prefetch reads [(layer, key)] as requests: A16's coalesced per span run (CAP_SPAN), else one a unit."""
+    ub = _spec(arm)['unit_bytes']
+    if arm not in CAP_SPAN:
+        return [(nr.offset(arm, ly, k), ub) for ly, k in pf]
+    by = {}
+    for ly, k in pf:
+        by.setdefault(ly, []).append(k)
+    return [(nr.offset(arm, ly, k), n * ub) for ly, ks in by.items() for k, n in coalesce(ks)]
+
+
 def _background(reader, q, jobs, stats):
     while True:
         reqs = jobs.get()
@@ -372,23 +398,76 @@ def _background(reader, q, jobs, stats):
         stats['reads'] += len(reqs)
 
 
-def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge, pace):
-    arm, ub = cfg['arm'], _spec(cfg['arm'])['unit_bytes']
-    jobs, stats = queue.Queue(maxsize=BG_QUEUE), dict(reads=0, dropped=0)
-    th = threading.Thread(target=_background, args=(bg, q_bg, jobs, stats), daemon=True)
-    th.start()
+def _bg_worker(path, max_bytes, q, jobs, out):
+    """The background reader in its own process (no GIL shared with the timed foreground): reads each job, reports once."""
+    from phase0.winio import WinIO
+    n, err, reader = 0, None, None
+    try:
+        reader = WinIO().open(path, max_bytes=max_bytes, q=q)
+        while True:
+            reqs = jobs.get()
+            if reqs is None:
+                break
+            reader.read_reqs(reqs, q)
+            n += len(reqs)
+    except Exception as e:                               # reported to the parent, which raises it
+        err = repr(e)
+        while jobs.get() is not None:                    # keep draining so the parent's puts never block
+            pass
+    finally:
+        if reader is not None:
+            reader.close()
+        out.put(dict(reads=n, error=err))
+
+
+class _ThreadBG:
+    def __init__(self, reader, q):
+        self.jobs, self.stats = queue.Queue(maxsize=BG_QUEUE), dict(reads=0)
+        self.th = threading.Thread(target=_background, args=(reader, q, self.jobs, self.stats), daemon=True)
+        self.th.start()
+
+    def submit(self, reqs):
+        try:
+            self.jobs.put_nowait(reqs)
+            return True
+        except queue.Full:
+            return False
+
+    def finish(self):
+        self.jobs.put(None)
+        self.th.join()
+        return self.stats['reads']
+
+
+class _ProcBG(_ThreadBG):
+    def __init__(self, path, max_bytes, q):
+        import multiprocessing as mp
+        ctx = mp.get_context('spawn')
+        self.jobs, self.out = ctx.Queue(maxsize=BG_QUEUE), ctx.Queue()
+        self.proc = ctx.Process(target=_bg_worker, args=(str(path), max_bytes, q, self.jobs, self.out), daemon=True)
+        self.proc.start()
+
+    def finish(self):
+        self.jobs.put(None)
+        got = self.out.get(timeout=600)
+        self.proc.join(60)
+        if got['error']:
+            raise OSError(f'the background process failed: {got["error"]}')
+        return got['reads']
+
+
+def _replay_on(fg, bg_of, cfg, sims, steps_of, q_fg, repeats, merge, pace):
+    arm = cfg['arm']
+    bg, stats = bg_of(), dict(dropped=0)
 
     def one(steps):
         out = dict(token_s=[], layer_s=[], bytes=0, reads=0, read_s=0.0)
         for sim, st in zip(sims, steps, strict=True):
             for t in st:
                 rec = sim['record'][t]
-                pf = [(nr.offset(arm, ly, k), ub) for ly, k in rec['prefetch']]
-                if pf:
-                    try:
-                        jobs.put_nowait(pf)
-                    except queue.Full:
-                        stats['dropped'] += len(pf)
+                pf = _prefetch_reqs(arm, rec['prefetch'])
+                if pf and not bg.submit(pf):
+                    stats['dropped'] += len(pf)
                 tok, t0 = 0.0, time.perf_counter()
                 for ly, keys in enumerate(rec['critical']):
                     reqs = _reqs(arm, ly, keys, merge)
@@ -402,13 +481,13 @@ def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge, pace):
                 if pace:
                     time.sleep(max(0.0, t0 + tok + pace - time.perf_counter()))   # the step's compute, the reads after
         return nr.summarize(out)
+    done = None
     try:
         runs = [one(steps_of) for _ in range(repeats)]
         cold = one([nr.COLD_STEPS] * len(sims))
     finally:
-        jobs.put(None)
-        th.join()
-    return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=stats['reads'], prefetch_dropped=stats['dropped'])
+        done = bg.finish()
+    return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=done, prefetch_dropped=stats['dropped'])
 
 
 def _anchor(r):
@@ -420,13 +499,14 @@ def _sims(cfg, rows, step_every):
     h, w = split_units(arm, cfg['ram_pages'], cfg['split'])
     steps_of = [nr.sampled_steps(r['sel'].shape[0], step_every) for r in rows]
     sims = [simulate(r['sel'], ring_units(arm), h, w, predictors=tuple(cfg['predictors']), cap=cap_units(arm),
-                     record=st + nr.COLD_STEPS) for r, st in zip(rows, steps_of, strict=True)]
+                     record=st + nr.COLD_STEPS, span=CAP_SPAN.get(arm)) for r, st in zip(rows, steps_of, strict=True)]
     return sims, steps_of
 
 
 def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY, log=print,
-               pace=PACE):
-    """Each (cfg, coalesce) of one arm on one store, written once and deleted after."""
+               pace=PACE, bg_mode='thread'):
+    """Each (cfg, coalesce) of one arm on one store, written once and deleted after. bg_mode: the background prefetch reader
+    in a thread of this process, or in a process of its own (its own handle and GIL)."""
     if not cfgs:
         return []
     arm = cfgs[0]['arm']
@@ -436,14 +516,18 @@ def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEA
         io.write_store(path, nr.store_bytes(arm))
         ub = _spec(arm)['unit_bytes']
         fg = io.open(path, max_bytes=ub * (4 if arm == 'A16' else 1), q=q_fg)
-        bg = io.open(path, max_bytes=ub, q=q_bg)
+        bg_bytes = ub * CAP_SPAN.get(arm, 1)
+        bg = io.open(path, max_bytes=bg_bytes, q=q_bg) if bg_mode == 'thread' else None
+
+        def bg_of():
+            return _ThreadBG(bg, q_bg) if bg is not None else _ProcBG(path, bg_bytes, q_bg)
         try:
             for cfg in cfgs:
                 sims, steps_of = _sims(cfg, rows, step_every)
                 for merge in cfg.get('coalesce_runs', (False,)):
-                    r = _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge, pace)
+                    r = _replay_on(fg, bg_of, cfg, sims, steps_of, q_fg, repeats, merge, pace)
                     r.update(arm=arm, ram_pages=cfg['ram_pages'], split=cfg['split'], predictors=list(cfg['predictors']),
-                             mem_total=mem_total(arm, cfg['ram_pages']), coalesce=merge)
+                             mem_total=mem_total(arm, cfg['ram_pages']), coalesce=merge, pace=pace, bg=bg_mode)
                     r['anchor'] = _anchor(r)
                     out.append(r)
                     log(f"{arm} R {cfg['ram_pages']} split {cfg['split']} {'+'.join(cfg['predictors']) or 'none'}"
@@ -453,7 +537,8 @@ def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEA
                         f"bg {r['prefetch_reads_done']} read, {r['prefetch_dropped']} dropped")
         finally:
             fg.close()
-            bg.close()
+            if bg is not None:
+                bg.close()
     finally:
         io.remove(path)
     return out
@@ -486,14 +571,17 @@ def rule(res):
                      f"A12 / A20 (KL about 1.38x E2S per #121), compared: {'; '.join(parts)}")
 
 
-def stage2_table(runs, verdict):
+def stage2_table(runs, verdict, pace=PACE, bg_mode='thread'):
     lines = ['# #127 stage 2: critical-path NVMe replay of the remaining misses (development rows)', '', NOT_USED, '',
              f'Foreground: the critical-path misses, Q {FG_Q}, timed. Background: the same tokens\' prefetch reads in a '
-             f'thread at Q {BG_Q} (a token\'s batch dropped when {BG_QUEUE} are queued). Each token is paced: its reads, '
-             f'then {PACE * 1e3:.1f} ms of stand-in compute, during which the background reads. A run with a dropped '
-             'prefetch does not qualify under the rule. Hot-only rows (split 0, no predictor; "anchor") assume no '
-             f'prefetch at all. Every figure is the median of {nr.REPEATS} repeats; min-max the spread; cold = step 1, '
-             'apart. SSD time only: no GPU, PCIe copy or overlap; one Python process (the GIL is shared).',
+             f'{bg_mode} at Q {BG_Q} (A16 coalesced per span; a token\'s batch dropped when {BG_QUEUE} are queued). '
+             + (f'Each token is paced: its reads, then {pace * 1e3:.1f} ms of stand-in compute, during which the '
+                'background reads (closer to real decode; not the registered setting). ' if pace else
+                'Tokens are not paced: back to back, as the rule was registered. ')
+             + 'A run with a dropped prefetch does not qualify under the rule. Hot-only rows (split 0, no predictor; '
+             f'"anchor") assume no prefetch at all. Every figure is the median of {nr.REPEATS} repeats; min-max the '
+             'spread; cold = step 1, apart. SSD time only: no GPU, PCIe copy or overlap. The simulator counts a prefetch '
+             'as arrived before the layer that needs it (three DeltaNet layers later): optimistic.',
              '', '| arm | H+W Pages | mem_total | split | predictors | coalesced | token p50 | p95 | p99 | p50 min-max | '
              'p95 min-max | cold p50 / p95 / p99 | bg reads | dropped |', '|---' * 14 + '|']
     for r in runs:
@@ -530,6 +618,9 @@ def main(argv=None, io=None):
     p.add_argument('--arms', default=','.join(ARMS))
     p.add_argument('--step-every', type=int, default=nr.STEP_EVERY)
     p.add_argument('--pace', type=float, default=PACE, help='seconds of stand-in compute after each token (0: unpaced)')
+    p.add_argument('--levels', default=None, help='only these H + W levels, comma-separated')
+    p.add_argument('--tag', default='', help='output stage2-<tag>.json / .md')
+    p.add_argument('--bg', choices=('thread', 'process'), default='thread', help='the background prefetch reader')
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -551,18 +642,26 @@ def main(argv=None, io=None):
     for arm in arms:
         rows = load_rows(a.rows, _spec(arm)['sel'])
         curve = s1['arms'][arm]['curve']
-        if arm == 'A16':                                 # the Hot-only anchor at every level: no delivery assumed
-            levels = {c['ram_pages'] for c in curve}
-            curve = curve + [c for c in s1['arms'][arm]['configs'] if c['split'] == 0 and c['ram_pages'] in levels
-                             and c not in curve]
+        if a.levels:
+            keep = {int(x) for x in a.levels.split(',')}
+            curve = [c for c in curve if c['ram_pages'] in keep]
+        if arm == 'A16':                                 # the Hot-only anchor and the best cross-only at every level
+            levels, cs = {c['ram_pages'] for c in curve}, s1['arms'][arm]['configs']
+            extra = [c for c in cs if c['split'] == 0 and c['ram_pages'] in levels]
+            for lv in sorted(levels):
+                cross = [c for c in cs if c['ram_pages'] == lv and c['predictors'] == ['cross']]
+                if cross:
+                    extra.append(min(cross, key=lambda c: c['bins']['all']['misses_median']))
+            curve = curve + [c for i, c in enumerate(extra) if c not in curve and c not in extra[:i]]
         cfgs = [dict(c, predictors=tuple(c['predictors']), coalesce_runs=(False, True) if arm == 'A16' else (False,))
                 for c in curve]
-        runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every, pace=a.pace)
+        runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every, pace=a.pace, bg_mode=a.bg)
     by_arm = {arm: [r for r in runs if r['arm'] == arm] for arm in arms}
     verdict = rule(by_arm)
-    (out / 'stage2.json').write_text(json.dumps(dict(meta=dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q), runs=runs,
-                                                     rule=verdict), indent=1) + '\n', encoding='utf-8')
-    (out / 'stage2.md').write_text(stage2_table(runs, verdict), encoding='utf-8')
+    stem = f'stage2-{a.tag}' if a.tag else 'stage2'
+    meta = dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q, pace=a.pace, bg=a.bg, levels=a.levels)
+    (out / f'{stem}.json').write_text(json.dumps(dict(meta=meta, runs=runs, rule=verdict), indent=1) + '\n', encoding='utf-8')
+    (out / f'{stem}.md').write_text(stage2_table(runs, verdict, a.pace, a.bg), encoding='utf-8')
     print(verdict['line'])
     return 0
 
