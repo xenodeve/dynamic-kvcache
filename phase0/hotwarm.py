@@ -401,9 +401,11 @@ def _background(reader, q, jobs, stats):
 def _bg_worker(path, max_bytes, q, jobs, out):
     """The background reader in its own process (no GIL shared with the timed foreground): reads each job, reports once."""
     from phase0.winio import WinIO
-    n, err, reader = 0, None, None
+    n, err, reader, ready = 0, None, None, False
     try:
         reader = WinIO().open(path, max_bytes=max_bytes, q=q)
+        out.put('ready')
+        ready = True
         while True:
             reqs = jobs.get()
             if reqs is None:
@@ -412,6 +414,8 @@ def _bg_worker(path, max_bytes, q, jobs, out):
             n += len(reqs)
     except Exception as e:                               # reported to the parent, which raises it
         err = repr(e)
+        if not ready:
+            out.put('ready')                             # unblock a parent still waiting to start
         while jobs.get() is not None:                    # keep draining so the parent's puts never block
             pass
     finally:
@@ -446,6 +450,8 @@ class _ProcBG(_ThreadBG):
         self.jobs, self.out = ctx.Queue(maxsize=BG_QUEUE), ctx.Queue()
         self.proc = ctx.Process(target=_bg_worker, args=(str(path), max_bytes, q, self.jobs, self.out), daemon=True)
         self.proc.start()
+        if self.out.get(timeout=120) != 'ready':         # spawn and open before the timed loop, or its first jobs drop
+            raise OSError('the background process did not start')
 
     def finish(self):
         self.jobs.put(None)
