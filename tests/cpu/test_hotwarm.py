@@ -109,11 +109,11 @@ def test_with_a_span_the_cap_charges_one_request_per_span_of_a_layer():
 
 
 def test_in_the_union_each_capped_predictor_has_its_own_share_of_the_cap():
-    # step 1: temporal (issued first) finds 4 fresh units; cross then needs 2 for layer 1. A shared cap of 4 would go to
-    # temporal alone; with a share each (2 + 2), cross still lands both
+    # step 1: temporal (issued first) finds 2 fresh units (12, 13 for layer 0; layer 1 already holds 10, 11 from step 0's
+    # cross); cross then needs 1 and 2 for layer 1. A shared cap of 2 would go to temporal alone; with a share each, 1 + 1
     sel = np.array([[[10, 11], [12, 13]], [[1, 2], [1, 2]]], dtype=np.int16)
-    res = hw.simulate(sel, 2, 0, 8, predictors=('cross', 'temporal'), cap=4)
-    assert res['warm_hits'][1, 1] == 2 and res['prefetch_reads'][1] == 4
+    res = hw.simulate(sel, 2, 0, 8, predictors=('cross', 'temporal'), cap=2)
+    assert res['warm_hits'][1, 1] == 1 and res['prefetch_reads'][1] == 2
 
 
 def test_a16_prefetch_requests_are_coalesced_runs_of_one_span():
