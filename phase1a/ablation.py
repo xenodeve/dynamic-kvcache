@@ -55,6 +55,8 @@ import torch
 from phase1a import arms, cache_sim, foveated, longctx, pages, rope, schema
 from phase1a.constants import (
     BUILD_LABEL,
+    HEAD_DIM,
+    N_KV_HEADS,
     PAGE_BYTES_BF16,
     PAGE_BYTES_Q8_0,
     SINK,
@@ -65,7 +67,21 @@ from phase1a.constants import (
     P,
     g1_miss_budget,
 )
-from phase1a.quant import BITS, G2, KIVI, kivi_k, kivi_v, q2g64, qdq
+from phase1a.quant import (
+    BITS,
+    G2,
+    KIVI,
+    RES_BITS,
+    kivi_k,
+    kivi_k_clip,
+    kivi_k_steps,
+    kivi_v,
+    kivi_v_rot,
+    kivi_v_steps,
+    q2g64,
+    qdq,
+    residual_refine,
+)
 from phase1a.replay import Stop, _kl_flip_s2, load_model, write_json_atomic
 from phase1a.report import G1_BUDGET, _median, _pct, sign_test
 
@@ -87,7 +103,11 @@ class AblArm:
                                  # rows and / or 'mix'
     agg: str | None = None
     kv: str = 'bf16'
-    refine: str = 'bf16'         # #105: 'bf16' | 'q8_0': the format the selected pages are attended (and cached) in
+    refine: str = 'bf16'         # #105: 'bf16' | 'q8_0': the format the selected pages are attended (and cached) in;
+                                 # #113 A20: 'res5', the shadow plus a 5-bit residual (quant.residual_refine)
+    rank: str = 'mass'           # #113 A15: 'sv' ranks pages by sum of p x the token's V3 scale (sv_mass)
+    unit: int | None = None      # #113 A16: the selection unit in tokens (a fetch unit of `unit` tokens), None: a page
+    per_head: bool = False       # #113 A16: the units selected per KV head (pages.oracle with n_kv), else for every head
 
 
 ABL = {a.name: a for a in (
@@ -97,7 +117,11 @@ ABL = {a.name: a for a in (
     AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
     AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'),
     *(AblArm(n, 'shadow', select='mix', shadow=sh, refine='q8_0')
-      for n, sh in (('A6q', 'q4_0'), ('A11', 'k2v4'), ('A12', 'k3v3'), ('A13', 'k3v4'), ('A14', 'k4v3'))))}
+      for n, sh in (('A6q', 'q4_0'), ('A11', 'k2v4'), ('A12', 'k3v3'), ('A13', 'k3v4'), ('A14', 'k4v3'))),
+    # #113: each A12 plus one change (registered on the issue before any run)
+    *(AblArm(n, 'shadow', select='mix', shadow=kw.pop('shadow', 'k3v3'), refine=kw.pop('refine', 'q8_0'), **kw)
+      for n, kw in (('A15', dict(rank='sv')), ('A16', dict(unit=16, per_head=True)), ('A17', dict(shadow='k3v3h')),
+                    ('A18', dict(shadow='k3v3c')), ('A19', {}), ('A20', dict(refine='res5')))))}
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
@@ -113,10 +137,18 @@ WINS, ROWS, A9_A7_CONFIRMS, CUT_LOSSES = 13, 18, 0.5, 5
 NOISE_FLOOR, NOISE_WITHIN = 0.3, 2.0
 CANDIDATES = ('A11', 'A12', 'A13', 'A14')
 ATTRIBUTION = {'K2V4 vs K3V3': ('A11', 'A12'), 'K3V4 vs K4V3': ('A13', 'A14')}
-PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0}     # a selected page's bytes, per refine format
-G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16}      # G1 at that page: plan G's 5.05, Amendment 3's 2.685
-PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16'}
+PAGE_BYTES_RES5 = P * N_KV_HEADS * 2 * HEAD_DIM * RES_BITS // 8   # #113 A20: a page of r at 5 bits, 81,920 B (no scale)
+PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0, 'res5': PAGE_BYTES_RES5}   # a selected page's bytes
+G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16,      # G1 at that page: plan G's 5.05, Amendment 3's 2.685,
+         PAGE_BYTES_RES5: g1_miss_budget(PAGE_BYTES_RES5)}           # A20's 8.59
+PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16', PAGE_BYTES_RES5: 'res5'}
+REFINE_BITS = {'bf16': 16, 'q8_0': BITS['q8_0'], 'res5': RES_BITS}   # resident bits per value of a refined (cached) value
 DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (registered on the issue before any run)
+# #113: every ring arm's Delta-Page Ring Buffer at #108's design C = 48 pages, in page-equivalent bytes: A16's 768 units of
+# (1 KV head x 16 tokens) are 48 pages' bytes; A19 (M = 96) scales its ring x3. A20's ring holds r (5 bits) for its pages.
+RING_C = dict(A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48)
+A19_SCALE = 3                                     # A19: 3x the refine budget, M = 96
+CLIP_SIGMAS = 2.5                                 # A18: the K3 per-channel range clipped at mean +- 2.5 sigma of its group
 # #108 PR 2: the prefill check (`--prefill-check N`, ablation-long-smoke). Before any replay, the chunked prefill
 # (arms._prefill_chunked, PREFILL_CHUNK) is compared with the one-shot one over the first row's N tokens on the real kernels:
 # fla's chunk_gated_delta_rule and causal_conv1d on the GPU, where the CPU tests prove only the torch fallback. The fault in
@@ -172,9 +204,26 @@ def g1(name):
 
 
 def refine_bits(name):
-    """#105: resident bits per value of an arm's selected (staged or cached) pages: 16 for a bf16 refine, 8.5 for q8_0."""
-    r = _refine(name)
-    return 16 if r == 'bf16' else BITS[r]
+    """#105: resident bits per value of an arm's selected (staged or cached) pages: 16 for a bf16 refine, 8.5 for q8_0;
+    #113 A20: 5, the residual (the shadow under it is resident already)."""
+    return REFINE_BITS[_refine(name)]
+
+
+def m_pages(name, m, P=P):
+    """#113: an arm's budget m in page-equivalents (bytes): A16's m units of (1 KV head x unit tokens) are m·unit / (P·N_KV)
+    pages; every other arm's m is pages."""
+    arm = ABL.get(name)
+    if arm is None or arm.unit is None:
+        return m
+    return m * arm.unit / (P * (N_KV_HEADS if arm.per_head else 1))
+
+
+def ring_units(name, P=P):
+    """#113: the ring's capacity in the arm's own selection units: RING_C pages, A16's 16·48 = 768 (1 KV head x 16 tokens)."""
+    arm = ABL[name]
+    if arm.unit is None:
+        return RING_C[name]
+    return RING_C[name] * P * (N_KV_HEADS if arm.per_head else 1) // arm.unit
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -189,6 +238,10 @@ def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M):
         return M * P // ABL[name].p_sel
     if name == 'E3S':
         return 0
+    if name == 'A19':
+        return A19_SCALE * M
+    if name in ABL and ABL[name].unit:            # #113 A16: M_sub = M·P·N_KV / unit (equal bytes), 512 at the plan's
+        return M * P * (N_KV_HEADS if ABL[name].per_head else 1) // ABL[name].unit
     return a3_m(t_end, w_recent, P, sink) if name in A3_BUDGET else M
 
 
@@ -207,10 +260,45 @@ def shadow_kv(k, v, kind, P):
     values in row-major order as `shadow`'s q2g64 (per token along D at head_dim 256; at b_v = 2 exactly A7's V).
     The prefix [0, t0) may end in a partial page, its own group; it is never eligible: ArmAttention
     refuses a window whose last eligible page reaches past the prefill."""
+    if kind == 'k3v3h':                          # #113 A17: V through the V-only Hadamard; K as k3v3's
+        return kivi_k(k, 3, P), kivi_v_rot(v, 3)
+    if kind == 'k3v3c':                          # #113 A18: K3 clipped at mean +- CLIP_SIGMAS sigma; V as k3v3's
+        return kivi_k_clip(k, 3, P, CLIP_SIGMAS), kivi_v(v.reshape(-1, G2), 3).reshape(v.shape)
     if kind in KIVI:
         b_k, b_v = KIVI[kind]
         return kivi_k(k, b_k, P), kivi_v(v.reshape(-1, G2), b_v).reshape(v.shape)
     return shadow(k, kind), shadow(v, kind)
+
+
+def v_steps(v, bits):
+    """(the V shadow of v [n_kv, T, D], its step per element), V grouped as shadow_kv's (64 consecutive values, row-major)."""
+    vh, s = kivi_v_steps(v.reshape(-1, G2), bits)
+    return vh.reshape(v.shape), s.reshape(v.shape)
+
+
+def v_token_scale(v, bits):
+    """#113 A15: s_v [n_kv, T], each token's V scale: the root mean square of its values' V3 steps (at head_dim 256, the RMS of
+    its 4 group steps, quant.kivi_v_token_scale)."""
+    return v_steps(v, bits)[1].pow(2).mean(-1).sqrt()
+
+
+def sv_mass(w, s_v, ids, P):
+    """#113 A15: [n_q, n] per page, sum over its tokens of p_{h,i} x s_v[g(h), i] (multiplied at token level, then summed);
+    pages.oracle then sums over the query heads as A12 sums its mass."""
+    tok = pages.page_tokens(ids, P)
+    s_q = s_v.repeat_interleave(w.shape[0] // s_v.shape[0], 0)
+    return (w[:, tok] * s_q[:, tok]).sum(-1)
+
+
+def unit_select(w, tok, unit, m, n_kv=None, per_head=True):
+    """#113 A16: the top units of `unit` consecutive eligible tokens (`tok`, ascending) by attention mass: per KV head over its
+    query group, m / n_kv each ([n_kv, m / n_kv] unit columns, ascending), or one set for every head ([1, m])."""
+    mass = w[:, tok].reshape(w.shape[0], -1, unit).sum(-1)
+    if not per_head:
+        return pages.oracle(mass, m)[None]
+    if m % n_kv:
+        raise ValueError(f'a unit budget of {m} is not divisible by the {n_kv} KV heads')
+    return pages.oracle(mass, m // n_kv, n_kv)
 
 
 def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
@@ -231,6 +319,7 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
     eligible = pages.layout's eligible pages · P at the row's T; sink + tail = T - eligible; m the arm's budget."""
     first = sink // P
     exact = T - (max(first, (T - w_recent) // P) - first) * P      # the row's sink + tail tokens
+    m = m_pages(name, m, P)                                        # #113: A16's units as page-equivalent bytes
     if at is not None:
         T, m = at, a3_m(at, w_recent, P, sink) if name in A3_BUDGET else m
     eligible = T - exact
@@ -245,6 +334,33 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
     if arm.select == 'oracle' and m > 0:
         return 1 + eligible * BITS[shadow_kind] / (16 * T)
     return (16 * (T - eligible) + BITS[shadow_kind] * eligible + refine_bits(name) * m * P) / (16 * T)
+
+
+def _eligible(T, P, sink, w_recent):
+    first = sink // P
+    return (max(first, (T - w_recent) // P) - first) * P
+
+
+def ram_frac(name, T, m, *, P=P, sink=SINK, w_recent):
+    """#113 Amendment 1: resident RAM bits / (16·T) at the row's T. A shadow-selected arm with m > 0 keeps its refine copy of
+    every eligible token in RAM: refine_bits·eligible / (16·T) (q8_0 8.5, A20's residual 5, a bf16 refine 16); every other
+    arm (dense, oracle, E3S at m = 0) holds nothing in RAM."""
+    arm = _arm(name)[0]
+    if getattr(arm, 'select', None) != 'mix' or m == 0:
+        return 0.0
+    return refine_bits(name) * _eligible(T, P, sink, w_recent) / (16 * T)
+
+
+def vram_frac_ring(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
+    """#113: vram_frac with the arm's own ring of RING_C[name] page-equivalents (vram_frac's cache term)."""
+    return vram_frac(name, T, m, P=P, sink=sink, w_recent=w_recent, at=at, cache=RING_C[name])
+
+
+def mem_total(name, T, m, *, P=P, sink=SINK, w_recent):
+    """#113 Amendment 1: vram_frac (with the ring, for a ring arm) + ram_frac, both at the row's own T."""
+    kw = dict(P=P, sink=sink, w_recent=w_recent)
+    v = vram_frac_ring(name, T, m, **kw) if name in RING_C else vram_frac(name, T, m, **kw)
+    return v + ram_frac(name, T, m, **kw)
 
 
 def page_sums(k_pre, v, ids, P):
@@ -291,11 +407,20 @@ class AblationAttention(arms.ArmAttention):
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
-        self.k_pre, self.v_pre, self.sums, self.sh, self.ref = pre.k_pre, pre.v, {}, {}, {}
-        if arm.refine != 'bf16':                 # #105: the prefix at q8_0 once, at the window start, exactly as E2's cache
+        self.k_pre, self.v_pre, self.sums, self.sh, self.ref, self.sv = pre.k_pre, pre.v, {}, {}, {}, {}
+        if arm.refine == 'res5':                 # #113 A20: the shadow + its 5-bit residual, once, at the window start
+            b_k, b_v = KIVI[arm.shadow]
+            for ly in pre.k_pre:
+                k, v = (x[0].float() for x in (pre.cache.layers[ly].keys, pre.cache.layers[ly].values))
+                (kh, ks), (vh, vs) = kivi_k_steps(k, b_k, self.P), v_steps(v, b_v)
+                self.ref[ly] = residual_refine(k, kh, ks), residual_refine(v, vh, vs)
+        elif arm.refine != 'bf16':               # #105: the prefix at q8_0 once, at the window start, exactly as E2's cache
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
                 self.ref[ly] = qdq(k.float(), arm.refine), qdq(v.float(), arm.refine)
+        if arm.rank == 'sv':                     # #113 A15: each prefill token's V3 scale per KV head
+            b_v = KIVI[arm.shadow][1]
+            self.sv = {ly: v_token_scale(pre.cache.layers[ly].values[0].float(), b_v) for ly in pre.k_pre}
         if arm.cold == 'subset':
             if self.P % arm.p_sel:
                 raise ValueError(f'P_sel {arm.p_sel} does not divide P {self.P}')
@@ -320,8 +445,39 @@ class AblationAttention(arms.ArmAttention):
         w = w.reshape(q.shape[0], T)
         if self.arm.cold == 'subset':
             return self._subset(layer, q, k, v, w, ids, tail, scaling)
-        sel = pages.oracle(pages.page_mass(w, ids, self.P), self.M)
+        if self.arm.unit:
+            return self._units(layer, q, k, v, scaling, T, ids, tail, w, mix)
+        mass = sv_mass(w, self.sv[layer], ids, self.P) if self.arm.rank == 'sv' else pages.page_mass(w, ids, self.P)
+        sel = pages.oracle(mass, self.M)
         return self._attend_pages(layer, q, k, v, scaling, T, ids, tail, sel)
+
+    def _units(self, layer, q, k, v, scaling, T, ids, tail, w, mix):
+        """#113 A16: units of `unit` eligible tokens per KV head (unit_select). Head g attends its own units from the refine,
+        the sink and the tail from the cache and its other eligible tokens from the shadow: one softmax over all T, as A12
+        (a dense pass over a per-head mix of those rows equals A12's exact-plus-cold softmax). Logs keys unit·n_kv + head."""
+        U, n_kv, dev = self.arm.unit, k.shape[0], k.device
+        if self.P % U:
+            raise ValueError(f'the unit {U} does not divide P {self.P}')
+        tok = pages.page_tokens(ids, self.P).flatten()
+        start = tok[unit_select(w, tok, U, self.M, n_kv, per_head=self.arm.per_head) * U].expand(n_kv, -1)
+        keys = ((start // U) * n_kv + torch.arange(n_kv, device=dev)[:, None]).flatten().sort().values
+        prev = self.prev.get(layer)
+        self.res.misses.setdefault(layer, []).append(None if prev is None else pages.misses_reuse(keys, prev)[0])
+        self.prev[layer] = keys
+        self.res.selected.setdefault(layer, []).append(keys)
+        rows = (start[..., None] + torch.arange(U, device=dev)).reshape(n_kv, -1)       # [n_kv, units·U] token positions
+        if self.check:
+            for g in range(n_kv):
+                cold = tok[~torch.isin(tok, rows[g])]
+                exact = torch.cat([torch.arange(self.sink, device=dev), rows[g], torch.arange(tail, T, device=dev)])
+                check_cover(T, exact, cold)
+        mv = v.to(torch.float32, copy=True)
+        mv[:, tok] = self.sh[layer][1].index_select(1, tok)
+        idx = rows[..., None].expand(-1, -1, k.shape[-1])
+        rk, rv = self.ref[layer]
+        mk = mix.scatter(1, idx, rk.gather(1, idx))
+        mv = mv.scatter(1, idx, rv.gather(1, idx))
+        return arms._dense(q, mk, mv, scaling)[0]
 
     def _attend_pages(self, layer, q, k, v, scaling, T, ids, tail, sel):
         """The selected pages exact with the sink and the tail; the other eligible pages from the shadow, or dropped."""
@@ -400,8 +556,11 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         raise ValueError(f'window [{ws}, {we}) is not {steps} steps')
     kw = dict(P=s['P'], sink=s['sink'], w_recent=s.get('w_recent', w_recent))
     m = {name: budget(name, we, kw['w_recent'], P=s['P'], sink=s['sink'], M=s['M']) for name in ORDER}
+    clock = _Clock()
     pre = arms.prefill(model, tokens, ws)
+    clock.lap('prefill')
     e1 = arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], M=s['M'], **kw)
+    clock.lap('E1')
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
@@ -422,9 +581,10 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
         if name in schema.CHURN_ARMS:
             churn[name] = misses_array(r.misses)
-        if name in schema.SEL_ARMS:
+        if name in schema.SEL_ARMS or name in schema.RING_ARMS:
             sels[name] = selection_array(r.selected, m[name])
         del r
+        clock.lap(name)
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
     summary = dict(pool=row['pool'], id=row['id'], window_start=ws, window_end=we,
@@ -437,6 +597,9 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                                     for n in names if n in schema.SEL_ARMS},
                    vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **kw, at=T_128K, cache=c))
                                              for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
+                   ram_frac={n: float(ram_frac(n, we, m[n], **kw)) for n in names},
+                   mem_total={n: float(mem_total(n, we, m[n], **kw)) for n in names},
+                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw)) for n in names if n in schema.RING_ARMS},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -446,6 +609,24 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy(),
                **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()})
     return schema.validate_ablation(summary), arr
+
+
+class _Clock:
+    """#113: seconds per phase of a question (the prefill, E1, each arm), printed as measured; the GPU synchronised first."""
+
+    def __init__(self):
+        self.t = self._now()
+
+    @staticmethod
+    def _now():
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return time.time()
+
+    def lap(self, name):
+        t = self._now()
+        print(f'  {name} seconds={t - self.t:.1f}', flush=True)
+        self.t = t
 
 
 def misses_array(misses):
@@ -484,12 +665,14 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         if (out / f'{stem}.json').exists():
             have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
             missing = [a for a in names if a not in have['kl_mean']]
-            missing += [k for k in ('vram_frac', 'vram_frac_cache') if k not in have]
+            missing += [k for k in ('vram_frac', 'vram_frac_cache', 'ram_frac', 'mem_total', 'vram_frac_ring')
+                        if k not in have]
             missing += [f'{a} churn' for a in names if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
             npz = out / f'{stem}.npz'
             logs = set(np.load(npz).files) if npz.exists() else set()
-            missing += [f'{a} selection log' for a in names if a in schema.SEL_ARMS and f'sel_{a}' not in logs]
+            missing += [f'{a} selection log' for a in names if (a in schema.SEL_ARMS or a in schema.RING_ARMS)
+                        and f'sel_{a}' not in logs]
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')

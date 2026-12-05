@@ -96,7 +96,7 @@ def test_a16_selects_per_kv_head_on_its_query_groups_mass():
     w[:2, 6:8] = 1.0
     w[2:, 0:2] = 1.0
     w[:, 2:4] = 0.1
-    sel = ablation.unit_select(w, torch.arange(8), 2, 4, per_head=True)
+    sel = ablation.unit_select(w, torch.arange(8), 2, 4, n_kv=2, per_head=True)
     assert sel.tolist() == [[1, 3], [0, 1]]                  # [n_kv, m / n_kv] unit columns, ascending per head
     assert ablation.unit_select(w, torch.arange(8), 2, 4, per_head=False).tolist() == [[0, 1, 2, 3]]   # one set, all heads
 
@@ -213,7 +213,8 @@ def test_the_ring_vram_and_mem_total_at_the_plan_constants():
     assert ablation.vram_frac_ring('A20', T, M, **kw) == pytest.approx(ring(5, 48))                  # the ring holds r
     assert ablation.mem_total('A12', T, M, **kw) == pytest.approx(ring(8.5, 48) + 8.5 * e / (16 * T))
     assert ablation.mem_total('A20', T, M, **kw) == pytest.approx(ring(5, 48) + 5 * e / (16 * T))
-    assert 0.55 < ablation.mem_total('A20', T, M, **kw) < 0.60 < ablation.mem_total('A12', T, M, **kw) < 0.82
+    # Amendment 1's ~0.58 and ~0.80 assumed 0.27 of VRAM; the ring at C = 48 holds less (A12 0.239, A20 0.233 here)
+    assert 0.50 < ablation.mem_total('A20', T, M, **kw) < 0.60 < ablation.mem_total('A12', T, M, **kw) < 0.82
     assert ablation.mem_total('E2', T, M, **kw) == pytest.approx(8.5 / 16)
     assert ablation.vram_frac('A16', T, 512, **kw) == pytest.approx(ablation.vram_frac('A12', T, 32, **kw))
 
