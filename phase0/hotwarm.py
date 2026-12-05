@@ -565,14 +565,28 @@ def rule(res):
     def ok(rs):
         return [r for r in rs if r['token_ms']['p95'] <= thr and r['mem_total'] <= BAR_MEM and not r.get('prefetch_dropped')]
     a16 = ok(res.get('A16', []))
+    levels = sorted({r['mem_total'] for r in res.get('A16', []) if r['mem_total'] <= BAR_MEM})
+    passing = sorted({r['mem_total'] for r in a16})
+    if a16 and any(lv not in passing for lv in levels if lv > passing[0]):
+        # Amendment 2: a smaller level passes while a larger one fails, so no pick. The bound is the smallest level from which
+        # every larger level passes, chosen after the data: conservative, not registered
+        tail = [lv for i, lv in enumerate(levels) if all(x in passing for x in levels[i:])]
+        bound = min((r for r in a16 if tail and r['mem_total'] == tail[0]), key=lambda r: r['token_ms']['p95'], default=None)
+        return dict(met=False, unresolved=True, choice=None, bound=bound,
+                    line=f"unresolved between {passing[0]:.4f} and {levels[-1]:.4f}: A16's p95 <= {thr:.1f} ms is not "
+                         f"monotone in mem_total" + ('' if bound is None else
+                                                    f"; post-hoc conservative bound mem_total {bound['mem_total']:.4f} "
+                                                    f"(p95 {bound['token_ms']['p95']:.2f} ms)"))
     if a16:
         c = min(a16, key=lambda r: (r['mem_total'], r['token_ms']['p95']))
-        return dict(met=True, choice=c, line=f"A16 meets the rule: smallest mem_total {c['mem_total']:.4f} with critical-path "
-                    f"p95 {c['token_ms']['p95']:.2f} ms <= {thr:.1f} ms{' (coalesced)' if c.get('coalesce') else ''}")
+        return dict(met=True, unresolved=False, choice=c,
+                    line=f"A16 meets the rule: smallest mem_total {c['mem_total']:.4f} with critical-path "
+                    f"p95 {c['token_ms']['p95']:.2f} ms <= {thr:.1f} ms{' (coalesced)' if c.get('coalesce') else ''}, "
+                    'every larger level passing too')
     alt = {a: min(ok(res.get(a, [])), key=lambda r: (r['mem_total'], r['token_ms']['p95']), default=None) for a in ('A12', 'A20')}
     parts = [f"{a}: none" if c is None else f"{a}: mem_total {c['mem_total']:.4f}, p95 {c['token_ms']['p95']:.2f} ms"
              for a, c in alt.items()]
-    return dict(met=False, choice=None, fallback=alt,
+    return dict(met=False, unresolved=False, choice=None, fallback=alt,
                 line=f"no A16 configuration has critical-path p95 <= {thr:.1f} ms within mem_total <= {BAR_MEM}: fallback "
                      f"A12 / A20 (KL about 1.38x E2S per #121), compared: {'; '.join(parts)}")
 
@@ -597,12 +611,13 @@ def stage2_table(runs, verdict, pace=PACE, bg_mode='thread'):
                      f"{t['p95']:.3f} | {t['p99']:.3f} | {sp['token_p50'][0]:.3f}-{sp['token_p50'][1]:.3f} | "
                      f"{sp['token_p95'][0]:.3f}-{sp['token_p95'][1]:.3f} | {cd['p50']:.2f} / {cd['p95']:.2f} / {cd['p99']:.2f} "
                      f"| {r['prefetch_reads_done']} | {r['prefetch_dropped']} |")
-    hot = [r for r in runs if r['arm'] == 'A16' and r.get('anchor') and r['token_ms']['p95'] <= T_STEP * 1e3]
-    first = min(hot, key=lambda r: r['mem_total'], default=None)
+    hot = {}
+    for r in runs:
+        if r['arm'] == 'A16' and r.get('anchor'):
+            hot[r['ram_pages']] = min(hot.get(r['ram_pages'], 1e9), r['token_ms']['p95'])
     lines += ['', f"## The registered rule: **{verdict['line']}**", '',
-              'A16 Hot-only (no prefetch assumed): ' + ('no level reaches p95 <= 12.2 ms' if first is None else
-              f"smallest mem_total {first['mem_total']:.4f} (H+W {first['ram_pages']} Pages"
-              f"{', coalesced' if first['coalesce'] else ''}) at p95 {first['token_ms']['p95']:.2f} ms"), '']
+              'A16 Hot-only best p95 per level: ' + (', '.join(f'{lv}: {p:.2f}' for lv, p in sorted(hot.items())) or 'none')
+              + ' ms (no prefetch assumed; read against the rule above, not a pick)', '']
     return '\n'.join(lines) + '\n'
 
 
