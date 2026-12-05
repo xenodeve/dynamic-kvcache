@@ -23,4 +23,10 @@ Beating q4 on KL alone is not the goal.
 - Among arms that meet the bar, the lowest KL wins.
 - A12's gap to q8 is the shadow error on Pages it did not refine. It is closed by better selection, a better shadow or a larger M (`docs/benchmarks.md`).
 
+**Outcome (#121, held-out, 2026-12-06).** The bar is met with the refine copy on NVMe, where SSD is not memory:
+- A12: KL/E2 1.338, `mem_total` 0.248.
+- The design, A16 (C = 64): KL 1.126× E2S, `mem_total` 0.2525.
+
+With the copy in RAM, no arm meets the bar.
+
 Related: [[dkv-is-a-proposal]].
