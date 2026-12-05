@@ -69,7 +69,7 @@ value again, now by the rule DKV-12 asked for. It does not settle the worth-it b
 
 **#113 read the bar** ([readout][c113]). With the q8_0 copy in RAM, A12 fails it (`mem_total` 0.7657). With the copy on
 NVMe it passes: KL / E2 **1.262** ≤ 1.5, `vram_frac` 0.2394, `mem_total` **0.2478** ≤ 0.60. SSD is not counted as memory
-(developer, Amendment 2). No new arm was adopted. **The design is A12, NVMe tier, C = 48**, read once on held-out in #121.
+(developer, Amendment 2). No new arm was adopted. **The design is A12, NVMe tier, C = 48**, read once on held-out in #121. (#121 then replaced it with A16 at C = 64.)
 
 ## Method
 

@@ -7,3 +7,4 @@ Reading notes on prior art and external measurements. Status: `LIVING` · `SNAPS
 
 | File | Status | What it is |
 |------|--------|-----------|
+| [`2026-12-06-prior-art-dynamic-precision.md`](2026-12-06-prior-art-dynamic-precision.md) | SNAPSHOT | Prior-art search for Dynamic Precision Attention: about 80 methods; SpeCache, StrataFlux, QAQ, ReadKV match |
