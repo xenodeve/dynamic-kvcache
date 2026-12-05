@@ -126,7 +126,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20"
+    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
+    "EXPECT_COMMIT": ""
    }
   },
   {
@@ -141,7 +142,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20"
+    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
+    "EXPECT_COMMIT": ""
    },
    "setup": true
   },
@@ -157,7 +159,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20"
+    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
+    "EXPECT_COMMIT": ""
    }
   },
   {
@@ -172,7 +175,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20"
+    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
+    "EXPECT_COMMIT": ""
    }
   },
   {
@@ -187,7 +191,8 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20"
+    "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
+    "EXPECT_COMMIT": ""
    }
   }
  ]

@@ -127,7 +127,8 @@
     "FIT": "stage",
     "LONGBENCH": "1",
     "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
-    "CAP_LONG": "25000"
+    "CAP_LONG": "25000",
+    "EXPECT_COMMIT": ""
    }
   },
   {
@@ -143,7 +144,8 @@
     "FIT": "stage",
     "LONGBENCH": "1",
     "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
-    "CAP_LONG": "25000"
+    "CAP_LONG": "25000",
+    "EXPECT_COMMIT": ""
    },
    "setup": true
   },
@@ -160,7 +162,8 @@
     "FIT": "stage",
     "LONGBENCH": "1",
     "ARMS": "E2,E2S,E1b,E3S,A12,A16,A20",
-    "CAP_LONG": "25000"
+    "CAP_LONG": "25000",
+    "EXPECT_COMMIT": ""
    }
   }
  ]

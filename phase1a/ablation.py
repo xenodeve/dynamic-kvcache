@@ -704,7 +704,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         clock.lap(name)
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
-    summary = dict(pool=row['pool'], id=row['id'], window_start=ws, window_end=we,
+    summary = dict(pool=row['pool'], id=row['id'], **({'half': row['half']} if 'half' in row else {}),
+                   window_start=ws, window_end=we,
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
@@ -1005,7 +1006,7 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and any('E2S' in r['kl_mean'] for r in rows):     # #121's held-out reading (E2S is its)
+    if rep['pool'] == longctx.POOL and any(r.get('half') == 'heldout' or 'E2S' in r['kl_mean'] for r in rows):   # #121
         rep['verdict_121'] = verdict_121(rows, ring or {}, io or {})
     elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
         if not any('A12' in r['kl_mean'] for r in rows):                                     # every rule reads vs A12
@@ -1192,11 +1193,14 @@ def verdict_121(rows, ring, io=None):
     - reported, never gated: the I/O columns (_io_cols), and h = median (KL(A12) - KL(E2S)) / KL(A12) per bin; b needs A19,
       which is not an arm of #121, so it is not computed."""
     io = io or {}
-    wrong = [r['id'] for r in rows if half_of(r['id']) != 'heldout']
+    wrong = [r['id'] for r in rows if half_of(r['id']) != 'heldout' or r.get('half') != 'heldout']
     if wrong:
-        raise ValueError(f'#121 readout: rows whose id is not of the held-out half: {wrong[:5]}')
-    if not any('A12' in r['kl_mean'] for r in rows):
-        raise ValueError('#121 readout: no row ran A12, the design under test')
+        raise ValueError(f'#121 readout: rows not of the held-out half (by id hash or by their recorded half): {wrong[:5]}')
+    lacking = {r['id']: [a for a in ARMS_121 if a not in r['kl_mean']] for r in rows}
+    lacking = {q: a for q, a in lacking.items() if a}
+    if lacking:
+        raise ValueError(f'#121 readout: held-out rows without an arm #121 requires ({ARMS_121}): '
+                         f'{dict(list(lacking.items())[:5])}')
     for a, c in RING_C_121.items():
         if any(a in r['kl_mean'] for r in rows) and ring_c_of(rows, a) != c:
             raise ValueError(f'#121 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')

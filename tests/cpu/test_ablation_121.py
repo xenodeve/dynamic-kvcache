@@ -206,12 +206,22 @@ def _summ(qid, kl, T, nvme=None, vram=None, rc=None, half='heldout'):
         pool='longbench2', id=qid, half=half, window_start=T - 512, window_end=T, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
         a3_share=None, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True), harness_commit='abc',
         card='A100', build='4B bf16 · HF transformers · A100', vram_frac={a: 0.25 for a in kl},
-        vram_frac_128k={a: 0.25 for a in kl}, vram_frac_cache={'A12': {str(c): 0.25 for c in schema.CACHE_C}},
-        vram_frac_cache_128k={'A12': {str(c): 0.25 for c in schema.CACHE_C}}, ram_frac={a: 0.0 for a in kl},
+        vram_frac_128k={a: 0.25 for a in kl}, vram_frac_cache=_per(kl, schema.SEL_ARMS, cache),
+        vram_frac_cache_128k=_per(kl, schema.SEL_ARMS, cache), ram_frac={a: 0.0 for a in kl},
         mem_total={a: 0.5 for a in kl}, ssd_frac={a: 0.3 for a in kl},
         mem_total_nvme={a: (nvme or {}).get(a, 0.25) for a in kl},
-        vram_frac_ring={a: (vram or {}).get(a, 0.24) for a in ('A12', 'A16', 'A20')},
-        ring_c=dict(rc or ablation.RING_C_121), **{k: 1.0 for a in ('A12', 'A16', 'A20') for k in schema.churn_keys(a)}))
+        vram_frac_ring=_per(kl, schema.RING_ARMS, lambda a: (vram or {}).get(a, 0.24)),
+        ring_c=_per(kl, schema.RING_ARMS, lambda a: {**ablation.RING_C, **(rc or ablation.RING_C_121)}[a]),
+        **{k: 1.0 for a in kl if a in schema.CHURN_ARMS for k in schema.churn_keys(a)}))
+
+
+def _per(kl, arms, f):
+    """{arm: f(arm)} for the arms of `arms` that ran (the schema's key sets follow the arms of the row)."""
+    return {a: f(a) for a in kl if a in arms}
+
+
+def cache(a):
+    return {str(c): 0.25 for c in schema.CACHE_C}
 
 
 def _rows121(kl=None, n_dec=9, n_ctx=9, ids=HELD, **kw):

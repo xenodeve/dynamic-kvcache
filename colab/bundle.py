@@ -128,6 +128,20 @@ def resume_plan(plan, pulled, local):
     return new
 
 
+def pin(plan, commit):
+    """#121: a copy of a held-out plan with EXPECT_COMMIT = `commit` (40 hex, the harness commit `pack` will upload) in every
+    stage; vm.sh's expect_commit refuses any other upload before a held-out stage does anything. Refuses a plan that does
+    not carry EXPECT_COMMIT (no development plan is pinned)."""
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise SystemExit(f'pin: {commit!r} is not a full 40-hex commit')
+    if not plan['stages'] or not all('EXPECT_COMMIT' in s['env'] for s in plan['stages']):
+        raise SystemExit('pin: this plan carries no EXPECT_COMMIT in its stages: only the held-out (#121) plans are pinned')
+    new = json.loads(json.dumps(plan))
+    for s in new['stages']:
+        s['env']['EXPECT_COMMIT'] = commit
+    return new
+
+
 def restore(packs, out):
     """Unpack each resume pack into OUT (its arcnames are `<stage>/...`). A pack taken while a stage ran may end inside a
     jsonl's last line: generate.read_records drops that line (its batch is generated again)."""
@@ -529,6 +543,10 @@ def main(argv=None):
     p.add_argument('--pulled', required=True, nargs='+', help="every earlier session's pull folder, oldest first")
     p.add_argument('--local', required=True)
     p.add_argument('--write', required=True)
+    p = sub.add_parser('pin', help='PC: a copy of a held-out plan pinned to one harness commit (EXPECT_COMMIT)')
+    p.add_argument('--plan', required=True)
+    p.add_argument('--commit', required=True, help='the full commit pack uploads (git rev-parse HEAD)')
+    p.add_argument('--write', required=True)
     p = sub.add_parser('card-match', help='VM: exit 0 when the plan card is a whole part of the GPU name')
     p.add_argument('name')
     p.add_argument('card')
@@ -572,6 +590,10 @@ def main(argv=None):
         new = resume_plan(json.loads(Path(a.plan).read_text(encoding='utf-8')), a.pulled, a.local)
         Path(a.write).write_text(json.dumps(new, indent=1) + '\n', encoding='utf-8')
         print('\n'.join(f'upload {r}' for _, r in new['uploads'] if 'resume-' in r) or 'no pack to resume from')
+    elif a.cmd == 'pin':
+        new = pin(json.loads(Path(a.plan).read_text(encoding='utf-8')), a.commit)
+        Path(a.write).write_text(json.dumps(new, indent=1) + '\n', encoding='utf-8')
+        print(f'pinned {len(new["stages"])} stages to {a.commit}')
     elif a.cmd == 'card-match':
         ok = card_matches(a.name, a.card)
         print(f"the card '{a.name}' {'is' if ok else 'is not'} the plan's {a.card}")

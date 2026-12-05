@@ -122,7 +122,10 @@ def validate_ablation(rec):
     km = rec.get('kl_mean') if isinstance(rec, dict) else None
     churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
     rc = {'ring_c': (dict,)} if isinstance(rec, dict) and 'ring_c' in rec else {}   # #121; a #113 row has none (RING_C)
-    _check(rec, {**ABLATION, **churn, **rc}, 'ablation summary')
+    hf = {'half': (str,)} if isinstance(rec, dict) and 'half' in rec else {}        # #121; a row before it has none (dev)
+    _check(rec, {**ABLATION, **churn, **rc, **hf}, 'ablation summary')
+    if hf and rec['half'] not in ('dev', 'heldout'):
+        raise ValueError(f"ablation summary: half {rec['half']!r} is not 'dev' or 'heldout'")
     arms = set(rec['kl_mean'])
     if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms \
             or set(rec['vram_frac_128k']) != arms:

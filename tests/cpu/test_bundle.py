@@ -1513,7 +1513,8 @@ def test_the_readme_gives_the_121_run_commands_and_its_budget():
     sec = text[text.index('## #121'):].replace(' \\\n  ', ' ')
     for plan in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json', 'plan-long-121.json'):
         assert plan in sec, plan
-    assert ('resume-plan --plan colab/plan-long-121.json --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 '
+    assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-121-pinned.json '
+            '--pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 '
             'C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1') in sec
     assert 'verdict_121' in sec and '615' in sec and 'seconds=' in sec and 'chosen on dev rows already seen' in sec
 

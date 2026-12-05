@@ -83,6 +83,16 @@ commit_once() {   # #99: a stage records its harness commit at its first run; a 
   [ "$rec" = "$COMMIT" ] || { echo "$STAGE started at $rec, this upload is $COMMIT: refusing (one stage, one commit)"; exit 1; }
   echo "harness commit $COMMIT: MATCH $STAGE's record"
 }
+expect_commit() {   # #121: a held-out stage runs only at the commit its plan was pinned to (bundle.py pin), before anything
+  [ -n "${EXPECT_COMMIT:-}" ] || { echo "$STAGE: EXPECT_COMMIT is unset or empty: pin the plan first (bundle.py pin); refusing"; exit 1; }
+  [ "$EXPECT_COMMIT" = "$COMMIT" ] || { echo "$STAGE: pinned to $EXPECT_COMMIT, this upload is $COMMIT: refusing"; exit 1; }
+  echo "harness commit $COMMIT: MATCH the pinned EXPECT_COMMIT"
+}
+same_commit_if_ran() {   # #121: as same_commit_as, for each stage whose COMMIT is here (restored); one not here is skipped
+  local s
+  for s in "$@"; do [ -e $OUT/$s/COMMIT ] && same_commit_as $s; done
+  return 0
+}
 same_commit_as() {   # #121: a held-out stage runs at the harness commit its held-out inputs were made at (one frozen read)
   local s rec
   for s in "$@"; do
@@ -407,7 +417,10 @@ ablation-113)   # #113: the registered long rows (#108's census gate_ids), resum
 gen-long-118-ho)   # #121: #108's gen-long-118 on LongBench v2's held-out half, the one registration that reads it; its own
   # session (plan-long-gen-118-ho.json), resumed as #108's; its commit recorded, so the census and ablation run at it
   CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan (25000, as #108)}
-  need setup; restored; rm -f $O/gen-long-118-ho.ok; vram_on
+  expect_commit
+  need setup; restored; rm -f $O/gen-long-118-ho.ok
+  same_commit_if_ran gen-long-72-ho
+  vram_on
   kernels_rec
   commit_once
   run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
@@ -416,7 +429,10 @@ gen-long-118-ho)   # #121: #108's gen-long-118 on LongBench v2's held-out half, 
   ok ;;
 gen-long-72-ho)   # #121: #108's gen-long-72 on the held-out half; plan-long-gen-72-ho.json, as gen-long-118-ho
   CAP_LONG=${CAP_LONG:?is required and has no default: set it in the plan (25000, as #108)}
-  need setup; restored; rm -f $O/gen-long-72-ho.ok; vram_on
+  expect_commit
+  need setup; restored; rm -f $O/gen-long-72-ho.ok
+  same_commit_if_ran gen-long-118-ho
+  vram_on
   kernels_rec
   commit_once
   run $O/gen.log $LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG \
@@ -425,6 +441,7 @@ gen-long-72-ho)   # #121: #108's gen-long-72 on the held-out half; plan-long-gen
   ok ;;
 census-long-ho)   # #121: the held-out long census (CPU), #108's rules (the gate, the bins, 9 gated rows per bin), at the
   # generations' commit; both targets' packs restored by setup (plan-long-121.json)
+  expect_commit
   need gen-long-118-ho gen-long-72-ho; restored; rm -f $O/census-long-ho.ok
   same_commit_as gen-long-118-ho gen-long-72-ho
   commit_once
@@ -433,6 +450,7 @@ census-long-ho)   # #121: the held-out long census (CPU), #108's rules (the gate
   ok ;;
 ablation-121-smoke)   # #121: the prefill check first (as #108's smoke), then E1 and the plan's ARMS on the longest held-out
   # registered row: its peak and each arm's seconds. A16 at C = 64, A12 and A20 at 48 (#121's registration)
+  expect_commit
   need setup census-long-ho; restored; rm -f $O/ablation-121-smoke.ok; vram_on
   kernels_rec
   same_commit_as census-long-ho
@@ -443,6 +461,7 @@ ablation-121-smoke)   # #121: the prefill check first (as #108's smoke), then E1
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 ablation-121)   # #121: the held-out registered rows (up to 9 per bin), resumable row by row; then #121's readout (verdict_121)
+  expect_commit
   need ablation-121-smoke; restored; rm -f $O/ablation-121.ok; vram_on
   kernels_rec
   same_commit_as census-long-ho

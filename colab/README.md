@@ -726,8 +726,12 @@ pool's held-out half.
 - The held-out stages (`gen-long-118-ho`, `gen-long-72-ho`, `census-long-ho`, `ablation-121-smoke`, `ablation-121`) are named
   apart from #108's and #113's, so no `.ok`, `COMMIT` or pack is shared with a development stage. No other stage carries
   `--heldout-issue` (`test_only_121s_stages_touch_the_long_pools_held_out_half`).
-- One commit: each generation records its harness commit, and `census-long-ho` and both ablation stages refuse an upload at
-  another commit (`same_commit_as`). Held-out is read once, at one commit.
+- One commit, refused before any model loads:
+  - Every held-out plan carries `EXPECT_COMMIT`, empty in the repo. `bundle.py pin` writes a copy with the commit `pack`
+    uploads. The first command of every held-out stage is `expect_commit`, which refuses an empty `EXPECT_COMMIT` or an
+    upload at another commit. So the two generation sessions, run apart on two VMs, cannot run at two commits.
+  - Each generation also matches the other's recorded `COMMIT` when that stage's pack is here (`same_commit_if_ran`).
+    `census-long-ho` and both ablation stages match the generations' and the census's records (`same_commit_as`).
 
 **The arms** (`ARMS=E2,E2S,E1b,E3S,A12,A16,A20`, E1 the reference):
 - **E2S**: E2 (dense q8_0) with the sink and the W_recent tail in bf16, as E3S is to E3.
@@ -750,8 +754,10 @@ or at a ring C other than #121's):
     and its NVMe-tier `mem_total` <= 0.60. Its 4 KiB I/O beside A12's is printed.
   - S2: A20 is non-inferior when its median KL / A12 <= 1.10 and the one-sided sign test of A12 beating A20 has p >= 0.05.
 - **Reported, never gated:** io_bytes_per_token (and at 4 KiB), p95 / p99 per bin, the RAM-cache table (R = 80 / 144 / 208,
-  exclusive and inclusive), and h = median (KL(A12) - KL(E2S)) / KL(A12) per bin. b needs A19, which is not a #121 arm, so
-  it is not computed.
+  exclusive and inclusive), and h = median (KL(A12) - KL(E2S)) / KL(A12) per bin.
+- **A deviation from the issue: b is not computed.** #121 asks for h and b against E2S. b = median (KL(A12) - KL(A19)) /
+  (KL(A12) - KL(E2S)) needs A19 (3x the refine budget), which is not one of #121's arms. The readout prints h and says so for
+  b (`verdict_121`'s `diagnostics`).
 
 **The plans**, each one A100 session through the colab80 stand-in. The two generation plans can run at once on two accounts:
 - `plan-long-gen-118-ho.json`: preflight, setup, `gen-long-118-ho`.
@@ -761,29 +767,38 @@ or at a ring C other than #121's):
 
 ```sh
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+# 0. pin all three plans to the commit just packed (a clean HEAD; pack refuses a dirty harness)
+C=$(git rev-parse HEAD)
+uv run python colab/bundle.py pin --plan colab/plan-long-gen-118-ho.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-long-gen-118-ho-pinned.json
+uv run python colab/bundle.py pin --plan colab/plan-long-gen-72-ho.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-long-gen-72-ho-pinned.json
+uv run python colab/bundle.py pin --plan colab/plan-long-121.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-long-121-pinned.json
 # 1. each target in its own session, in parallel (each plan's "local": run-long-gen-118-ho-1, run-long-gen-72-ho-1)
-python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-gen-118-ho.json \
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-long-gen-118-ho-pinned.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
-python D:/Github/mip-research/scripts/colab/session_driver.py colab/plan-long-gen-72-ho.json \
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-long-gen-72-ho-pinned.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
-# 2. a target cut before 9 gated rows landed in its bin: its plan again, from its own earlier pulls (oldest first)
-uv run python colab/bundle.py resume-plan --plan colab/plan-long-gen-118-ho.json \
+# 2. a target cut before 9 gated rows landed in its bin: its pinned plan again, from its own earlier pulls (oldest first)
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-gen-118-ho-pinned.json \
   --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-gen-118-ho-2.json
 # 3. both targets finished: the held-out census and the ablation, from both held-out generation pulls only
-uv run python colab/bundle.py resume-plan --plan colab/plan-long-121.json \
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-121-pinned.json \
   --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-121-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-121-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-121-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
-# 4. a session cut inside ablation-121: the same plan again, its own pull added last (rows written are kept)
-uv run python colab/bundle.py resume-plan --plan colab/plan-long-121.json \
+# 4. a session cut inside ablation-121: the same pinned plan again, its own pull added last (rows written are kept)
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-121-pinned.json \
   --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1 \
   C:/Strata-exp/dkv-p1a/run-long-121-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-121-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-121-2.json
 ```
 
-All harness changes must be committed before step 1: every held-out stage runs at the commit the generations recorded.
+All harness changes must be committed before step 0. A plan run unpinned, or pinned to another commit than the upload,
+stops at its first held-out stage before anything loads. `resume-plan` keeps the pin of the plan it copies.
 
 **A100 estimate**, from #113's run-t1131d (measured, `  <arm> seconds=` per arm). There a decision row took about 615 s
 (604-624 s) for 10 decodes, and a context row 506-522 s. Per arm on a decision row: prefill 27-29 s, E1 31, E1b 31, E2 37,
