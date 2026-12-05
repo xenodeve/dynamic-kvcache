@@ -3,6 +3,7 @@ NVMe), its predictors, metrics, the mem_total sweep and the development-only row
 remaining critical-path misses with #126's reader (a fake backend here), A16 read coalescing, and the registered rule."""
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -90,10 +91,12 @@ def test_prefetch_reads_per_token_respect_the_cap():
     assert res['prefetch_reads'].max() <= 5 and res['prefetch_reads'].sum() > 0
 
 
-def test_the_cap_is_one_step_of_nvme_bandwidth_in_the_arms_read_units():
-    assert hw.CAP_BYTES == round(T_STEP * hw.PREFETCH_BW)
-    assert hw.cap_units('A16') == hw.CAP_BYTES // nr.ARMS['A16']['unit_bytes']
-    assert hw.cap_units('A12') == hw.CAP_BYTES // 139_264
+def test_the_cap_is_one_step_of_what_the_reader_delivers_in_reads_or_bytes():
+    # #126: about 26k reads/s on one thread (A16's plateau) and about 1.5 GB/s (A12): A16 is bound by reads, not bytes
+    for arm in hw.ARMS:
+        ub = nr.ARMS[arm]['unit_bytes']
+        assert hw.cap_units(arm) == int(T_STEP * min(hw.READ_RATE, hw.PREFETCH_BW / ub))
+    assert hw.cap_units('A16') == 317 and hw.cap_units('A12') == 131
 
 
 def test_metrics_precision_recall_and_prefetch_bytes():
@@ -220,7 +223,7 @@ def test_stage_2_times_only_the_critical_misses_and_sends_prefetches_to_the_back
     rows = [dict(id='r', T=125_000, sel=_sel(steps=40, m=32, ids=2000, seed=5))]
     cfg = dict(arm='A12', ram_pages=80, split=0.5, predictors=('cross', 'temporal', 'heavy'))
     io = FakeIO()
-    r = hw.replay_config(io, cfg, rows, tmp_path, q_fg=4, repeats=3, step_every=8)
+    r = hw.replay_config(io, cfg, rows, tmp_path, q_fg=4, repeats=3, step_every=8, pace=0)
     assert r['repeats'] == 3 and set(r['spread']) == {'token_p50', 'token_p95'} and r['cold']['n_tokens'] == 1
     assert r['n_tokens'] == len(nr.sampled_steps(40, 8))
     steps = nr.sampled_steps(40, 8)
@@ -232,6 +235,15 @@ def test_stage_2_times_only_the_critical_misses_and_sends_prefetches_to_the_back
     assert io.removed == io.created and io.bg
 
 
+def test_each_token_is_paced_to_one_decode_step_so_the_background_gets_a_steps_time(tmp_path):
+    rows = [dict(id='r', T=125_000, sel=_sel(steps=40, m=32, ids=2000, seed=5))]
+    cfg = dict(arm='A12', ram_pages=80, split=0.5, predictors=('cross',))
+    t0 = time.perf_counter()
+    r = hw.replay_config(FakeIO(), cfg, rows, tmp_path, q_fg=4, repeats=3, step_every=8, pace=0.02)
+    assert time.perf_counter() - t0 >= (3 * r['n_tokens'] + 1) * 0.02 * 0.95
+    assert hw.PACE == T_STEP
+
+
 def test_the_registered_rule_reads_a16s_smallest_mem_total_at_p95_within_12_2_ms():
     res = {'A16': [dict(mem_total=0.40, token_ms=dict(p95=13.0), coalesce=False),
                    dict(mem_total=0.45, token_ms=dict(p95=11.0), coalesce=False),
@@ -240,9 +252,28 @@ def test_the_registered_rule_reads_a16s_smallest_mem_total_at_p95_within_12_2_ms
            'A12': [dict(mem_total=0.30, token_ms=dict(p95=2.0), coalesce=False)]}
     r = hw.rule(res)
     assert r['met'] and r['choice']['mem_total'] == 0.30 and r['choice']['coalesce']
+    res['A16'][2]['prefetch_dropped'] = 5                               # a dropped prefetch was a Warm hit the sim assumed
+    r = hw.rule(res)
+    assert r['met'] and r['choice']['mem_total'] == 0.45
     r = hw.rule({'A16': [dict(mem_total=0.5, token_ms=dict(p95=20.0), coalesce=False)], **{k: v for k, v in res.items()
                                                                                          if k != 'A16'}})
     assert not r['met'] and 'fallback' in r['line'] and 'A12' in r['line']
+
+
+def test_the_stage_2_cli_replays_the_curve_and_a16s_hot_only_anchors(tmp_path):
+    dev = _ids('dev', 2)
+    _write_rows(tmp_path / 'r', dev, arms=('A12', 'A20', 'A16'), steps=20, m=None)
+    out = tmp_path / 'out'
+    assert hw.main(['sweep', '--rows', str(tmp_path / 'r'), '--out', str(out), '--workers', '1', '--levels', '0,32,80']) == 0
+    io = FakeIO()
+    assert hw.main(['replay', '--stage1', str(out / 'stage1.json'), '--rows', str(tmp_path / 'r'), '--out', str(out),
+                    '--step-every', '8', '--pace', '0'], io=io) == 0
+    res = json.loads((out / 'stage2.json').read_text(encoding='utf-8'))
+    a16 = [r for r in res['runs'] if r['arm'] == 'A16']
+    anchors = {(r['ram_pages'], r['coalesce']) for r in a16 if r['anchor']}
+    assert anchors == {(lv, c) for lv in (0, 32, 80) for c in (False, True)}
+    assert all(r['split'] == 0 and r['predictors'] == [] for r in a16 if r['anchor'])
+    assert 'Hot-only' in (out / 'stage2.md').read_text(encoding='utf-8') and 'rule' in res
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows unbuffered I/O')
