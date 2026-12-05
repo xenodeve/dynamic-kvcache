@@ -270,18 +270,80 @@ def test_each_token_is_paced_to_one_decode_step_so_the_background_gets_a_steps_t
 
 def test_the_registered_rule_reads_a16s_smallest_mem_total_at_p95_within_12_2_ms():
     res = {'A16': [dict(mem_total=0.40, token_ms=dict(p95=13.0), coalesce=False),
+                   dict(mem_total=0.40, token_ms=dict(p95=11.5), coalesce=True),     # a level passes if one config does
                    dict(mem_total=0.45, token_ms=dict(p95=11.0), coalesce=False),
                    dict(mem_total=0.30, token_ms=dict(p95=12.0), coalesce=True),
                    dict(mem_total=0.62, token_ms=dict(p95=1.0), coalesce=False)],
            'A12': [dict(mem_total=0.30, token_ms=dict(p95=2.0), coalesce=False)]}
     r = hw.rule(res)
     assert r['met'] and r['choice']['mem_total'] == 0.30 and r['choice']['coalesce']
-    res['A16'][2]['prefetch_dropped'] = 5                               # a dropped prefetch was a Warm hit the sim assumed
+    res['A16'][3]['prefetch_dropped'] = 5                               # a dropped prefetch was a Warm hit the sim assumed
     r = hw.rule(res)
-    assert r['met'] and r['choice']['mem_total'] == 0.45
+    assert r['met'] and r['choice']['mem_total'] == 0.40
     r = hw.rule({'A16': [dict(mem_total=0.5, token_ms=dict(p95=20.0), coalesce=False)], **{k: v for k, v in res.items()
                                                                                          if k != 'A16'}})
     assert not r['met'] and 'fallback' in r['line'] and 'A12' in r['line']
+
+
+def _run(mem, p95, **kw):
+    return dict(mem_total=mem, token_ms=dict(p95=p95), coalesce=False, **kw)
+
+
+def test_amendment_2_a_pick_must_be_monotone_in_size_or_the_rule_is_unresolved():
+    r = hw.rule({'A16': [_run(0.258, 12.05), _run(0.270, 15.3), _run(0.291, 9.3)]})
+    assert not r['met'] and r['unresolved'] and r['choice'] is None and 'fallback' not in r['line']
+    assert 'unresolved between 0.2580 and 0.2910' in r['line'] and r['bound']['mem_total'] == 0.291
+    assert 'post-hoc' in r['line']
+    r = hw.rule({'A16': [_run(0.258, 12.5), _run(0.270, 12.1), _run(0.291, 9.3)]})
+    assert r['met'] and not r['unresolved'] and r['choice']['mem_total'] == 0.270
+    text = hw.stage2_table([], hw.rule({'A16': [_run(0.258, 12.05), _run(0.270, 15.3), _run(0.291, 9.3)]}))
+    assert 'unresolved' in text and 'meets the rule' not in text
+
+
+def test_the_stage_2_table_lists_hot_only_per_level_and_never_names_a_smallest_one():
+    runs = [dict(_run(m, p, anchor=True), arm='A16', ram_pages=lv, split=0, predictors=[], coalesce=False,
+                 spread=dict(token_p50=[1, 2], token_p95=[p, p]), cold=dict(token_ms=dict(p50=1, p95=2, p99=3)),
+                 prefetch_reads_done=0, prefetch_dropped=0)
+            for m, p, lv in ((0.258, 12.0, 32), (0.270, 15.0, 80))]
+    for r in runs:
+        r['token_ms'].update(p50=1.0, p99=20.0)
+    text = hw.stage2_table(runs, hw.rule({'A16': runs}))
+    assert 'smallest mem_total' not in text.split('## The registered rule')[1].split('\n', 2)[2]
+    assert 'Hot-only best p95 per level: 32: 12.00, 80: 15.00' in text
+
+
+def test_interleaved_repeats_go_round_robin_over_the_configs(tmp_path):
+    rows = [dict(id='r', T=125_000, sel=_sel(steps=40, m=32, ids=2000, seed=5))]
+    cfgs = [dict(arm='A12', ram_pages=80, split=0, predictors=(), coalesce=False, bg='thread'),
+            dict(arm='A12', ram_pages=80, split=0.5, predictors=('cross',), coalesce=False, bg='thread')]
+    io = FakeIO()
+    runs, order = hw.replay_interleaved(io, cfgs, rows, tmp_path, repeats=3, step_every=8, pace=0, log=lambda *_: None)
+    assert order == [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)]
+    assert [r['repeats'] for r in runs] == [3, 3] and all(len(r['runs']) == 3 for r in runs)
+    assert runs[1]['bg'] == 'thread' and runs[0]['anchor'] and not runs[1]['anchor'] and io.removed == io.created
+
+
+def test_bg_both_runs_each_cross_config_in_a_thread_and_in_a_process_and_hot_only_once():
+    cfgs = [dict(arm='A16', ram_pages=80, split=0, predictors=()), dict(arm='A16', ram_pages=80, split=0.25,
+                                                                        predictors=('cross',))]
+    out = hw.expand(cfgs, coalesce=(False, True), bg='both')
+    assert [(c['predictors'], c['coalesce'], c['bg']) for c in out] == [
+        ((), False, 'thread'), ((), True, 'thread'),
+        (('cross',), False, 'thread'), (('cross',), True, 'thread'), (('cross',), False, 'process'),
+        (('cross',), True, 'process')]
+
+
+def test_the_replay_cli_interleaves_on_request(tmp_path):
+    dev = _ids('dev', 2)
+    _write_rows(tmp_path / 'r', dev, arms=('A12', 'A20', 'A16'), steps=20, m=None)
+    out = tmp_path / 'out'
+    assert hw.main(['sweep', '--rows', str(tmp_path / 'r'), '--out', str(out), '--workers', '1', '--levels', '0,32,80']) == 0
+    assert hw.main(['replay', '--stage1', str(out / 'stage1.json'), '--rows', str(tmp_path / 'r'), '--out', str(out),
+                    '--step-every', '8', '--pace', '0', '--levels', '32,80', '--arms', 'A16', '--interleave', '5',
+                    '--tag', 'rr'], io=FakeIO()) == 0
+    res = json.loads((out / 'stage2-rr.json').read_text(encoding='utf-8'))
+    assert res['meta']['interleave'] == 5 and all(r['repeats'] == 5 for r in res['runs'])
+    assert res['order'][:2] == [[0, 0], [1, 0]] and len(res['order']) == 5 * len(res['runs'])
 
 
 def test_the_stage_2_cli_replays_the_curve_and_a16s_hot_only_anchors(tmp_path):
