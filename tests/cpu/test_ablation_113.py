@@ -610,3 +610,9 @@ def test_the_ram_cache_holds_r_pages_exclusive_or_48_plus_r_inclusive():
         assert ablation.ram_cache_bytes('A12', R, 'inclusive') == (48 + R) * 139_264 * 8
         assert ablation.ram_cache_bytes('A20', R, 'exclusive') == R * 81_920 * 8
         assert ablation.ram_cache_bytes('A20', R, 'inclusive') == (48 + R) * 81_920 * 8
+
+
+def test_a_113_report_without_a12_is_refused():
+    rows = _rows(arms_=('E2', 'E1b', 'A15'))
+    with pytest.raises(ValueError, match='A12'):
+        ablation.build_report(rows, {}, None, {})

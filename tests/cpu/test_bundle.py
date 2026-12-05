@@ -1343,8 +1343,8 @@ def test_setup_asserts_longbench_only_when_the_plan_sets_it():
     ('plan-long-gen-72.json', dict(preflight=5, setup=60, **{'gen-long-72': 165}), 240, 52.4),
     ('plan-long-abl.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-long-smoke': 20,
                                                           'ablation-long': 120}), 220, 48.04),
-    ('plan-long-113.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-113-smoke': 20,
-                                                          'ablation-113': 140}), 240, 52.4)])
+    ('plan-long-113.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-113-smoke': 15,
+                                                          'ablation-113': 145}), 240, 52.4)])
 def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes, cu):
     plan = _plan(name)
     assert {s['name']: s['budget_min'] for s in plan['stages']} == budgets
