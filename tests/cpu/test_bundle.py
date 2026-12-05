@@ -36,13 +36,19 @@ LONG_GEN_118, LONG_GEN_72 = HEAD[:2] + ('gen-long-118',), HEAD[:2] + ('gen-long-
 LONG_ABL_STAGES = HEAD[:2] + ('census-long', 'ablation-long-smoke', 'ablation-long')
 # #113: the same census (restored), then its own smoke and run, named apart from #108's so no .ok or COMMIT is shared
 LONG_113_STAGES = HEAD[:2] + ('census-long', 'ablation-113-smoke', 'ablation-113')
+# #121: the held-out half, each target in a session of its own as #108's, then the census and the ablation in one session;
+# every stage named apart from #108's and #113's, so no .ok, COMMIT or pack is shared with a development stage
+HO_GEN_118, HO_GEN_72 = HEAD[:2] + ('gen-long-118-ho',), HEAD[:2] + ('gen-long-72-ho',)
+LONG_121_STAGES = HEAD[:2] + ('census-long-ho', 'ablation-121-smoke', 'ablation-121')
+HO_STAGES = ('gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho', 'ablation-121-smoke', 'ablation-121')
 STAGES = (A100_STAGES + L4_STAGES[len(HEAD):] + ABL_STAGES[2:] + LONG_PILOT_STAGES[2:] + LONG_GEN_118[2:] + LONG_GEN_72[2:]
-          + LONG_ABL_STAGES[2:] + LONG_113_STAGES[3:])
+          + LONG_ABL_STAGES[2:] + LONG_113_STAGES[3:] + HO_STAGES)
 # #91 review: the L4 smoke runs alone first, so its long-trace replay peak is read before any A100 time is spent
 PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3],
          'plan-ablation.json': ABL_STAGES, 'plan-long-pilot.json': LONG_PILOT_STAGES,
          'plan-long-gen-118.json': LONG_GEN_118, 'plan-long-gen-72.json': LONG_GEN_72, 'plan-long-abl.json': LONG_ABL_STAGES,
-         'plan-long-113.json': LONG_113_STAGES}
+         'plan-long-113.json': LONG_113_STAGES, 'plan-long-gen-118-ho.json': HO_GEN_118,
+         'plan-long-gen-72-ho.json': HO_GEN_72, 'plan-long-121.json': LONG_121_STAGES}
 # #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
 # reversed); a dev-read STOP still blocks the held-out replay.
 NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
@@ -53,7 +59,9 @@ NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-d
          'gen-long-pilot': {'setup'}, 'gen-long-118': {'setup'}, 'gen-long-72': {'setup'},
          'census-long': {'gen-long-118', 'gen-long-72'},
          'ablation-long-smoke': {'setup', 'census-long'}, 'ablation-long': {'ablation-long-smoke'},
-         'ablation-113-smoke': {'setup', 'census-long'}, 'ablation-113': {'ablation-113-smoke'}}
+         'ablation-113-smoke': {'setup', 'census-long'}, 'ablation-113': {'ablation-113-smoke'},
+         'gen-long-118-ho': {'setup'}, 'gen-long-72-ho': {'setup'}, 'census-long-ho': {'gen-long-118-ho', 'gen-long-72-ho'},
+         'ablation-121-smoke': {'setup', 'census-long-ho'}, 'ablation-121': {'ablation-121-smoke'}}
 
 
 def _git(cwd, *args):
@@ -143,6 +151,7 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
 # #108: batch 6 at 118K prompt tokens (generate.cont_batch_fits allows 8 on 80 GiB; 6 leaves the DeltaNet states and the
 # allocator slack room); LONGBENCH makes setup assert LongBench v2; ARMS is read by the two ablation-long stages only
 LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='stage', LONGBENCH='1', ARMS='E3S,E1b,A12')
+ARMS_121 = 'E2,E2S,E1b,E3S,A12,A16,A20'
 
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
@@ -151,8 +160,12 @@ LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='s
     ('plan-l4-smoke.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     *((name, 'A100', {**LONG_ENV, **({'CAP_LONG': '25000'} if name.startswith('plan-long-gen') else {})}, 13.1)
-      for name in PLANS if name.startswith('plan-long') and name != 'plan-long-113.json'),
-    ('plan-long-113.json', 'A100', {**LONG_ENV, 'ARMS': 'E2,E1b,A12,A15,A16,A17,A18,A19,A20'}, 13.1)])
+      for name in PLANS if name.startswith('plan-long') and name != 'plan-long-113.json' and 'ho' not in name
+      and '121' not in name),
+    ('plan-long-113.json', 'A100', {**LONG_ENV, 'ARMS': 'E2,E1b,A12,A15,A16,A17,A18,A19,A20'}, 13.1),
+    *((name, 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'CAP_LONG': '25000'}, 13.1)
+      for name in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json')),
+    ('plan-long-121.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_121}, 13.1)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -294,7 +307,8 @@ def test_resumable_stages_follow_the_stage_order():
     assert B.RESUMABLE == ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout', 'census-heldout', 'replay-dev',
                            'dev-read', 'replay-heldout', 'report', 'reread', 'ablation-smoke', 'ablation', 'gen-long-pilot',
                            'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke', 'ablation-long',
-                           'ablation-113-smoke', 'ablation-113')
+                           'ablation-113-smoke', 'ablation-113', 'gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho',
+                           'ablation-121-smoke', 'ablation-121')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
@@ -1301,9 +1315,10 @@ def test_gen_long_refuses_an_unset_or_empty_cap_long_before_anything_runs(stage)
     body = [ln.strip() for ln in _branch(stage).splitlines() if ln.strip() and not ln.strip().startswith('#')]
     assert body[0].startswith('CAP_LONG=${CAP_LONG:?')                  # ':?' refuses unset and empty alike, exit 1
     assert '--cap-long $CAP_LONG' in _joined(stage)
-    for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json'):      # PR 2: 25,000 from the pilot (#108 readout)
+    for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json',      # PR 2: 25,000 from the pilot (#108 readout)
+                 'plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json'):   # #121: #108's cap
         assert all(s['env'].get('CAP_LONG') == '25000' for s in _plan(name)['stages'])
-    for name in ('plan-long-pilot.json', 'plan-long-abl.json', 'plan-long-113.json'):
+    for name in ('plan-long-pilot.json', 'plan-long-abl.json', 'plan-long-113.json', 'plan-long-121.json'):
         assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])
 
 
@@ -1344,7 +1359,11 @@ def test_setup_asserts_longbench_only_when_the_plan_sets_it():
     ('plan-long-abl.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-long-smoke': 20,
                                                           'ablation-long': 120}), 220, 48.04),
     ('plan-long-113.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-113-smoke': 15,
-                                                          'ablation-113': 145}), 240, 52.4)])
+                                                          'ablation-113': 145}), 240, 52.4),
+    ('plan-long-gen-118-ho.json', dict(preflight=5, setup=60, **{'gen-long-118-ho': 165}), 240, 52.4),
+    ('plan-long-gen-72-ho.json', dict(preflight=5, setup=60, **{'gen-long-72-ho': 165}), 240, 52.4),
+    ('plan-long-121.json', dict(preflight=5, setup=60, **{'census-long-ho': 5, 'ablation-121-smoke': 15,
+                                                          'ablation-121': 145}), 240, 52.4)])
 def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes, cu):
     plan = _plan(name)
     assert {s['name']: s['budget_min'] for s in plan['stages']} == budgets
@@ -1353,8 +1372,8 @@ def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes,
 
 def test_every_long_plan_fits_one_vm_session():
     names = sorted(p.name for p in COLAB.glob('plan-long*.json'))
-    assert names == ['plan-long-113.json', 'plan-long-abl.json', 'plan-long-gen-118.json', 'plan-long-gen-72.json',
-                     'plan-long-pilot.json']
+    assert names == ['plan-long-113.json', 'plan-long-121.json', 'plan-long-abl.json', 'plan-long-gen-118-ho.json',
+                     'plan-long-gen-118.json', 'plan-long-gen-72-ho.json', 'plan-long-gen-72.json', 'plan-long-pilot.json']
     for name in names:                                    # a Colab VM's deadline is 240 min: one plan is one session
         plan = _plan(name)
         assert plan['max_minutes'] <= 240 and sum(s['budget_min'] for s in plan['stages']) <= plan['max_minutes'], name
@@ -1422,3 +1441,78 @@ def test_the_readme_gives_the_113_run_commands():
     assert ('--pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-labl1a'
             in sec.replace(' \\\n  ', ' '))
     assert 'ablation-113-smoke' in sec and 'seconds=' in sec and 'verdict_113' in sec
+
+
+# --- #121: the one held-out run (LongBench v2's held-out half) -----------------------------------------------------------------
+
+@pytest.mark.parametrize('stage, target', [('gen-long-118-ho', 118_000), ('gen-long-72-ho', 72_000)])
+def test_the_held_out_generation_is_108s_on_the_held_out_half_under_121(stage, target):
+    body = [ln.strip() for ln in _branch(stage).splitlines() if ln.strip() and not ln.strip().startswith('#')]
+    assert body[0].startswith('CAP_LONG=${CAP_LONG:?')
+    b = _joined(stage)
+    assert (f'$LONGCTX gen --model "$(model)" --out $O --batch-size $BATCH --card $CARD --cap-long $CAP_LONG --target '
+            f'{target} --half heldout --heldout-issue 121 --card-gib $(card_gib)') in b
+    assert 'kernels_rec' in b and 'restored' in b and 'commit_once' in b            # #121: its commit recorded at generation
+
+
+def test_the_held_out_census_and_ablation_read_only_held_out_at_the_generations_commit():
+    c = _joined('census-long-ho')
+    assert ('$LONGCTX census --gen-long $OUT/gen-long-118-ho $OUT/gen-long-72-ho --out $O/census --half heldout '
+            '--heldout-issue 121') in c
+    assert 'same_commit_as gen-long-118-ho gen-long-72-ho' in c and 'commit_once' in c
+    for stage in ('ablation-121-smoke', 'ablation-121'):
+        b = _joined(stage)
+        assert ('--census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 121 '
+                '--ring-c A12=48,A16=64,A20=48') in b
+        assert '${ARMS:+--arms "$ARMS"}' in b and 'commit_once' in b and 'kernels_rec' in b and 'restored' in b
+        assert 'same_commit_as census-long-ho' in b and '--out $O/ablation' in b
+    assert '--longest' in _joined('ablation-121-smoke') and '--prefill-check 16000' in _joined('ablation-121-smoke')
+    assert '--longest' not in _joined('ablation-121') and '--prefill-check' not in _joined('ablation-121')
+    assert '$ABLATION --report $O/ablation --out $O/report' in _joined('ablation-121')
+    text = (COLAB / 'vm.sh').read_text(encoding='utf-8')
+    assert 'same_commit_as() {' in text
+
+
+def test_only_121s_stages_touch_the_long_pools_held_out_half():
+    for stage in STAGES:
+        b = _joined(stage)
+        held = '--heldout-issue' in b or 'longbench2-heldout' in b or '-ho' in b.replace('--', '')
+        if stage in HO_STAGES:
+            assert '--heldout-issue 121' in b, stage
+        else:
+            assert not held, stage                                     # every other stage: development only
+        if stage not in HO_STAGES and ('$LONGCTX' in b or 'longbench2' in b):
+            assert '--half heldout' not in b, stage
+    assert not set(HO_STAGES) & set(LONG_ABL_STAGES + LONG_113_STAGES + LONG_GEN_118 + LONG_GEN_72)
+
+
+def test_the_121_plan_runs_the_registered_arms():
+    from phase1a import ablation
+    arms_ = _plan('plan-long-121.json')['stages'][0]['env']['ARMS'].split(',')
+    assert ablation._arms(','.join(arms_)) == tuple(a for a in ablation.ORDER if a in ablation.ARMS_121)
+    assert set(arms_) == set(ablation.ARMS_121)
+
+
+def test_the_121_plans_restore_only_held_out_packs(tmp_path):
+    g118 = _pulled(tmp_path / 'run-ho-118-1', 'preflight.tar.gz', 'setup.tar.gz', 'gen-long-118-ho.tar.gz')
+    g72 = _pulled(tmp_path / 'run-ho-72-1', 'preflight.tar.gz', 'setup.tar.gz', 'gen-long-72-ho.tar.gz')
+    plan = _plan('plan-long-121.json')
+    new = B.resume_plan(plan, [g118, g72], tmp_path / 'run-long-121-1')
+    remote = {r for _, r in new['uploads'] if 'resume-' in r}
+    assert remote == {'/content/resume-gen-long-118-ho.tar.gz', '/content/resume-gen-long-72-ho.tar.gz'}
+    assert plan['session'] == 'dkv-p1a-long-121' and plan['local'].endswith('run-long-121-1')
+    for name, sess in (('plan-long-gen-118-ho.json', 'dkv-p1a-long-gen-118-ho'), ('plan-long-gen-72-ho.json',
+                                                                                    'dkv-p1a-long-gen-72-ho')):
+        assert _plan(name)['session'] == sess and _plan(name)['local'].endswith(sess.replace('dkv-p1a-', 'run-') + '-1')
+    for name in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json', 'plan-long-121.json'):
+        assert _plan(name)['uploads'] == _plan('plan-long-abl.json')['uploads']      # the same harness files
+
+
+def test_the_readme_gives_the_121_run_commands_and_its_budget():
+    text = (COLAB / 'README.md').read_text(encoding='utf-8')
+    sec = text[text.index('## #121'):].replace(' \\\n  ', ' ')
+    for plan in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json', 'plan-long-121.json'):
+        assert plan in sec, plan
+    assert ('resume-plan --plan colab/plan-long-121.json --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 '
+            'C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1') in sec
+    assert 'verdict_121' in sec and '615' in sec and 'seconds=' in sec and 'chosen on dev rows already seen' in sec
