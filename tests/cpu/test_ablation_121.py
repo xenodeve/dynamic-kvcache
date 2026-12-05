@@ -190,3 +190,148 @@ def test_a_dev_ablation_stage_refuses_a_held_out_census_before_the_model_loads(t
     with pytest.raises(SystemExit, match='held-out'):
         ablation.main(base)
     assert ablation.parse_args(base + ['--heldout-issue', '121']).heldout_issue == 121
+
+
+# --- the readout: verdict_121 (H1-H3, the primary verdict, S1 and S2), registered on #121 before any held-out row ----------
+
+DEC_T, CTX_T = 125_000, 80_000
+ARMS_121 = ('E1b', 'E2', 'E2S', 'E3S', 'A12', 'A16', 'A20')
+BASE = dict(E1b=0.01, E2=0.8, E2S=0.9, E3S=2.0, A12=1.0, A16=1.1, A20=1.0)
+HELD = _ids('heldout', 18, 'r')
+DEV = _ids('dev', 18, 'r')
+
+
+def _summ(qid, kl, T, nvme=None, vram=None, rc=None):
+    return schema.validate_ablation(dict(
+        pool='longbench2', id=qid, window_start=T - 512, window_end=T, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
+        a3_share=None, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True), harness_commit='abc',
+        card='A100', build='4B bf16 · HF transformers · A100', vram_frac={a: 0.25 for a in kl},
+        vram_frac_128k={a: 0.25 for a in kl}, vram_frac_cache={'A12': {str(c): 0.25 for c in schema.CACHE_C}},
+        vram_frac_cache_128k={'A12': {str(c): 0.25 for c in schema.CACHE_C}}, ram_frac={a: 0.0 for a in kl},
+        mem_total={a: 0.5 for a in kl}, ssd_frac={a: 0.3 for a in kl},
+        mem_total_nvme={a: (nvme or {}).get(a, 0.25) for a in kl},
+        vram_frac_ring={a: (vram or {}).get(a, 0.24) for a in ('A12', 'A16', 'A20')},
+        ring_c=dict(rc or ablation.RING_C_121), **{k: 1.0 for a in ('A12', 'A16', 'A20') for k in schema.churn_keys(a)}))
+
+
+def _rows121(kl=None, n_dec=9, n_ctx=9, ids=HELD, **kw):
+    """n_dec decision rows then n_ctx context rows; kl: {arm: f(i)} over BASE (A12 beats E3S on every row)."""
+    f = {**{a: (lambda i, v=v: v) for a, v in BASE.items()}, **(kl or {})}
+    return [_summ(ids[i], {a: float(f[a](i)) for a in ARMS_121}, DEC_T if i < n_dec else CTX_T, **kw)
+            for i in range(n_dec + n_ctx)]
+
+
+def _ring121(rows, misses=None):
+    return {a: [float((misses or {}).get(a, 4.0)) for _ in rows] for a in ('A12', 'A16', 'A20')}
+
+
+def _v(rows, ring=None, io=None):
+    rep = ablation.build_report(rows, {'A12': {c: [1.0] * len(rows) for c in schema.CACHE_C}}, None,
+                                ring if ring is not None else _ring121(rows), io)
+    return rep['verdict_121'], ablation.table(rep), rep
+
+
+def _wins(k, good, bad):
+    return lambda i: good if i < k else bad
+
+
+def test_the_primary_passes_on_h1_h2_h3_and_the_121_readout_replaces_113s():
+    v, out, rep = _v(_rows121())
+    assert 'verdict_113' not in rep and 'verdict_108' not in rep and 'verdict' not in rep
+    assert (v['h1']['wins'], v['h1']['losses'], v['h1']['met']) == (18, 0, True)
+    assert v['h2']['ratio_e2_median'] == pytest.approx(1.25) and v['h2']['met']
+    assert v['h2']['ratio_e2s_median'] == pytest.approx(1 / 0.9) and 'ratio_e2s_met' not in v['h2']   # reported, not gated
+    assert v['h3']['misses_median'] == 4.0 and v['h3']['c'] == 48 and v['h3']['met']
+    assert v['primary'] is True
+    assert 'PRIMARY: PASS' in out and 'held-out' in out
+
+
+@pytest.mark.parametrize('n, wins, met', [(18, 13, True), (18, 12, False), (10, 9, True), (10, 8, False)])
+def test_h1_is_13_of_18_with_fewer_losses_and_below_18_the_one_sided_p(n, wins, met):
+    rows = _rows121(dict(A12=_wins(wins, 1.0, 3.0)), n_dec=n // 2, n_ctx=n - n // 2)
+    h1 = _v(rows)[0]['h1']
+    assert (h1['n'], h1['wins'], h1['losses'], h1['met']) == (n, wins, n - wins, met)
+    assert h1['rule'] == ('wins >= 13 of 18, fewer losses than wins' if n >= 18 else 'one-sided sign test p < 0.05')
+
+
+def test_the_noise_floor_is_fail_closed_on_h1():
+    rows = _rows121(dict(E1b=lambda i: 1.0, E3S=lambda i: 1.5))         # E1b / E3S 0.67 >= 0.3; A12 within 2x of E3S
+    v, out, _ = _v(rows)
+    assert v['noise_floor']['tripped'] and not v['h1']['trusted'] and not v['h1']['met'] and v['h1']['wins'] == 18
+    assert v['primary'] is False and v['s1'] is None and v['s2'] is None
+    assert 'PRIMARY: FAIL' in out and 'not read' in out
+
+
+@pytest.mark.parametrize('kw, failed', [(dict(kl=dict(E2=lambda i: 0.6)), 'kl'),            # 1.0 / 0.6 = 1.67 > 1.5
+                                        (dict(vram=dict(A12=0.29)), 'vram'),
+                                        (dict(nvme=dict(A12=0.61)), 'mem')])
+def test_h2_gates_kl_over_e2_the_decision_bins_ring_vram_and_the_nvme_tier_mem(kw, failed):
+    h2 = _v(_rows121(**kw))[0]['h2']
+    assert not h2['met'] and not h2[f'{failed}_met'] and all(h2[f'{k}_met'] for k in ('kl', 'vram', 'mem') if k != failed)
+
+
+def test_h2_reads_vram_and_mem_on_the_decision_bin_only():
+    rows = _rows121(n_dec=9, n_ctx=9)
+    for r in rows[9:]:
+        r['vram_frac_ring']['A12'], r['mem_total_nvme']['A12'] = 0.29, 0.61
+    assert _v(rows)[0]['h2']['met']
+
+
+def test_h3_reads_a12s_ring_misses_on_the_decision_bin_at_c_48():
+    rows = _rows121()
+    v = _v(rows, ring=_ring121(rows, dict(A12=5.2)))[0]
+    assert v['h3']['misses_median'] == 5.2 and v['h3']['g1'] == pytest.approx(5.05, abs=0.01) and not v['h3']['met']
+    assert v['primary'] is False
+
+
+def test_the_121_readout_refuses_rows_off_its_registration():
+    with pytest.raises(ValueError, match='held-out'):
+        _v(_rows121(ids=DEV))                                             # development rows never read as #121's
+    with pytest.raises(ValueError, match='ring C'):
+        _v(_rows121(rc=dict(A12=48, A16=48, A20=48)))                     # A16 registered at 64
+    rows = [dict(r, kl_mean={a: k for a, k in r['kl_mean'].items() if a != 'A12'}) for r in _rows121()]
+    with pytest.raises(ValueError, match='A12'):
+        ablation.verdict_121(rows, {}, {})
+
+
+def test_s1_a16_replaces_a12_on_13_of_18_and_its_own_misses_vram_and_mem():
+    rows = _rows121(dict(A16=_wins(14, 0.8, 1.2)))
+    v, out, _ = _v(rows, ring=_ring121(rows, dict(A16=4.38)))
+    s1 = v['s1']
+    assert (s1['wins'], s1['losses'], s1['c'], s1['met']) == (14, 4, 64, True)
+    assert s1['misses_median'] == 4.38 and s1['vram_met'] and s1['mem_met']
+    lines = [x for x in out.splitlines() if x.startswith(('S1', 'S2'))]
+    assert lines and all('chosen on dev rows already seen' in x for x in lines)
+    v = _v(rows, ring=_ring121(rows, dict(A16=5.6)))[0]
+    assert not v['s1']['misses_met'] and not v['s1']['met']
+
+
+def test_s2_is_non_inferiority_a12_beating_a20_is_the_sign_test_read():
+    # A20 a little worse on 10 of 18 (A12 wins 10, A20 8): p(A12 beats A20) = P(X >= 10 | 18) = 0.41 >= 0.05, ratio 1.02
+    rows = _rows121(dict(A20=lambda i: 1.02 if i < 10 else 0.99))
+    s2 = _v(rows)[0]['s2']
+    assert (s2['a12_wins'], s2['a20_wins']) == (10, 8) and s2['p_a12_beats'] == pytest.approx(0.4073, abs=1e-4)
+    assert s2['ratio_a12_median'] <= 1.10 and s2['met']
+    # A20 worse on 14 of 18 by 5%: the ratio passes, but A12 beats it significantly (p 0.015): not non-inferior
+    rows = _rows121(dict(A20=lambda i: 1.05 if i < 14 else 0.99))
+    s2 = _v(rows)[0]['s2']
+    assert s2['ratio_met'] and s2['p_a12_beats'] < 0.05 and not s2['met']
+    # A20 better on 14 of 18: A20 winning is not a loss of A12's test, so it holds
+    rows = _rows121(dict(A20=lambda i: 0.95 if i < 14 else 1.01))
+    assert _v(rows)[0]['s2']['met']
+
+
+def test_the_reported_columns_io_ram_cache_and_h_against_e2s_are_never_gated():
+    rows = _rows121()
+    q = dict(misses=4.0, p95=1.6e6, p99=2.0e6, ram={R: dict(misses=1.0, p95=7e5) for R in ablation.RAM_R})
+    io = {a: [q for _ in rows] for a in ('A12', 'A16', 'A20')}
+    v, out, _ = _v(rows, io=io)
+    t = v['table']
+    assert t['A12']['io_bytes_per_token_4k'] == pytest.approx(4.0 * 139_264 * 8)
+    assert t['A16']['io_bytes_per_token_4k'] == pytest.approx(4.0 * 16 * 12_288 * 8)
+    assert t['A16']['ram_cache'][80]['C'] == 144 and t['A12']['ram_cache'][80]['C'] == 128
+    assert t['A12']['io_p95']['decision'] == 1.6e6
+    d = v['diagnostics']['all']
+    assert d['h'] == pytest.approx((1.0 - 0.9) / 1.0) and d['b'] is None and 'A19' in d['b_note']
+    for s in ('p95', 'R = 80', 'exclusive', 'inclusive', 'E2S', 'not gated', 'not a latency claim'):
+        assert s in out, s
