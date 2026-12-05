@@ -44,7 +44,8 @@ REPLAY = {
 # A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
 ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',
                  'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105: E1 recomputed (the noise floor), the q8_0-refine arms
-                 'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113: the q8_0 floor, A12's refinements and A20
+                 'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: the q8_0 floor, A12's refinements and A20
+                 'E2S')                     # #121: E2 with the sink and the tail bf16, as E3S is to E3 (the A-arms' floor)
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
@@ -120,7 +121,11 @@ def churn_keys(arm):
 def validate_ablation(rec):
     km = rec.get('kl_mean') if isinstance(rec, dict) else None
     churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
-    _check(rec, {**ABLATION, **churn}, 'ablation summary')
+    rc = {'ring_c': (dict,)} if isinstance(rec, dict) and 'ring_c' in rec else {}   # #121; a #113 row has none (RING_C)
+    hf = {'half': (str,)} if isinstance(rec, dict) and 'half' in rec else {}        # #121; a row before it has none (dev)
+    _check(rec, {**ABLATION, **churn, **rc, **hf}, 'ablation summary')
+    if hf and rec['half'] not in ('dev', 'heldout'):
+        raise ValueError(f"ablation summary: half {rec['half']!r} is not 'dev' or 'heldout'")
     arms = set(rec['kl_mean'])
     if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms \
             or set(rec['vram_frac_128k']) != arms:
@@ -141,6 +146,8 @@ def validate_ablation(rec):
     ring = {a for a in RING_ARMS if a in arms}
     if set(rec['vram_frac_ring']) != ring or not all(isinstance(v, float) for v in rec['vram_frac_ring'].values()):
         raise ValueError(f'ablation summary: vram_frac_ring is not {{arm: float}} for the ring arms {sorted(ring)}')
+    if rc and (set(rec['ring_c']) != ring or not all(type(v) is int and v > 0 for v in rec['ring_c'].values())):
+        raise ValueError(f"ablation summary: ring_c {rec['ring_c']} is not {{arm: int pages}} for the ring arms {sorted(ring)}")
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

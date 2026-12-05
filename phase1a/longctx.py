@@ -25,6 +25,7 @@ import numpy as np
 from phase1a import census, generate, schema
 from phase1a.constants import (
     LONG_BINS,
+    LONG_HELDOUT_ISSUE,
     LONG_PER_BIN,
     LONG_PILOT,
     LONG_T_MAX,
@@ -64,15 +65,30 @@ def _ids(rows):
     return [str(x) for x in col]
 
 
-def load_pool(half, loader=_hf_load):
-    """The development half; the held-out half is refused (#108: it is never tokenized, generated or read)."""
-    if half != 'dev':
-        raise ValueError(f'{POOL}: the held-out half is never read (#108); only dev')
-    return load_dev(loader)
+def load_pool(half, loader=_hf_load, heldout_issue=None):
+    """The development half; the held-out half only under #121's registration (heldout_issue == LONG_HELDOUT_ISSUE), which
+    opens nothing else (#108: held-out is never tokenized, generated or read by any other stage)."""
+    check_half_issue(half, heldout_issue)
+    return load_half(half, loader)
+
+
+def check_half_issue(half, heldout_issue):
+    """#121: the held-out half needs heldout_issue == LONG_HELDOUT_ISSUE, and that registration reads held-out only."""
+    if half == 'heldout' and heldout_issue != LONG_HELDOUT_ISSUE:
+        raise ValueError(f'{POOL}: the held-out half is read only under #{LONG_HELDOUT_ISSUE}\'s registration (#108: never '
+                         f'otherwise); got {heldout_issue}')
+    if half != 'heldout' and heldout_issue is not None:
+        raise ValueError(f'{POOL}: #{heldout_issue} registers the held-out half; a {half} stage does not carry it')
 
 
 def load_dev(loader=_hf_load):
     """(id, item) of the development half in hash order. The split counts are asserted from the ids."""
+    return load_half('dev', loader)
+
+
+def load_half(half, loader=_hf_load):
+    """(id, item) of one half in hash order; the other half's rows are never read past their id. The split counts are
+    asserted from the ids."""
     repo, split, rev, _ = LONGBENCH2
     rows = loader(repo, split, rev)
     ids = _ids(rows)
@@ -82,7 +98,7 @@ def load_dev(loader=_hf_load):
     n = (halves.count('dev'), halves.count('heldout'))
     if n != SPLIT_COUNTS[POOL]:
         raise ValueError(f'{POOL}: split {n[0]}/{n[1]} is not {SPLIT_COUNTS[POOL]}')
-    at = {q: i for q, h, i in zip(ids, halves, range(len(ids)), strict=True) if h == 'dev'}
+    at = {q: i for q, h, i in zip(ids, halves, range(len(ids)), strict=True) if h == half}
     return [(q, rows[at[q]]) for q in hash_order(at)]
 
 
@@ -208,9 +224,22 @@ def census_row(rec, tokens):
     return schema.validate_census_row(row)
 
 
-def build_census(by_target, tokens_of):
+def _same_half(ids, half):
+    """#121: a held-out stage's every id hashes to held-out (data.half_of), whatever a record or a folder says. A development
+    stage's rows come from load_half('dev'), which keeps the ids that hash to dev; its records are not re-hashed here (the
+    CPU fixtures name rows freely)."""
+    bad = [q for q in ids if half == 'heldout' and half_of(q) != half]
+    if bad:
+        raise ValueError(f'{POOL}: ids of the other half in a {half} stage: {bad[:5]}')
+
+
+def build_census(by_target, tokens_of, half='dev'):
     """The long census over {target: records}: every record a census row; gate_ids the registered rows, per target (118K's
-    decision bin first, then 72K's context bin) its first LONG_PER_BIN gated rows in hash order whose T is in its bin."""
+    decision bin first, then 72K's context bin) its first LONG_PER_BIN gated rows in hash order whose T is in its bin.
+    #121: every record of `half`, its id hashing there."""
+    _same_half([r['id'] for recs in by_target.values() for r in recs], half)
+    if any(r['half'] != half for recs in by_target.values() for r in recs):
+        raise ValueError(f'{POOL}: a record of the other half in a {half} census')
     rows, ids, counts = [], [], []
     for target in sorted(by_target, reverse=True):
         recs = _prefix(target, by_target[target])
@@ -235,15 +264,16 @@ def target_dir(out, target):
     return Path(out) / f't{target}'
 
 
-def read_target(out, target):
-    """A target's generation records, each `tok` its token file's path ([] when the target has none yet)."""
+def read_target(out, target, half='dev'):
+    """A target's generation records of `half`, each `tok` its token file's path ([] when the target has none yet)."""
     gen = target_dir(out, target) / 'gen'
-    return census._located(gen, census.read_gen(gen, POOL, 'dev')) if (gen / f'{POOL}-dev.jsonl').exists() else []
+    return census._located(gen, census.read_gen(gen, POOL, half)) if (gen / f'{POOL}-{half}.jsonl').exists() else []
 
 
-def _generate(model, tokenizer, rows, target, *, out, batch_size, card, cap, stop=None, log=print):
-    """generate.generate_rows on (id, ids) rows of one target, into OUT/t<target>, with the chunked prefill."""
-    return generate.generate_rows(model, tokenizer, rows, pool=POOL, half='dev', out=target_dir(out, target),
+def _generate(model, tokenizer, rows, target, *, out, batch_size, card, cap, stop=None, log=print, half='dev'):
+    """generate.generate_rows on (id, ids) rows of one target and half, into OUT/t<target>, with the chunked prefill."""
+    _same_half([q for q, _ in rows], half)
+    return generate.generate_rows(model, tokenizer, rows, pool=POOL, half=half, out=target_dir(out, target),
                                   batch_size=batch_size, card=card, cap=cap, stop=stop, log=log, prompt_of=list,
                                   prefill_chunk=GEN_PREFILL_CHUNK)
 
@@ -288,7 +318,7 @@ def pilot_summary(recs):
     return lines
 
 
-def run_gen(model, tokenizer, rows, *, out, batch_size, card, cap_long, targets=LONG_TARGETS, log=print):
+def run_gen(model, tokenizer, rows, *, out, batch_size, card, cap_long, targets=LONG_TARGETS, log=print, half='dev'):
     """Per target of `targets` (default both), 118K then 72K: its rows in hash order, generated in fixed batches until
     LONG_PER_BIN gated rows land in its bin or its rows run out, cap min(cap_long, LONG_T_MAX - n_prompt); resumable as
     generate_rows is. colab's gen-long-118 and gen-long-72 each run one target, in a session of its own."""
@@ -301,7 +331,7 @@ def run_gen(model, tokenizer, rows, *, out, batch_size, card, cap_long, targets=
             return sum(gated(r) and long_bin(r['think_end']) == b for r in recs) >= LONG_PER_BIN
 
         recs = _generate(model, tokenizer, mine, target, out=out, batch_size=batch_size, card=card,
-                         cap=min(cap_long, LONG_T_MAX - target), stop=stop, log=log)
+                         cap=min(cap_long, LONG_T_MAX - target), stop=stop, log=log, half=half)
         k = sum(gated(r) and long_bin(r['think_end']) == b for r in recs)
         log(f'target {target}: {k} gated rows in the {b} bin from {len(recs)} of {len(mine)} rows'
             + ('' if k >= LONG_PER_BIN else ' (the rows ran out)'))
@@ -328,6 +358,13 @@ def _weights(model):
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
 
+def _half_args(p):
+    p.add_argument('--half', choices=('dev', 'heldout'), default='dev',
+                   help=f'heldout: #{LONG_HELDOUT_ISSUE} only, with --heldout-issue {LONG_HELDOUT_ISSUE}; default dev')
+    p.add_argument('--heldout-issue', type=int, default=None,
+                   help=f'the registration that reads the held-out half (#{LONG_HELDOUT_ISSUE}); refused with --half dev')
+
+
 def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights, run=None):
     """pilot | gen | census; see colab/vm.sh's gen-long-pilot, gen-long-118, gen-long-72 and census-long."""
     ap = argparse.ArgumentParser(prog='python -m phase1a.longctx', description=__doc__.splitlines()[0])
@@ -345,20 +382,27 @@ def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights, r
                            help='required, no default: the generated-token cap of the 72K target (the pilot sets it)')
             p.add_argument('--target', type=int, choices=LONG_TARGETS, default=None,
                            help='generate this target only (one session each); default: both')
+            _half_args(p)
     p = sub.add_parser('census')
+    _half_args(p)
     p.add_argument('--gen-long', required=True, nargs='+',
                    help="the generation stages' folders (each t<target>/gen/longbench2-dev.jsonl); a target in one only")
     p.add_argument('--out', required=True)
     a = ap.parse_args(argv)
+    half = getattr(a, 'half', 'dev')
+    try:
+        check_half_issue(half, getattr(a, 'heldout_issue', None))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     if a.cmd == 'census':
         by_target = {}
         for t in LONG_TARGETS:
-            found = [d for d in a.gen_long if read_target(d, t)]
+            found = [d for d in a.gen_long if read_target(d, t, half)]
             if len(found) > 1:
                 raise SystemExit(f'target {t} is generated in more than one folder: {found}')
-            by_target[t] = read_target(found[0], t) if found else []
-        cen = build_census(by_target, lambda r: np.load(r['tok']))
-        path = census.write_census(cen, a.out, POOL, 'dev')
+            by_target[t] = read_target(found[0], t, half) if found else []
+        cen = build_census(by_target, lambda r: np.load(r['tok']), half)
+        path = census.write_census(cen, a.out, POOL, half)
         print(f"{path}: {cen['reason']}; gate_ids {cen['gate_ids']}")
         return 0
     model, tokenizer = load_model(a.model, a.device)
@@ -368,13 +412,13 @@ def main(argv=None, load_model=_load, loader=_hf_load, weights_bytes=_weights, r
         if a.batch_size not in fits:
             raise SystemExit(f'--batch-size {a.batch_size} does not fit {a.card_gib} GiB at prefill {max(LONG_TARGETS)}, '
                              f'row {LONG_T_MAX}, chunk {GEN_PREFILL_CHUNK}; largest batch that fits: {max(fits, default=0)}')
-    rows = load_dev(loader)
+    rows = load_pool(half, loader, getattr(a, 'heldout_issue', None))
     kw = dict(out=a.out, batch_size=a.batch_size, card=a.card)
     if a.cmd == 'pilot':
         run_pilot(model, tokenizer, rows, **kw)
     else:
         (run or run_gen)(model, tokenizer, rows, cap_long=a.cap_long,
-                         targets=LONG_TARGETS if a.target is None else (a.target,), **kw)
+                         targets=LONG_TARGETS if a.target is None else (a.target,), half=half, **kw)
     return 0
 
 

@@ -13,6 +13,7 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
 
 #101 adds the q4-shadow selector arms (A4's shadow already holds every eligible token at q4_0):
 - E3S: A4 at M = 0: the sink and the tail bf16, every eligible token from the q4_0 shadow; one softmax over all T.
+- E2S (#121): E3S with a q8_0 shadow: the sink and the tail bf16, every eligible token q8_0; E2 as E3S is to E3.
 - A6: A4 with the top-M pages chosen by page mass of attention against the q4 mix (the sink and the tail from the cache,
   the eligible tokens from the shadow; softmax over all T, summed over query heads, ties to the lower page, as
   pages.oracle). Then attended exactly as A4.
@@ -63,11 +64,13 @@ from phase1a.constants import (
     SINK,
     SPARSITY,
     STOP_EXIT,
+    W_RECENT,
     WINDOW,
     M,
     P,
     g1_miss_budget,
 )
+from phase1a.data import half_of
 from phase1a.quant import (
     BITS,
     G2,
@@ -113,7 +116,8 @@ class AblArm:
 
 ABL = {a.name: a for a in (
     AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'shadow', shadow='q4_0'), AblArm('A5', 'drop'),
-    AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
+    AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('E2S', 'shadow', shadow='q8_0'),   # #121: E2S, E3S with a q8_0 shadow
+    AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
     AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
     AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
     AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'),
@@ -148,6 +152,9 @@ DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (r
 # #113: every ring arm's Delta-Page Ring Buffer at #108's design C = 48 pages, in page-equivalent bytes: A16's 768 units of
 # (1 KV head x 16 tokens) are 48 pages' bytes; A19 (M = 96) scales its ring x3. A20's ring holds r (5 bits) for its pages.
 RING_C = dict(A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48)
+# #121: the ring C per arm of the held-out run (registered on #121): A16 at C = 64 (1,024 units, equal bytes), A12 and A20 at
+# 48. A run records each ring arm's C in its rows (`ring_c`); every ring byte, VRAM, miss and I/O column reads the row's C.
+RING_C_121 = dict(A12=48, A16=64, A20=48)
 A19_SCALE = 3                                     # A19: 3x the refine budget, M = 96
 CLIP_SIGMAS = 2.5                                 # A18: the K3 per-channel range clipped at mean +- 2.5 sigma of its group
 # #108 PR 2: the prefill check (`--prefill-check N`, ablation-long-smoke). Before any replay, the chunked prefill
@@ -192,6 +199,14 @@ NEW_113 = ('E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')
 A20_LOSSES, A20_RATIO = 5, 1.10
 BAR_E2, BAR_MEM = 1.5, 0.60
 TIE_KL = 1.05                                     # rule 4: within 5% of the best median KL, the lowest mem_total
+# #121's reading rules (registered on the issue before any held-out row): H1 A12 vs E3S (WINS of ROWS, fewer losses than
+# wins; below ROWS rows the one-sided sign test p < ALPHA_121), the noise floor as #105's (fail-closed); H2 the worth-it bar
+# (BAR_E2, Q4_FRAC on the decision bin's ring VRAM, BAR_MEM on its NVMe-tier mem_total); H3 A12's decision-bin ring misses
+# <= G1 at C = 48. S1 (A16 at C = 64) and S2 (A20, non-inferior: median KL / A12 <= A20_RATIO and A12 not beating it at
+# p < ALPHA_121) are read only on a primary pass, each chosen on dev rows already seen.
+ARMS_121 = ('E1b', 'E2', 'E2S', 'E3S', 'A12', 'A16', 'A20')
+ALPHA_121 = 0.05
+SECONDARY_NOTE = 'chosen on dev rows already seen'
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -226,12 +241,29 @@ def m_pages(name, m, P=P):
     return m * arm.unit / (P * (N_KV_HEADS if arm.per_head else 1))
 
 
-def ring_units(name, P=P):
-    """#113: the ring's capacity in the arm's own selection units: RING_C pages, A16's 16·48 = 768 (1 KV head x 16 tokens)."""
-    arm = ABL[name]
+def ring_c(name, rc=None):
+    """#121: the arm's ring C in page-equivalents: `rc` ({arm: C}, a row's or a run's) where it names the arm, else RING_C."""
+    return (rc or {}).get(name, RING_C[name])
+
+
+ring_c_ = ring_c                                  # for the callers whose `ring_c` is a parameter
+
+
+def ring_c_of(rows, name):
+    """#121: the one ring C the rows ran `name` at (a row without `ring_c` is #113's, RING_C); rows at two Cs are refused."""
+    cs = {ring_c(name, r.get('ring_c')) for r in rows if name in r['kl_mean']}
+    if len(cs) > 1:
+        raise ValueError(f'{name}: the rows ran at more than one ring C ({sorted(cs)}); one reading is one C')
+    return cs.pop() if cs else ring_c(name)
+
+
+def ring_units(name, P=P, c=None):
+    """#113: the ring's capacity in the arm's own selection units: C pages (default RING_C), A16's 16·C (1 KV head x 16
+    tokens): 768 at 48, 1,024 at 64."""
+    arm, c = ABL[name], ring_c(name) if c is None else c
     if arm.unit is None:
-        return RING_C[name]
-    return RING_C[name] * P * (N_KV_HEADS if arm.per_head else 1) // arm.unit
+        return c
+    return c * P * (N_KV_HEADS if arm.per_head else 1) // arm.unit
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -244,7 +276,7 @@ def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M):
     for E3S (A4 at M 0), else M pages."""
     if name in ABL and ABL[name].cold == 'subset':
         return M * P // ABL[name].p_sel
-    if name == 'E3S':
+    if name in ('E3S', 'E2S'):                  # #121: E2S is E3S's form at q8_0, nothing selected
         return 0
     if name == 'A19':
         return A19_SCALE * M
@@ -359,16 +391,21 @@ def ram_frac(name, T, m, *, P=P, sink=SINK, w_recent):
     return refine_bits(name) * _eligible(T, P, sink, w_recent) / (16 * T)
 
 
-def vram_frac_ring(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
-    """#113: vram_frac with the arm's own ring of RING_C[name] page-equivalents (vram_frac's cache term)."""
-    return vram_frac(name, T, m, P=P, sink=sink, w_recent=w_recent, at=at, cache=RING_C[name])
+def vram_frac_ring(name, T, m, *, P=P, sink=SINK, w_recent, at=None, c=None):
+    """#113: vram_frac with the arm's own ring of C page-equivalents (default RING_C[name]; #121: the run's), vram_frac's
+    cache term."""
+    return vram_frac(name, T, m, P=P, sink=sink, w_recent=w_recent, at=at, cache=ring_c(name) if c is None else c)
 
 
-def mem_total(name, T, m, *, P=P, sink=SINK, w_recent):
-    """#113 Amendment 1: vram_frac (with the ring, for a ring arm) + ram_frac, both at the row's own T."""
+def _vram_of(name, T, m, kw, c):
+    """A ring arm's VRAM with its ring of C, else vram_frac."""
+    return vram_frac_ring(name, T, m, **kw, c=c) if name in RING_C else vram_frac(name, T, m, **kw)
+
+
+def mem_total(name, T, m, *, P=P, sink=SINK, w_recent, c=None):
+    """#113 Amendment 1: vram_frac (with the ring of C, for a ring arm) + ram_frac, both at the row's own T."""
     kw = dict(P=P, sink=sink, w_recent=w_recent)
-    v = vram_frac_ring(name, T, m, **kw) if name in RING_C else vram_frac(name, T, m, **kw)
-    return v + ram_frac(name, T, m, **kw)
+    return _vram_of(name, T, m, kw, c) + ram_frac(name, T, m, **kw)
 
 
 # #113 Amendment 2: the NVMe tier. The refine copy lives on NVMe (SSD is not counted as memory); Host RAM keeps only a fixed
@@ -390,17 +427,18 @@ def bounce_frac(name, T, m, *, P=P, sink=SINK, w_recent):
     return BOUNCE_BYTES / (KV_BYTES_BF16_PER_TOKEN * T)
 
 
-# #113 Amendment 3: Direct I/O reads whole 4,096-B sectors; a RAM LRU of R Pages behind the 48-Page ring (an inclusive LRU,
-# the stack property) leaves the misses of one LRU of 48 + R Pages to NVMe: the C sweep's 128 / 192 / 256.
+# #113 Amendment 3: Direct I/O reads whole 4,096-B sectors; a RAM LRU of R Pages behind the C-Page ring (an inclusive LRU,
+# the stack property) leaves the misses of one LRU of C + R Pages to NVMe (C = 48: the C sweep's 128 / 192 / 256).
 SECTOR = 4096
 RAM_R = (80, 144, 208)
-RAM_CACHE_ARMS = tuple(a for a in RING_C if RING_C[a] == 48)   # A19's ring is 3 x 48: not this sizing
+RAM_CACHE_ARMS = tuple(a for a in RING_C if a != 'A19')   # A19 (M = 96, ring 3 x 48) is a diagnostic: not this sizing
 
 
-def ram_cache_bytes(name, R, form):
+def ram_cache_bytes(name, R, form, c=None):
     """#113 Amendment 3: the RAM cache's bytes over the 8 full layers at the arm's refine Page: an exclusive (victim) cache
-    holds R Pages, an inclusive one 48 + R (it repeats the ring). Both leave NVMe the misses of an LRU of 48 + R."""
-    return (R if form == 'exclusive' else RING_C[name] + R) * page_bytes(name) * IO_LAYERS
+    holds R Pages, an inclusive one C + R (it repeats the ring of C, default RING_C). Both leave NVMe the misses of an LRU
+    of C + R."""
+    return (R if form == 'exclusive' else (ring_c(name) if c is None else c) + R) * page_bytes(name) * IO_LAYERS
 
 
 def units_per_page(name):
@@ -418,27 +456,26 @@ def read_unit_bytes_4k(name):
     return -(-read_unit_bytes(name) // SECTOR) * SECTOR
 
 
-def ring_io_question(name, sel):
-    """#113 Amendments 2-3, one question's selection log at the arm's ring: mean misses from step 1 (page-equivalents), the
-    p95 and p99 of per layer-step I/O bytes over every (step >= 1, layer) cell, and for RAM_CACHE_ARMS {R: the same mean and
-    p95 at an LRU of 48 + R Pages} (None for the rest)."""
-    u, unit = units_per_page(name), read_unit_bytes(name)
+def ring_io_question(name, sel, c=None):
+    """#113 Amendments 2-3, one question's selection log at the arm's ring of C (default RING_C; #121: the row's): mean
+    misses from step 1 (page-equivalents), the p95 and p99 of per layer-step I/O bytes over every (step >= 1, layer) cell,
+    and for RAM_CACHE_ARMS {R: the same mean and p95 at an LRU of C + R Pages} (None for the rest)."""
+    u, unit, c = units_per_page(name), read_unit_bytes(name), ring_c(name) if c is None else c
 
     def at(units):
         cells = cache_sim.lru_misses(sel, units)[1:].ravel()
         return float(np.mean(cells)) / u, _pct(cells * unit, 95), _pct(cells * unit, 99)
-    mis, p95, p99 = at(ring_units(name))
+    mis, p95, p99 = at(ring_units(name, c=c))
     ram = None
     if name in RAM_CACHE_ARMS:
-        ram = {R: dict(zip(('misses', 'p95'), at((RING_C[name] + R) * u)[:2], strict=True)) for R in RAM_R}
+        ram = {R: dict(zip(('misses', 'p95'), at((c + R) * u)[:2], strict=True)) for R in RAM_R}
     return dict(misses=mis, p95=p95, p99=p99, ram=ram)
 
 
-def mem_total_nvme(name, T, m, *, P=P, sink=SINK, w_recent):
-    """#113 Amendment 2: mem_total on the NVMe tier, vram_frac (the ring's, for a ring arm) + bounce_frac."""
+def mem_total_nvme(name, T, m, *, P=P, sink=SINK, w_recent, c=None):
+    """#113 Amendment 2: mem_total on the NVMe tier, vram_frac (the ring's of C, for a ring arm) + bounce_frac."""
     kw = dict(P=P, sink=sink, w_recent=w_recent)
-    v = vram_frac_ring(name, T, m, **kw) if name in RING_C else vram_frac(name, T, m, **kw)
-    return v + bounce_frac(name, T, m, **kw)
+    return _vram_of(name, T, m, kw, c) + bounce_frac(name, T, m, **kw)
 
 
 def page_sums(k_pre, v, ids, P):
@@ -624,10 +661,12 @@ def a3_share(selected, t0, P, sink, w_recent):
     return sum(shares) / len(shares)
 
 
-def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER):
+def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
     """Returns (ablation summary, arrays) for the arms `names` (after E1, the reference). `small` overrides P / sink / M / steps /
-    w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None)."""
+    w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None). #121: `ring_c` {arm: C}
+    sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it."""
     names = tuple(names)
+    rc = {n: ring_c_(n, ring_c) for n in names if n in schema.RING_ARMS}
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
     ws, we, steps = row['window_start'], row['window_end'], s['steps']
     if we - ws != steps:
@@ -665,7 +704,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         clock.lap(name)
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
-    summary = dict(pool=row['pool'], id=row['id'], window_start=ws, window_end=we,
+    summary = dict(pool=row['pool'], id=row['id'], **({'half': row['half']} if 'half' in row else {}),
+                   window_start=ws, window_end=we,
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
@@ -676,10 +716,11 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **kw, at=T_128K, cache=c))
                                              for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
                    ram_frac={n: float(ram_frac(n, we, m[n], **kw)) for n in names},
-                   mem_total={n: float(mem_total(n, we, m[n], **kw)) for n in names},
+                   mem_total={n: float(mem_total(n, we, m[n], **kw, c=rc.get(n))) for n in names},
                    ssd_frac={n: float(ssd_frac(n, we, m[n], **kw)) for n in names},
-                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw)) for n in names},
-                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw)) for n in names if n in schema.RING_ARMS},
+                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw, c=rc.get(n))) for n in names},
+                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw, c=c)) for n, c in rc.items()},
+                   ring_c=rc,
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -732,7 +773,7 @@ def churn_stats(mis):
     return float(np.mean(cells)), _median(cells), _pct(cells, 90)
 
 
-def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER):
+def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
     """Every row in order, skipping questions already written (a written one must hold every requested arm: arms are
     never merged into it); development only, so always fail-closed."""
     out = Path(out)
@@ -757,13 +798,18 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')
+            other = {a: ring_c_(a, have.get('ring_c')) for a in names if a in schema.RING_ARMS
+                     if ring_c_(a, have.get('ring_c')) != ring_c_(a, ring_c)}
+            if other:
+                raise SystemExit(f'{out / stem}.json was written at another ring C {other}: refusing to resume it at '
+                                 f'{ {a: ring_c_(a, ring_c) for a in other} } (write to another --out)')
             continue
         t0 = time.time()
         cuda = torch.cuda.is_available()
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         summary, arr = run_question(model, tokens_of(row), row, w_recent=w_recent, card=card, commit=commit, build=build,
-                                    small=small, names=names)
+                                    small=small, names=names, ring_c=ring_c)
         bad = [k for k, v in summary['invariants'].items() if not v]
         if bad:
             (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
@@ -776,6 +822,24 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
               f'reserved_gb={reserved:.2f}', flush=True)
         done.append(row['id'])
     return done
+
+
+def check_half(rows, heldout_issue):
+    """#121: the census rows a replay reads are of one half, each id hashing there (data.half_of); held-out rows of the long
+    pool only under #121's registration (heldout_issue == LONG_HELDOUT_ISSUE), and that registration reads held-out only.
+    Returns the half. Refuses before any model or token loads."""
+    lying = [r['id'] for r in rows if half_of(r['id']) != r['half']]
+    if lying:
+        raise SystemExit(f'census rows whose id hashes to the other half: {lying[:5]}')
+    halves = {r['half'] for r in rows}
+    if len(halves) > 1:
+        raise SystemExit(f'a replay of dev and held-out rows together: {sorted(halves)}')
+    half = halves.pop() if halves else 'dev'
+    try:
+        longctx.check_half_issue(half, heldout_issue)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    return half
 
 
 def select_rows(cen, ids, longest=False):
@@ -942,7 +1006,9 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
+    if rep['pool'] == longctx.POOL and any(r.get('half') == 'heldout' or 'E2S' in r['kl_mean'] for r in rows):   # #121
+        rep['verdict_121'] = verdict_121(rows, ring or {}, io or {})
+    elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
         if not any('A12' in r['kl_mean'] for r in rows):                                     # every rule reads vs A12
             raise ValueError('#113 readout: no row ran A12, the arm every candidate is read against')
         rep['verdict_113'] = verdict_113(rows, ring or {}, io or {})
@@ -1079,6 +1145,223 @@ def _dec(rows, idx):
     return [i for i in idx if longctx.long_bin(rows[i]['window_end']) == 'decision']
 
 
+def _io_cols(rows, a, idx, dec, misses, q):
+    """#113 Amendments 2-3 (and #121's report): an arm's I/O columns at its ring C (ring_c_of the rows): io_bytes_per_token
+    (and at 4 KiB sectors) from the median decision-bin misses; from `q` (ring_io per row, or None) the median per bin of
+    each question's p95 / p99 per layer-step I/O bytes; the RAM cache {R: C + R, misses, p95, exclusive / inclusive RAM bytes
+    and the NVMe-tier mem_total max with it}. Computed, never measured."""
+    t = dict(io_bytes_per_token=None if misses is None else misses * page_bytes(a) * IO_LAYERS,
+             io_bytes_per_token_4k=None if misses is None else misses * units_per_page(a) * read_unit_bytes_4k(a) * IO_LAYERS)
+    for k in ('p95', 'p99'):
+        t[f'io_{k}'] = None if q is None else {
+            b: _median(v) if (v := [q[i][k] for i in idx if q[i] is not None and longctx.long_bin(rows[i]['window_end'])
+                                    == b]) else None for b in ('decision', 'context')}
+    rq = [q[i]['ram'] for i in dec if q[i] is not None and q[i]['ram'] is not None] if q else []
+    c = ring_c_of(rows, a) if a in RING_C else None
+
+    def form(R, f):
+        b = ram_cache_bytes(a, R, f, c)
+        return dict(ram_bytes=b, mem_total_nvme=max(rows[i]['mem_total_nvme'][a] + b / (KV_BYTES_BF16_PER_TOKEN
+                                                                                          * rows[i]['window_end'])
+                                                    for i in dec))
+    t['ram_cache'] = {R: dict(C=c + R, misses_median=_median([x[R]['misses'] for x in rq]),
+                              io_p95_median=_median([x[R]['p95'] for x in rq]),
+                              **{f: form(R, f) for f in ('exclusive', 'inclusive')}) for R in RAM_R} if rq else None
+    return t
+
+
+def _sign_rule(st, n):
+    """#121's sign-test bar: at n >= ROWS, wins >= WINS and fewer losses than wins; below, the one-sided p < ALPHA_121."""
+    if n >= ROWS:
+        return f'wins >= {WINS} of {ROWS}, fewer losses than wins', st['wins'] >= WINS and st['losses'] < st['wins']
+    return f'one-sided sign test p < {ALPHA_121}', st['p'] < ALPHA_121
+
+
+def verdict_121(rows, ring, io=None):
+    """#121's reading rule (registered on the issue before any held-out row), every arm on the rows it ran.
+    Refuses rows that are not #121's: an id that does not hash to held-out, a ring C other than RING_C_121, no A12.
+    - noise floor (#105's, fail-closed): median KL(E1b) / median KL(E3S) >= NOISE_FLOOR trips it; then H1 is not trusted when
+      A12's median KL is within NOISE_WITHIN x of E3S's, and not met. No E1b: not trusted.
+    - H1: A12 vs E3S, _sign_rule over the rows holding both.
+    - H2: the median per-question KL(A12) / KL(E2) <= BAR_E2 (all rows); the max vram_frac_ring of A12 on the decision bin
+      < Q4_FRAC; the max NVMe-tier mem_total there <= BAR_MEM. KL / E2S is reported, not gated.
+    - H3: A12's median ring misses on the decision bin (LRU at its C = 48, from step 1) <= g1('A12').
+    - primary: H1, H2 and H3. S1 and S2 only on a primary pass:
+      S1 A16 (C = 64) vs A12, _sign_rule with p < ALPHA_121 at n >= ROWS too; its decision-bin ring misses (units / 16) <=
+      g1('A16'); its ring VRAM max < Q4_FRAC; its NVMe-tier mem_total max <= BAR_MEM. Its I/O (4 KiB) is reported.
+      S2 A20: the median KL(A20) / KL(A12) <= A20_RATIO and the one-sided sign test of A12 beating A20 has p >= ALPHA_121.
+    - reported, never gated: the I/O columns (_io_cols), and h = median (KL(A12) - KL(E2S)) / KL(A12) per bin; b needs A19,
+      which is not an arm of #121, so it is not computed."""
+    io = io or {}
+    wrong = [r['id'] for r in rows if half_of(r['id']) != 'heldout' or r.get('half') != 'heldout']
+    if wrong:
+        raise ValueError(f'#121 readout: rows not of the held-out half (by id hash or by their recorded half): {wrong[:5]}')
+    lacking = {r['id']: [a for a in ARMS_121 if a not in r['kl_mean']] for r in rows}
+    lacking = {q: a for q, a in lacking.items() if a}
+    if lacking:
+        raise ValueError(f'#121 readout: held-out rows without an arm #121 requires ({ARMS_121}): '
+                         f'{dict(list(lacking.items())[:5])}')
+    for a, c in RING_C_121.items():
+        if any(a in r['kl_mean'] for r in rows) and ring_c_of(rows, a) != c:
+            raise ValueError(f'#121 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
+
+    def kl(a, c):
+        return _pairs(rows, a, c)
+
+    def dec_max(key, a):
+        return max((rows[i][key][a] for i in _dec(rows, [i for i, r in enumerate(rows) if a in r['kl_mean']])),
+                   default=None)
+
+    def dec_misses(a):
+        idx = _dec(rows, [i for i, r in enumerate(rows) if a in r['kl_mean']])
+        return _median([ring[a][i] for i in idx]) if a in ring and idx else None
+
+    out = dict(n=len(rows), n_decision=len(_dec(rows, range(len(rows)))))
+    out['n_context'] = out['n'] - out['n_decision']
+    trusted = False
+    if any('E1b' in r['kl_mean'] for r in rows) and any('E3S' in r['kl_mean'] for r in rows):
+        e1b, e3s = _median(kl('E1b', 'E3S')[1]), _median(kl('E1b', 'E3S')[2])
+        a12 = _median(kl('A12', 'E3S')[1])
+        nf = dict(e1b_median=e1b, e3s_median=e3s, ratio=e1b / e3s if e3s else math.inf, tripped=e1b >= NOISE_FLOOR * e3s,
+                  a12_within=_within(a12, e3s))
+        out['noise_floor'] = nf
+        trusted = not (nf['tripped'] and nf['a12_within'])
+    _, x, y = kl('A12', 'E3S')
+    st = sign_test(x, y)
+    rule, met = _sign_rule(st, len(x))
+    out['h1'] = dict(n=len(x), **{k: st[k] for k in ('wins', 'losses', 'ties', 'n_eff', 'p')}, rule=rule, trusted=trusted,
+                     met=met and trusted)
+    h2 = dict(ratio_e2_median=_ratio_med(rows, 'A12', 'E2'), ratio_e2s_median=_ratio_med(rows, 'A12', 'E2S'),
+              vram_max=dec_max('vram_frac_ring', 'A12'), mem_max=dec_max('mem_total_nvme', 'A12'))
+    h2['kl_met'] = h2['ratio_e2_median'] is not None and h2['ratio_e2_median'] <= BAR_E2
+    h2['vram_met'] = h2['vram_max'] is not None and h2['vram_max'] < Q4_FRAC
+    h2['mem_met'] = h2['mem_max'] is not None and h2['mem_max'] <= BAR_MEM
+    h2['met'] = h2['kl_met'] and h2['vram_met'] and h2['mem_met']
+    out['h2'] = h2
+    h3 = dict(misses_median=dec_misses('A12'), g1=g1('A12'), c=ring_c_of(rows, 'A12'))
+    h3['met'] = h3['misses_median'] is not None and h3['misses_median'] <= h3['g1']
+    out['h3'] = h3
+    out['primary'] = out['h1']['met'] and h2['met'] and h3['met']
+    table = {}
+    for a in (x for x in ARMS_121 if any(x in r['kl_mean'] for r in rows)):
+        idx = [i for i, r in enumerate(rows) if a in r['kl_mean']]
+        dec = _dec(rows, idx)
+        table[a] = dict(n=len(idx), kl_median=_median([rows[i]['kl_mean'][a] for i in idx]),
+                        ratio_a12_median=_ratio_med(rows, a, 'A12'), ratio_e2_median=_ratio_med(rows, a, 'E2'),
+                        ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
+                        vram_max=max((rows[i]['vram_frac_ring'].get(a, rows[i]['vram_frac'][a]) for i in dec), default=None),
+                        mem_total_nvme_max=max((rows[i]['mem_total_nvme'][a] for i in dec), default=None),
+                        mem_total_max=max((rows[i]['mem_total'][a] for i in dec), default=None),
+                        c=ring_c_of(rows, a) if a in RING_C else None, misses_median=dec_misses(a))
+        table[a].update(_io_cols(rows, a, idx, dec, table[a]['misses_median'], io.get(a)))
+    out['table'] = table
+    out['s1'] = out['s2'] = None
+    if out['primary'] and 'A16' in table:
+        _, x, y = kl('A16', 'A12')
+        st = sign_test(x, y)
+        rule, met = _sign_rule(st, len(x))
+        s1 = dict(n=len(x), **{k: st[k] for k in ('wins', 'losses', 'ties', 'p')}, rule=rule,
+                  sign_met=met and st['p'] < ALPHA_121, c=table['A16']['c'], misses_median=table['A16']['misses_median'],
+                  g1=g1('A16'), vram_max=table['A16']['vram_max'], mem_max=table['A16']['mem_total_nvme_max'],
+                  io_4k=table['A16']['io_bytes_per_token_4k'], io_4k_a12=table['A12']['io_bytes_per_token_4k'])
+        s1['misses_met'] = s1['misses_median'] is not None and s1['misses_median'] <= s1['g1']
+        s1['vram_met'] = s1['vram_max'] is not None and s1['vram_max'] < Q4_FRAC
+        s1['mem_met'] = s1['mem_max'] is not None and s1['mem_max'] <= BAR_MEM
+        s1['met'] = s1['sign_met'] and s1['misses_met'] and s1['vram_met'] and s1['mem_met']
+        out['s1'] = s1
+    if out['primary'] and 'A20' in table:
+        _, x, y = kl('A12', 'A20')
+        st = sign_test(x, y)                       # A12's KL lower is A12's win: p is that of A12 beating A20
+        s2 = dict(n=len(x), a12_wins=st['wins'], a20_wins=st['losses'], ties=st['ties'], p_a12_beats=st['p'],
+                  ratio_a12_median=table['A20']['ratio_a12_median'])
+        s2['ratio_met'] = s2['ratio_a12_median'] is not None and s2['ratio_a12_median'] <= A20_RATIO
+        s2['sign_met'] = st['p'] >= ALPHA_121
+        s2['met'] = s2['ratio_met'] and s2['sign_met']
+        out['s2'] = s2
+    diag = {}
+    for name in ('decision', 'context', 'all'):
+        idx = [i for i in kl('A12', 'E2S')[0] if name == 'all' or longctx.long_bin(rows[i]['window_end']) == name]
+        h = [(rows[i]['kl_mean']['A12'] - rows[i]['kl_mean']['E2S']) / rows[i]['kl_mean']['A12'] for i in idx
+             if rows[i]['kl_mean']['A12']]
+        diag[name] = dict(n=len(idx), h=_median(h) if h else None, b=None,
+                          b_note='b needs A19 (3x the refine budget), which is not an arm of #121: not computed')
+    out['diagnostics'] = diag
+    return out
+
+
+def _lines_121(v):
+    def f(x, spec):
+        return format('-', '>' + spec.lstrip('>').split('.')[0]) if x is None else format(x, spec)
+
+    def met(x):
+        return 'met' if x else 'not met'
+    h1, h2, h3 = v['h1'], v['h2'], v['h3']
+    note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}; the bars do not move"
+    lines = [f"#121 readout (registered before any held-out row): LongBench v2 held-out rows, n {v['n']} (decision "
+             f"{v['n_decision']}, context {v['n_context']}){note}"]
+    if 'noise_floor' in v:
+        nf = v['noise_floor']
+        untrusted = '; A12 within 2x of E3S: H1 not trusted' if not h1['trusted'] else ''
+        lines.append(f"noise floor (#105, fail-closed): median KL(E1b) / median KL(E3S) {nf['ratio']:.3f}"
+                     f"{'; tripped' if nf['tripped'] else ''}{untrusted}")
+    else:
+        lines.append('noise floor: E1b or E3S did not run: H1 not trusted (fail-closed)')
+    lines.append(f"H1 A12 vs E3S: {h1['wins']} wins, {h1['losses']} losses, {h1['ties']} ties of {h1['n']}, p {h1['p']:.4f} "
+                 f"({h1['rule']}){'' if h1['trusted'] else ', not trusted'}: {met(h1['met'])}")
+    lines.append(f"H2 the worth-it bar: median KL(A12) / KL(E2) {f(h2['ratio_e2_median'], '.3f')} <= {BAR_E2} "
+                 f"{met(h2['kl_met'])}; VRAM (ring, decision bin) max {f(h2['vram_max'], '.4f')} < {Q4_FRAC} "
+                 f"{met(h2['vram_met'])}; NVMe-tier mem_total (decision bin) max {f(h2['mem_max'], '.4f')} <= {BAR_MEM} "
+                 f"{met(h2['mem_met'])}: {met(h2['met'])}")
+    lines.append(f"    KL(A12) / KL(E2S) median {f(h2['ratio_e2s_median'], '.3f')}: reported beside H2, not gated (E2S has no "
+                 'development number)')
+    lines.append(f"H3 A12 ring misses (decision bin, LRU, C = {h3['c']}, from step 1) median {f(h3['misses_median'], '.2f')} "
+                 f"<= G1 {h3['g1']:.2f}: {met(h3['met'])}")
+    if v['primary']:
+        lines.append('PRIMARY: PASS. DKV (A12, NVMe tier, C = 48) passes Phase -1A; the Phase 0 PRD follows')
+    else:
+        lines.append('PRIMARY: FAIL. No Phase 0 PRD on this design; the failure is reported and root-caused, held-out is not '
+                     're-read. S1 and S2 are not read')
+    s1, s2 = v['s1'], v['s2']
+    if s1:
+        lines.append(f"S1 ({SECONDARY_NOTE}) A16 at C = {s1['c']} vs A12: {s1['wins']} wins, {s1['losses']} losses of "
+                     f"{s1['n']}, p {s1['p']:.4f} ({s1['rule']}, p < {ALPHA_121}) {met(s1['sign_met'])}")
+        lines.append(f"S1 ({SECONDARY_NOTE}) A16 ring misses (decision bin, units / 16) {f(s1['misses_median'], '.2f')} <= "
+                     f"{s1['g1']:.2f} {met(s1['misses_met'])}; VRAM max {f(s1['vram_max'], '.4f')} {met(s1['vram_met'])}; "
+                     f"NVMe-tier mem_total max {f(s1['mem_max'], '.4f')} {met(s1['mem_met'])}: "
+                     f"{'A16 replaces A12 as the design' if s1['met'] else 'A12 stays the design'}")
+        ratio = s1['io_4k'] / s1['io_4k_a12'] if s1['io_4k'] and s1['io_4k_a12'] else None
+        lines.append(f"S1 ({SECONDARY_NOTE}) I/O, 4 KiB-aligned bytes per token: A16 {f(s1['io_4k'], '.0f')}, A12 "
+                     f"{f(s1['io_4k_a12'], '.0f')} (x{f(ratio, '.2f')}), reported")
+    if s2:
+        lines.append(f"S2 ({SECONDARY_NOTE}) A20 non-inferior to A12: median KL / A12 {f(s2['ratio_a12_median'], '.3f')} <= "
+                     f"{A20_RATIO} {met(s2['ratio_met'])}; A12 beats A20 {s2['a12_wins']} vs {s2['a20_wins']} "
+                     f"({s2['ties']} ties), one-sided p {s2['p_a12_beats']:.4f} >= {ALPHA_121} {met(s2['sign_met'])}: "
+                     f"{'A20 is the lower-I/O refine format' if s2['met'] else 'q8_0 stays'}")
+    lines.append('reported, never gated (computed, not measured; not a latency claim):')
+    lines.append(f"{'arm':<4} {'n':>3} {'KL med':>9} {'KL/A12':>7} {'KL/E2':>7} {'KL/E2S':>7} {'C':>3} {'VRAM max':>8} "
+                 f"{'NVMe max':>8} {'misses':>6} {'io B/tok 4K':>11} {'p95 dec':>9} {'p99 dec':>9} {'p95 ctx':>9} {'p99 ctx':>9}")
+    for a, t in v['table'].items():
+        p95, p99 = t['io_p95'] or {}, t['io_p99'] or {}
+        lines.append(f"{a:<4} {t['n']:>3} {t['kl_median']:>9.4g} {f(t['ratio_a12_median'], '>7.3f')} "
+                     f"{f(t['ratio_e2_median'], '>7.3f')} {f(t['ratio_e2s_median'], '>7.3f')} {f(t['c'], '>3')} "
+                     f"{f(t['vram_max'], '>8.4f')} {f(t['mem_total_nvme_max'], '>8.4f')} {f(t['misses_median'], '>6.2f')} "
+                     f"{f(t['io_bytes_per_token_4k'], '>11.0f')} {f(p95.get('decision'), '>9.0f')} "
+                     f"{f(p99.get('decision'), '>9.0f')} {f(p95.get('context'), '>9.0f')} {f(p99.get('context'), '>9.0f')}")
+    lines.append('RAM cache in front of NVMe (decision bin): a ring of C Pages + a RAM LRU of R Pages sends NVMe the misses '
+                 'of an LRU of C + R; exclusive holds R Pages, inclusive C + R; mem_total = the NVMe tier plus the cache')
+    for a, t in v['table'].items():
+        for R, c in (t['ram_cache'] or {}).items():
+            ex, inc = c['exclusive'], c['inclusive']
+            lines.append(f"{a:<4} R = {R} (C + R = {c['C']}): NVMe misses {c['misses_median']:.2f}, p95 "
+                         f"{c['io_p95_median']:.0f} B; exclusive RAM {ex['ram_bytes'] / 2 ** 20:.1f} MiB, mem_total "
+                         f"{ex['mem_total_nvme']:.4f}; inclusive RAM {inc['ram_bytes'] / 2 ** 20:.1f} MiB, mem_total "
+                         f"{inc['mem_total_nvme']:.4f}")
+    lines.append('h against E2S = median (KL(A12) - KL(E2S)) / KL(A12), not gated:')
+    for name, d in v['diagnostics'].items():
+        lines.append(f"{name:<8} n {d['n']}: h {f(d['h'], '.3f')}; b: {d['b_note']}")
+    return lines
+
+
 def verdict_113(rows, ring, io=None):
     """#113's reading rule (registered before any run, with Amendment 1 and #116), on the long-context rows; every arm read
     on the rows it ran. `ring`: {arm: [per-question mean ring misses, page-equivalents, None where it did not run]} aligned
@@ -1098,7 +1381,7 @@ def verdict_113(rows, ring, io=None):
       (KL(A12) - KL(E2)) over the rows where KL(A12) != KL(E2), and 1 - b.
     - Amendments 2-3, computed and never adopted: io_bytes_per_token (and at 4 KiB sectors), from `io` ({arm: [ring_io_question
       per row or None]}) the median per bin of each question's p95 / p99 per layer-step I/O bytes, and the RAM-cache sizing
-      {R: C = 48 + R, its RAM bytes, the median misses and p95 on the decision bin}."""
+      {R: C + R at the ring C, its RAM bytes, the median misses and p95 on the decision bin}."""
     io = io or {}
     def kl(a):
         return [r['kl_mean'][a] for r in rows if a in r['kl_mean'] and 'A12' in r['kl_mean']]
@@ -1124,22 +1407,7 @@ def verdict_113(rows, ring, io=None):
                         ssd_frac_max=max((rows[i]['ssd_frac'][a] for i in dec), default=None),
                         vram_max=max((rows[i]['vram_frac_ring'].get(a, rows[i]['vram_frac'][a]) for i in dec), default=None),
                         misses_median=_median([ring[a][i] for i in dec]) if a in ring and dec else None)
-        t = table[a]
-        t['io_bytes_per_token'] = None if t['misses_median'] is None else t['misses_median'] * page_bytes(a) * IO_LAYERS
-        t['io_bytes_per_token_4k'] = None if t['misses_median'] is None else (
-            t['misses_median'] * units_per_page(a) * read_unit_bytes_4k(a) * IO_LAYERS)
-        q = io.get(a)
-        for k in ('p95', 'p99'):
-            t[f'io_{k}'] = None if q is None else {
-                b: _median(v) if (v := [q[i][k] for i in idx if q[i] is not None and longctx.long_bin(rows[i]['window_end'])
-                                        == b]) else None for b in ('decision', 'context')}
-        rq = [q[i]['ram'] for i in dec if q[i] is not None and q[i]['ram'] is not None] if q else []
-        t['ram_cache'] = {R: dict(C=RING_C[a] + R, misses_median=_median([x[R]['misses'] for x in rq]),
-                                  io_p95_median=_median([x[R]['p95'] for x in rq]),
-                                  **{form: dict(ram_bytes=ram_cache_bytes(a, R, form), mem_total_nvme=max(
-                                      rows[i]['mem_total_nvme'][a] + ram_cache_bytes(a, R, form)
-                                      / (KV_BYTES_BF16_PER_TOKEN * rows[i]['window_end']) for i in dec))
-                                     for form in ('exclusive', 'inclusive')}) for R in RAM_R} if rq else None
+        table[a].update(_io_cols(rows, a, idx, dec, table[a]['misses_median'], io.get(a)))
     out['table'] = table
     res = {}
     for a in (x for x in CANDIDATES_113 if x in have):
@@ -1234,9 +1502,9 @@ def _lines_113(v):
                  f'{IO_LAYERS} layers, computed, not measured')
     lines.append("Amendment 3 (computed, never adopted): io B/token at 4 KiB sectors (Direct I/O; A16's 8,704-B unit reads "
                  "12,288 B); p95 / p99 of per layer-step I/O bytes, each question's over every (step >= 1, layer), median per "
-                 'bin; RAM-cache sizing: a 48-Page VRAM ring + a RAM LRU of R Pages sends to NVMe the misses of one LRU of '
-                 '48 + R (an inclusive LRU, the stack property), whether the RAM cache is exclusive (a victim cache of R Pages) '
-                 'or inclusive (48 + R Pages); mem_total max (decision bin) is the NVMe tier mem_total plus the RAM cache')
+                 'bin; RAM-cache sizing: a ring of C Pages + a RAM LRU of R Pages: NVMe sees the misses of one LRU of '
+                 'C + R (an inclusive LRU, the stack property), whether the RAM cache is exclusive (a victim cache of R Pages) '
+                 'or inclusive (C + R Pages); mem_total max (decision bin) is the NVMe tier mem_total plus the RAM cache')
     lines.append(f"{'arm':<4} {'io B/token 4 KiB':>16} {'p95 dec':>11} {'p99 dec':>11} {'p95 ctx':>11} {'p99 ctx':>11}")
     for a, t in v['table'].items():
         p95, p99 = t['io_p95'] or {}, t['io_p99'] or {}
@@ -1365,7 +1633,7 @@ def ring_io(src, rows):
         for a in (a for a in out if a in r['kl_mean']):
             if f'sel_{a}' not in logs:
                 raise ValueError(f'{npz}: no {a} selection log (sel_{a})')
-            out[a][i] = ring_io_question(a, logs[f'sel_{a}'])
+            out[a][i] = ring_io_question(a, logs[f'sel_{a}'], c=ring_c(a, r.get('ring_c')))
     return out
 
 
@@ -1401,7 +1669,8 @@ def table(rep):
     def f(x, spec):
         return '-' if x is None else format(x, spec)
 
-    lines = [f"ablation readout (exploratory, development rows): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
+    kind = 'LongBench v2 held-out rows, #121' if 'verdict_121' in rep else 'exploratory, development rows'
+    lines = [f"ablation readout ({kind}): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
              f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8}  (sign test vs E3)"]
     for a, r in rep['arms'].items():
         st = r.get('sign_e3', {})
@@ -1474,6 +1743,8 @@ def table(rep):
         return '\n'.join(lines + _lines_108(rep['verdict_108']))
     if 'verdict_113' in rep:
         return '\n'.join(lines + _lines_113(rep['verdict_113']))
+    if 'verdict_121' in rep:
+        return '\n'.join(_lines_121(rep['verdict_121']) + ['', 'the general per-arm tables (context, not #121 gates):'] + lines)
     lines.append(f'#103 verdict (with Amendment 1) and #105\'s: VRAM = vram_frac_128k with the cache, max over rows < '
                  f'{Q4_FRAC}; wins vs E3S >= {WINS} of n; median cache misses <= G1 at the arm\'s page ({G1_BUDGET} q8_0 '
                  f'pages for a q8_0 refine, {G1_BF16:.3f} bf16 pages for a bf16 one)')
@@ -1504,6 +1775,20 @@ def _arms(text):
     return tuple(a for a in ORDER if a in names)
 
 
+def _ring_c_arg(text):
+    """--ring-c: a comma list of ARM=C, each a ring arm and C pages at least the arm's M in page-equivalents (#121)."""
+    out = {}
+    for part in text.split(','):
+        name, _, c = part.partition('=')
+        if name not in RING_C or not c.isdigit():
+            raise argparse.ArgumentTypeError(f'{part!r}: want ARM=C with ARM one of {sorted(RING_C)} and C an integer')
+        need = m_pages(name, budget(name, T_128K, W_RECENT))
+        if int(c) < need:
+            raise argparse.ArgumentTypeError(f'{part!r}: C {c} < the M of {need:g} page-equivalents')
+        out[name] = int(c)
+    return out
+
+
 def parse_args(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     a.add_argument('--report', help='DIR of ablation summaries: write the readout (report.json) into --out, then stop')
@@ -1518,6 +1803,10 @@ def parse_args(argv=None):
     a.add_argument('--longest', action='store_true', help='only the id with the largest census window end (the smoke)')
     a.add_argument('--arms', type=_arms, default=ORDER, help=f"comma-separated, of {','.join(ORDER)} (default: all); E1 "
                    'always runs as the reference')
+    a.add_argument('--ring-c', type=_ring_c_arg, default=None, help='#121: ARM=C[,ARM=C]: the C in pages of a ring arm '
+                   f'(default ablation.RING_C; #121 runs {",".join(f"{k}={v}" for k, v in RING_C_121.items())})')
+    a.add_argument('--heldout-issue', type=int, default=None, help='#121: the registration that reads the held-out half of '
+                   'the long pool; refused on a development census, and a held-out census is refused without it')
     a.add_argument('--device', default='cuda')
     a.add_argument('--prefill-check', type=int, metavar='N', help='#108: before the replay, the chunked prefill against the '
                    f'one-shot over the first row\'s N tokens ({arms.PREFILL_CHUNK} < N <= {arms.PREFILL_CHUNK_ABOVE}); '
@@ -1543,6 +1832,7 @@ def main(argv=None):
     cen = schema.validate_census(json.loads(Path(args.census).read_text(encoding='utf-8')))
     if cen['w_recent'] is None:
         raise SystemExit(f"{args.census}: no W_recent was chosen (decision {cen['decision']})")
+    check_half(cen['rows'], args.heldout_issue)                   # #121: the whole census, before any row is chosen
     rows = select_rows(cen, cen['gate_ids'] if args.census_ids else args.ids, longest=args.longest)
     rows = rows[:args.limit] if args.limit else rows
 
@@ -1556,7 +1846,7 @@ def main(argv=None):
                 raise SystemExit('--prefill-check: no row selected')
             prefill_check(model, tokens_of(rows[0]), args.prefill_check, args.out)
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
-            build=f'{BUILD_LABEL} · {args.card}', names=args.arms)
+            build=f'{BUILD_LABEL} · {args.card}', names=args.arms, ring_c=args.ring_c)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e
