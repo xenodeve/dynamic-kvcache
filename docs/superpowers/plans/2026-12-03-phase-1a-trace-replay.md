@@ -14,6 +14,13 @@ plan-G gates and the held-out run, it must meet the worth-it bar: median KL rati
 round on #113 (Amendment 1); `CLAUDE.md` and `PRODUCT.md` carry the same bar. Among arms that meet it, the lowest KL wins (#116): DKV pays more total
 memory than dense KV, so KL is pushed as low as the design allows; `docs/benchmarks.md` names where the gap to q8 comes from.
 
+**Result (2026-12-06, #121).** Phase -1A passed on the LongBench v2 held-out half.
+- Primary A12 (NVMe tier, C = 48): H1-H3 all met.
+- S1: A16 at C = 64 is the design, with KL 1.126× E2S. It was chosen on dev rows already seen.
+- S2: A20 is non-inferior to A12.
+
+The numbers are in `docs/benchmarks.md`. Phase 0 follows.
+
 **Architecture:**
 1. Generate each question's answer once.
 2. Replay it teacher-forced in HF `transformers`: a dense prefill to the window start, then 512 single-token steps.

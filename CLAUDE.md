@@ -5,8 +5,16 @@ Operating manual for the coding agent, which is this repo's primary developer.
 ## North star
 
 DKV is a **proposed** KV cache architecture (RFC v3.0, `docs/master-plan.md`): full KV for every page, moved across three
-tiers; the core chooses pages by Axis 1, and Axis 2 and the rest are candidates that need evidence first. **Nothing is built or
-measured yet.** The first stage is **Phase -1**, an offline Q/K/V trace replay, before any CUDA kernel.
+tiers; the core chooses pages by Axis 1, and Axis 2 and the rest are candidates that need evidence first. **No engine is built
+yet.** **Phase -1A (offline trace replay) passed on held-out, 2026-12-06 (#121):**
+- The design is **A16**: a 3.5-bit shadow of every token in VRAM, per-head 16-token refine units from a q8_0 copy on
+  NVMe, and a Delta-Page Ring Buffer at C = 64. It was chosen on dev rows already seen, then confirmed on held-out.
+- KL is 1.126× E2S (q8_0 with sink and tail bf16).
+- `vram_frac` 0.244 and `mem_total` 0.25 are computed, not measured.
+- A20's residual format is proven only with A12's Page selection.
+
+The next stage is **Phase 0**: the engine, kernels, measured tokens/s and NVMe I/O. Every number before it is bf16 HF,
+not NVFP4.
 
 Every number in the RFC is a target or a premise until a record measures it. Never repeat an RFC
 figure as a measured fact; `README.md` names two premises that are already in doubt.
