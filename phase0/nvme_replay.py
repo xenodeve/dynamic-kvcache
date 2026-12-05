@@ -36,7 +36,9 @@ ARMS = {
 assert all(a['unit_bytes'] % SECTOR == 0 for a in ARMS.values())     # every unit at a sector-aligned stride (unbuffered I/O)
 R_PAGES = (0, 80)
 QS = (1, 4, 16, 32)
-STEP_EVERY = 16                    # the tokens timed: steps 1, 17, 33, ... of each row (the miss stream runs over every step)
+STEP_EVERY = 16                    # the tokens timed: steps 2, 18, 34, ... of each row (the miss stream runs over every step)
+COLD_STEPS = [1]                   # #126 review: the first step after the cold fill, reported on its own (not steady state)
+REPEATS = 3                        # each (set, R, Q) timed this many times, interleaved over Q; read by the median
 WARN_ARM, WARN_R = 'A16', 80       # #126's early warning: A16 at R = 80, p50, the best Q, against T_STEP
 
 
@@ -67,8 +69,9 @@ def miss_stream(sel, arm, R):
 
 
 def sampled_steps(steps, every):
-    """The timed steps: from step 1 (step 0 is the cold fill, left out as in every miss statistic), every `every`."""
-    return list(range(1, steps, every))
+    """The steady-state steps timed: from step 2, every `every`. Step 0 is the cold fill (left out, as in every miss
+    statistic); step 1, the first after it, misses far more than the steady state and is the cold row (COLD_STEPS)."""
+    return list(range(2, steps, every))
 
 
 def replay_tokens(reader, arm, stream, steps, q):
@@ -109,9 +112,21 @@ def summarize(t):
                 reads_per_layer_step=t['reads'] / len(t['layer_s']) if t['layer_s'] else None)
 
 
+def aggregate(runs):
+    """Repeats of one configuration: each percentile, MB/s and count the median across repeats; the spread is the min and
+    max of the per-token p50 and p95 across them."""
+    med = {g: {p: float(np.median([r[g][p] for r in runs])) for p in ('p50', 'p95', 'p99')} for g in ('token_ms', 'layer_ms')}
+    mb = [r['mb_s'] for r in runs if r['mb_s'] is not None]
+    return dict(runs[0], **med, mb_s=float(np.median(mb)) if mb else None, repeats=len(runs),
+                spread={f'token_{p}': [min(r['token_ms'][p] for r in runs), max(r['token_ms'][p] for r in runs)]
+                        for p in ('p50', 'p95')},
+                runs=[r['token_ms'] for r in runs])
+
+
 def early_warning(res):
     """#126 (registered on the issue): A16's per-token NVMe time at R = 80, p50, at the best Q; larger than T_STEP (the
-    assumed 12.2 ms decode step) reads 'I/O breaks the design'. `res`: {arm: {R: {Q: summary}}}."""
+    assumed 12.2 ms decode step) reads 'I/O breaks the design'. `res`: {arm: {R: {Q: summary}}}; the best Q is the one with
+    the lowest p50, the median across repeats (aggregate)."""
     by_q = res[WARN_ARM][WARN_R]
     q = min(by_q, key=lambda x: by_q[x]['token_ms']['p50'])
     p50, thr = by_q[q]['token_ms']['p50'], T_STEP * 1e3
@@ -135,8 +150,13 @@ def load_sels(folder, sel_arm):
 def table(res):
     lines = ['# #126 NVMe replay microbenchmark', '',
              f"Store: {res['meta']['tokens']:,} tokens, {IO_LAYERS} layers. Timed tokens: steps 1, 1 + k, ... (k = "
-             f"{res['meta']['step_every']}) of each row; the miss stream runs over every step. Times are the SSD's alone "
-             '(unbuffered, overlapped, issued from Python); no GPU, PCIe copy, overlap or prefetch.', '']
+             f"{res['meta']['step_every']}) of each row, step 1 apart as the cold (step 1) row; the miss stream runs over every "
+             f"step. Each configuration timed {res['meta']['repeats']} repeats (interleaved over Q): every figure is the median "
+             'across repeats, min-max the spread of the per-token p50 and p95. Times are the SSD path alone (unbuffered, '
+             'overlapped); no GPU, PCIe copy, overlap or prefetch.', '',
+             'Every read pays a per-call submission cost on one thread (mostly the kernel I/O stack): about 15 us a small read '
+             'at Q 32 (phase0/probe_submit.py, about 53k reads/s on a long stream). The replay reaches less (A16 about 26k '
+             'reads/s): a layer-step batch (median about 28 reads at R = 80) cannot fill Q = 32 and waits on its last read.', '']
     for arm, a in res['arms'].items():
         spec = ARMS[arm]
         w = a['prefill_write']
@@ -145,14 +165,25 @@ def table(res):
                   f"prefill write: {w['bytes'] / 2 ** 30:.2f} GiB in {w['s']:.2f} s ({w['bytes'] / w['s'] / 1e6:,.0f} MB/s), "
                   'unbuffered sequential', '',
                   '| set | R | Q | tokens | reads / layer-step | token p50 ms | token p95 ms | token p99 ms | layer-step p50 ms '
-                  '| layer-step p95 ms | layer-step p99 ms | MB/s |', '|---|---|---|---|---|---|---|---|---|---|---|---|']
+                  '| layer-step p95 ms | layer-step p99 ms | MB/s | p50 min-max | p95 min-max |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for s, by_r in a['sets'].items():
             for R, by_q in by_r.items():
                 for q, x in by_q.items():
                     t, ly = x['token_ms'], x['layer_ms']
                     mb = '-' if x['mb_s'] is None else f"{x['mb_s']:,.0f}"
                     ms = ' | '.join(f'{d[p]:.3f}' for d in (t, ly) for p in ('p50', 'p95', 'p99'))
-                    lines.append(f"| {s} | {R} | {q} | {x['n_tokens']} | {x['reads_per_layer_step']:.1f} | {ms} | {mb} |")
+                    sp = ' | '.join('{:.3f}-{:.3f}'.format(*x['spread'][k]) for k in ('token_p50', 'token_p95'))
+                    lines.append(f"| {s} | {R} | {q} | {x['n_tokens']} | {x['reads_per_layer_step']:.1f} | {ms} | {mb} | {sp} |")
+        lines += ['', 'cold (step 1), the first step after the cold fill, apart from the steady state:', '',
+                  '| set | R | Q | tokens | reads / layer-step | token p50 ms | token p95 ms | token p99 ms |',
+                  '|---|---|---|---|---|---|---|---|']
+        for s, by_r in a['sets'].items():
+            for R, by_q in by_r.items():
+                for q, x in by_q.items():
+                    cd = x['cold']
+                    lines.append(f"| {s} | {R} | {q} | {cd['n_tokens']} | {cd['reads_per_layer_step']:.1f} | "
+                                 + ' | '.join(f"{cd['token_ms'][p]:.3f}" for p in ('p50', 'p95', 'p99')) + ' |')
         lines.append('')
     lines.append('## Early warning (#126, registered): A16, R = 80, p50, best Q, per-token NVMe time vs 12.2 ms')
     lines.append('')
@@ -162,13 +193,13 @@ def table(res):
     return '\n'.join(lines) + '\n'
 
 
-def run(io, sets, out, arms, qs, step_every, store_dir, log=print):
+def run(io, sets, out, arms, qs, step_every, store_dir, log=print, repeats=REPEATS):
     out, store_dir = Path(out), Path(store_dir)
     out.mkdir(parents=True, exist_ok=True)
     store_dir.mkdir(parents=True, exist_ok=True)
     loaded, streams = {}, {}
     res = dict(meta=dict(tokens=LONG_T_MAX, layers=IO_LAYERS, step_every=step_every, qs=list(qs), r_pages=list(R_PAGES),
-                         sets={}), arms={})
+                         repeats=repeats, cold_steps=COLD_STEPS, sets={}), arms={})
     for arm in arms:
         spec = ARMS[arm]
         for s, folder in sets.items():
@@ -196,13 +227,21 @@ def run(io, sets, out, arms, qs, step_every, store_dir, log=print):
                         if key not in streams:
                             streams[key] = [(miss_stream(sel, arm, R), sampled_steps(sel.shape[0], step_every))
                                             for _, sel in sels]
-                        a['sets'][s][R] = {}
+                        runs, cold = {q: [] for q in qs}, {}
+                        for _ in range(repeats):                  # interleaved over Q, so drift spreads over every Q
+                            for q in qs:
+                                runs[q].append(summarize(_merge([replay_tokens(reader, arm, st, steps, q)
+                                                                 for st, steps in streams[key]])))
                         for q in qs:
-                            t = _merge([replay_tokens(reader, arm, st, steps, q) for st, steps in streams[key]])
-                            a['sets'][s][R][q] = summarize(t)
+                            cold[q] = summarize(_merge([replay_tokens(reader, arm, st, COLD_STEPS, q)
+                                                        for st, _ in streams[key]]))
+                        a['sets'][s][R] = {q: dict(aggregate(runs[q]), cold=cold[q]) for q in qs}
+                        for q in qs:
                             x = a['sets'][s][R][q]
-                            log(f"{arm} {s} R={R} Q={q}: token p50 {x['token_ms']['p50']:.3f} ms, p99 "
-                                f"{x['token_ms']['p99']:.3f} ms, {x['mb_s'] or 0:,.0f} MB/s")
+                            log(f"{arm} {s} R={R} Q={q}: token p50 {x['token_ms']['p50']:.3f} ms "
+                                f"({x['spread']['token_p50'][0]:.3f}-{x['spread']['token_p50'][1]:.3f}), p95 "
+                                f"{x['token_ms']['p95']:.3f}, p99 {x['token_ms']['p99']:.3f} ms, {x['mb_s'] or 0:,.0f} MB/s; "
+                                f"cold p50 {x['cold']['token_ms']['p50']:.3f} ms")
             finally:
                 reader.close()
         finally:
@@ -235,6 +274,7 @@ def main(argv=None, io=None):
     ap.add_argument('--arms', default=','.join(ARMS), help=f'a subset of {",".join(ARMS)}')
     ap.add_argument('--q', default=','.join(map(str, QS)))
     ap.add_argument('--step-every', type=int, default=STEP_EVERY)
+    ap.add_argument('--repeats', type=int, default=REPEATS)
     a = ap.parse_args(argv)
     arms = [x for x in a.arms.split(',') if x]
     bad = [x for x in arms if x not in ARMS]
@@ -250,7 +290,7 @@ def main(argv=None, io=None):
         free, need = shutil.disk_usage(store_dir).free, max(store_bytes(x) for x in arms) + 2 ** 30
         if free < need:
             raise SystemExit(f'{store_dir}: {free / 2 ** 30:.1f} GiB free, the largest store needs {need / 2 ** 30:.1f}')
-    res = run(io, dict(a.set), a.out, arms, tuple(int(x) for x in a.q.split(',')), a.step_every, store_dir)
+    res = run(io, dict(a.set), a.out, arms, tuple(int(x) for x in a.q.split(',')), a.step_every, store_dir, repeats=a.repeats)
     print(res['early_warning']['line'])
     return 0
 
