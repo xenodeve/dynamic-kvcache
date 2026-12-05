@@ -199,6 +199,14 @@ NEW_113 = ('E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')
 A20_LOSSES, A20_RATIO = 5, 1.10
 BAR_E2, BAR_MEM = 1.5, 0.60
 TIE_KL = 1.05                                     # rule 4: within 5% of the best median KL, the lowest mem_total
+# #121's reading rules (registered on the issue before any held-out row): H1 A12 vs E3S (WINS of ROWS, fewer losses than
+# wins; below ROWS rows the one-sided sign test p < ALPHA_121), the noise floor as #105's (fail-closed); H2 the worth-it bar
+# (BAR_E2, Q4_FRAC on the decision bin's ring VRAM, BAR_MEM on its NVMe-tier mem_total); H3 A12's decision-bin ring misses
+# <= G1 at C = 48. S1 (A16 at C = 64) and S2 (A20, non-inferior: median KL / A12 <= A20_RATIO and A12 not beating it at
+# p < ALPHA_121) are read only on a primary pass, each chosen on dev rows already seen.
+ARMS_121 = ('E1b', 'E2', 'E2S', 'E3S', 'A12', 'A16', 'A20')
+ALPHA_121 = 0.05
+SECONDARY_NOTE = 'chosen on dev rows already seen'
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -997,7 +1005,9 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
+    if rep['pool'] == longctx.POOL and any('E2S' in r['kl_mean'] for r in rows):     # #121's held-out reading (E2S is its)
+        rep['verdict_121'] = verdict_121(rows, ring or {}, io or {})
+    elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
         if not any('A12' in r['kl_mean'] for r in rows):                                     # every rule reads vs A12
             raise ValueError('#113 readout: no row ran A12, the arm every candidate is read against')
         rep['verdict_113'] = verdict_113(rows, ring or {}, io or {})
@@ -1157,6 +1167,195 @@ def _io_cols(rows, a, idx, dec, misses, q):
                               io_p95_median=_median([x[R]['p95'] for x in rq]),
                               **{f: form(R, f) for f in ('exclusive', 'inclusive')}) for R in RAM_R} if rq else None
     return t
+
+
+def _sign_rule(st, n):
+    """#121's sign-test bar: at n >= ROWS, wins >= WINS and fewer losses than wins; below, the one-sided p < ALPHA_121."""
+    if n >= ROWS:
+        return f'wins >= {WINS} of {ROWS}, fewer losses than wins', st['wins'] >= WINS and st['losses'] < st['wins']
+    return f'one-sided sign test p < {ALPHA_121}', st['p'] < ALPHA_121
+
+
+def verdict_121(rows, ring, io=None):
+    """#121's reading rule (registered on the issue before any held-out row), every arm on the rows it ran.
+    Refuses rows that are not #121's: an id that does not hash to held-out, a ring C other than RING_C_121, no A12.
+    - noise floor (#105's, fail-closed): median KL(E1b) / median KL(E3S) >= NOISE_FLOOR trips it; then H1 is not trusted when
+      A12's median KL is within NOISE_WITHIN x of E3S's, and not met. No E1b: not trusted.
+    - H1: A12 vs E3S, _sign_rule over the rows holding both.
+    - H2: the median per-question KL(A12) / KL(E2) <= BAR_E2 (all rows); the max vram_frac_ring of A12 on the decision bin
+      < Q4_FRAC; the max NVMe-tier mem_total there <= BAR_MEM. KL / E2S is reported, not gated.
+    - H3: A12's median ring misses on the decision bin (LRU at its C = 48, from step 1) <= g1('A12').
+    - primary: H1, H2 and H3. S1 and S2 only on a primary pass:
+      S1 A16 (C = 64) vs A12, _sign_rule with p < ALPHA_121 at n >= ROWS too; its decision-bin ring misses (units / 16) <=
+      g1('A16'); its ring VRAM max < Q4_FRAC; its NVMe-tier mem_total max <= BAR_MEM. Its I/O (4 KiB) is reported.
+      S2 A20: the median KL(A20) / KL(A12) <= A20_RATIO and the one-sided sign test of A12 beating A20 has p >= ALPHA_121.
+    - reported, never gated: the I/O columns (_io_cols), and h = median (KL(A12) - KL(E2S)) / KL(A12) per bin; b needs A19,
+      which is not an arm of #121, so it is not computed."""
+    io = io or {}
+    wrong = [r['id'] for r in rows if half_of(r['id']) != 'heldout']
+    if wrong:
+        raise ValueError(f'#121 readout: rows whose id is not of the held-out half: {wrong[:5]}')
+    if not any('A12' in r['kl_mean'] for r in rows):
+        raise ValueError('#121 readout: no row ran A12, the design under test')
+    for a, c in RING_C_121.items():
+        if any(a in r['kl_mean'] for r in rows) and ring_c_of(rows, a) != c:
+            raise ValueError(f'#121 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
+
+    def kl(a, c):
+        return _pairs(rows, a, c)
+
+    def dec_max(key, a):
+        return max((rows[i][key][a] for i in _dec(rows, [i for i, r in enumerate(rows) if a in r['kl_mean']])),
+                   default=None)
+
+    def dec_misses(a):
+        idx = _dec(rows, [i for i, r in enumerate(rows) if a in r['kl_mean']])
+        return _median([ring[a][i] for i in idx]) if a in ring and idx else None
+
+    out = dict(n=len(rows), n_decision=len(_dec(rows, range(len(rows)))))
+    out['n_context'] = out['n'] - out['n_decision']
+    trusted = False
+    if any('E1b' in r['kl_mean'] for r in rows) and any('E3S' in r['kl_mean'] for r in rows):
+        e1b, e3s = _median(kl('E1b', 'E3S')[1]), _median(kl('E1b', 'E3S')[2])
+        a12 = _median(kl('A12', 'E3S')[1])
+        nf = dict(e1b_median=e1b, e3s_median=e3s, ratio=e1b / e3s if e3s else math.inf, tripped=e1b >= NOISE_FLOOR * e3s,
+                  a12_within=_within(a12, e3s))
+        out['noise_floor'] = nf
+        trusted = not (nf['tripped'] and nf['a12_within'])
+    _, x, y = kl('A12', 'E3S')
+    st = sign_test(x, y)
+    rule, met = _sign_rule(st, len(x))
+    out['h1'] = dict(n=len(x), **{k: st[k] for k in ('wins', 'losses', 'ties', 'n_eff', 'p')}, rule=rule, trusted=trusted,
+                     met=met and trusted)
+    h2 = dict(ratio_e2_median=_ratio_med(rows, 'A12', 'E2'), ratio_e2s_median=_ratio_med(rows, 'A12', 'E2S'),
+              vram_max=dec_max('vram_frac_ring', 'A12'), mem_max=dec_max('mem_total_nvme', 'A12'))
+    h2['kl_met'] = h2['ratio_e2_median'] is not None and h2['ratio_e2_median'] <= BAR_E2
+    h2['vram_met'] = h2['vram_max'] is not None and h2['vram_max'] < Q4_FRAC
+    h2['mem_met'] = h2['mem_max'] is not None and h2['mem_max'] <= BAR_MEM
+    h2['met'] = h2['kl_met'] and h2['vram_met'] and h2['mem_met']
+    out['h2'] = h2
+    h3 = dict(misses_median=dec_misses('A12'), g1=g1('A12'), c=ring_c_of(rows, 'A12'))
+    h3['met'] = h3['misses_median'] is not None and h3['misses_median'] <= h3['g1']
+    out['h3'] = h3
+    out['primary'] = out['h1']['met'] and h2['met'] and h3['met']
+    table = {}
+    for a in (x for x in ARMS_121 if any(x in r['kl_mean'] for r in rows)):
+        idx = [i for i, r in enumerate(rows) if a in r['kl_mean']]
+        dec = _dec(rows, idx)
+        table[a] = dict(n=len(idx), kl_median=_median([rows[i]['kl_mean'][a] for i in idx]),
+                        ratio_a12_median=_ratio_med(rows, a, 'A12'), ratio_e2_median=_ratio_med(rows, a, 'E2'),
+                        ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
+                        vram_max=max((rows[i]['vram_frac_ring'].get(a, rows[i]['vram_frac'][a]) for i in dec), default=None),
+                        mem_total_nvme_max=max((rows[i]['mem_total_nvme'][a] for i in dec), default=None),
+                        mem_total_max=max((rows[i]['mem_total'][a] for i in dec), default=None),
+                        c=ring_c_of(rows, a) if a in RING_C else None, misses_median=dec_misses(a))
+        table[a].update(_io_cols(rows, a, idx, dec, table[a]['misses_median'], io.get(a)))
+    out['table'] = table
+    out['s1'] = out['s2'] = None
+    if out['primary'] and 'A16' in table:
+        _, x, y = kl('A16', 'A12')
+        st = sign_test(x, y)
+        rule, met = _sign_rule(st, len(x))
+        s1 = dict(n=len(x), **{k: st[k] for k in ('wins', 'losses', 'ties', 'p')}, rule=rule,
+                  sign_met=met and st['p'] < ALPHA_121, c=table['A16']['c'], misses_median=table['A16']['misses_median'],
+                  g1=g1('A16'), vram_max=table['A16']['vram_max'], mem_max=table['A16']['mem_total_nvme_max'],
+                  io_4k=table['A16']['io_bytes_per_token_4k'], io_4k_a12=table['A12']['io_bytes_per_token_4k'])
+        s1['misses_met'] = s1['misses_median'] is not None and s1['misses_median'] <= s1['g1']
+        s1['vram_met'] = s1['vram_max'] is not None and s1['vram_max'] < Q4_FRAC
+        s1['mem_met'] = s1['mem_max'] is not None and s1['mem_max'] <= BAR_MEM
+        s1['met'] = s1['sign_met'] and s1['misses_met'] and s1['vram_met'] and s1['mem_met']
+        out['s1'] = s1
+    if out['primary'] and 'A20' in table:
+        _, x, y = kl('A12', 'A20')
+        st = sign_test(x, y)                       # A12's KL lower is A12's win: p is that of A12 beating A20
+        s2 = dict(n=len(x), a12_wins=st['wins'], a20_wins=st['losses'], ties=st['ties'], p_a12_beats=st['p'],
+                  ratio_a12_median=table['A20']['ratio_a12_median'])
+        s2['ratio_met'] = s2['ratio_a12_median'] is not None and s2['ratio_a12_median'] <= A20_RATIO
+        s2['sign_met'] = st['p'] >= ALPHA_121
+        s2['met'] = s2['ratio_met'] and s2['sign_met']
+        out['s2'] = s2
+    diag = {}
+    for name in ('decision', 'context', 'all'):
+        idx = [i for i in kl('A12', 'E2S')[0] if name == 'all' or longctx.long_bin(rows[i]['window_end']) == name]
+        h = [(rows[i]['kl_mean']['A12'] - rows[i]['kl_mean']['E2S']) / rows[i]['kl_mean']['A12'] for i in idx
+             if rows[i]['kl_mean']['A12']]
+        diag[name] = dict(n=len(idx), h=_median(h) if h else None, b=None,
+                          b_note='b needs A19 (3x the refine budget), which is not an arm of #121: not computed')
+    out['diagnostics'] = diag
+    return out
+
+
+def _lines_121(v):
+    def f(x, spec):
+        return format('-', '>' + spec.lstrip('>').split('.')[0]) if x is None else format(x, spec)
+
+    def met(x):
+        return 'met' if x else 'not met'
+    h1, h2, h3 = v['h1'], v['h2'], v['h3']
+    note = '' if v['n'] == ROWS else f"; n = {v['n']}, not the registered {ROWS}; the bars do not move"
+    lines = [f"#121 readout (registered before any held-out row): LongBench v2 held-out rows, n {v['n']} (decision "
+             f"{v['n_decision']}, context {v['n_context']}){note}"]
+    if 'noise_floor' in v:
+        nf = v['noise_floor']
+        untrusted = '; A12 within 2x of E3S: H1 not trusted' if not h1['trusted'] else ''
+        lines.append(f"noise floor (#105, fail-closed): median KL(E1b) / median KL(E3S) {nf['ratio']:.3f}"
+                     f"{'; tripped' if nf['tripped'] else ''}{untrusted}")
+    else:
+        lines.append('noise floor: E1b or E3S did not run: H1 not trusted (fail-closed)')
+    lines.append(f"H1 A12 vs E3S: {h1['wins']} wins, {h1['losses']} losses, {h1['ties']} ties of {h1['n']}, p {h1['p']:.4f} "
+                 f"({h1['rule']}){'' if h1['trusted'] else ', not trusted'}: {met(h1['met'])}")
+    lines.append(f"H2 the worth-it bar: median KL(A12) / KL(E2) {f(h2['ratio_e2_median'], '.3f')} <= {BAR_E2} "
+                 f"{met(h2['kl_met'])}; VRAM (ring, decision bin) max {f(h2['vram_max'], '.4f')} < {Q4_FRAC} "
+                 f"{met(h2['vram_met'])}; NVMe-tier mem_total (decision bin) max {f(h2['mem_max'], '.4f')} <= {BAR_MEM} "
+                 f"{met(h2['mem_met'])}: {met(h2['met'])}")
+    lines.append(f"    KL(A12) / KL(E2S) median {f(h2['ratio_e2s_median'], '.3f')}: reported beside H2, not gated (E2S has no "
+                 'development number)')
+    lines.append(f"H3 A12 ring misses (decision bin, LRU, C = {h3['c']}, from step 1) median {f(h3['misses_median'], '.2f')} "
+                 f"<= G1 {h3['g1']:.2f}: {met(h3['met'])}")
+    if v['primary']:
+        lines.append('PRIMARY: PASS. DKV (A12, NVMe tier, C = 48) passes Phase -1A; the Phase 0 PRD follows')
+    else:
+        lines.append('PRIMARY: FAIL. No Phase 0 PRD on this design; the failure is reported and root-caused, held-out is not '
+                     're-read. S1 and S2 are not read')
+    s1, s2 = v['s1'], v['s2']
+    if s1:
+        lines.append(f"S1 ({SECONDARY_NOTE}) A16 at C = {s1['c']} vs A12: {s1['wins']} wins, {s1['losses']} losses of "
+                     f"{s1['n']}, p {s1['p']:.4f} ({s1['rule']}, p < {ALPHA_121}) {met(s1['sign_met'])}")
+        lines.append(f"S1 ({SECONDARY_NOTE}) A16 ring misses (decision bin, units / 16) {f(s1['misses_median'], '.2f')} <= "
+                     f"{s1['g1']:.2f} {met(s1['misses_met'])}; VRAM max {f(s1['vram_max'], '.4f')} {met(s1['vram_met'])}; "
+                     f"NVMe-tier mem_total max {f(s1['mem_max'], '.4f')} {met(s1['mem_met'])}: "
+                     f"{'A16 replaces A12 as the design' if s1['met'] else 'A12 stays the design'}")
+        ratio = s1['io_4k'] / s1['io_4k_a12'] if s1['io_4k'] and s1['io_4k_a12'] else None
+        lines.append(f"S1 ({SECONDARY_NOTE}) I/O, 4 KiB-aligned bytes per token: A16 {f(s1['io_4k'], '.0f')}, A12 "
+                     f"{f(s1['io_4k_a12'], '.0f')} (x{f(ratio, '.2f')}), reported")
+    if s2:
+        lines.append(f"S2 ({SECONDARY_NOTE}) A20 non-inferior to A12: median KL / A12 {f(s2['ratio_a12_median'], '.3f')} <= "
+                     f"{A20_RATIO} {met(s2['ratio_met'])}; A12 beats A20 {s2['a12_wins']} vs {s2['a20_wins']} "
+                     f"({s2['ties']} ties), one-sided p {s2['p_a12_beats']:.4f} >= {ALPHA_121} {met(s2['sign_met'])}: "
+                     f"{'A20 is the lower-I/O refine format' if s2['met'] else 'q8_0 stays'}")
+    lines.append('reported, never gated (computed, not measured; not a latency claim):')
+    lines.append(f"{'arm':<4} {'n':>3} {'KL med':>9} {'KL/A12':>7} {'KL/E2':>7} {'KL/E2S':>7} {'C':>3} {'VRAM max':>8} "
+                 f"{'NVMe max':>8} {'misses':>6} {'io B/tok 4K':>11} {'p95 dec':>9} {'p99 dec':>9} {'p95 ctx':>9} {'p99 ctx':>9}")
+    for a, t in v['table'].items():
+        p95, p99 = t['io_p95'] or {}, t['io_p99'] or {}
+        lines.append(f"{a:<4} {t['n']:>3} {t['kl_median']:>9.4g} {f(t['ratio_a12_median'], '>7.3f')} "
+                     f"{f(t['ratio_e2_median'], '>7.3f')} {f(t['ratio_e2s_median'], '>7.3f')} {f(t['c'], '>3')} "
+                     f"{f(t['vram_max'], '>8.4f')} {f(t['mem_total_nvme_max'], '>8.4f')} {f(t['misses_median'], '>6.2f')} "
+                     f"{f(t['io_bytes_per_token_4k'], '>11.0f')} {f(p95.get('decision'), '>9.0f')} "
+                     f"{f(p99.get('decision'), '>9.0f')} {f(p95.get('context'), '>9.0f')} {f(p99.get('context'), '>9.0f')}")
+    lines.append('RAM cache in front of NVMe (decision bin): a ring of C Pages + a RAM LRU of R Pages sends NVMe the misses '
+                 'of an LRU of C + R; exclusive holds R Pages, inclusive C + R; mem_total = the NVMe tier plus the cache')
+    for a, t in v['table'].items():
+        for R, c in (t['ram_cache'] or {}).items():
+            ex, inc = c['exclusive'], c['inclusive']
+            lines.append(f"{a:<4} R = {R} (C + R = {c['C']}): NVMe misses {c['misses_median']:.2f}, p95 "
+                         f"{c['io_p95_median']:.0f} B; exclusive RAM {ex['ram_bytes'] / 2 ** 20:.1f} MiB, mem_total "
+                         f"{ex['mem_total_nvme']:.4f}; inclusive RAM {inc['ram_bytes'] / 2 ** 20:.1f} MiB, mem_total "
+                         f"{inc['mem_total_nvme']:.4f}")
+    lines.append('h against E2S = median (KL(A12) - KL(E2S)) / KL(A12), not gated:')
+    for name, d in v['diagnostics'].items():
+        lines.append(f"{name:<8} n {d['n']}: h {f(d['h'], '.3f')}; b: {d['b_note']}")
+    return lines
 
 
 def verdict_113(rows, ring, io=None):
@@ -1466,7 +1665,8 @@ def table(rep):
     def f(x, spec):
         return '-' if x is None else format(x, spec)
 
-    lines = [f"ablation readout (exploratory, development rows): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
+    kind = 'LongBench v2 held-out rows, #121' if 'verdict_121' in rep else 'exploratory, development rows'
+    lines = [f"ablation readout ({kind}): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
              f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8}  (sign test vs E3)"]
     for a, r in rep['arms'].items():
         st = r.get('sign_e3', {})
@@ -1539,6 +1739,8 @@ def table(rep):
         return '\n'.join(lines + _lines_108(rep['verdict_108']))
     if 'verdict_113' in rep:
         return '\n'.join(lines + _lines_113(rep['verdict_113']))
+    if 'verdict_121' in rep:
+        return '\n'.join(_lines_121(rep['verdict_121']) + ['', 'the general per-arm tables (context, not #121 gates):'] + lines)
     lines.append(f'#103 verdict (with Amendment 1) and #105\'s: VRAM = vram_frac_128k with the cache, max over rows < '
                  f'{Q4_FRAC}; wins vs E3S >= {WINS} of n; median cache misses <= G1 at the arm\'s page ({G1_BUDGET} q8_0 '
                  f'pages for a q8_0 refine, {G1_BF16:.3f} bf16 pages for a bf16 one)')
