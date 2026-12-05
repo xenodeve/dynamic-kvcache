@@ -197,13 +197,13 @@ def test_a_dev_ablation_stage_refuses_a_held_out_census_before_the_model_loads(t
 DEC_T, CTX_T = 125_000, 80_000
 ARMS_121 = ('E1b', 'E2', 'E2S', 'E3S', 'A12', 'A16', 'A20')
 BASE = dict(E1b=0.01, E2=0.8, E2S=0.9, E3S=2.0, A12=1.0, A16=1.1, A20=1.0)
-HELD = _ids('heldout', 18, 'r')
+HELD = _ids('heldout', 30, 'r')
 DEV = _ids('dev', 18, 'r')
 
 
-def _summ(qid, kl, T, nvme=None, vram=None, rc=None):
+def _summ(qid, kl, T, nvme=None, vram=None, rc=None, half='heldout'):
     return schema.validate_ablation(dict(
-        pool='longbench2', id=qid, window_start=T - 512, window_end=T, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
+        pool='longbench2', id=qid, half=half, window_start=T - 512, window_end=T, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
         a3_share=None, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True), harness_commit='abc',
         card='A100', build='4B bf16 · HF transformers · A100', vram_frac={a: 0.25 for a in kl},
         vram_frac_128k={a: 0.25 for a in kl}, vram_frac_cache={'A12': {str(c): 0.25 for c in schema.CACHE_C}},
@@ -286,7 +286,11 @@ def test_h3_reads_a12s_ring_misses_on_the_decision_bin_at_c_48():
 
 def test_the_121_readout_refuses_rows_off_its_registration():
     with pytest.raises(ValueError, match='held-out'):
-        _v(_rows121(ids=DEV))                                             # development rows never read as #121's
+        _v(_rows121(ids=DEV, half='dev'))                                 # development rows never read as #121's
+    with pytest.raises(ValueError, match='held-out'):
+        _v(_rows121(ids=DEV))                                             # a row marked held-out whose id hashes to dev
+    with pytest.raises(ValueError, match='held-out'):
+        _v(_rows121(half='dev'))                                          # held-out ids in a row not marked held-out
     with pytest.raises(ValueError, match='ring C'):
         _v(_rows121(rc=dict(A12=48, A16=48, A20=48)))                     # A16 registered at 64
     rows = [dict(r, kl_mean={a: k for a, k in r['kl_mean'].items() if a != 'A12'}) for r in _rows121()]
@@ -335,3 +339,40 @@ def test_the_reported_columns_io_ram_cache_and_h_against_e2s_are_never_gated():
     assert d['h'] == pytest.approx((1.0 - 0.9) / 1.0) and d['b'] is None and 'A19' in d['b_note']
     for s in ('p95', 'R = 80', 'exclusive', 'inclusive', 'E2S', 'not gated', 'not a latency claim'):
         assert s in out, s
+
+
+# --- review fixes: the held-out dispatch, the arms #121 requires, the half recorded, two surviving mutants ---------------------
+
+def test_the_summary_records_its_census_rows_half(tiny):
+    model, tokens, _ = tiny
+    for half in ('dev', 'heldout'):
+        s, _ = ablation.run_question(model, tokens, _row(240, 264, half=half), w_recent=1024, card='cpu', commit='abc',
+                                     build='tiny', small=RUN_SMALL, names=('E2',))
+        assert schema.validate_ablation(s)['half'] == half
+    with pytest.raises(ValueError, match='half'):
+        schema.validate_ablation({**s, 'half': 'test'})
+
+
+@pytest.mark.parametrize('drop', ARMS_121)
+def test_a_held_out_row_without_an_arm_121_requires_is_refused_never_read_by_another_verdict(drop):
+    rows = [_summ(r['id'], {a: k for a, k in r['kl_mean'].items() if a != drop}, r['window_end']) for r in _rows121()]
+    with pytest.raises(ValueError, match=drop):
+        _v(rows)
+
+
+def test_held_out_rows_get_the_121_readout_whatever_else_ran():
+    rows = [_summ(r['id'], {**r['kl_mean'], 'A15': 1.0, 'A19': 0.9}, r['window_end']) for r in _rows121()]
+    _, _, rep = _v(rows)                                                  # #113's arms beside #121's: still #121's reading
+    assert 'verdict_121' in rep and 'verdict_113' not in rep and 'verdict_108' not in rep and 'verdict' not in rep
+
+
+def test_h1_fails_on_13_wins_with_more_losses_than_wins():
+    rows = _rows121(dict(A12=_wins(13, 1.0, 3.0)), n_dec=15, n_ctx=15)
+    h1 = _v(rows)[0]['h1']
+    assert (h1['n'], h1['wins'], h1['losses']) == (30, 13, 17) and not h1['met']
+
+
+def test_s1_fails_when_its_count_passes_but_its_p_does_not():
+    rows = _rows121(dict(A16=_wins(16, 0.8, 1.2)), n_dec=15, n_ctx=15)      # 16 wins, 14 losses of 30: p 0.43
+    s1 = _v(rows)[0]['s1']
+    assert (s1['wins'], s1['losses']) == (16, 14) and s1['p'] >= 0.05 and not s1['sign_met'] and not s1['met']

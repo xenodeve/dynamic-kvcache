@@ -163,9 +163,9 @@ ARMS_121 = 'E2,E2S,E1b,E3S,A12,A16,A20'
       for name in PLANS if name.startswith('plan-long') and name != 'plan-long-113.json' and 'ho' not in name
       and '121' not in name),
     ('plan-long-113.json', 'A100', {**LONG_ENV, 'ARMS': 'E2,E1b,A12,A15,A16,A17,A18,A19,A20'}, 13.1),
-    *((name, 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'CAP_LONG': '25000'}, 13.1)
+    *((name, 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'CAP_LONG': '25000', 'EXPECT_COMMIT': ''}, 13.1)
       for name in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json')),
-    ('plan-long-121.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_121}, 13.1)])
+    ('plan-long-121.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'EXPECT_COMMIT': ''}, 13.1)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -1516,3 +1516,81 @@ def test_the_readme_gives_the_121_run_commands_and_its_budget():
     assert ('resume-plan --plan colab/plan-long-121.json --pulled C:/Strata-exp/dkv-p1a/run-long-gen-118-ho-1 '
             'C:/Strata-exp/dkv-p1a/run-long-gen-72-ho-1') in sec
     assert 'verdict_121' in sec and '615' in sec and 'seconds=' in sec and 'chosen on dev rows already seen' in sec
+
+
+# --- #121 review: one commit pinned across the held-out stages, refused before any model load --------------------------------
+
+HO_PLANS = ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json', 'plan-long-121.json')
+
+
+def _commands(stage):
+    """The branch's commands in order, comments and blank lines dropped."""
+    return [ln.strip() for ln in _joined(stage).splitlines() if ln.strip() and not ln.strip().startswith('#')]
+
+
+@pytest.mark.parametrize('stage', HO_STAGES)
+def test_every_held_out_stage_checks_the_pinned_commit_before_anything_else(stage):
+    cmds = [c for c in _commands(stage) if not c.startswith('CAP_LONG=')]
+    assert cmds[0] == 'expect_commit', cmds[:2]
+    for stage_ in STAGES:
+        if stage_ not in HO_STAGES:
+            assert 'expect_commit' not in _branch(stage_), stage_
+
+
+@pytest.mark.parametrize('stage, other', [('gen-long-118-ho', 'gen-long-72-ho'), ('gen-long-72-ho', 'gen-long-118-ho')])
+def test_each_held_out_generation_matches_the_others_commit_when_it_has_run(stage, other):
+    b = _joined(stage)
+    assert f'same_commit_if_ran {other}' in b and b.index(f'same_commit_if_ran {other}') < b.index('$LONGCTX')
+    assert b.index('expect_commit') < b.index('need setup')
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+@pytest.mark.parametrize('expect, code, said', [(None, 1, 'EXPECT_COMMIT'), ('', 1, 'EXPECT_COMMIT'),
+                                                ('def', 1, 'refusing'), ('abc', 0, 'MATCH')])
+def test_expect_commit_refuses_an_unpinned_or_another_commit(expect, code, said):
+    fn = _vm_function('expect_commit')
+    env = '' if expect is None else f"EXPECT_COMMIT='{expect}'; "
+    r = subprocess.run([_bash(), '-c', f'set -u; {env}STAGE=gen-long-72-ho; COMMIT=abc\n{fn}\nexpect_commit'],
+                       capture_output=True, text=True)
+    assert r.returncode == code and said in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(_bash() is None, reason='no bash')
+def test_same_commit_if_ran_passes_an_absent_stage_and_refuses_another_commit(tmp_path):
+    fns = _vm_function('same_commit_as') + '\n' + _vm_function('same_commit_if_ran')
+
+    def call():
+        return subprocess.run([_bash(), '-c', f'set -u; OUT={tmp_path.as_posix()}; COMMIT=abc\n{fns}\n'
+                               'same_commit_if_ran gen-long-118-ho'], capture_output=True, text=True)
+    assert call().returncode == 0                                        # 118-ho not here (another VM): nothing to match
+    (tmp_path / 'gen-long-118-ho').mkdir()
+    (tmp_path / 'gen-long-118-ho' / 'COMMIT').write_text('abc\n')
+    r = call()
+    assert r.returncode == 0 and 'MATCH' in r.stdout
+    (tmp_path / 'gen-long-118-ho' / 'COMMIT').write_text('def\n')
+    r = call()
+    assert r.returncode == 1 and 'refusing' in r.stdout, r.stdout + r.stderr
+
+
+def test_pin_writes_the_commit_into_every_held_out_stage_and_refuses_otherwise(tmp_path):
+    sha = 'a' * 40
+    for name in HO_PLANS:
+        out = tmp_path / f'pinned-{name}'
+        assert B.main(['pin', '--plan', str(COLAB / name), '--commit', sha, '--write', str(out)]) in (0, None)
+        plan = json.loads(out.read_text(encoding='utf-8'))
+        assert all(s['env']['EXPECT_COMMIT'] == sha for s in plan['stages'])
+        assert {k: v for k, v in plan.items() if k != 'stages'} == {k: v for k, v in _plan(name).items() if k != 'stages'}
+        again = B.resume_plan(plan, [], tmp_path / 'run-x')                # a resumed copy keeps the pin
+        assert all(s['env']['EXPECT_COMMIT'] == sha for s in again['stages'])
+    with pytest.raises(SystemExit, match='EXPECT_COMMIT'):
+        B.main(['pin', '--plan', str(COLAB / 'plan-long-113.json'), '--commit', sha, '--write', str(tmp_path / 'x.json')])
+    with pytest.raises(SystemExit, match='commit'):
+        B.main(['pin', '--plan', str(COLAB / 'plan-long-121.json'), '--commit', 'abc', '--write', str(tmp_path / 'y.json')])
+
+
+def test_the_readme_pins_the_commit_and_records_b_not_computed():
+    sec = (COLAB / 'README.md').read_text(encoding='utf-8')
+    sec = sec[sec.index('## #121'):].replace(' \\\n  ', ' ')
+    for name in HO_PLANS:
+        assert f'pin --plan colab/{name}' in sec, name
+    assert 'EXPECT_COMMIT' in sec and 'b is not computed' in sec and 'A19' in sec
