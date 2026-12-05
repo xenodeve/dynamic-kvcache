@@ -210,6 +210,14 @@ selection metrics in F cover the other `M`.
 
 ## G. Gates (held-out gate set only; fixed 2026-12-03 on #41, except the plan calls listed in section I)
 
+**Held-out run moved to #121 (2026-12-05).** The design under test is now A12 (#108, #113) on LongBench v2's long rows,
+not E6/E7 on OlympiadBench. The held-out run that reads it is #121, registered before any held-out row: #108's
+generation and census rules on LongBench v2's held-out half, the arms E2, E2S, E1b, E3S, A12, A16 (ring C = 64) and A20,
+and the readout `verdict_121`. H1 is A12 vs E3S on 13 of 18; H2 the worth-it bar (KL / E2 <= 1.5, the decision bin's ring
+VRAM < 0.28125, its NVMe-tier `mem_total` <= 0.60); H3 is G1 below, A12's ring misses <= 5.05 at C = 48. S1 (A16) and S2
+(A20) are read only on a primary pass, as chosen on dev rows already seen. The G1-G3 text below stays as the record of the
+OlympiadBench design; the OlympiadBench held-out half stays unread. Stages, plans and budget: `colab/README.md` "#121".
+
 **G1 — misses.**
 - **Measure:** E6's own selection (Axis 1 `sum`, `M` = 32, `B = M`, with E6's queries), not Pass 1's dense-query
   selection; or E7's own selection when E7 carries the route (the table below). It measures the selection DKV would
@@ -348,9 +356,12 @@ Smoke run first. **Blocked by:** slice 2.
 
 **Blocked by:** slice 4's development census (since #84 it runs before held-out generation; section I).
 
-**Slice 6 — the held-out replay, once.** Pass 1 and E2-E7 over the held-out gate set and the capped stratum, at slice 5's recorded harness commit. A bug found after this run is reported, not fixed and re-read (`research.md` §3). **Blocked by:** slice 5.
+**Slice 6 — the held-out replay, once.** Moved to #121 (section G): the stages `gen-long-118-ho`, `gen-long-72-ho`,
+`census-long-ho`, `ablation-121-smoke` and `ablation-121`, every one at the harness commit the held-out generations
+recorded. As first written: Pass 1 and E2-E7 over the held-out gate set and the capped stratum, at slice 5's recorded harness commit. A bug found after this run is reported, not fixed and re-read (`research.md` §3). **Blocked by:** slice 5.
 
-**Slice 7 — the report.**
+**Slice 7 — the report.** Moved to #121: `ablation-121`'s `verdict_121` (H1-H3, the primary verdict, then S1 and S2). As
+first written:
 - G1-G3 and the routing table;
 - a note that the Gated DeltaNet state enters each window as exact bf16, unlike a fully quantised run in Phase 0;
 - every result by stratum and `L` bin, with its build label and denominators;

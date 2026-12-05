@@ -202,7 +202,7 @@ def test_the_cli_refuses_a_check_above_the_one_shot_threshold():
 def test_the_cli_checks_the_first_rows_tokens_before_the_replay_and_a_failure_exits_stop(tmp_path, monkeypatch):
     np.save(tmp_path / 'tok.npy', np.arange(20_000, dtype=np.int32))
     row = dict(id='7', pool='longbench2', stratum='gate', window_start=19_000, window_end=19_512, tok=str(tmp_path / 'tok.npy'))
-    (tmp_path / 'c.json').write_text(json.dumps(dict(w_recent=1024, decision='long', gate_ids=['7'])))
+    (tmp_path / 'c.json').write_text(json.dumps(dict(w_recent=1024, decision='long', gate_ids=['7'], rows=[])))
     calls, fail = [], []
     monkeypatch.setattr(ablation, 'load_model', lambda path, device: 'model')
     monkeypatch.setattr(ablation, 'run', lambda *a, **kw: calls.append('run'))
