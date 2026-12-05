@@ -1,13 +1,46 @@
-# Dynamic KVCache (DKV): Dual-Axis Tiered Paging Architecture
+# Dynamic KVCache (DKV)
 
-**A proposed new KV cache architecture to solve VRAM scarcity on consumer PCs.** VRAM is scarce and expensive and should be reserved for what truly needs it — model **weights** and **hot experts**, especially on **Dense models** where weight offloading is impractical for real-time use and leaves minimal VRAM for KV cache. DKV spreads full-precision KV (`q8_0` or FP16/BF16) across memory tiers that standard inference engines rarely utilize for KV (Host RAM / DDR5 bandwidth and NVMe SSD), keeping only a small working set in VRAM. **Target:** free users forced onto Q4 (or lower) KV quantization so they can step up to `q8_0` or FP16/BF16 KV while consuming **less VRAM than normal Q4 KV** (80–95% less than Full KV), aiming for near-lossless quality close to Full `q8_0`/FP16/BF16 KV on fact/needle recall, multi-hop QA, and long reasoning, with more slots and longer context per card.
+**A proposed KV cache architecture for consumer PCs, where VRAM is too scarce for long-context KV.** VRAM should go to model **weights** (and hot experts), above all on **Dense models**, where offloading weights is impractical. DKV keeps a small low-bit working set in VRAM and moves high-precision KV to tiers that inference engines rarely use for KV: Host RAM and NVMe SSD.
 
-How it works: designed around a **Model-Agnostic Adapter Contract** (Universal Core + 4 thin adapters auto-configured from GGUF/`config.json`, supporting QK-Norm hook order, logit softcapping, YaRN `mscale`, Zero-Setup uniform default, and an optional 15-second zero-training **Auto-Profile** for Dense-trained models), at each decode step DKV chooses which pages attention reads by two axes — a GPU **Hybrid RoPE-Invariant Bound** per page (with exact rotation slack, Per-Channel INT8 scale, and floor-clamped **Value-Norm-Aware Scoring** paired with **Mid-Context Massive-Key Sink Pinning**) and an async CPU **Token-ID Direct N-gram Index** with **Protected System Prompt Pin**, decaying **Multi-Turn Goal Pin**, sliding `<think>` window, and **Boundary Halo**, under either uniform or **Pyramid Per-Layer Budget** (+ Dense-Layer Floor) slot allocation. Pages it does not read exactly still count via one `(K_mean, V_mean)` **Foveated Summary** in VRAM, under a **Strict Partition Invariant**. A selected page not in VRAM is served in place by **CPU Partial Attention** in parallel with the GPU (merged exactly by **Online Softmax Merge**) or fetched over PCIe by a measured cutoff, with **Hit-Rate-Gated Promotion** and `O(1)` **Epoch-Stamped Rollback** (plus Hybrid **Recurrent-State Checkpoint** `S_t`). A single-mode **KV-ECC** loop (statistical detection and recovery whose control structure is modeled on ECC RAM; not algebraic SECDED) checks **Coarse-Mass Leak Ratio (`ρ_coarse`)** and scale-invariant confidence (`Δ_logit` / `p_1`) inline every step — triggering a CUDA-Graph-safe **Fixed `+M` CPU Burst** *before* emitting the token (no guarantee the token is right), running **Turn-Boundary Clean KV Refresh** and **Periodic Intra-Turn Scrubbing** (`W_scrub` in long `<think>`) as patrol scrubbing, and auto-engaging **Auto I-Frame Async Background Sweep** (Dynamic Superblock Probes `(K_sb, V_sb, b_sb)` from Full KV or `LOD 3` Mipmap in Host RAM; GPU stall unmeasured) during Dense Global Synthesis.
+**Goal (developer, 2026-12-05):**
+- quality near dense `q8_0`: median KL ratio vs dense `q8_0` ≤ 1.5, as low as the design allows;
+- VRAM below dense Q4 KV;
+- total memory (VRAM + RAM) ≤ 0.60 of BF16 KV. SSD is storage, not memory;
+- speed near Q4 KV, on the NVFP4 W4A8 build.
 
-- **Status:** a proposal (RFC v3.0 — §2 groups the mechanisms into the core that Phase -1A tests, engine mechanics, and candidates that need evidence first, among them Axis 2, KV-ECC Stage 1 and the Auto I-Frame Sweep; working draft for Phase -1, [`docs/master-plan.md`](docs/master-plan.md); pruned mechanisms in [`docs/ERRATA.md`](docs/ERRATA.md)); nothing built or measured. The first stage is Phase -1, an offline Q/K/V trace replay, before any CUDA kernel.
-- **Measured so far:** Phase -1A exploratory development readings only, no gate passed, no held-out number: [`docs/benchmarks.md`](docs/benchmarks.md).
-- **What it is not:** not a MIP module. It is an engine feature (attention kernel, KV memory, PCIe transfer), developed apart from [mip-research](https://github.com/xenodeve/mip-research); MIP benefits from it as a user of the engine.
-- **Prior art it builds on:** Quest, ShadowKV, InfiniGen, ArkVale (plus v2.7 candidates in RFC §7; each to be read before detailed citation).
+## A new attention pattern: Dynamic Precision Attention
+
+DKV attends **every token**, like full attention, but the precision of each token's K/V **changes with the query**.
+
+- A low-bit **shadow** of every token stays in VRAM.
+- At each step, the tokens this query weights most are swapped to a **`q8_0`** copy fetched from RAM or NVMe.
+- One softmax then runs over all of them.
+
+**The formula is unchanged, and the pattern is new.** It is neither full attention (one precision for every token) nor sparse attention (only some tokens seen). What it is, why it works and how a step runs: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**.
+
+## Status (2026-12-06)
+
+- **Phase -1A (offline trace replay) passed on held-out** (#121; 18 rows at T 64–131K; Qwen3.5-4B in bf16 HF, not NVFP4). The design is **A16**:
+  - a 3.5-bit shadow in VRAM;
+  - per-KV-head 16-token refine units from a `q8_0` copy on NVMe;
+  - a Delta-Page Ring Buffer at C = 64.
+
+  | | KL vs `q8_0` (E2S), measured | VRAM, computed | VRAM + RAM, computed |
+  |---|---|---|---|
+  | dense `q8_0` (E2S) | 1.000 | 0.536 | 0.536 |
+  | dense `q4_0` (E3S) | 3.443 | 0.288 | 0.288 |
+  | **DKV (A16)** | **1.126** | **0.244** | **0.253** |
+
+  All readings: [`docs/benchmarks.md`](docs/benchmarks.md).
+- **Phase 0 (the engine) has started; no speed number exists yet.**
+  - Measured so far: NVMe read latency for the refine reads on a WD SN850X (#126). For A16 it is p50 4.69 ms and p95 28.2 ms per token, so waiting on NVMe at every miss would be too slow.
+  - Open: the Hot/Warm RAM cache and prefetch study (#127), the predictor study, then the dense Q4/Q8 tok/s baseline on NVFP4 and the kernels.
+- **The RFC** ([`docs/master-plan.md`](docs/master-plan.md), v3.0) is the wider proposal.
+  - The adapter contract, Axis 2 (the N-gram index), KV-ECC and the rest are candidates that need evidence first.
+  - Pruned mechanisms are in [`docs/ERRATA.md`](docs/ERRATA.md).
+  - The Phase -1A arms that dropped unselected Pages (E4–E7, with the Foveated Summary) lost to dense Q4 and were cut.
+- **What it is not:** not a MIP module. It is an engine feature (attention kernel, KV memory, PCIe and NVMe transfer), developed apart from [mip-research](https://github.com/xenodeve/mip-research). MIP benefits from it as a user of the engine.
+- **Prior art it builds on:** Quest, ShadowKV, InfiniGen, ArkVale, SpeCache. Each is to be read before it is cited in detail.
 
 ## Notes carried from mip-research (2026-12-02)
 
@@ -23,14 +56,46 @@ Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per
 
 ## ภาษาไทย
 
-**ข้อเสนอสถาปัตยกรรม KV cache แบบใหม่เพื่อแก้ปัญหาความไม่เพียงพอของ VRAM บนเครื่องผู้ใช้งานทั่วไป** เพราะ VRAM เป็นทรัพยากรที่มีค่าและต้นทุนสูง จึงควรสงวนไว้ใช้งานกับส่วนที่จำเป็นจริงๆ เช่น **Weight** และ **Hot Expert** โดยเฉพาะกับ **Dense Model** ที่การ offload weight แทบใช้งานจริงไม่ได้ ทำให้เหลือ VRAM ให้ KV Cache น้อยมาก DKV กระจาย KV ความละเอียดเต็ม (`q8_0` หรือ FP16/BF16) ไปยังชั้นหน่วยความจำหลายระดับที่ inference engine ทั่วไปไม่ค่อยนำมาใช้ประโยชน์เต็มที่ (Host RAM / DDR5 bandwidth และ NVMe SSD) โดยคงไว้ใน VRAM แค่ working set ขนาดเล็ก **เป้าหมาย:** ทำให้เครื่องที่เดิมต้องทนใช้ KV แบบ Q4 หรือต่ำกว่า สามารถขยับขึ้นมาใช้ KV ระดับ `q8_0` หรือ FP16/BF16 ได้เลย โดย **กิน VRAM น้อยกว่า Q4 KV ปกติ** (ลดลง 80–95% เทียบ Full KV) และตั้งเป้าคุณภาพใกล้เคียง Full `q8_0`/FP16/BF16 แบบ Near-Lossless ในงานดึงข้อเท็จจริง, needle, multi-hop QA และการคิดยาว พร้อมได้ slot มากขึ้นและ context ยาวขึ้นต่อการ์ด
+**ข้อเสนอสถาปัตยกรรม KV cache สำหรับเครื่องผู้ใช้ทั่วไป ที่ VRAM ไม่พอสำหรับ KV ของ context ยาว** VRAM ควรเก็บไว้ให้ **weight** ของโมเดล (และ hot expert) โดยเฉพาะบน **Dense model** ที่การ offload weight แทบใช้งานจริงไม่ได้ DKV เก็บชุดข้อมูลบิตต่ำขนาดเล็กไว้ใน VRAM แล้วย้าย KV ความแม่นสูงไปไว้ใน tier ที่ inference engine ไม่ค่อยใช้เก็บ KV คือ Host RAM และ NVMe SSD
 
-กลไกการทำงาน: ออกแบบด้วย **Model-Agnostic Adapter Contract** (Universal Core + 4 Thin Adapters ที่อ่านค่าอัตโนมัติจาก GGUF/`config.json` รองรับลำดับ hook QK-Norm, logit softcapping, YaRN `mscale`, Zero-Setup uniform default และตัวเลือก **Auto-Profile** ~15 วินาทีแบบไม่เทรนสำหรับโมเดล Dense-trained) ในแต่ละ step ของการ decode จะเลือกว่า attention อ่านหน้าไหนด้วยสองแกน คือ **Hybrid RoPE-Invariant Bound** ต่อหน้าบน GPU (พร้อม exact rotation slack, Per-Channel INT8 scale และ **Value-Norm-Aware Scoring** แบบ floor-clamped คู่กับ **Mid-Context Massive-Key Sink Pinning**) และ **Token-ID Direct N-gram Index** แบบ async บน CPU พร้อม **Protected System Prompt Pin**, **Multi-Turn Goal Pin** แบบลดทอนน้ำหนัก, หน้าต่าง `<think>` และ **Boundary Halo** ภายใต้โควตาแบบเท่ากันทุกชั้นหรือ **Pyramid Per-Layer Budget** (+ Dense-Layer Floor) หน้าที่ไม่ได้อ่านแบบละเอียดก็ยังมีผลผ่าน **Foveated Summary** `(K_mean, V_mean)` หนึ่งชุดใน VRAM ภายใต้ **Strict Partition Invariant** หน้าที่ถูกเลือกแต่ไม่อยู่ใน VRAM จะให้ **CPU Partial Attention** คำนวณในที่ที่มันอยู่ขนานกับ GPU (รวมผลแบบ exact ด้วย **Online Softmax Merge**) หรือดึงผ่าน PCIe ตามจุดตัดที่วัดได้บนเครื่อง ร่วมกับ **Hit-Rate-Gated Promotion** และ **Epoch-Stamped Rollback** แบบ `O(1)` (พร้อม Hybrid **Recurrent-State Checkpoint** `S_t`) โดยมีกรอบ **KV-ECC** โหมดเดียว (ตรวจและกู้คืนเชิงสถิติที่ยืมโครงสร้างวงจรควบคุมจาก ECC RAM ไม่ใช่ SECDED เชิงพีชคณิต) ตรวจ **Coarse-Mass Leak Ratio (`ρ_coarse`)** และความมั่นใจแบบ scale-invariant (`Δ_logit` / `p_1`) ฟรีทุก step — ยิง **Fixed `+M` CPU Burst** (รองรับ CUDA Graph) *ก่อน* ปล่อย token (ไม่รับประกันว่า token ถูก), ทำ **Turn-Boundary Clean KV Refresh** และ **Periodic Intra-Turn Scrubbing** (`W_scrub` ใน `<think>` ยาว) เป็น patrol scrubbing, และเปิด **Auto I-Frame Async Background Sweep** (สกัด Dynamic Superblock Probes `(K_sb, V_sb, b_sb)` จาก Full KV หรือ `LOD 3` Mipmap ใน Host RAM; GPU stall ยังไม่ได้วัด) อัตโนมัติเมื่อเจองาน Dense Global Synthesis
+**เป้าหมาย (ผู้พัฒนา, 2026-12-05):**
+- คุณภาพใกล้ dense `q8_0`: median KL ratio เทียบ dense `q8_0` ≤ 1.5 และต่ำที่สุดเท่าที่ design ทำได้
+- VRAM ต่ำกว่า dense Q4 KV
+- หน่วยความจำรวม (VRAM + RAM) ≤ 0.60 ของ BF16 KV (SSD เป็น storage ไม่นับเป็น memory)
+- ความเร็วใกล้ Q4 KV บน build NVFP4 W4A8
 
-- **สถานะ:** เป็นข้อเสนอ (RFC v3.0 — §2 แบ่งกลไกเป็นแกนที่ Phase -1A ทดสอบ, กลไกของ engine และผู้สมัครที่ต้องมีหลักฐานก่อน ซึ่งรวม Axis 2, KV-ECC Stage 1 และ Auto I-Frame Sweep, working draft สำหรับ Phase -1, [`docs/master-plan.md`](docs/master-plan.md); รายการที่ตัดออกอยู่ใน [`docs/ERRATA.md`](docs/ERRATA.md)) ยังไม่ได้สร้างหรือวัดอะไร ขั้นแรกคือ Phase -1 replay trace ของ Q/K/V แบบ offline ก่อนเขียน CUDA kernel
-- **ผลที่วัดแล้ว:** มีเฉพาะผลอ่านเชิงสำรวจบนแถว development ของ Phase -1A ยังไม่ผ่าน gate ไหน และยังไม่มีตัวเลข held-out สักตัว รวมไว้ที่ [`docs/benchmarks.md`](docs/benchmarks.md)
-- **สิ่งที่ไม่ใช่:** ไม่ใช่ module ของ MIP เป็นฟีเจอร์ของ engine (attention kernel, หน่วยความจำ KV, การโอนข้าม PCIe) พัฒนาแยกจาก mip-research โดย MIP ได้ประโยชน์ในฐานะผู้ใช้ engine
-- **งานก่อนหน้าที่ต่อยอด:** Quest, ShadowKV, InfiniGen, ArkVale (และตัวเลือกของ v2.7 ใน RFC §7 ต้องอ่านก่อนอ้างรายละเอียด)
+## รูปแบบ attention ใหม่: Dynamic Precision Attention
+
+DKV attend **ทุก token** เหมือน full attention แต่ความแม่นของ K/V แต่ละ token **เปลี่ยนตาม query**
+- ใน VRAM มี **shadow** บิตต่ำของทุก token
+- ทุก step token ที่ query นี้ให้น้ำหนักมากที่สุดจะถูกสลับไปใช้สำเนา **`q8_0`** ที่ดึงมาจาก RAM หรือ NVMe
+- จากนั้น softmax ครั้งเดียวบนทุก token
+
+**สูตรเหมือนเดิม แต่รูปแบบใหม่** ไม่ใช่ full attention (ทุก token ความแม่นเดียวกัน) และไม่ใช่ sparse attention (เห็นแค่บาง token) อ่านว่าคืออะไร ทำไมได้ผล และหนึ่ง step ทำงานยังไง: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**
+
+## สถานะ (2026-12-06)
+
+- **Phase -1A (replay trace แบบ offline) ผ่านบน held-out แล้ว** (#121; 18 แถวที่ T 64–131K; Qwen3.5-4B แบบ bf16 HF ยังไม่ใช่ NVFP4) design คือ **A16**:
+  - shadow 3.5 bit ใน VRAM
+  - unit สำหรับ refine ขนาด 16 token ต่อ KV head ดึงจากสำเนา `q8_0` บน NVMe
+  - Delta-Page Ring Buffer ที่ C = 64
+
+  | | KL เทียบ `q8_0` (E2S) วัดจริง | VRAM คำนวณ | VRAM + RAM คำนวณ |
+  |---|---|---|---|
+  | dense `q8_0` (E2S) | 1.000 | 0.536 | 0.536 |
+  | dense `q4_0` (E3S) | 3.443 | 0.288 | 0.288 |
+  | **DKV (A16)** | **1.126** | **0.244** | **0.253** |
+
+  ผลทั้งหมดอยู่ที่ [`docs/benchmarks.md`](docs/benchmarks.md)
+- **Phase 0 (ตัว engine) เริ่มแล้ว แต่ยังไม่มีตัวเลขความเร็ว**
+  - วัดไปแล้ว: latency ของการอ่าน NVMe สำหรับ refine บน WD SN850X (#126) ของ A16 ได้ p50 4.69 ms และ p95 28.2 ms ต่อ token แปลว่าถ้ารอ NVMe ทุกครั้งที่ miss จะช้าเกินไป
+  - ยังเปิดอยู่: งานศึกษา Hot/Warm RAM cache และ prefetch (#127) งานศึกษา predictor จากนั้นเป็น baseline tok/s ของ dense Q4/Q8 บน NVFP4 และ kernel
+- **RFC** ([`docs/master-plan.md`](docs/master-plan.md), v3.0) คือข้อเสนอฉบับกว้าง
+  - adapter contract, Axis 2 (N-gram index), KV-ECC และกลไกอื่นยังเป็นผู้สมัครที่ต้องมีหลักฐานก่อน
+  - กลไกที่ตัดออกแล้วอยู่ใน [`docs/ERRATA.md`](docs/ERRATA.md)
+  - arm ของ Phase -1A ที่ทิ้ง Page ที่ไม่ถูกเลือก (E4–E7 ที่ใช้ Foveated Summary) แพ้ dense Q4 และถูกตัดไปแล้ว
+- **สิ่งที่ไม่ใช่:** ไม่ใช่ module ของ MIP เป็นฟีเจอร์ของ engine (attention kernel, หน่วยความจำ KV, การโอนข้อมูลผ่าน PCIe และ NVMe) พัฒนาแยกจาก [mip-research](https://github.com/xenodeve/mip-research) MIP ได้ประโยชน์ในฐานะผู้ใช้ engine
+- **งานก่อนหน้าที่ต่อยอด:** Quest, ShadowKV, InfiniGen, ArkVale, SpeCache แต่ละงานต้องอ่านก่อนอ้างอิงในรายละเอียด
 
 ## สิ่งที่ MIP ต้องการจาก DKV (จาก mip-research, 2026-12-02)
 
