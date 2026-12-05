@@ -154,7 +154,7 @@ def _ids(half, n):
 def _write_rows(d, ids, arms=('A12',), T=125_000, steps=12, m=None):
     d.mkdir(parents=True, exist_ok=True)
     for i, q in enumerate(ids):
-        z = {f'sel_{a}': _sel(steps=steps, m=m or (512 if a == 'A16' else 32), ids=4000, seed=i) for a in arms}
+        z = {f'sel_{a}': _sel(steps=steps, m=m or (512 if a == 'A16' else 32), ids=2000, seed=i) for a in arms}
         np.savez(d / f'longbench2-{q}.npz', **z)
         (d / f'longbench2-{q}.json').write_text(json.dumps(dict(id=q, window_end=T, window_start=T - 512)), encoding='utf-8')
 

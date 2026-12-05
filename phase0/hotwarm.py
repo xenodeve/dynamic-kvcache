@@ -16,7 +16,8 @@ Predictors (issued at least one full-attention layer before the layer that needs
   The literal reading (a layer's own t-1 selection not in its ring) is empty: C >= M keeps S(t-1) in the ring;
 - heavy: HEAVY_LABEL (the rows carry no prefill attention).
 Every prefetch that finds its unit already in the ring, Hot or Warm reads nothing (a Warm one is refreshed). The
-cross and temporal reads of one token share one cap (CAP_BYTES in the arm's read units); the heavy load is one-off.
+cross and temporal reads of one token share one cap (cap_units: one decode step of the reader's measured reads or bytes);
+the heavy load is one-off.
 
 Rows: development only (#113's run-t1131d, #108's run-labl1a); a held-out id is refused. The #121 held-out rows
 (run-h1211c) are not used to choose anything.
@@ -29,6 +30,7 @@ import json
 import queue
 import sys
 import threading
+import time
 from collections import Counter, OrderedDict
 from multiprocessing import Pool
 from pathlib import Path
@@ -50,7 +52,8 @@ HEAVY_K = 16
 HEAVY_LABEL = ('heavy hitters, a stand-in: the units selected most often in the first K decode steps (K = 16), loaded '
                'into Warm at step K (the rows carry no prefill attention)')
 PREFETCH_BW = 1.5e9                               # B/s: #126's A12 throughput at Q 4, about 1.5 GB/s
-CAP_BYTES = round(T_STEP * PREFETCH_BW)           # one decode step (12.2 ms) of it per token: about 18.3 MB
+READ_RATE = 26_000                                # reads/s: #126's A16 plateau on one thread (submission-bound)
+PACE = T_STEP                                     # stage 2: each token takes a decode step's compute before the next
 BG_Q, BG_QUEUE, FG_Q = 8, 4, 32                   # stage 2: the background reader's Q and queued tokens; the foreground Q
 DEV_FOLDERS = ('C:/Strata-exp/dkv-p1a/run-t1131d/ab/ablation-113/ablation',     # #113's 15 rows (A12, A16, A20)
                'C:/Strata-exp/dkv-p1a/run-labl1a/ab/ablation-long/ablation')    # #108's rows (A12)
@@ -71,7 +74,8 @@ def ring_units(arm):
 
 
 def cap_units(arm):
-    return CAP_BYTES // _spec(arm)['unit_bytes']
+    """The prefetch reads one token may issue: one decode step of what the reader delivers, by reads or by bytes."""
+    return int(T_STEP * min(READ_RATE, PREFETCH_BW / _spec(arm)['unit_bytes']))
 
 
 def split_units(arm, ram_pages, split):
@@ -313,8 +317,9 @@ def _cfg_name(c):
 def stage1_table(res):
     lines = ['# #127 stage 1: Hot + Warm RAM cache, offline (CPU), development rows', '', NOT_USED, '',
              f'- Predictors: cross-layer, temporal (S(t-1) of every layer: the literal own-layer reading is empty), and '
-             f'{HEAVY_LABEL}.', f'- Prediction TTL {TTL} steps; prefetch cap {CAP_BYTES / 1e6:.1f} MB a token '
-             f'({T_STEP * 1e3:.1f} ms at {PREFETCH_BW / 1e9:.1f} GB/s) in the arm\'s read units; a prefetch counts only if '
+             f'{HEAVY_LABEL}.', f'- Prediction TTL {TTL} steps; prefetch cap a token: {T_STEP * 1e3:.1f} ms of the '
+             f'reader at min({READ_RATE} reads/s, {PREFETCH_BW / 1e9:.1f} GB/s) = '
+             f"{', '.join(f'{a} {cap_units(a)}' for a in ARMS)} reads; a prefetch counts only if "
              'issued at least one full-attention layer before the layer that needs it.',
              '- Misses: critical-path NVMe misses per layer-step from step 1, the median of per-question means, in units '
              '(A16: head-units; Pages for A12 / A20) and Pages.', '']
@@ -367,7 +372,7 @@ def _background(reader, q, jobs, stats):
         stats['reads'] += len(reqs)
 
 
-def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge):
+def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge, pace):
     arm, ub = cfg['arm'], _spec(cfg['arm'])['unit_bytes']
     jobs, stats = queue.Queue(maxsize=BG_QUEUE), dict(reads=0, dropped=0)
     th = threading.Thread(target=_background, args=(bg, q_bg, jobs, stats), daemon=True)
@@ -384,7 +389,7 @@ def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge):
                         jobs.put_nowait(pf)
                     except queue.Full:
                         stats['dropped'] += len(pf)
-                tok = 0.0
+                tok, t0 = 0.0, time.perf_counter()
                 for ly, keys in enumerate(rec['critical']):
                     reqs = _reqs(arm, ly, keys, merge)
                     s = fg.read_reqs(reqs, q_fg) if reqs else 0.0
@@ -394,6 +399,8 @@ def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge):
                     tok += s
                 out['token_s'].append(tok)
                 out['read_s'] += tok
+                if pace:
+                    time.sleep(max(0.0, t0 + tok + pace - time.perf_counter()))   # the step's compute, the reads after
         return nr.summarize(out)
     try:
         runs = [one(steps_of) for _ in range(repeats)]
@@ -402,6 +409,10 @@ def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge):
         jobs.put(None)
         th.join()
     return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=stats['reads'], prefetch_dropped=stats['dropped'])
+
+
+def _anchor(r):
+    return not r['predictors']
 
 
 def _sims(cfg, rows, step_every):
@@ -413,7 +424,8 @@ def _sims(cfg, rows, step_every):
     return sims, steps_of
 
 
-def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY, log=print):
+def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY, log=print,
+               pace=PACE):
     """Each (cfg, coalesce) of one arm on one store, written once and deleted after."""
     if not cfgs:
         return []
@@ -429,9 +441,10 @@ def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEA
             for cfg in cfgs:
                 sims, steps_of = _sims(cfg, rows, step_every)
                 for merge in cfg.get('coalesce_runs', (False,)):
-                    r = _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge)
+                    r = _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge, pace)
                     r.update(arm=arm, ram_pages=cfg['ram_pages'], split=cfg['split'], predictors=list(cfg['predictors']),
                              mem_total=mem_total(arm, cfg['ram_pages']), coalesce=merge)
+                    r['anchor'] = _anchor(r)
                     out.append(r)
                     log(f"{arm} R {cfg['ram_pages']} split {cfg['split']} {'+'.join(cfg['predictors']) or 'none'}"
                         f"{' coalesced' if merge else ''}: p50 {r['token_ms']['p50']:.3f} p95 {r['token_ms']['p95']:.3f} "
@@ -447,18 +460,19 @@ def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEA
 
 
 def replay_config(io, cfg, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY,
-                  coalesce=False):
+                  coalesce=False, pace=PACE):
     return replay_arm(io, [dict(cfg, coalesce_runs=(coalesce,))], rows, store_dir, q_fg, q_bg, repeats, step_every,
-                      log=lambda *_: None)[0]
+                      log=lambda *_: None, pace=pace)[0]
 
 
 def rule(res):
     """#127's registered rule: the smallest mem_total whose A16 critical-path p95 <= T_STEP with mem_total <= BAR_MEM; else
-    A12 or A20 is the fallback, compared."""
+    A12 or A20 is the fallback, compared. A run whose background dropped a prefetch does not qualify: the simulator counted
+    every prefetch as delivered, so a dropped one may be a Warm hit that was really a critical-path miss."""
     thr = T_STEP * 1e3
 
     def ok(rs):
-        return [r for r in rs if r['token_ms']['p95'] <= thr and r['mem_total'] <= BAR_MEM]
+        return [r for r in rs if r['token_ms']['p95'] <= thr and r['mem_total'] <= BAR_MEM and not r.get('prefetch_dropped')]
     a16 = ok(res.get('A16', []))
     if a16:
         c = min(a16, key=lambda r: (r['mem_total'], r['token_ms']['p95']))
@@ -475,8 +489,11 @@ def rule(res):
 def stage2_table(runs, verdict):
     lines = ['# #127 stage 2: critical-path NVMe replay of the remaining misses (development rows)', '', NOT_USED, '',
              f'Foreground: the critical-path misses, Q {FG_Q}, timed. Background: the same tokens\' prefetch reads in a '
-             f'thread at Q {BG_Q} (a token\'s batch dropped when {BG_QUEUE} are queued). Every figure is the median of '
-             f'{nr.REPEATS} repeats; min-max the spread; cold = step 1, apart. SSD time only: no GPU, PCIe copy or overlap.',
+             f'thread at Q {BG_Q} (a token\'s batch dropped when {BG_QUEUE} are queued). Each token is paced: its reads, '
+             f'then {PACE * 1e3:.1f} ms of stand-in compute, during which the background reads. A run with a dropped '
+             'prefetch does not qualify under the rule. Hot-only rows (split 0, no predictor; "anchor") assume no '
+             f'prefetch at all. Every figure is the median of {nr.REPEATS} repeats; min-max the spread; cold = step 1, '
+             'apart. SSD time only: no GPU, PCIe copy or overlap; one Python process (the GIL is shared).',
              '', '| arm | H+W Pages | mem_total | split | predictors | coalesced | token p50 | p95 | p99 | p50 min-max | '
              'p95 min-max | cold p50 / p95 / p99 | bg reads | dropped |', '|---' * 14 + '|']
     for r in runs:
@@ -486,7 +503,12 @@ def stage2_table(runs, verdict):
                      f"{t['p95']:.3f} | {t['p99']:.3f} | {sp['token_p50'][0]:.3f}-{sp['token_p50'][1]:.3f} | "
                      f"{sp['token_p95'][0]:.3f}-{sp['token_p95'][1]:.3f} | {cd['p50']:.2f} / {cd['p95']:.2f} / {cd['p99']:.2f} "
                      f"| {r['prefetch_reads_done']} | {r['prefetch_dropped']} |")
-    lines += ['', f"## The registered rule: **{verdict['line']}**", '']
+    hot = [r for r in runs if r['arm'] == 'A16' and r.get('anchor') and r['token_ms']['p95'] <= T_STEP * 1e3]
+    first = min(hot, key=lambda r: r['mem_total'], default=None)
+    lines += ['', f"## The registered rule: **{verdict['line']}**", '',
+              'A16 Hot-only (no prefetch assumed): ' + ('no level reaches p95 <= 12.2 ms' if first is None else
+              f"smallest mem_total {first['mem_total']:.4f} (H+W {first['ram_pages']} Pages"
+              f"{', coalesced' if first['coalesce'] else ''}) at p95 {first['token_ms']['p95']:.2f} ms"), '']
     return '\n'.join(lines) + '\n'
 
 
@@ -507,6 +529,7 @@ def main(argv=None, io=None):
     p.add_argument('--out', required=True)
     p.add_argument('--arms', default=','.join(ARMS))
     p.add_argument('--step-every', type=int, default=nr.STEP_EVERY)
+    p.add_argument('--pace', type=float, default=PACE, help='seconds of stand-in compute after each token (0: unpaced)')
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -514,7 +537,8 @@ def main(argv=None, io=None):
     if a.cmd == 'sweep':
         rows = {arm: load_rows(a.rows, _spec(arm)['sel']) for arm in arms}
         levels = None if a.levels is None else tuple(int(x) for x in a.levels.split(','))
-        res = dict(meta=dict(rows=a.rows, not_used=NOT_USED, heavy=HEAVY_LABEL, ttl=TTL, cap_bytes=CAP_BYTES,
+        res = dict(meta=dict(rows=a.rows, not_used=NOT_USED, heavy=HEAVY_LABEL, ttl=TTL,
+                             cap_reads={x: cap_units(x) for x in ARMS},
                              bar_mem=BAR_MEM), arms=sweep(rows, a.workers, levels))
         (out / 'stage1.json').write_text(json.dumps(res, indent=1) + '\n', encoding='utf-8')
         (out / 'stage1.md').write_text(stage1_table(res), encoding='utf-8')
@@ -526,9 +550,14 @@ def main(argv=None, io=None):
     runs = []
     for arm in arms:
         rows = load_rows(a.rows, _spec(arm)['sel'])
+        curve = s1['arms'][arm]['curve']
+        if arm == 'A16':                                 # the Hot-only anchor at every level: no delivery assumed
+            levels = {c['ram_pages'] for c in curve}
+            curve = curve + [c for c in s1['arms'][arm]['configs'] if c['split'] == 0 and c['ram_pages'] in levels
+                             and c not in curve]
         cfgs = [dict(c, predictors=tuple(c['predictors']), coalesce_runs=(False, True) if arm == 'A16' else (False,))
-                for c in s1['arms'][arm]['curve']]
-        runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every)
+                for c in curve]
+        runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every, pace=a.pace)
     by_arm = {arm: [r for r in runs if r['arm'] == arm] for arm in arms}
     verdict = rule(by_arm)
     (out / 'stage2.json').write_text(json.dumps(dict(meta=dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q), runs=runs,
