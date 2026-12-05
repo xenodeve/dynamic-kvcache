@@ -56,6 +56,9 @@ READ_RATE = 26_000                                # reads/s: #126's A16 plateau 
 CAP_SPAN = {'A16': 4}                             # A16 prefetches go out coalesced: one request a span of a layer
 PACE = T_STEP                                     # stage 2: each token takes a decode step's compute before the next
 BG_Q, BG_QUEUE, FG_Q = 8, 4, 32                   # stage 2: the background reader's Q and queued tokens; the foreground Q
+READOUT_LEVELS = (32, 80, 160)                    # Amendment 2: the levels a verdict needs, unpaced, round-robin
+READOUT_REPEATS = 5
+JOIN_S = 60                                       # seconds to wait for a background reader to stop before giving up on it
 DEV_FOLDERS = ('C:/Strata-exp/dkv-p1a/run-t1131d/ab/ablation-113/ablation',     # #113's 15 rows (A12, A16, A20)
                'C:/Strata-exp/dkv-p1a/run-labl1a/ab/ablation-long/ablation')    # #108's rows (A12)
 NOT_USED = 'The #121 held-out rows (run-h1211c) are not used to choose anything: development rows only.'
@@ -390,22 +393,30 @@ def _prefetch_reqs(arm, pf):
 
 
 def _background(reader, q, jobs, stats):
-    while True:
-        reqs = jobs.get()
-        if reqs is None:
-            return
-        reader.read_reqs(reqs, q)
-        stats['reads'] += len(reqs)
+    try:
+        while True:
+            reqs = jobs.get()
+            if reqs is None:
+                return
+            reader.read_reqs(reqs, q)
+            stats['reads'] += len(reqs)
+    except BaseException as e:                           # kept for the parent: submit and finish raise it
+        stats['error'] = e
 
 
 def _bg_worker(path, max_bytes, q, jobs, out):
-    """The background reader in its own process (no GIL shared with the timed foreground): reads each job, reports once."""
+    """The background reader in its own process (no GIL shared with the timed foreground): 'ready' once the store is open
+    ('failed' if it cannot be), then reads each job and reports once."""
     from phase0.winio import WinIO
-    n, err, reader, ready = 0, None, None, False
+    n, err, reader = 0, None, None
     try:
         reader = WinIO().open(path, max_bytes=max_bytes, q=q)
-        out.put('ready')
-        ready = True
+    except Exception as e:
+        out.put('failed')
+        out.put(dict(reads=0, error=repr(e)))
+        return
+    out.put('ready')
+    try:
         while True:
             reqs = jobs.get()
             if reqs is None:
@@ -414,13 +425,10 @@ def _bg_worker(path, max_bytes, q, jobs, out):
             n += len(reqs)
     except Exception as e:                               # reported to the parent, which raises it
         err = repr(e)
-        if not ready:
-            out.put('ready')                             # unblock a parent still waiting to start
         while jobs.get() is not None:                    # keep draining so the parent's puts never block
             pass
     finally:
-        if reader is not None:
-            reader.close()
+        reader.close()
         out.put(dict(reads=n, error=err))
 
 
@@ -430,7 +438,13 @@ class _ThreadBG:
         self.th = threading.Thread(target=_background, args=(reader, q, self.jobs, self.stats), daemon=True)
         self.th.start()
 
+    def _raise(self):
+        e = self.stats.get('error')
+        if e is not None:
+            raise OSError(f'the background reader failed: {e!r}') from e
+
     def submit(self, reqs):
+        self._raise()                                    # a dead reader is an error, not a run of drops
         try:
             self.jobs.put_nowait(reqs)
             return True
@@ -438,25 +452,57 @@ class _ThreadBG:
             return False
 
     def finish(self):
-        self.jobs.put(None)
-        self.th.join()
+        try:
+            self.jobs.put(None, timeout=JOIN_S)
+        except queue.Full:
+            pass
+        self.th.join(JOIN_S)
+        if self.th.is_alive():
+            raise OSError(f'the background reader did not stop within {JOIN_S} s')
+        self._raise()
         return self.stats['reads']
 
 
-class _ProcBG(_ThreadBG):
+class _ProcBG:
     def __init__(self, path, max_bytes, q):
         import multiprocessing as mp
         ctx = mp.get_context('spawn')
         self.jobs, self.out = ctx.Queue(maxsize=BG_QUEUE), ctx.Queue()
         self.proc = ctx.Process(target=_bg_worker, args=(str(path), max_bytes, q, self.jobs, self.out), daemon=True)
         self.proc.start()
-        if self.out.get(timeout=120) != 'ready':         # spawn and open before the timed loop, or its first jobs drop
-            raise OSError('the background process did not start')
+        try:
+            got = self.out.get(timeout=120)              # spawn and open before the timed loop, or its first jobs drop
+        except queue.Empty:
+            got = None
+        if got != 'ready':
+            self._stop()
+            raise OSError(f'the background process did not start ({got!r})')
+
+    def submit(self, reqs):
+        try:
+            self.jobs.put_nowait(reqs)
+            return True
+        except queue.Full:
+            return False
+
+    def _stop(self):
+        """The child is gone when this returns, so nothing holds the store open."""
+        self.proc.join(JOIN_S)
+        if self.proc.is_alive():
+            self.proc.terminate()
+            self.proc.join(JOIN_S)
 
     def finish(self):
-        self.jobs.put(None)
-        got = self.out.get(timeout=600)
-        self.proc.join(60)
+        got = None
+        try:
+            self.jobs.put(None, timeout=JOIN_S)
+            got = self.out.get(timeout=600)
+        except (queue.Full, queue.Empty):
+            pass
+        finally:
+            self._stop()
+        if got is None:
+            raise OSError('the background process did not report')
         if got['error']:
             raise OSError(f'the background process failed: {got["error"]}')
         return got['reads']
@@ -464,7 +510,7 @@ class _ProcBG(_ThreadBG):
 
 def _replay_on(fg, bg_of, cfg, sims, steps_of, q_fg, repeats, merge, pace):
     arm = cfg['arm']
-    bg, stats = bg_of(), dict(dropped=0)
+    bg, stats = None, dict(dropped=0)
 
     def one(steps):
         out = dict(token_s=[], layer_s=[], bytes=0, reads=0, read_s=0.0)
@@ -487,12 +533,21 @@ def _replay_on(fg, bg_of, cfg, sims, steps_of, q_fg, repeats, merge, pace):
                 if pace:
                     time.sleep(max(0.0, t0 + tok + pace - time.perf_counter()))   # the step's compute, the reads after
         return nr.summarize(out)
-    done = None
+    done, failed = None, False
     try:
+        bg = bg_of()
         runs = [one(steps_of) for _ in range(repeats)]
         cold = one([nr.COLD_STEPS] * len(sims))
+    except BaseException:
+        failed = True
+        raise
     finally:
-        done = bg.finish()
+        if bg is not None:
+            try:
+                done = bg.finish()
+            except Exception:
+                if not failed:                           # the foreground's own error is the one to see
+                    raise
     return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=done, prefetch_dropped=stats['dropped'], raw=runs)
 
 
@@ -632,18 +687,28 @@ def rule(res):
     def ok(rs):
         return [r for r in rs if r['token_ms']['p95'] <= thr and r['mem_total'] <= BAR_MEM and not r.get('prefetch_dropped')]
     a16 = ok(res.get('A16', []))
-    levels = sorted({r['mem_total'] for r in res.get('A16', []) if r['mem_total'] <= BAR_MEM})
-    passing = sorted({r['mem_total'] for r in a16})
-    if a16 and any(lv not in passing for lv in levels if lv > passing[0]):
-        # Amendment 2: a smaller level passes while a larger one fails, so no pick. The bound is the smallest level from which
-        # every larger level passes, chosen after the data: conservative, not registered
-        tail = [lv for i, lv in enumerate(levels) if all(x in passing for x in levels[i:])]
+    groups = {}
+    for r in res.get('A16', []):
+        if r['mem_total'] <= BAR_MEM:
+            k = (bool(r.get('coalesce')), tuple(r.get('predictors') or ()), r.get('bg', 'thread'))
+            groups.setdefault(k, {})[r['mem_total']] = groups.get(k, {}).get(r['mem_total'], False) or bool(ok([r]))
+    # Amendment 2 / review 3: inside a group (coalescing, predictors, background mode) a smaller level that passes while a
+    # larger one fails gives no pick. b is the smallest level from which every such group passes at every larger level
+    # (chosen after the data: a conservative bound, not registered), else the largest level run
+    bad = {k: g for k, g in groups.items()
+           if any(g[lv] and not g[hi] for lv in g for hi in g if hi > lv)}
+    if bad:
+        a = min(lv for g in bad.values() for lv in g if g[lv])
+        levels = sorted({lv for g in groups.values() for lv in g})
+        tail = [lv for lv in levels if any(g.get(lv) for g in groups.values())
+                and all(g[x] for g in bad.values() for x in g if x >= lv)]
         bound = min((r for r in a16 if tail and r['mem_total'] == tail[0]), key=lambda r: r['token_ms']['p95'], default=None)
+        b = tail[0] if tail else levels[-1]
         return dict(met=False, unresolved=True, choice=None, bound=bound,
-                    line=f"unresolved between {passing[0]:.4f} and {levels[-1]:.4f}: A16's p95 <= {thr:.1f} ms is not "
-                         f"monotone in mem_total" + ('' if bound is None else
-                                                    f"; post-hoc conservative bound mem_total {bound['mem_total']:.4f} "
-                                                    f"(p95 {bound['token_ms']['p95']:.2f} ms)"))
+                    line=f"unresolved between {a:.4f} and {b:.4f}: A16's p95 <= {thr:.1f} ms is not monotone in mem_total "
+                         f"inside {len(bad)} group(s)" + ('' if bound is None else
+                                                          f"; post-hoc conservative bound mem_total {bound['mem_total']:.4f} "
+                                                          f"(p95 {bound['token_ms']['p95']:.2f} ms)"))
     if a16:
         c = min(a16, key=lambda r: (r['mem_total'], r['token_ms']['p95']))
         return dict(met=True, unresolved=False, choice=c,
@@ -656,6 +721,20 @@ def rule(res):
     return dict(met=False, unresolved=False, choice=None, fallback=alt,
                 line=f"no A16 configuration has critical-path p95 <= {thr:.1f} ms within mem_total <= {BAR_MEM}: fallback "
                      f"A12 / A20 (KL about 1.38x E2S per #121), compared: {'; '.join(parts)}")
+
+
+def readout(runs, pace, interleave, levels):
+    """Review 3: a verdict only for the registered run (unpaced, round-robin of READOUT_REPEATS or more, every
+    READOUT_LEVELS); anything else returns the reason it is no readout, else None."""
+    why = []
+    if pace:
+        why.append(f'paced ({pace * 1e3:.1f} ms a token; the rule is registered unpaced)')
+    if interleave < READOUT_REPEATS:
+        why.append(f'not round-robin over {READOUT_REPEATS} or more passes')
+    have = {r['ram_pages'] for r in runs if r['arm'] == 'A16'}
+    if not set(READOUT_LEVELS) <= have:
+        why.append(f'levels {sorted(have)} do not cover {list(READOUT_LEVELS)}')
+    return '; '.join(why) or None
 
 
 def stage2_table(runs, verdict, pace=PACE, bg_mode='thread'):
@@ -755,7 +834,9 @@ def main(argv=None, io=None):
         else:
             runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every, pace=a.pace, bg_mode=a.bg)
     by_arm = {arm: [r for r in runs if r['arm'] == arm] for arm in arms}
-    verdict = rule(by_arm)
+    why = readout(runs, a.pace, a.interleave, a.levels)
+    verdict = dict(rule(by_arm), readout=True) if why is None else dict(readout=False, met=False, unresolved=False,
+                                                                         choice=None, line=f'no readout: {why}')
     stem = f'stage2-{a.tag}' if a.tag else 'stage2'
     meta = dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q, pace=a.pace, bg=a.bg, levels=a.levels, interleave=a.interleave)
     (out / f'{stem}.json').write_text(json.dumps(dict(meta=meta, runs=runs, rule=verdict, order=order), indent=1) + '\n',
