@@ -3,6 +3,8 @@ behind the ablation seam; their memory (ram_frac, the ring's vram, mem_total) an
 
 The arms run on the CPU tiny model at small P / sink / W_recent (test_ablation's SMALL); the code is the same at the plan's
 values, which the budget and memory tests use."""
+import json
+import math
 import re
 
 import numpy as np
@@ -252,3 +254,215 @@ def test_the_schema_requires_ram_frac_and_mem_total_per_arm_and_the_ring_per_rin
         with pytest.raises(ValueError):
             schema.validate_ablation(bad)
 
+
+
+# --- the readout (#113's reading rule with Amendment 1, #116) -------------------------------------------------------------
+
+DEC_T, CTX_T = 125_000, 80_000
+ALL = ('E1b', 'E2', 'A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')
+
+
+def _summary(i, kl, T, mem=None, ring=None):
+    return dict(pool='longbench2', id=str(i), window_start=T - 512, window_end=T, kl_mean=dict(kl), kl_p99=dict(kl), a3_M=40,
+                a3_share=None, invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
+                harness_commit='abc', card='A100', build='4B bf16 · HF transformers · A100',
+                vram_frac={a: 0.25 for a in kl}, vram_frac_128k={a: 0.25 for a in kl},
+                vram_frac_cache={a: {str(c): 0.25 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
+                vram_frac_cache_128k={a: {str(c): 0.25 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
+                ram_frac={a: 0.3 for a in kl}, mem_total={a: (mem or {}).get(a, 0.55) for a in kl},
+                vram_frac_ring={a: (ring or {}).get(a, 0.24) for a in schema.RING_ARMS if a in kl},
+                **{k: 1.0 for a in schema.CHURN_ARMS if a in kl for k in schema.churn_keys(a)})
+
+
+def _rows(kl=None, mem=None, ring=None, n_dec=9, n_ctx=9, arms_=ALL):
+    """n_dec decision rows then n_ctx context rows; kl: {arm: f(i)} over the defaults E1b 0.01, E2 0.4, A12 1.0, A19 0.7,
+    and every candidate 1.5 (a loss to A12) unless given."""
+    base = dict(E1b=lambda i: 0.01, E2=lambda i: 0.4, A12=lambda i: 1.0, A19=lambda i: 0.7)
+    f = {**{a: (lambda i: 1.5) for a in arms_}, **base, **(kl or {})}
+    return [schema.validate_ablation(_summary(i, {a: float(f[a](i)) for a in arms_}, DEC_T if i < n_dec else CTX_T, mem,
+                                              ring)) for i in range(n_dec + n_ctx)]
+
+
+def _ring(rows, misses=None):
+    """{ring arm: [per-question mean ring misses, page-equivalents]} aligned with rows (default 1.0, under every G1)."""
+    return {a: [float((misses or {}).get(a, 1.0)) if a in r['kl_mean'] else None for r in rows] for a in schema.RING_ARMS
+            if any(a in r['kl_mean'] for r in rows)}
+
+
+def _report(rows, ring=None):
+    cache = {'A12': {c: [1.0] * len(rows) for c in schema.CACHE_C}}
+    rep = ablation.build_report(rows, cache, None, ring if ring is not None else _ring(rows))
+    return rep['verdict_113'], ablation.table(rep), rep
+
+
+def _wins(k, good=0.5, bad=1.5):
+    return lambda i: good if i < k else bad
+
+
+def test_a_candidate_is_adopted_on_13_wins_vs_a12_and_cut_past_5_losses():
+    v, out, _ = _report(_rows(dict(A15=_wins(13), A16=_wins(12), A17=_wins(12, bad=1.0))))
+    a = v['arms']
+    assert (a['A15']['wins'], a['A15']['rule_2a'], a['A15']['adopted']) == (13, True, True)
+    assert (a['A16']['wins'], a['A16']['losses'], a['A16']['adopted'], a['A16']['cut']) == (12, 6, False, 'cut')
+    assert (a['A17']['wins'], a['A17']['ties'], a['A17']['cut'], a['A17']['adopted']) == (12, 6, 'open', False)
+    assert a['A15']['cut'] == 'decided' and v['adopted'] == ['A15']
+    assert 'A15 rule 2a: 13 wins of 18 vs A12 (>= 13) met' in out and 'A16' in out and 'cut' in out
+
+
+def test_a20_is_adopted_when_not_worse_without_a_win_count():
+    kl = dict(A20=lambda i: 1.05 if i % 3 else 0.97)                 # 12 losses at +5%: median ratio 1.05 but 12 losses
+    v, *_ = _report(_rows(kl))
+    assert v['arms']['A20']['losses'] == 12 and v['arms']['A20']['adopted'] is False and v['arms']['A20']['cut'] == 'cut'
+    kl = dict(A20=lambda i: 1.08 if i < 5 else 0.99)                 # 5 losses, median ratio 0.99
+    v, out, _ = _report(_rows(kl))
+    a = v['arms']['A20']
+    assert (a['losses'], a['wins'], a['rule_2c'], a['adopted']) == (5, 13, True, True)
+    assert 'A20 rule 2c' in out and '<= 5 losses' in out and '<= 1.1' in out
+    kl = dict(A20=lambda i: 1.2 if i < 13 else 0.9)                  # 13 losses: not worse fails on the losses first
+    assert _report(_rows(kl))[0]['arms']['A20']['adopted'] is False
+    a = _report(_rows(dict(A20=lambda i: 1.12)))[0]['arms']['A20']                # ratio 1.12 > 1.10 (and 18 losses)
+    assert a['ratio_a12_median'] == pytest.approx(1.12) and a['rule_2c'] is False
+
+
+def test_rule_3_reads_ring_misses_and_vram_on_the_decision_bin_at_each_arms_g1():
+    rows = _rows(dict(A15=_wins(18), A16=_wins(18), A20=lambda i: 1.0))
+    miss = dict(A15=ablation.g1('A15') + 0.01, A16=5.0, A20=ablation.g1('A20') - 0.01)   # A20's G1 is 8.59, not 5.05
+    v, out, _ = _report(rows, _ring(rows, miss))
+    a = v['arms']
+    assert a['A15']['rule_2a'] and not a['A15']['misses_met'] and not a['A15']['adopted']
+    assert a['A16']['misses_met'] and a['A16']['adopted']
+    assert a['A20']['misses_met'] and a['A20']['g1'] == pytest.approx(ablation.g1('A20')) and 7.0 < a['A20']['misses_median']
+    rows = _rows(dict(A16=_wins(18)), ring=dict(A16=ablation.Q4_FRAC))
+    a = _report(rows)[0]['arms']['A16']
+    assert a['vram_max'] == ablation.Q4_FRAC and not a['vram_met'] and not a['adopted']
+
+
+def test_the_worth_it_bar_reads_kl_vs_e2_mem_total_and_vram_for_a12_and_each_adopted_arm():
+    rows = _rows(dict(A15=_wins(18, good=0.55), A16=_wins(18, good=0.7)), mem=dict(A12=0.77, A15=0.55, A16=0.77))
+    v, out, _ = _report(rows)
+    b = v['bar']
+    assert set(b) == {'A12', 'A15', 'A16'}                            # A12 and the adopted arms only
+    assert b['A12']['ratio_e2_median'] == pytest.approx(2.5) and not b['A12']['met']          # 1.0 / 0.4
+    assert b['A15']['ratio_e2_median'] == pytest.approx(1.375) and b['A15']['met']            # 0.55 / 0.4, mem 0.55
+    assert b['A16']['ratio_e2_median'] == pytest.approx(1.75) and not b['A16']['met']
+    assert b['A16']['mem_total_max'] == 0.77 and not b['A16']['mem_met']
+    assert 'A16: better than A12, not worth its memory' in out
+    assert 'A15 meets the bar' in out
+
+
+def test_the_bar_reads_mem_total_on_the_decision_bin_only():
+    rows = _rows(dict(A15=_wins(18, good=0.5)))
+    for r in rows[9:]:
+        r['mem_total']['A15'] = 0.9                                   # context rows over the bar: not read
+    assert _report(rows)[0]['bar']['A15']['met']
+    rows[0]['mem_total']['A15'] = 0.61
+    assert not _report(rows)[0]['bar']['A15']['met']
+
+
+def test_rule_4_takes_the_lowest_kl_and_within_5_percent_the_lowest_mem_total():
+    rows = _rows(dict(A15=_wins(18, good=0.50), A17=_wins(18, good=0.52), A18=_wins(18, good=0.60)),
+                 mem=dict(A15=0.59, A17=0.56, A18=0.50))
+    v, out, _ = _report(rows)
+    assert v['adopted'] == ['A15', 'A17', 'A18']
+    assert v['rule4'] == dict(best='A15', within_5pct=['A15', 'A17'], winner='A17')   # 0.52 <= 1.05 x 0.50; 0.60 is not
+    assert v['design'] == 'A17'                                                      # every one meets the bar here
+    assert 'rule 4: lowest median KL / A12 A15' in out and 'winner A17' in out
+
+
+def test_the_design_is_the_lowest_kl_among_arms_meeting_the_bar_116():
+    rows = _rows(dict(A15=_wins(18, good=0.3)), mem=dict(A15=0.8, A12=0.55))
+    for r in rows:
+        r['kl_mean']['E2'] = 0.9                                      # A12 / E2 = 1.11: A12 meets the bar
+    v, out, _ = _report(rows)
+    assert v['adopted'] == ['A15'] and not v['bar']['A15']['met'] and v['bar']['A12']['met']
+    assert v['design'] == 'A12' and 'design (#116' in out
+    rows = _rows(dict(A15=_wins(4)))
+    v, out, _ = _report(rows)
+    assert v['adopted'] == [] and v['design'] is None and 'no arm meets the bar' in out
+
+
+def test_the_noise_floor_is_read_against_a12_and_distrusts_arms_within_2x():
+    rows = _rows(dict(E1b=lambda i: 0.35, A15=_wins(18, good=0.6), A16=_wins(18, good=0.2)))
+    v, out, _ = _report(rows)
+    assert v['noise_floor']['tripped'] and v['noise_floor']['ratio'] == pytest.approx(0.35)
+    assert not v['arms']['A15']['trusted'] and not v['arms']['A15']['adopted']          # 0.6 within 2x of A12's 1.0
+    assert v['arms']['A16']['trusted'] and v['arms']['A16']['adopted']                  # 0.2: beyond 2x
+    assert 'noise floor' in out and 'not trusted' in out
+
+
+def test_the_diagnostics_headroom_and_budget_share_per_bin():
+    kl = dict(E2=lambda i: 0.2 if i < 9 else 0.5, A19=lambda i: 0.6 if i < 9 else 0.9)
+    v, out, _ = _report(_rows(kl))
+    d = v['diagnostics']
+    assert d['decision']['h'] == pytest.approx(0.8) and d['decision']['b'] == pytest.approx(0.5)   # (1-.6)/(1-.2)
+    assert d['decision']['selection'] == pytest.approx(0.5)
+    assert d['context']['h'] == pytest.approx(0.5) and d['context']['b'] == pytest.approx(0.2)     # (1-.9)/(1-.5)
+    assert d['all']['n'] == 18 and 'headroom h' in out and 'budget share b' in out
+
+
+def test_the_budget_share_skips_a_row_whose_a12_equals_e2():
+    kl = dict(E2=lambda i: 1.0 if i == 0 else 0.2)
+    d = _report(_rows(kl))[0]['diagnostics']['decision']
+    assert d['n'] == 9 and d['n_b'] == 8 and math.isfinite(d['b'])
+
+
+def test_the_table_has_kl_vs_e2_and_mem_total_for_every_arm():
+    v, out, rep = _report(_rows(dict(A15=_wins(13))))
+    for a in ALL:
+        assert re.search(rf'^{a}\s', out, re.M), a
+    assert 'KL/E2 med' in out and 'mem_total' in out
+    assert v['arms']['A15']['ratio_e2_median'] == pytest.approx(1.25)                  # 13 x 0.5 / 0.4, 5 x 1.5 / 0.4
+    assert v['table']['E2']['ratio_e2_median'] == 1.0 and v['table']['A12']['mem_total_max'] == 0.55
+
+
+def test_every_candidate_cut_or_decided_lets_the_run_stop():
+    rows = _rows(dict(A15=_wins(13), A16=_wins(3), A17=_wins(3), A18=_wins(3), A20=_wins(3)))
+    v, out, _ = _report(rows)
+    assert v['can_stop'] and 'every candidate cut or decided: the run can stop' in out
+    rows = _rows(dict(A15=_wins(13), A16=_wins(3), A17=_wins(3), A18=_wins(3), A20=lambda i: 1.0))
+    assert not _report(rows)[0]['can_stop']                                         # A20 open (0 losses)
+
+
+def test_an_arm_cut_from_later_rows_is_read_on_the_rows_it_ran():
+    rows = _rows(dict(A16=_wins(0)))
+    for r in rows[8:]:                                                  # --arms cut after 8 rows
+        for k in ('kl_mean', 'kl_p99', 'vram_frac', 'vram_frac_128k', 'ram_frac', 'mem_total', 'vram_frac_ring'):
+            r[k].pop('A16')
+        for k in schema.churn_keys('A16'):
+            r.pop(k)
+    v, out, rep = _report(rows)
+    assert v['arms']['A16']['n'] == 8 and v['arms']['A16']['losses'] == 8 and v['arms']['A16']['cut'] == 'cut'
+    assert 'A16' in rep.get('dropped', {})
+
+
+def test_the_113_report_end_to_end_reads_the_ring_from_the_selection_logs(tmp_path):
+    rows = _rows(dict(A15=_wins(13)), n_dec=2, n_ctx=1)
+    d = tmp_path / 'abl'
+    d.mkdir()
+    steps, layers = 4, 2
+    for r in rows:
+        (d / f"longbench2-{r['id']}.json").write_text(json.dumps(r))
+        logs = {}
+        for a in set(schema.SEL_ARMS + schema.RING_ARMS) & set(r['kl_mean']):
+            m = ablation.budget(a, DEC_T, W_RECENT)
+            sel = np.tile(np.arange(m, dtype=np.int16), (steps, layers, 1))
+            sel[2:] += m                                                # a new set at step 2: m misses there
+            logs[f'sel_{a}'] = sel
+        np.savez_compressed(d / f"longbench2-{r['id']}.npz", kl=np.zeros(1), **logs)
+    rep = ablation.write_report(d, tmp_path / 'rep')
+    v = rep['verdict_113']
+    assert v['arms']['A15']['misses_median'] == pytest.approx(32 / 3)              # steps 1-3: 0, 32, 0 pages
+    assert v['arms']['A16']['misses_median'] == pytest.approx(512 / 3 / 16)        # units / 16: page-equivalent bytes
+    assert v['arms']['A19']['misses_median'] == pytest.approx(96 / 3)
+    assert json.loads((tmp_path / 'rep' / 'report.json').read_text())['verdict_113']['adopted'] == v['adopted']
+    assert 'verdict_108' not in rep and 'verdict' not in rep
+
+
+def test_a_108_style_report_is_unchanged_by_113():
+    rows = _rows(arms_=('E1b', 'A12'))
+    for r in rows:
+        r['kl_mean']['E3S'] = r['kl_p99']['E3S'] = 2.0
+        for k in ('vram_frac', 'vram_frac_128k', 'ram_frac', 'mem_total'):
+            r[k]['E3S'] = 0.25
+    rep = ablation.build_report(rows, {'A12': {c: [1.0] * 18 for c in schema.CACHE_C}}, None)
+    assert 'verdict_108' in rep and 'verdict_113' not in rep
