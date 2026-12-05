@@ -55,6 +55,8 @@ ABLATION = {
     'vram_frac_cache_128k': (dict,),     # #103: the same at T 131,072
     'ram_frac': (dict,),                 # #113 Amendment 1: per arm that ran, resident RAM bits / (16·T) (the refine copy)
     'mem_total': (dict,),                # #113 Amendment 1: per arm that ran, its VRAM (the ring's, for a ring arm) + ram_frac
+    'ssd_frac': (dict,),                 # #113 Amendment 2: per arm that ran, refine-copy bytes / bf16 KV bytes (NVMe tier)
+    'mem_total_nvme': (dict,),           # #113 Amendment 2: per arm that ran, its VRAM (the ring's) + the 32 MiB bounce_frac
     'vram_frac_ring': (dict,),           # #113: {arm: vram_frac with the arm's own ring (ablation.RING_C)} per RING_ARMS arm
 }
 
@@ -133,7 +135,7 @@ def validate_ablation(rec):
         if set(rec[k]) != logged or not all(isinstance(c, dict) and set(c) == {str(x) for x in CACHE_C}
                                             and all(isinstance(v, float) for v in c.values()) for c in rec[k].values()):
             raise ValueError(f'ablation summary: {k} is not {{arm: {{C: float}}}} for {sorted(logged)} and C in {CACHE_C}')
-    for k in ('ram_frac', 'mem_total'):
+    for k in ('ram_frac', 'mem_total', 'ssd_frac', 'mem_total_nvme'):
         if set(rec[k]) != arms or not all(isinstance(v, float) for v in rec[k].values()):
             raise ValueError(f'ablation summary: {k} is not {{arm: float}} for every arm that ran ({sorted(arms)})')
     ring = {a for a in RING_ARMS if a in arms}

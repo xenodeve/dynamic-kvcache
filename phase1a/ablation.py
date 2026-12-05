@@ -56,6 +56,7 @@ from phase1a import arms, cache_sim, foveated, longctx, pages, rope, schema
 from phase1a.constants import (
     BUILD_LABEL,
     HEAD_DIM,
+    L_FULL,
     N_KV_HEADS,
     PAGE_BYTES_BF16,
     PAGE_BYTES_Q8_0,
@@ -370,6 +371,32 @@ def mem_total(name, T, m, *, P=P, sink=SINK, w_recent):
     return v + ram_frac(name, T, m, **kw)
 
 
+# #113 Amendment 2: the NVMe tier. The refine copy lives on NVMe (SSD is not counted as memory); Host RAM keeps only a fixed
+# pinned bounce buffer. Fractions are of the bf16 K + V bytes of the 8 full-attention layers at the row's T.
+KV_BYTES_BF16_PER_TOKEN = L_FULL * N_KV_HEADS * 2 * HEAD_DIM * 2   # 32,768 B
+BOUNCE_BYTES = 32 * 2 ** 20                                                # 32 MiB pinned
+IO_LAYERS = L_FULL
+
+
+def ssd_frac(name, T, m, *, P=P, sink=SINK, w_recent):
+    """#113 Amendment 2: refine-copy bytes / bf16 KV bytes on the NVMe tier; the same copy ram_frac holds on the RAM tier."""
+    return ram_frac(name, T, m, P=P, sink=sink, w_recent=w_recent)
+
+
+def bounce_frac(name, T, m, *, P=P, sink=SINK, w_recent):
+    """#113 Amendment 2: the 32 MiB bounce buffer / bf16 KV bytes at T, for an arm that has a refine copy; else 0."""
+    if ssd_frac(name, T, m, P=P, sink=sink, w_recent=w_recent) == 0:
+        return 0.0
+    return BOUNCE_BYTES / (KV_BYTES_BF16_PER_TOKEN * T)
+
+
+def mem_total_nvme(name, T, m, *, P=P, sink=SINK, w_recent):
+    """#113 Amendment 2: mem_total on the NVMe tier, vram_frac (the ring's, for a ring arm) + bounce_frac."""
+    kw = dict(P=P, sink=sink, w_recent=w_recent)
+    v = vram_frac_ring(name, T, m, **kw) if name in RING_C else vram_frac(name, T, m, **kw)
+    return v + bounce_frac(name, T, m, **kw)
+
+
 def page_sums(k_pre, v, ids, P):
     """fp32 per-page sums of the pre-RoPE keys and the values [n_kv, n, D], once per question."""
     tok = pages.page_tokens(ids, P)
@@ -606,6 +633,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                                              for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
                    ram_frac={n: float(ram_frac(n, we, m[n], **kw)) for n in names},
                    mem_total={n: float(mem_total(n, we, m[n], **kw)) for n in names},
+                   ssd_frac={n: float(ssd_frac(n, we, m[n], **kw)) for n in names},
+                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw)) for n in names},
                    vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw)) for n in names if n in schema.RING_ARMS},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
@@ -672,7 +701,8 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         if (out / f'{stem}.json').exists():
             have = json.loads((out / f'{stem}.json').read_text(encoding='utf-8'))
             missing = [a for a in names if a not in have['kl_mean']]
-            missing += [k for k in ('vram_frac', 'vram_frac_cache', 'ram_frac', 'mem_total', 'vram_frac_ring')
+            missing += [k for k in ('vram_frac', 'vram_frac_cache', 'ram_frac', 'mem_total', 'vram_frac_ring', 'ssd_frac',
+                                        'mem_total_nvme')
                         if k not in have]
             missing += [f'{a} churn' for a in names if a in schema.CHURN_ARMS and a not in missing
                         and not set(schema.churn_keys(a)) <= set(have)]   # written before #101's churn fields
@@ -1040,8 +1070,12 @@ def verdict_113(rows, ring):
                         ratio_a12_median=_ratio_med(rows, a, 'A12'), ratio_e2_median=_ratio_med(rows, a, 'E2'),
                         mem_total_median=_median([rows[i]['mem_total'][a] for i in idx]),
                         mem_total_max=max((rows[i]['mem_total'][a] for i in dec), default=None),
+                        mem_total_nvme_max=max((rows[i]['mem_total_nvme'][a] for i in dec), default=None),
+                        ssd_frac_max=max((rows[i]['ssd_frac'][a] for i in dec), default=None),
                         vram_max=max((rows[i]['vram_frac_ring'].get(a, rows[i]['vram_frac'][a]) for i in dec), default=None),
                         misses_median=_median([ring[a][i] for i in dec]) if a in ring and dec else None)
+        t = table[a]
+        t['io_bytes_per_token'] = None if t['misses_median'] is None else t['misses_median'] * page_bytes(a) * IO_LAYERS
     out['table'] = table
     res = {}
     for a in (x for x in CANDIDATES_113 if x in have):
@@ -1076,20 +1110,26 @@ def verdict_113(rows, ring):
         b['mem_met'] = b['mem_total_max'] is not None and b['mem_total_max'] <= BAR_MEM
         b['vram_met'] = b['vram_max'] is not None and b['vram_max'] < Q4_FRAC
         b['met'] = b['kl_met'] and b['mem_met'] and b['vram_met']
+        nv = dict(mem_total_max=t['mem_total_nvme_max'])
+        nv['mem_met'] = nv['mem_total_max'] is not None and nv['mem_total_max'] <= BAR_MEM
+        nv['met'] = b['kl_met'] and nv['mem_met'] and b['vram_met']
+        b['nvme'] = nv
         bar[a] = b
     out['bar'] = bar
 
-    def pick(names):
+    def pick(names, mem='mem_total_max'):
         if not names:
             return None
         ratio = {a: 1.0 if a == 'A12' else table[a]['ratio_a12_median'] for a in names}
         best = min(names, key=lambda a: (ratio[a], names.index(a)))
         near = [a for a in names if ratio[a] <= TIE_KL * ratio[best]]
         return dict(best=best, within_5pct=near,
-                    winner=min(near, key=lambda a: (table[a]['mem_total_max'], ratio[a], names.index(a))))
+                    winner=min(near, key=lambda a: (table[a][mem], ratio[a], names.index(a))))
     out['rule4'] = pick(out['adopted'])
     d = pick([a for a in bar if bar[a]['met']])
     out['design'] = d['winner'] if d else None
+    d = pick([a for a in bar if bar[a]['nvme']['met']], 'mem_total_nvme_max')
+    out['design_nvme'] = d['winner'] if d else None
     diag = {}
     for name in ('decision', 'context', 'all'):
         idx = [i for i, r in enumerate(rows) if all(a in r['kl_mean'] for a in ('A12', 'E2'))
@@ -1117,11 +1157,17 @@ def _lines_113(v):
     lines = [f"#113 readout (registered, with Amendment 1 and #116): {v['n']} rows{note}; per arm on the rows it ran; decision "
              'bin = T in [120,000, 131,072]',
              f"{'arm':<4} {'n':>3} {'KL med':>9} {'KL/A12 med':>10} {'KL/E2 med':>9} {'mem_total med':>13} "
-             f"{'mem_total max(dec)':>18} {'VRAM max(dec)':>13} {'ring misses(dec)':>16}"]
+             f"{'RAM tier max(dec)':>17} {'NVMe tier max(dec)':>18} {'VRAM max(dec)':>13} {'ssd_frac':>8} "
+             f"{'ring misses(dec)':>16} {'io B/token':>10}"]
     for a, t in v['table'].items():
         lines.append(f"{a:<4} {t['n']:>3} {t['kl_median']:>9.4g} {f(t['ratio_a12_median'], '>10.3f')} "
-                     f"{f(t['ratio_e2_median'], '>9.3f')} {t['mem_total_median']:>13.4f} {f(t['mem_total_max'], '>18.4f')} "
-                     f"{f(t['vram_max'], '>13.4f')} {f(t['misses_median'], '>16.2f')}")
+                     f"{f(t['ratio_e2_median'], '>9.3f')} {t['mem_total_median']:>13.4f} {f(t['mem_total_max'], '>17.4f')} "
+                     f"{f(t['mem_total_nvme_max'], '>18.4f')} {f(t['vram_max'], '>13.4f')} {f(t['ssd_frac_max'], '>8.4f')} "
+                     f"{f(t['misses_median'], '>16.2f')} {f(t['io_bytes_per_token'], '>10.0f')}")
+    lines.append('mem_total = resident VRAM + resident Host RAM (Amendment 2). RAM tier: vram_frac + ram_frac; NVMe tier: '
+                 'vram_frac + bounce_frac (a 32 MiB pinned buffer); SSD is not counted as memory. ssd_frac = refine-copy bytes '
+                 '/ bf16 KV bytes; io B/token = median ring misses (decision bin, page-equivalents) x refine bytes per Page x '
+                 f'{IO_LAYERS} layers, computed, not measured')
     if 'noise_floor' in v:
         nf = v['noise_floor']
         lines.append(f"noise floor: median KL(E1b) / median KL(A12) {nf['ratio']:.3f}{'; tripped' if nf['tripped'] else ''} "
@@ -1141,22 +1187,30 @@ def _lines_113(v):
     lines.append(f"adopted: {', '.join(v['adopted']) or 'none'}")
     if v['can_stop']:
         lines.append('every candidate cut or decided: the run can stop')
-    lines.append(f'rule 2b, the worth-it bar (A12 and each adopted arm): median KL / E2 <= {BAR_E2}, mem_total max on the '
-                 f'decision bin <= {BAR_MEM}, VRAM max there < {Q4_FRAC}')
+    lines.append(f'rule 2b, the worth-it bar (A12 and each adopted arm), on both tiers: median KL / E2 <= {BAR_E2}, '
+                 f'mem_total max on the decision bin <= {BAR_MEM}, VRAM max there < {Q4_FRAC}')
     for a, b in v['bar'].items():
-        lines.append(f"{a}: KL / E2 {f(b['ratio_e2_median'], '.3f')} {met(b['kl_met'])}; mem_total "
-                     f"{f(b['mem_total_max'], '.4f')} {met(b['mem_met'])}; VRAM {f(b['vram_max'], '.4f')} "
-                     f"{met(b['vram_met'])}")
-        if b['met']:
-            lines.append(f'{a} meets the bar')
-        elif a != 'A12':                                # 2b's record; A20 is adopted as not worse (2c), not better
-            lines.append(f"{a}: {'not worse than' if a == 'A20' else 'better than'} A12, not worth its memory")
+        nv = b['nvme']
+        lines.append(f"{a}: KL / E2 {f(b['ratio_e2_median'], '.3f')} {met(b['kl_met'])}; VRAM {f(b['vram_max'], '.4f')} "
+                     f"{met(b['vram_met'])}; mem_total RAM tier {f(b['mem_total_max'], '.4f')} {met(b['mem_met'])}, "
+                     f"NVMe tier {f(nv['mem_total_max'], '.4f')} {met(nv['mem_met'])}")
+        for tier, ok in (('RAM tier', b['met']), ('NVMe tier', nv['met'])):
+            if ok:
+                lines.append(f'{a} meets the bar on the {tier}')
+            elif a != 'A12':                            # 2b's record; A20 is adopted as not worse (2c), not better
+                lines.append(f"{a} on the {tier}: {'not worse than' if a == 'A20' else 'better than'} A12, not worth its "
+                             'memory')
     r4 = v['rule4']
     if r4:
         lines.append(f"rule 4: lowest median KL / A12 {r4['best']}; within {TIE_KL - 1:.0%}: {', '.join(r4['within_5pct'])}; "
                      f"lowest mem_total among them: winner {r4['winner']}")
-    lines.append(f"design (#116, the lowest KL among the arms meeting the bar): {v['design']}" if v['design'] else
-                 'design (#116): none: no arm meets the bar, the design does not go to plan G')
+    for tier, d in (('RAM tier', v['design']), ('NVMe tier', v['design_nvme'])):
+        lines.append(f'design (#116, {tier}, the lowest KL among the arms meeting the bar): {d}' if d else
+                     f'design (#116, {tier}): none: no arm meets the bar, the design does not go to plan G')
+    lines.append('what this round cannot claim (Amendment 2): decode latency, tokens/s or the stall from NVMe reads; the hit '
+                 'rate of a cross-layer prefetch through the DeltaNet layers; SSD write cost at prefill (about 2.3 GB per 128K '
+                 'prompt on the q8_0 copy). None is measured; io B/token is the only I/O number, and Phase 0 must measure the '
+                 'reads with Direct I/O (FILE_FLAG_NO_BUFFERING / O_DIRECT)')
     lines.append('diagnostics (read, never adopted): headroom h = median (KL(A12) - KL(E2)) / KL(A12); budget share b = '
                  'median (KL(A12) - KL(A19)) / (KL(A12) - KL(E2)); selection share 1 - b')
     for name, d in v['diagnostics'].items():
