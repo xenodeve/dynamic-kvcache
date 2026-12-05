@@ -579,9 +579,12 @@ def test_the_readout_reports_the_tail_the_4k_bytes_and_the_ram_cache():
     assert t['A16']['io_bytes_per_token_4k'] == pytest.approx(2.0 * 16 * 12_288 * 8)
     assert t['A12']['io_bytes_per_token_4k'] == t['A12']['io_bytes_per_token']
     rc = t['A20']['ram_cache'][80]
-    assert rc == dict(C=128, ram_bytes=80 * 81_920 * 8, misses_median=0.5, io_p95_median=5e5)
+    assert (rc['C'], rc['misses_median'], rc['io_p95_median']) == (128, 0.5, 5e5)
+    for form, n_pages in (('exclusive', 80), ('inclusive', 128)):
+        assert rc[form]['ram_bytes'] == n_pages * 81_920 * 8
+        assert rc[form]['mem_total_nvme'] == pytest.approx(0.25 + n_pages * 81_920 * 8 / (32_768 * DEC_T))
     assert t['A19']['ram_cache'] is None and t['E2']['io_p95'] is None
-    for s in ('p95', 'p99', '4 KiB', 'R = 80', 'inclusive LRU'):
+    for s in ('p95', 'p99', '4 KiB', 'R = 80', 'inclusive LRU', 'exclusive (victim)', 'inclusive 128 Pages'):
         assert s in out, s
 
 
@@ -597,3 +600,13 @@ def test_the_113_report_end_to_end_reads_the_tail_from_the_selection_logs(tmp_pa
     t = ablation.write_report(d, tmp_path / 'rep')['verdict_113']['table']
     assert t['A12']['io_p95']['decision'] == 32 * 139_264 and t['A20']['io_p99']['context'] == 32 * 81_920
     assert t['A12']['ram_cache'][80]['misses_median'] == pytest.approx(8.0)
+
+
+def test_the_ram_cache_holds_r_pages_exclusive_or_48_plus_r_inclusive():
+    # Amendment 3 correction: a victim (exclusive) RAM cache holds R Pages, an inclusive one 48 + R; both send the misses of
+    # an LRU of 48 + R to NVMe. Bytes x 8 full-attention layers, at the arm's refine Page.
+    for R in ablation.RAM_R:
+        assert ablation.ram_cache_bytes('A12', R, 'exclusive') == R * 139_264 * 8
+        assert ablation.ram_cache_bytes('A12', R, 'inclusive') == (48 + R) * 139_264 * 8
+        assert ablation.ram_cache_bytes('A20', R, 'exclusive') == R * 81_920 * 8
+        assert ablation.ram_cache_bytes('A20', R, 'inclusive') == (48 + R) * 81_920 * 8
