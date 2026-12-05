@@ -5,10 +5,10 @@ Every Phase -1A measurement DKV has made so far, with its exact setup, and the s
 OlympiadBench reasoning traces, and each arm's next-token distribution is compared with dense bf16 (E1) by logit KL.
 **Nothing is built as an engine yet**: every arm below exists only in `phase1a/` (the replay harness), and no CUDA kernel
 or Strata-xeno code runs any of it. Every reading here is an **exploratory development reading**: no plan-G gate has been
-read. **The held-out half is unseen; no held-out number exists.** Withdrawn, corrected and superseded claims are in
+read, except #121's held-out gate. **#121 (2026-12-06) is the one held-out reading: DKV passed Phase -1A** ([readout][c121]). Withdrawn, corrected and superseded claims are in
 [`ERRATA.md`](ERRATA.md); a number quoted from an issue is checked there first.
 
-Build: **4B bf16 · HF transformers · L4** for the replays through #105 (Colab L4); **4B bf16 · HF transformers · A100** for #108 and #113 (long context, Colab A100-80). The traces themselves
+Build: **4B bf16 · HF transformers · L4** for the replays through #105 (Colab L4); **4B bf16 · HF transformers · A100** for #108, #113 and #121 (long context, Colab A100-80). The traces themselves
 were generated on **4B bf16 · HF transformers · A100** at harness `ba7b5df` ([census-dev][c48-census]). Nothing here is
 the NVFP4 W4A8 build, and nothing here is pooled across builds.
 
@@ -23,7 +23,7 @@ by #48 (18 rows), #99 (6 rows), #105 (13 rows), #108 (18 rows) and #113 (15 rows
 | E1 | Dense bf16, every token | Reference: every KL is against E1 | reference |
 | E1b | Dense bf16 again, its own decode in the same session | median KL 4.07e-08 vs E3S's 4.98e-04 (13 rows) [#105][c105] | noise floor, within-session only |
 | E2 | Dense q8_0, sink and tail quantised too | A12/E2 median 1.262 (15 rows, T 76–131K) [#113][c113] | comparator for the worth-it bar; **not a true floor** for the A-arms ([#113 addendum][c113-add]) |
-| E2S | E2 with sink and tail kept bf16 | Not yet run: first run is #121 (held-out) | the true q8 floor (#121) |
+| E2S | E2 with sink and tail kept bf16 | E2S/E2 0.962; A12/E2S 1.384, A16/E2S 1.126 (18 held-out rows) [#121][c121] | the true q8 floor |
 | E3 | Dense q4_0, sink and tail quantised too | E3/E3S median 3.10, 0 / 13 wins (13 rows) [#105][c105] | comparator (the q4 line) |
 | E3S | E3 with sink and tail kept bf16 | The comparator from #101 on; E3/E3S 0.96–3.01 (2 rows) [#101][c101] | comparator |
 | E4 | Oracle top-32 Pages bf16, cold Pages as Foveated Summaries | vs E3: 1 win / 17 losses, median 2.79 (18 rows) [#48][c48-dev] | cut (#48): loses to dense q4_0 |
@@ -44,15 +44,15 @@ by #48 (18 rows), #99 (6 rows), #105 (13 rows), #108 (18 rows) and #113 (15 rows
 | A9 | A6 with a `kivi2` shadow (K2 per channel, V2 per token) | vs E3S median 3.28; A9/A7 0.30 (2 rows) [#103][c103] | cut (#103): V at 2 bits fails |
 | A10 | A6 with a `k4v2` shadow (K4 per channel, V2 per token) | vs E3S median 1.85 (2 rows) [#103][c103] | cut (#103): V at 2 bits fails |
 | A11 | K2 per channel / V4 per token shadow, q8_0 refine | vs E3S ≈ 1.27, 3 wins / 10 losses (13 rows) [#105][c105] | cut (#105): K below 3 bits fails |
-| **A12** | **K3 per channel / V3 per token shadow (3.5 bit), shadow-mass top-32, q8_0 refine, sink and tail bf16** | **vs E3S ≈ 0.55, 13 / 0 (13 rows, T 19–37K)** [#105][c105]; **vs E3S 0.384, 18 / 0 (18 rows, T 64–131K)** [#108][c108] | **adopted (arm), Design C = 48** (#108): `vram_frac` ≤ 0.2394 (computed) on the decision bin; **meets the worth-it bar on the NVMe tier** (#113): KL/E2 1.262, `mem_total` 0.2478 |
+| **A12** | **K3 per channel / V3 per token shadow (3.5 bit), shadow-mass top-32, q8_0 refine, sink and tail bf16** | **vs E3S ≈ 0.55, 13 / 0 (13 rows, T 19–37K)** [#105][c105]; **vs E3S 0.384, 18 / 0 (18 rows, T 64–131K)** [#108][c108] | **adopted (arm), Design C = 48** (#108): `vram_frac` ≤ 0.2394 (computed) on the decision bin; **meets the worth-it bar on the NVMe tier** (#113): KL/E2 1.262, `mem_total` 0.2478. **Held-out (#121): PRIMARY PASS**, 18 / 0 vs E3S, KL/E2 1.338, misses 3.80; replaced by A16 (S1) |
 | A13 | K3 / V4 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.51, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 | A14 | K4 / V3 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.48, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 | A15 | A12 ranking Pages by shadow attention weighted by the V3 per-token scale (Σ â·s_v) | vs A12 1.045, 5 / 10; vs E2 1.283 (15 rows) [#113][c113] | cut (#113) |
-| A16 | A12 selecting 1 KV head × 16 tokens (unit 8,704 B) instead of Pages | **vs A12 0.826, 15 / 0; vs E2 1.045** (15 rows) [#113][c113]; misses 5.60 > G1 at C = 48, 4.38 at C = 64 (computed after the fact) [#113 addendum][c113-add] | not adopted at C = 48 (G1); **secondary arm at C = 64 in #121**, chosen on dev rows already seen |
+| A16 | A12 selecting 1 KV head × 16 tokens (unit 8,704 B) instead of Pages | **vs A12 0.826, 15 / 0; vs E2 1.045** (15 rows) [#113][c113]; misses 5.60 > G1 at C = 48, 4.38 at C = 64 (computed after the fact) [#113 addendum][c113-add] | **the design** (#121 S1, held-out): 18 / 0 vs A12, KL/E2S **1.126**, misses 3.49 at C = 64, VRAM 0.2440, NVMe `mem_total` 0.2525; chosen on dev rows already seen |
 | A17 | A12 with a V-only Hadamard rotation before the V3 quantiser | vs A12 0.989, 8 / 7; vs E2 1.224 (15 rows) [#113][c113] | cut (#113) |
 | A18 | A12 with the K3 per-channel scale clipped at 2.5σ | vs A12 1.083, 2 / 13; vs E2 1.363 (15 rows) [#113][c113] | cut (#113) |
 | A19 | A12 with M = 96 (3× the refine budget) | vs A12 0.801; vs E2 1.028; I/O 10.6 MB/token, 2.2× A12 (15 rows) [#113][c113] | diagnostic only |
-| A20 | A12 with a 5-bit residual on the shadow in place of the q8_0 copy (20 B per 32 values) | vs A12 1.012, 7 / 8; vs E2 1.280; I/O 2.86 MB/token, 41% below A12; RAM-tier `mem_total` 0.5435 (15 rows) [#113][c113] | rule 2c not met (8 losses > 5, a tie); **secondary arm in #121** (non-inferiority) |
+| A20 | A12 with a 5-bit residual on the shadow in place of the q8_0 copy (20 B per 32 values) | vs A12 1.012, 7 / 8; vs E2 1.280; I/O 2.86 MB/token, 41% below A12; RAM-tier `mem_total` 0.5435 (15 rows) [#113][c113] | **non-inferior to A12 on held-out** (#121 S2): KL/A12 0.990, A12 beats it 8 vs 10; the lower-I/O refine format (2.49 MB/token) |
 
 **A12, plainly.** The arm is settled; its Delta-Page Ring Buffer size C is not. The verdict line "Adopted: A12 C=48" is
 the output of #105's rule, but **C = 48 is withdrawn as a design value** ([#105 addendum][c105-add], [`ERRATA.md` DKV-12](ERRATA.md)): misses were measured
@@ -222,20 +222,61 @@ once the outcome was clear; #105 stopped on its own registered rule (every candi
   - The readout's headroom and budget-share reading ("the gap is mostly budget") is withdrawn. E2S, the true floor, runs in #121.
 - **Not claimed:** latency, tokens/s, the NVMe stall, the prefetch hit rate, the SSD write cost at prefill.
 
+### #121: the held-out gate (LongBench v2 held-out half) — **DKV passes Phase -1A**
+
+- **Rule** ([#121 body](https://github.com/xenodeve/dynamic-kvcache/issues/121), registered before any held-out row existed; amends plan G):
+  - **Primary:** A12 on the NVMe tier at C = 48.
+    - H1: A12 beats E3S on ≥ 13 of 18.
+    - H2: KL / E2 ≤ 1.5, decision-bin VRAM < 0.28125, NVMe-tier `mem_total` ≤ 0.60.
+    - H3: misses ≤ G1 5.05.
+  - **Secondary**, read only on a primary pass, both chosen on dev rows already seen:
+    - S1: A16 at C = 64 replaces A12.
+    - S2: A20 is non-inferior to A12.
+- **Run:** every held-out stage at harness `8c7c16f`, pinned with `EXPECT_COMMIT`. Colab A100-80.
+  - Generation: 72K on account a (17.44 CU), 118K on account b (17.98 CU).
+  - Census and ablation on account c (29.23 CU).
+  - Census registered 9 / 9 rows in each bin, and all 18 rows ran. The noise floor E1b / E3S is 0.000.
+- **Primary: PASS.** H1 18 / 0 vs E3S. H2: KL / E2 1.338, VRAM 0.2394, NVMe `mem_total` 0.2480. H3: misses 3.80.
+- **S1 met: A16 at C = 64 is the design.**
+  - 18 / 0 vs A12.
+  - Misses 3.49 (units / 16), VRAM 0.2440, NVMe `mem_total` 0.2525.
+  - I/O 1.30× A12.
+- **S2 met: A20 is non-inferior.** KL / A12 0.990, and A12 beats A20 only 8 vs 10 (p 0.76). I/O is 41% below A12.
+
+| Arm | KL / A12 | KL / E2 | KL / E2S | C | VRAM | `mem_total` NVMe | misses | I/O per token (4 KiB) |
+|---|---|---|---|---|---|---|---|---|
+| E2 | 0.747 | 1.000 | 1.039 | – | 0.5312 | 0.5312 | – | – |
+| E2S | 0.722 | 0.962 | 1.000 | – | 0.5356 | 0.5356 | – | – |
+| E3S | 2.459 | 3.310 | 3.443 | – | 0.2880 | 0.2880 | – | – |
+| A12 | 1.000 | 1.338 | 1.384 | 48 | 0.2394 | 0.2480 | 3.80 | 4.23 MB |
+| **A16** | **0.793** | **1.064** | **1.126** | 64 | 0.2440 | 0.2525 | 3.49 | 5.48 MB |
+| A20 | 0.990 | 1.330 | 1.383 | 48 | 0.2339 | 0.2424 | 3.79 | 2.49 MB |
+
+- **The design in plain terms:**
+  - A16's KL is 1.13× a fair q8 (E2S), and its median KL is about 2.9× lower than q4's (E3S 9.65e-4 vs A16 3.35e-4).
+  - VRAM 0.244 of bf16, below q4.
+  - Resident memory 0.25 of bf16, under half of q8; the q8_0 copy is on NVMe.
+- **RAM cache** (decision bin, computed): at R = 80, NVMe misses fall to 0.73 for A12 and 1.07 for A16. Resident memory with the cache, exclusive / inclusive:
+  - A12: 0.271 / 0.284;
+  - A16: 0.275 / 0.293;
+  - A20: 0.256 / 0.264.
+- **Not claimed:** latency, tokens/s, the NVMe stall, the prefetch hit rate, the SSD write cost, the NVFP4 W4A8 build. Every byte is computed. These are Phase 0 questions.
+
 ## Not yet proven
 
 | Claim | State | Where |
 |---|---|---|
 | A12's KV VRAM is below q4 KV at 128K | Computed only: at C = 48, `vram_frac` ≤ 0.2394 at the decision-bin rows' own T (120–131K), below 0.28125 ([#108][c108]). No VRAM byte measured; at T 19–37K the computed value is 0.37, above q4, so the claim holds at long context only | #108 |
 | A12's Delta-Page Ring Buffer size C | C = 48, chosen by #108's rule 4 on long-context rows; a measured engine has no number | #108 |
-| DKV passes Phase -1A on held-out | Plan G amended by #121 (H1–H3 on the LongBench v2 held-out half, A12 NVMe C = 48 primary); generation done, the readout is pending | #121 |
+| A16 combined with A20's residual format | Not run: a new arm, needs its own registration | Phase 0 PRD |
 | A12's KL vs dense q8_0, and the worth-it bar | Dev rows only: 1.262 × E2, which is not a true floor; vs E2S (sink and tail bf16) not yet measured. Bar met on the NVMe tier only ([#113][c113]) | #113, #121 |
 | A12's NVMe read cost per token | Computed bytes only (4.85 MB/token at 4 KiB); no latency or throughput measured | Phase 0 |
-| Any held-out number | None yet: the LongBench v2 held-out rows are generated, but the readout has not run | #121 |
+| Held-out beyond LongBench v2 | Only #121's 18 rows (T 64–131K); the OlympiadBench held-out half is unread | – |
 | Phase 0 (quality, needle and long reasoning on the engine, RFC §6) | Not started; no engine exists | `docs/master-plan.md` §6 |
 | Every RFC figure in `docs/master-plan.md` | A target or a premise, not a measurement | `docs/master-plan.md` |
 
 [c108]: https://github.com/xenodeve/dynamic-kvcache/issues/108#issuecomment-7427185959
+[c121]: https://github.com/xenodeve/dynamic-kvcache/issues/121#issuecomment-7442819134
 [c113]: https://github.com/xenodeve/dynamic-kvcache/issues/113#issuecomment-7435947542
 [c113-add]: https://github.com/xenodeve/dynamic-kvcache/issues/113#issuecomment-7435991112
 [c41]: https://github.com/xenodeve/dynamic-kvcache/issues/41#issuecomment-7415165985

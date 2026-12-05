@@ -6,6 +6,14 @@
 
 ---
 
+## #121 held-out gate PASSED (2026-12-06), branch `docs/121-heldout-result`
+
+**Goal:** #121. DKV passes Phase -1A on 18 LongBench v2 held-out rows at harness `8c7c16f`.
+- Primary A12 (NVMe tier, C = 48): 18 / 0 vs E3S, KL/E2 1.338, misses 3.80.
+- S1: A16 at C = 64 is the design, KL 1.126x E2S, VRAM 0.2440, NVMe `mem_total` 0.2525.
+- S2: A20 is non-inferior, with 41% less I/O.
+- 64.65 CU over 3 sessions. Readout #121 c7442819134.
+
 ## #113 results recorded in benchmarks (2026-12-05), branch `docs/113-benchmarks`
 
 **Goal:** #113. On 15 long dev rows: no new arm adopted. A12 meets the worth-it bar on the NVMe tier (KL/E2 1.262, `mem_total` 0.2478; RAM tier 0.7657 fails). A16 KL 0.826× A12 but misses 5.60 > G1 at C = 48. A20 tied A12 with 41% less I/O. E2 is not a true floor (it quantises sink and tail); E2S runs in #121. Readout #113 c7435947542, addendum c7435991112. 36.07 CU, Colab A100-80.
