@@ -44,7 +44,8 @@ REPLAY = {
 # A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
 ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',
                  'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105: E1 recomputed (the noise floor), the q8_0-refine arms
-                 'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113: the q8_0 floor, A12's refinements and A20
+                 'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: the q8_0 floor, A12's refinements and A20
+                 'E2S')                     # #121: E2 with the sink and the tail bf16, as E3S is to E3 (the A-arms' floor)
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),

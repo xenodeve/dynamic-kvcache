@@ -13,6 +13,7 @@ Every arm selects by the Oracle on the current step's dense attention weights, s
 
 #101 adds the q4-shadow selector arms (A4's shadow already holds every eligible token at q4_0):
 - E3S: A4 at M = 0: the sink and the tail bf16, every eligible token from the q4_0 shadow; one softmax over all T.
+- E2S (#121): E3S with a q8_0 shadow: the sink and the tail bf16, every eligible token q8_0; E2 as E3S is to E3.
 - A6: A4 with the top-M pages chosen by page mass of attention against the q4 mix (the sink and the tail from the cache,
   the eligible tokens from the shadow; softmax over all T, summed over query heads, ties to the lower page, as
   pages.oracle). Then attended exactly as A4.
@@ -113,7 +114,8 @@ class AblArm:
 
 ABL = {a.name: a for a in (
     AblArm('A1', 'subset', 1), AblArm('A2', 'subset', 16), AblArm('A4', 'shadow', shadow='q4_0'), AblArm('A5', 'drop'),
-    AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
+    AblArm('E3S', 'shadow', shadow='q4_0'), AblArm('E2S', 'shadow', shadow='q8_0'),   # #121: E2S, E3S with a q8_0 shadow
+    AblArm('A6', 'shadow', select='mix', shadow='q4_0'),
     AblArm('A6b', 'shadow', select='mix', shadow='q4_0'), AblArm('A7', 'shadow', select='mix', shadow='q2g64'),
     AblArm('A7b', 'shadow', select='mix', shadow='q2g64'), AblArm('A8', 'drop', select='mix', shadow='q2g64'),
     AblArm('A9', 'shadow', select='mix', shadow='kivi2'), AblArm('A10', 'shadow', select='mix', shadow='k4v2'),
@@ -244,7 +246,7 @@ def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M):
     for E3S (A4 at M 0), else M pages."""
     if name in ABL and ABL[name].cold == 'subset':
         return M * P // ABL[name].p_sel
-    if name == 'E3S':
+    if name in ('E3S', 'E2S'):                  # #121: E2S is E3S's form at q8_0, nothing selected
         return 0
     if name == 'A19':
         return A19_SCALE * M

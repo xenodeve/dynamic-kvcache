@@ -38,7 +38,7 @@ def _logits(tiny, name, M=3, arm=None):
 # --- the arm table ------------------------------------------------------------------------------------------------------------
 
 def test_the_113_arms_are_known_in_order_and_each_is_a12_plus_one_change():
-    assert schema.ABLATION_ARMS[-7:] == NEW and ablation.ORDER == schema.ABLATION_ARMS
+    assert schema.ABLATION_ARMS[-8:-1] == NEW and ablation.ORDER == schema.ABLATION_ARMS
     a12 = ablation.ABL['A12']
     assert (a12.select, a12.shadow, a12.refine, a12.cold) == ('mix', 'k3v3', 'q8_0', 'shadow')
     changed = {'A15': dict(rank='sv'), 'A16': dict(unit=16, per_head=True), 'A17': dict(shadow='k3v3h'),

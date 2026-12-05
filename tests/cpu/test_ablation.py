@@ -329,7 +329,8 @@ def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
     assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7',
                                                       'A7b', 'A8', 'A9', 'A10',   # #103 adds A9, A10
                                                       'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105
-                                                      'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113
+                                                      'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113
+                                                      'E2S')                                            # #121
     assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
@@ -1371,7 +1372,7 @@ def test_the_105_arms_are_a6s_design_with_their_shadow_and_a_q8_0_refine():
         assert ablation.budget(name, 37_236, W_RECENT) == 32
     assert all(a.refine == 'bf16' for n, a in ablation.ABL.items() if n not in want and n not in ablation.RING_C)   # #113
     assert ablation._arm('E1b') == (arms.ARMS['E1'], arms.ArmAttention)          # E1's own arm and path
-    assert schema.ABLATION_ARMS[-13:-7] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')                   # #113 follows
+    assert schema.ABLATION_ARMS[-14:-8] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')                   # #113 follows
     assert set(Q8_ARMS) <= set(schema.CHURN_ARMS) and 'E1b' not in schema.CHURN_ARMS
     assert ablation._arms('E3,E3S,E1b,A6q,A11,A12,A13,A14') == ('E3', 'E3S', 'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')
 
