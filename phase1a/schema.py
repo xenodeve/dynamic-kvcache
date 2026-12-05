@@ -43,7 +43,8 @@ REPLAY = {
 # #99: the root-cause ablation's per-question summary (phase1a/ablation.py), development rows only; #101 adds E3S, A6, A6b.
 # A summary holds any non-empty subset of these (`--arms`); a3_share is None when A3 did not run.
 ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',
-                 'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')   # #105: E1 recomputed (the noise floor), the q8_0-refine arms
+                 'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105: E1 recomputed (the noise floor), the q8_0-refine arms
+                 'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113: the q8_0 floor, A12's refinements and A20
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
@@ -52,6 +53,11 @@ ABLATION = {
     'vram_frac_128k': (dict,),           # #101 Amendment 2: the same at T 131,072, the row's fixed bf16 part kept
     'vram_frac_cache': (dict,),          # #103: {arm: {str(C): vram_frac with a C-page cache}} per SEL_ARMS arm that ran
     'vram_frac_cache_128k': (dict,),     # #103: the same at T 131,072
+    'ram_frac': (dict,),                 # #113 Amendment 1: per arm that ran, resident RAM bits / (16·T) (the refine copy)
+    'mem_total': (dict,),                # #113 Amendment 1: per arm that ran, its VRAM (the ring's, for a ring arm) + ram_frac
+    'ssd_frac': (dict,),                 # #113 Amendment 2: per arm that ran, refine-copy bytes / bf16 KV bytes (NVMe tier)
+    'mem_total_nvme': (dict,),           # #113 Amendment 2: per arm that ran, its VRAM (the ring's) + the 32 MiB bounce_frac
+    'vram_frac_ring': (dict,),           # #113: {arm: vram_frac with the arm's own ring (ablation.RING_C)} per RING_ARMS arm
 }
 
 
@@ -98,11 +104,12 @@ def validate_replay(rec):
 
 
 CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0, whose churn is recorded
-              'A6q', 'A11', 'A12', 'A13', 'A14')
+              'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')
 SEL_ARMS = ('A6', 'A7', 'A9', 'A10',   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
             'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
 CACHE_C = (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #103 (#105: 48, 96; #108: 160, 192, 224): the VRAM page
                                                      # cache capacities simulated, pages per layer
+RING_ARMS = ('A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113: each logged (sel_<arm>) and read at its own ring
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
@@ -128,6 +135,12 @@ def validate_ablation(rec):
         if set(rec[k]) != logged or not all(isinstance(c, dict) and set(c) == {str(x) for x in CACHE_C}
                                             and all(isinstance(v, float) for v in c.values()) for c in rec[k].values()):
             raise ValueError(f'ablation summary: {k} is not {{arm: {{C: float}}}} for {sorted(logged)} and C in {CACHE_C}')
+    for k in ('ram_frac', 'mem_total', 'ssd_frac', 'mem_total_nvme'):
+        if set(rec[k]) != arms or not all(isinstance(v, float) for v in rec[k].values()):
+            raise ValueError(f'ablation summary: {k} is not {{arm: float}} for every arm that ran ({sorted(arms)})')
+    ring = {a for a in RING_ARMS if a in arms}
+    if set(rec['vram_frac_ring']) != ring or not all(isinstance(v, float) for v in rec['vram_frac_ring'].values()):
+        raise ValueError(f'ablation summary: vram_frac_ring is not {{arm: float}} for the ring arms {sorted(ring)}')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

@@ -4,10 +4,11 @@
 #   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | cont-dev | census-dev | gen-heldout |
 #                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread |
 #                        ablation-smoke | ablation | gen-long-pilot | gen-long-118 | gen-long-72 | census-long |
-#                        ablation-long-smoke | ablation-long
+#                        ablation-long-smoke | ablation-long | ablation-113-smoke | ablation-113
 # #108: the long-context pool (LongBench v2, development rows only) on an A100 80 GB, each plan one VM session (<= 240 min):
 # plan-long-pilot.json the pilot; plan-long-gen-118.json and plan-long-gen-72.json one target each (CAP_LONG required);
 # plan-long-abl.json the long census and the ablation from both packs. LONGBENCH=1 makes setup assert LongBench v2 too.
+# #113: plan-long-113.json, A12's refinements on the same rows, from #108's generation and census packs (its own stages).
 # #91: both halves are generated on an A100 80 GB (plan-a100.json, batch 40); each half's capped non-loop rows are continued
 # to CONT_CAP with their own seed (cont-*) before its census. The replay, the reading and the re-read run on an L4
 # (plan-l4.json) from the A100's packs; records keep their generation card.
@@ -375,6 +376,22 @@ ablation-long)   # #108: the registered long rows (the census's gate_ids, up to 
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT \
     --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
+  run $O/report.log $ABLATION --report $O/ablation --out $O/report
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation-113-smoke)   # #113: the prefill check first (as ablation-long-smoke's, on this session's kernels), then E1 and the
+  # plan's ARMS on the longest registered long row: its peak, and each arm's seconds (`  <arm> seconds=`) for the run's budget
+  need setup census-long; restored; rm -f $O/ablation-113-smoke.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT     --model "$(model)" --out $O/ablation --longest ${ARMS:+--arms "$ARMS"} --prefill-check 16000
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation-113)   # #113: the registered long rows (#108's census gate_ids), resumable; then #113's readout (verdict_113)
+  need ablation-113-smoke; restored; rm -f $O/ablation-113.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --census-ids --card $CARD --commit $COMMIT     --model "$(model)" --out $O/ablation ${ARMS:+--arms "$ARMS"}
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;

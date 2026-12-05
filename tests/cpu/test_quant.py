@@ -449,3 +449,134 @@ def test_the_general_kivi_takes_each_half_from_its_own_bits():
         assert same_bits(kh, _kivi_k_numpy(k, bk)) and same_bits(vh, _kivi_v_numpy(v, bv))
     with pytest.raises(ValueError, match='multiple of 64'):
         quant.kivi_v(randn(2, 96), 3)
+
+
+# --- #113: the arm math (A15's per-token V scale, A17's V-only Hadamard, A18's clipped K, A20's residual) --------------------
+
+def test_the_hadamard_is_orthonormal_and_round_trips(d=256):
+    h = quant.hadamard(d)
+    assert h.shape == (d, d) and h.dtype == torch.float32
+    torch.testing.assert_close(h @ h.T, torch.eye(d), atol=1e-6, rtol=0)
+    assert torch.allclose(h.abs(), torch.full((d, d), d ** -0.5))                  # every entry +-1/sqrt(d)
+    v = randn(3, 17, d, seed=4)
+    torch.testing.assert_close((v @ h) @ h.T, v, atol=1e-5, rtol=0)
+    assert quant.hadamard(32).shape == (32, 32)                                    # sized from the tensor (the tiny model)
+    with pytest.raises(ValueError, match='power of 2'):
+        quant.hadamard(48)
+
+
+def test_attention_over_hadamard_rotated_values_is_the_unrotated_one_without_quantisation():
+    # sum_i a_i v_i = (sum_i a_i (v_i H)) H^T: the rotation alone changes nothing; only the quantiser between them does
+    g = torch.Generator().manual_seed(2)
+    v, a = torch.randn(2, 40, 64, generator=g), torch.softmax(torch.randn(2, 3, 40, generator=g), -1)
+    h = quant.hadamard(64)
+    torch.testing.assert_close(torch.einsum('grt,gtd->grd', a, v @ h) @ h.T, torch.einsum('grt,gtd->grd', a, v),
+                               atol=1e-5, rtol=0)
+
+
+def test_the_rotated_v_shadow_is_dequant_q3_of_vh_times_h_transposed():
+    v = randn(2, 20, 256, seed=5)
+    h = quant.hadamard(256)
+    want = quant.kivi_v((v @ h).reshape(-1, quant.G2), 3).reshape(v.shape) @ h.T
+    torch.testing.assert_close(quant.kivi_v_rot(v, 3), want, atol=0, rtol=0)
+    assert quant.kivi_v_rot(v, 3).shape == v.shape and quant.kivi_v_rot(v, 3).dtype == v.dtype
+
+
+def test_the_rotated_shadows_error_has_the_norm_of_the_rotated_values_error():
+    # H orthonormal: ||(Q(vH) - vH) H^T|| = ||Q(vH) - vH|| per token, so the rotation moves the error, never scales it
+    v = randn(2, 30, 256, seed=6)
+    vh = v @ quant.hadamard(256)
+    err_rot = quant.kivi_v(vh.reshape(-1, quant.G2), 3).reshape(v.shape) - vh
+    torch.testing.assert_close((quant.kivi_v_rot(v, 3) - v).norm(dim=-1), err_rot.norm(dim=-1), atol=1e-4, rtol=1e-5)
+
+
+def test_the_v3_per_token_scale_is_the_rms_of_the_tokens_group_steps():
+    v = randn(2, 5, 256, seed=7)
+    v[0, 1, :64] *= 10                                       # one group of one token with a 10x step
+    s = quant.kivi_v_token_scale(v, 3)
+    assert s.shape == (2, 5)
+    g = v.reshape(2, 5, 4, 64)
+    lo = g.amin(-1).to(torch.float16).float()
+    step = ((g.amax(-1) - lo) / 7).to(torch.float16).float()
+    torch.testing.assert_close(s, step.pow(2).mean(-1).sqrt(), atol=0, rtol=0)
+    assert s[0, 1] > 3 * s[0, 0]
+
+
+def test_a_clipped_k_group_clamps_beyond_mean_plus_minus_2_5_sigma():
+    k = randn(1, 64, 4, seed=8)                              # [n_kv, T = one page, D]
+    k[0, 10, 2] = 40.0                                       # an outlier in channel 2
+    got = quant.kivi_k_clip(k, 3, 64, 2.5)
+    col = k[0, :, 2]
+    mu, sd = col.mean(), col.std(unbiased=False)
+    lo, hi = max(float(col.min()), float(mu - 2.5 * sd)), min(float(col.max()), float(mu + 2.5 * sd))
+    m = torch.tensor(lo).to(torch.float16).float()
+    s = ((torch.tensor(hi) - m) / 7).to(torch.float16).float()
+    q = ((col - m) / s + 0.5).floor().clamp(0, 7)
+    torch.testing.assert_close(got[0, :, 2], m + q * s, atol=0, rtol=0)
+    assert hi < 20.0 and float(got[0, 10, 2]) <= hi + float(s)     # the outlier clamped at mu + 2.5 sigma, not kept at 40
+    # a group without values beyond 2.5 sigma is plain kivi_k: the clip never widens the range
+    flat = torch.linspace(-1, 1, 64).reshape(1, 64, 1).repeat(1, 1, 4)
+    torch.testing.assert_close(quant.kivi_k_clip(flat, 3, 64, 2.5), quant.kivi_k(flat, 3, 64), atol=0, rtol=0)
+
+
+def test_the_clipped_k_takes_a_partial_last_page_as_its_own_group():
+    k = randn(2, 100, 8, seed=9)
+    got = quant.kivi_k_clip(k, 3, 64, 2.5)
+    assert got.shape == k.shape
+    torch.testing.assert_close(got[:, 64:], quant.kivi_k_clip(k[:, 64:], 3, 64, 2.5), atol=0, rtol=0)
+
+
+def test_the_steps_are_the_shadows_own_per_group_steps():
+    k, v = randn(2, 128, 256, seed=10), randn(2, 128, 256, seed=11)
+    kh, ks = quant.kivi_k_steps(k, 3, 64)
+    vh, vs = quant.kivi_v_steps(v, 3)
+    torch.testing.assert_close(kh, quant.kivi_k(k, 3, 64), atol=0, rtol=0)
+    torch.testing.assert_close(vh, quant.kivi_v(v.reshape(-1, quant.G2), 3).reshape(v.shape), atol=0, rtol=0)
+    assert ks.shape == k.shape and vs.shape == v.shape            # one step per element, broadcast over its group
+    assert torch.equal(ks[:, 0], ks[:, 63]) and torch.equal(vs[..., 0], vs[..., 63])
+    assert ((k - kh).abs() <= ks / 2 + 1e-3 * ks + 1e-6).all()       # the shadow's error, within half a step
+
+
+@pytest.mark.parametrize('seed', [12, 13, 14])
+def test_the_5_bit_residual_reconstructs_within_s_over_64(seed):
+    k, v = randn(2, 192, 256, seed=seed), randn(2, 192, 256, seed=seed + 100, scale=3.0)
+    for x, (xh, s) in ((k, quant.kivi_k_steps(k, 3, 64)), (v, quant.kivi_v_steps(v, 3))):
+        ref = quant.residual_refine(x, xh, s)
+        assert ref.shape == x.shape and ref.dtype == torch.float32
+        assert ((ref - x).abs() <= s / 64 * (1 + 1e-3) + 1e-6).all()
+        r = x - xh                                           # the code: 32 levels at s/32 over [-s/2, s/2], midrise
+        q = ((r + s / 2) / (s / 32)).floor().clamp(0, 31)
+        torch.testing.assert_close(ref, xh + (-s / 2 + (q + 0.5) * s / 32), atol=0, rtol=0)
+
+
+def test_the_residual_refine_is_q8_0_order_and_far_below_the_shadow():
+    v = randn(4, 256, 256, seed=15)
+    vh, s = quant.kivi_v_steps(v, 3)
+    a20 = (quant.residual_refine(v, vh, s) - v).abs().mean()
+    q8 = (quant.qdq(v, 'q8_0') - v).abs().mean()
+    assert a20 <= 2 * q8 and a20 * 8 < (vh - v).abs().mean()
+
+
+def test_the_residual_of_a_zero_step_group_is_zero():
+    x = torch.full((1, 64, 64), 0.5)                         # exact in fp16, so the step is exactly 0
+    xh, s = quant.kivi_v_steps(x, 3)
+    assert (s == 0).all()
+    torch.testing.assert_close(quant.residual_refine(x, xh, s), xh, atol=0, rtol=0)
+
+
+def test_the_113_shadow_formats_keep_k3v3s_bits_and_the_residual_costs_5():
+    assert quant.BITS['k3v3h'] == quant.BITS['k3v3c'] == quant.BITS['k3v3'] == 3.5
+    assert quant.RES_BITS == 5
+
+
+@pytest.mark.parametrize('seed', [16, 17])
+def test_the_fp16_rounded_shadow_scale_pushes_the_residual_past_s_over_2_by_at_most_the_fp16_rounding(seed):
+    # The shadow's min and step are rounded to fp16, so the end level can sit short of the group's max by up to
+    # L·|ds| + |dm| (each <= 2^-11 relative); the clamp to [0, 31] bounds the refine error by s/64 plus that same excess.
+    x = randn(2, 192, 256, seed=seed, scale=0.1) + 1000.0                  # a narrow group far from 0: fp16 rounding of the
+                                                                            # min (ulp 0.5 at 1,000) is larger than s/2
+    for xh, s in (quant.kivi_k_steps(x, 3, 64), quant.kivi_v_steps(x, 3)):
+        excess = (7 * s + x.abs().max()) * 2.0 ** -11 + 1e-6                # L·|ds| + |dm|, |m| <= max |x|
+        assert ((x - xh).abs() > s / 2).any()                               # the case this test is for is reached
+        assert ((x - xh).abs() <= s / 2 + excess).all()
+        assert ((quant.residual_refine(x, xh, s) - x).abs() <= s / 64 + excess).all()

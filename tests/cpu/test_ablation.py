@@ -328,7 +328,8 @@ def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
     # #101 adds E3S, A6 and A6b after #99's seven
     assert ablation.ORDER == schema.ABLATION_ARMS == ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7',
                                                       'A7b', 'A8', 'A9', 'A10',   # #103 adds A9, A10
-                                                      'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
+                                                      'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105
+                                                      'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113
     assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
@@ -450,7 +451,10 @@ def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
              harness_commit=commit, card='L4', build='4B bf16 · HF transformers · L4', vram_frac={a: 0.5 for a in kl},
              vram_frac_128k={a: 0.4 for a in kl},
              vram_frac_cache={a: {str(c): 0.5 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
-             vram_frac_cache_128k={a: {str(c): 0.4 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl})
+             vram_frac_cache_128k={a: {str(c): 0.4 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
+             ram_frac={a: 0.0 for a in kl}, mem_total={a: 0.5 for a in kl},           # #113
+             ssd_frac={a: 0.0 for a in kl}, mem_total_nvme={a: 0.5 for a in kl},      # #113 Amendment 2
+             vram_frac_ring={a: 0.25 for a in schema.RING_ARMS if a in kl})
     for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
         if a in kl:
             s.update({f'{a.lower()}_misses_{k}': v for k, v in zip(('mean', 'med', 'p90'), churn, strict=True)})
@@ -802,7 +806,7 @@ def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
 
 def test_a7_and_a8_record_churn_and_e3s_does_not():
     assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0
-                                 'A6q', 'A11', 'A12', 'A13', 'A14')
+                                 'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113
 
 
 @pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])
@@ -1365,9 +1369,9 @@ def test_the_105_arms_are_a6s_design_with_their_shadow_and_a_q8_0_refine():
         a = ablation.ABL[name]
         assert (a.cold, a.select, a.shadow, a.refine, a.kv) == ('shadow', 'mix', sh, 'q8_0', 'bf16'), name
         assert ablation.budget(name, 37_236, W_RECENT) == 32
-    assert all(a.refine == 'bf16' for n, a in ablation.ABL.items() if n not in want)
+    assert all(a.refine == 'bf16' for n, a in ablation.ABL.items() if n not in want and n not in ablation.RING_C)   # #113
     assert ablation._arm('E1b') == (arms.ARMS['E1'], arms.ArmAttention)          # E1's own arm and path
-    assert schema.ABLATION_ARMS[-6:] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')
+    assert schema.ABLATION_ARMS[-13:-7] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')                   # #113 follows
     assert set(Q8_ARMS) <= set(schema.CHURN_ARMS) and 'E1b' not in schema.CHURN_ARMS
     assert ablation._arms('E3,E3S,E1b,A6q,A11,A12,A13,A14') == ('E3', 'E3S', 'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')
 
