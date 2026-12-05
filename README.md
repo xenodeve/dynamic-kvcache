@@ -8,7 +8,7 @@
 - total memory (VRAM + RAM) ≤ 0.60 of BF16 KV. SSD is storage, not memory;
 - speed near Q4 KV, on the NVFP4 W4A8 build.
 
-## A new attention pattern: Dynamic Precision Attention
+## The attention pattern: Dynamic Precision Attention
 
 DKV attends **every token**, like full attention, but the precision of each token's K/V **changes with the query**.
 
@@ -16,7 +16,7 @@ DKV attends **every token**, like full attention, but the precision of each toke
 - At each step, the tokens this query weights most are swapped to a **`q8_0`** copy fetched from RAM or NVMe.
 - One softmax then runs over all of them.
 
-**The formula is unchanged, and the pattern is new.** It is neither full attention (one precision for every token) nor sparse attention (only some tokens seen). What it is, why it works and how a step runs: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**.
+**The formula is unchanged; the pattern is neither full attention (one precision for every token) nor sparse attention (only some tokens seen).** DKV did not invent it: SpeCache (2025) attends a 1–2-bit copy of every token with the top-k at 16-bit. DKV's choices within it are a 3.5-bit shadow, a `q8_0` refine, per-head 16-token units, an NVMe tier and a ring buffer. What it is, why it works and how a step runs: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**.
 
 ## Status (2026-12-06)
 
@@ -25,15 +25,15 @@ DKV attends **every token**, like full attention, but the precision of each toke
   - per-KV-head 16-token refine units from a `q8_0` copy on NVMe;
   - a Delta-Page Ring Buffer at C = 64.
 
-  | | KL vs `q8_0` (E2S), measured | VRAM, computed | VRAM + RAM, computed |
+  | | median KL ratio vs `q8_0` (E2S), measured | VRAM, computed | VRAM + RAM, computed |
   |---|---|---|---|
   | dense `q8_0` (E2S) | 1.000 | 0.536 | 0.536 |
   | dense `q4_0` (E3S) | 3.443 | 0.288 | 0.288 |
   | **DKV (A16)** | **1.126** | **0.244** | **0.253** |
 
-  All readings: [`docs/benchmarks.md`](docs/benchmarks.md).
+  All Phase -1A readings: [`docs/benchmarks.md`](docs/benchmarks.md). A16 was chosen as #121's secondary hypothesis on development rows already seen, then confirmed on held-out.
 - **Phase 0 (the engine) has started; no speed number exists yet.**
-  - Measured so far: NVMe read latency for the refine reads on a WD SN850X (#126). For A16 it is p50 4.69 ms and p95 28.2 ms per token, so waiting on NVMe at every miss would be too slow.
+  - Measured so far: NVMe read latency for the refine reads on a WD SN850X ([#126](https://github.com/xenodeve/dynamic-kvcache/issues/126)). For A16, with an 80-Page ring, held-out selections and the best queue depth, it is p50 4.69 ms and p95 28.2 ms per token. Waiting on NVMe at every miss would therefore be too slow.
   - Open: the Hot/Warm RAM cache and prefetch study (#127), the predictor study, then the dense Q4/Q8 tok/s baseline on NVFP4 and the kernels.
 - **The RFC** ([`docs/master-plan.md`](docs/master-plan.md), v3.0) is the wider proposal.
   - The adapter contract, Axis 2 (the N-gram index), KV-ECC and the rest are candidates that need evidence first.
@@ -64,14 +64,14 @@ Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per
 - หน่วยความจำรวม (VRAM + RAM) ≤ 0.60 ของ BF16 KV (SSD เป็น storage ไม่นับเป็น memory)
 - ความเร็วใกล้ Q4 KV บน build NVFP4 W4A8
 
-## รูปแบบ attention ใหม่: Dynamic Precision Attention
+## รูปแบบ attention: Dynamic Precision Attention
 
 DKV attend **ทุก token** เหมือน full attention แต่ความแม่นของ K/V แต่ละ token **เปลี่ยนตาม query**
 - ใน VRAM มี **shadow** บิตต่ำของทุก token
 - ทุก step token ที่ query นี้ให้น้ำหนักมากที่สุดจะถูกสลับไปใช้สำเนา **`q8_0`** ที่ดึงมาจาก RAM หรือ NVMe
 - จากนั้น softmax ครั้งเดียวบนทุก token
 
-**สูตรเหมือนเดิม แต่รูปแบบใหม่** ไม่ใช่ full attention (ทุก token ความแม่นเดียวกัน) และไม่ใช่ sparse attention (เห็นแค่บาง token) อ่านว่าคืออะไร ทำไมได้ผล และหนึ่ง step ทำงานยังไง: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**
+**สูตรเหมือนเดิม แต่รูปแบบไม่ใช่ทั้ง full attention (ทุก token ความแม่นเดียวกัน) และ sparse attention (เห็นแค่บาง token)** DKV ไม่ได้คิดรูปแบบนี้คนแรก SpeCache (2025) attend สำเนา 1–2 bit ของทุก token โดยให้ top-k เป็น 16 bit สิ่งที่ DKV เลือกเองในตระกูลนี้คือ shadow 3.5 bit, refine เป็น `q8_0`, unit 16 token ต่อ head, tier NVMe และ ring buffer อ่านว่าคืออะไร ทำไมได้ผล และหนึ่ง step ทำงานยังไง: **[Dynamic Precision Attention](docs/dynamic-precision-attention.md)**
 
 ## สถานะ (2026-12-06)
 
@@ -80,15 +80,15 @@ DKV attend **ทุก token** เหมือน full attention แต่คว
   - unit สำหรับ refine ขนาด 16 token ต่อ KV head ดึงจากสำเนา `q8_0` บน NVMe
   - Delta-Page Ring Buffer ที่ C = 64
 
-  | | KL เทียบ `q8_0` (E2S) วัดจริง | VRAM คำนวณ | VRAM + RAM คำนวณ |
+  | | median KL ratio เทียบ `q8_0` (E2S) วัดจริง | VRAM คำนวณ | VRAM + RAM คำนวณ |
   |---|---|---|---|
   | dense `q8_0` (E2S) | 1.000 | 0.536 | 0.536 |
   | dense `q4_0` (E3S) | 3.443 | 0.288 | 0.288 |
   | **DKV (A16)** | **1.126** | **0.244** | **0.253** |
 
-  ผลทั้งหมดอยู่ที่ [`docs/benchmarks.md`](docs/benchmarks.md)
+  ผลทั้งหมดของ Phase -1A อยู่ที่ [`docs/benchmarks.md`](docs/benchmarks.md) A16 ถูกเลือกเป็นสมมติฐานรองของ #121 บนแถว development ที่เคยเห็นแล้ว จากนั้นยืนยันบน held-out
 - **Phase 0 (ตัว engine) เริ่มแล้ว แต่ยังไม่มีตัวเลขความเร็ว**
-  - วัดไปแล้ว: latency ของการอ่าน NVMe สำหรับ refine บน WD SN850X (#126) ของ A16 ได้ p50 4.69 ms และ p95 28.2 ms ต่อ token แปลว่าถ้ารอ NVMe ทุกครั้งที่ miss จะช้าเกินไป
+  - วัดไปแล้ว: latency ของการอ่าน NVMe สำหรับ refine บน WD SN850X ([#126](https://github.com/xenodeve/dynamic-kvcache/issues/126)) ของ A16 ที่ ring 80 Page, selection จาก held-out และ queue depth ที่ดีที่สุด ได้ p50 4.69 ms และ p95 28.2 ms ต่อ token ถ้ารอ NVMe ทุกครั้งที่ miss จะช้าเกินไป
   - ยังเปิดอยู่: งานศึกษา Hot/Warm RAM cache และ prefetch (#127) งานศึกษา predictor จากนั้นเป็น baseline tok/s ของ dense Q4/Q8 บน NVFP4 และ kernel
 - **RFC** ([`docs/master-plan.md`](docs/master-plan.md), v3.0) คือข้อเสนอฉบับกว้าง
   - adapter contract, Axis 2 (N-gram index), KV-ECC และกลไกอื่นยังเป็นผู้สมัครที่ต้องมีหลักฐานก่อน
