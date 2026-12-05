@@ -178,7 +178,7 @@ once the outcome was clear; #105 stopped on its own registered rule (every candi
 
 | Claim | State | Where |
 |---|---|---|
-| A12's KV VRAM is below q4 KV at 128K (C = 48: 0.2394 computed on the decision bin, [#108][c108]); no VRAM byte measured | `vram_frac_128k` is computed, not measured; at the rows' own T (19–37K) the computed `vram_frac` is 0.37, above q4. A12's misses and KL vs E3S at T ≈ 128K have no data; the miss extrapolation to 131K is a hypothesis | #108 ([#105 addendum][c105-add]) |
+| A12's KV VRAM is below q4 KV at 128K | Computed only: at C = 48, `vram_frac` ≤ 0.2394 at the decision-bin rows' own T (120–131K), below 0.28125 ([#108][c108]). No VRAM byte measured; at T 19–37K the computed value is 0.37, above q4, so the claim holds at long context only | #108 |
 | A12's Delta-Page Ring Buffer size C | C = 48, chosen by #108's rule 4 on long-context rows; a measured engine has no number | #108 |
 | Plan G gates G1–G3 on the held-out gate set | Never read; A12 is not yet a plan-G arm ([#41 plan][c41]) | #54, #55 |
 | A12's KL vs dense q8_0 (E2), and the worth-it bar | E2 never measured; KL gap to q8 unknown | #113 |

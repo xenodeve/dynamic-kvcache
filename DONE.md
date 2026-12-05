@@ -6,6 +6,14 @@
 
 ---
 
+## #108 readout recorded (2026-12-05), branch `docs/108-readout`
+
+**Goal:** #108. A12 vs E3S on 18 long-context rows (T 64-131K): 18 wins / 0 losses, median KL ratio 0.384; Design C = 48 (decision-bin misses 4.35, `vram_frac` <= 0.2394 computed). Readout: #108 c7427185959. 15.09 CU on Colab A100-80.
+
+**Shipped:** `docs/benchmarks.md` (summary row, A12 paragraph, #108 section, not-yet-proven rows), `docs/ERRATA.md` DKV-12 update (C = 48 re-chosen by #108's rule), ledger row.
+
+**Verified:** `sh scripts/check-docs.sh` -> ok. Docs only.
+
 ## The worth-it bar recorded for every agent (2026-12-05), branch `docs/114-worth-it-bar`
 
 **Goal:** #114. The developer's bar: KL near dense q8_0 (E2, median ratio ≤ 1.5), VRAM below q4, and total memory (VRAM + RAM) ≤ 0.60 of bf16. A12's full q8_0 RAM copy (`mem_total` ≈ 0.80) fails it.
