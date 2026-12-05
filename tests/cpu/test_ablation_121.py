@@ -85,8 +85,8 @@ def test_every_ring_byte_and_fraction_reads_the_arms_own_c():
 
 
 def test_one_questions_ring_io_runs_at_the_arms_own_c():
-    sel = _cycle(512)                                         # 2 sets of 32 page-equivalents: C 48 misses each step, 64 holds
-    assert ablation.ring_io_question('A16', sel)['misses'] == pytest.approx(32.0)
+    sel = _cycle(512)                                         # 2 sets of 32 page-equivalents; 48 keeps 16 of the other set
+    assert ablation.ring_io_question('A16', sel)['misses'] == pytest.approx((32 + 7 * 16) / 8)
     q = ablation.ring_io_question('A16', sel, c=64)
     assert q['misses'] == pytest.approx(32 / 8)               # step 1's cold set only, over 8 steps
     assert set(q['ram']) == set(ablation.RAM_R) and q['ram'][80]['misses'] == pytest.approx(32 / 8)

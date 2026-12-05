@@ -64,6 +64,7 @@ from phase1a.constants import (
     SINK,
     SPARSITY,
     STOP_EXIT,
+    W_RECENT,
     WINDOW,
     M,
     P,
@@ -150,6 +151,9 @@ DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (r
 # #113: every ring arm's Delta-Page Ring Buffer at #108's design C = 48 pages, in page-equivalent bytes: A16's 768 units of
 # (1 KV head x 16 tokens) are 48 pages' bytes; A19 (M = 96) scales its ring x3. A20's ring holds r (5 bits) for its pages.
 RING_C = dict(A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48)
+# #121: the ring C per arm of the held-out run (registered on #121): A16 at C = 64 (1,024 units, equal bytes), A12 and A20 at
+# 48. A run records each ring arm's C in its rows (`ring_c`); every ring byte, VRAM, miss and I/O column reads the row's C.
+RING_C_121 = dict(A12=48, A16=64, A20=48)
 A19_SCALE = 3                                     # A19: 3x the refine budget, M = 96
 CLIP_SIGMAS = 2.5                                 # A18: the K3 per-channel range clipped at mean +- 2.5 sigma of its group
 # #108 PR 2: the prefill check (`--prefill-check N`, ablation-long-smoke). Before any replay, the chunked prefill
@@ -228,12 +232,29 @@ def m_pages(name, m, P=P):
     return m * arm.unit / (P * (N_KV_HEADS if arm.per_head else 1))
 
 
-def ring_units(name, P=P):
-    """#113: the ring's capacity in the arm's own selection units: RING_C pages, A16's 16·48 = 768 (1 KV head x 16 tokens)."""
-    arm = ABL[name]
+def ring_c(name, rc=None):
+    """#121: the arm's ring C in page-equivalents: `rc` ({arm: C}, a row's or a run's) where it names the arm, else RING_C."""
+    return (rc or {}).get(name, RING_C[name])
+
+
+ring_c_ = ring_c                                  # for the callers whose `ring_c` is a parameter
+
+
+def ring_c_of(rows, name):
+    """#121: the one ring C the rows ran `name` at (a row without `ring_c` is #113's, RING_C); rows at two Cs are refused."""
+    cs = {ring_c(name, r.get('ring_c')) for r in rows if name in r['kl_mean']}
+    if len(cs) > 1:
+        raise ValueError(f'{name}: the rows ran at more than one ring C ({sorted(cs)}); one reading is one C')
+    return cs.pop() if cs else ring_c(name)
+
+
+def ring_units(name, P=P, c=None):
+    """#113: the ring's capacity in the arm's own selection units: C pages (default RING_C), A16's 16·C (1 KV head x 16
+    tokens): 768 at 48, 1,024 at 64."""
+    arm, c = ABL[name], ring_c(name) if c is None else c
     if arm.unit is None:
-        return RING_C[name]
-    return RING_C[name] * P * (N_KV_HEADS if arm.per_head else 1) // arm.unit
+        return c
+    return c * P * (N_KV_HEADS if arm.per_head else 1) // arm.unit
 
 
 def a3_m(t_end, w_recent, P=P, sink=SINK):
@@ -361,16 +382,21 @@ def ram_frac(name, T, m, *, P=P, sink=SINK, w_recent):
     return refine_bits(name) * _eligible(T, P, sink, w_recent) / (16 * T)
 
 
-def vram_frac_ring(name, T, m, *, P=P, sink=SINK, w_recent, at=None):
-    """#113: vram_frac with the arm's own ring of RING_C[name] page-equivalents (vram_frac's cache term)."""
-    return vram_frac(name, T, m, P=P, sink=sink, w_recent=w_recent, at=at, cache=RING_C[name])
+def vram_frac_ring(name, T, m, *, P=P, sink=SINK, w_recent, at=None, c=None):
+    """#113: vram_frac with the arm's own ring of C page-equivalents (default RING_C[name]; #121: the run's), vram_frac's
+    cache term."""
+    return vram_frac(name, T, m, P=P, sink=sink, w_recent=w_recent, at=at, cache=ring_c(name) if c is None else c)
 
 
-def mem_total(name, T, m, *, P=P, sink=SINK, w_recent):
-    """#113 Amendment 1: vram_frac (with the ring, for a ring arm) + ram_frac, both at the row's own T."""
+def _vram_of(name, T, m, kw, c):
+    """A ring arm's VRAM with its ring of C, else vram_frac."""
+    return vram_frac_ring(name, T, m, **kw, c=c) if name in RING_C else vram_frac(name, T, m, **kw)
+
+
+def mem_total(name, T, m, *, P=P, sink=SINK, w_recent, c=None):
+    """#113 Amendment 1: vram_frac (with the ring of C, for a ring arm) + ram_frac, both at the row's own T."""
     kw = dict(P=P, sink=sink, w_recent=w_recent)
-    v = vram_frac_ring(name, T, m, **kw) if name in RING_C else vram_frac(name, T, m, **kw)
-    return v + ram_frac(name, T, m, **kw)
+    return _vram_of(name, T, m, kw, c) + ram_frac(name, T, m, **kw)
 
 
 # #113 Amendment 2: the NVMe tier. The refine copy lives on NVMe (SSD is not counted as memory); Host RAM keeps only a fixed
@@ -392,17 +418,18 @@ def bounce_frac(name, T, m, *, P=P, sink=SINK, w_recent):
     return BOUNCE_BYTES / (KV_BYTES_BF16_PER_TOKEN * T)
 
 
-# #113 Amendment 3: Direct I/O reads whole 4,096-B sectors; a RAM LRU of R Pages behind the 48-Page ring (an inclusive LRU,
-# the stack property) leaves the misses of one LRU of 48 + R Pages to NVMe: the C sweep's 128 / 192 / 256.
+# #113 Amendment 3: Direct I/O reads whole 4,096-B sectors; a RAM LRU of R Pages behind the C-Page ring (an inclusive LRU,
+# the stack property) leaves the misses of one LRU of C + R Pages to NVMe (C = 48: the C sweep's 128 / 192 / 256).
 SECTOR = 4096
 RAM_R = (80, 144, 208)
-RAM_CACHE_ARMS = tuple(a for a in RING_C if RING_C[a] == 48)   # A19's ring is 3 x 48: not this sizing
+RAM_CACHE_ARMS = tuple(a for a in RING_C if a != 'A19')   # A19 (M = 96, ring 3 x 48) is a diagnostic: not this sizing
 
 
-def ram_cache_bytes(name, R, form):
+def ram_cache_bytes(name, R, form, c=None):
     """#113 Amendment 3: the RAM cache's bytes over the 8 full layers at the arm's refine Page: an exclusive (victim) cache
-    holds R Pages, an inclusive one 48 + R (it repeats the ring). Both leave NVMe the misses of an LRU of 48 + R."""
-    return (R if form == 'exclusive' else RING_C[name] + R) * page_bytes(name) * IO_LAYERS
+    holds R Pages, an inclusive one C + R (it repeats the ring of C, default RING_C). Both leave NVMe the misses of an LRU
+    of C + R."""
+    return (R if form == 'exclusive' else (ring_c(name) if c is None else c) + R) * page_bytes(name) * IO_LAYERS
 
 
 def units_per_page(name):
@@ -420,27 +447,26 @@ def read_unit_bytes_4k(name):
     return -(-read_unit_bytes(name) // SECTOR) * SECTOR
 
 
-def ring_io_question(name, sel):
-    """#113 Amendments 2-3, one question's selection log at the arm's ring: mean misses from step 1 (page-equivalents), the
-    p95 and p99 of per layer-step I/O bytes over every (step >= 1, layer) cell, and for RAM_CACHE_ARMS {R: the same mean and
-    p95 at an LRU of 48 + R Pages} (None for the rest)."""
-    u, unit = units_per_page(name), read_unit_bytes(name)
+def ring_io_question(name, sel, c=None):
+    """#113 Amendments 2-3, one question's selection log at the arm's ring of C (default RING_C; #121: the row's): mean
+    misses from step 1 (page-equivalents), the p95 and p99 of per layer-step I/O bytes over every (step >= 1, layer) cell,
+    and for RAM_CACHE_ARMS {R: the same mean and p95 at an LRU of C + R Pages} (None for the rest)."""
+    u, unit, c = units_per_page(name), read_unit_bytes(name), ring_c(name) if c is None else c
 
     def at(units):
         cells = cache_sim.lru_misses(sel, units)[1:].ravel()
         return float(np.mean(cells)) / u, _pct(cells * unit, 95), _pct(cells * unit, 99)
-    mis, p95, p99 = at(ring_units(name))
+    mis, p95, p99 = at(ring_units(name, c=c))
     ram = None
     if name in RAM_CACHE_ARMS:
-        ram = {R: dict(zip(('misses', 'p95'), at((RING_C[name] + R) * u)[:2], strict=True)) for R in RAM_R}
+        ram = {R: dict(zip(('misses', 'p95'), at((c + R) * u)[:2], strict=True)) for R in RAM_R}
     return dict(misses=mis, p95=p95, p99=p99, ram=ram)
 
 
-def mem_total_nvme(name, T, m, *, P=P, sink=SINK, w_recent):
-    """#113 Amendment 2: mem_total on the NVMe tier, vram_frac (the ring's, for a ring arm) + bounce_frac."""
+def mem_total_nvme(name, T, m, *, P=P, sink=SINK, w_recent, c=None):
+    """#113 Amendment 2: mem_total on the NVMe tier, vram_frac (the ring's of C, for a ring arm) + bounce_frac."""
     kw = dict(P=P, sink=sink, w_recent=w_recent)
-    v = vram_frac_ring(name, T, m, **kw) if name in RING_C else vram_frac(name, T, m, **kw)
-    return v + bounce_frac(name, T, m, **kw)
+    return _vram_of(name, T, m, kw, c) + bounce_frac(name, T, m, **kw)
 
 
 def page_sums(k_pre, v, ids, P):
@@ -626,10 +652,12 @@ def a3_share(selected, t0, P, sink, w_recent):
     return sum(shares) / len(shares)
 
 
-def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER):
+def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
     """Returns (ablation summary, arrays) for the arms `names` (after E1, the reference). `small` overrides P / sink / M / steps /
-    w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None)."""
+    w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None). #121: `ring_c` {arm: C}
+    sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it."""
     names = tuple(names)
+    rc = {n: ring_c_(n, ring_c) for n in names if n in schema.RING_ARMS}
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
     ws, we, steps = row['window_start'], row['window_end'], s['steps']
     if we - ws != steps:
@@ -678,10 +706,11 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **kw, at=T_128K, cache=c))
                                              for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
                    ram_frac={n: float(ram_frac(n, we, m[n], **kw)) for n in names},
-                   mem_total={n: float(mem_total(n, we, m[n], **kw)) for n in names},
+                   mem_total={n: float(mem_total(n, we, m[n], **kw, c=rc.get(n))) for n in names},
                    ssd_frac={n: float(ssd_frac(n, we, m[n], **kw)) for n in names},
-                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw)) for n in names},
-                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw)) for n in names if n in schema.RING_ARMS},
+                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw, c=rc.get(n))) for n in names},
+                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw, c=c)) for n, c in rc.items()},
+                   ring_c=rc,
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -734,7 +763,7 @@ def churn_stats(mis):
     return float(np.mean(cells)), _median(cells), _pct(cells, 90)
 
 
-def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER):
+def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
     """Every row in order, skipping questions already written (a written one must hold every requested arm: arms are
     never merged into it); development only, so always fail-closed."""
     out = Path(out)
@@ -759,13 +788,18 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')
+            other = {a: ring_c_(a, have.get('ring_c')) for a in names if a in schema.RING_ARMS
+                     if ring_c_(a, have.get('ring_c')) != ring_c_(a, ring_c)}
+            if other:
+                raise SystemExit(f'{out / stem}.json was written at another ring C {other}: refusing to resume it at '
+                                 f'{ {a: ring_c_(a, ring_c) for a in other} } (write to another --out)')
             continue
         t0 = time.time()
         cuda = torch.cuda.is_available()
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         summary, arr = run_question(model, tokens_of(row), row, w_recent=w_recent, card=card, commit=commit, build=build,
-                                    small=small, names=names)
+                                    small=small, names=names, ring_c=ring_c)
         bad = [k for k, v in summary['invariants'].items() if not v]
         if bad:
             (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
@@ -1081,6 +1115,31 @@ def _dec(rows, idx):
     return [i for i in idx if longctx.long_bin(rows[i]['window_end']) == 'decision']
 
 
+def _io_cols(rows, a, idx, dec, misses, q):
+    """#113 Amendments 2-3 (and #121's report): an arm's I/O columns at its ring C (ring_c_of the rows): io_bytes_per_token
+    (and at 4 KiB sectors) from the median decision-bin misses; from `q` (ring_io per row, or None) the median per bin of
+    each question's p95 / p99 per layer-step I/O bytes; the RAM cache {R: C + R, misses, p95, exclusive / inclusive RAM bytes
+    and the NVMe-tier mem_total max with it}. Computed, never measured."""
+    t = dict(io_bytes_per_token=None if misses is None else misses * page_bytes(a) * IO_LAYERS,
+             io_bytes_per_token_4k=None if misses is None else misses * units_per_page(a) * read_unit_bytes_4k(a) * IO_LAYERS)
+    for k in ('p95', 'p99'):
+        t[f'io_{k}'] = None if q is None else {
+            b: _median(v) if (v := [q[i][k] for i in idx if q[i] is not None and longctx.long_bin(rows[i]['window_end'])
+                                    == b]) else None for b in ('decision', 'context')}
+    rq = [q[i]['ram'] for i in dec if q[i] is not None and q[i]['ram'] is not None] if q else []
+    c = ring_c_of(rows, a) if a in RING_C else None
+
+    def form(R, f):
+        b = ram_cache_bytes(a, R, f, c)
+        return dict(ram_bytes=b, mem_total_nvme=max(rows[i]['mem_total_nvme'][a] + b / (KV_BYTES_BF16_PER_TOKEN
+                                                                                          * rows[i]['window_end'])
+                                                    for i in dec))
+    t['ram_cache'] = {R: dict(C=c + R, misses_median=_median([x[R]['misses'] for x in rq]),
+                              io_p95_median=_median([x[R]['p95'] for x in rq]),
+                              **{f: form(R, f) for f in ('exclusive', 'inclusive')}) for R in RAM_R} if rq else None
+    return t
+
+
 def verdict_113(rows, ring, io=None):
     """#113's reading rule (registered before any run, with Amendment 1 and #116), on the long-context rows; every arm read
     on the rows it ran. `ring`: {arm: [per-question mean ring misses, page-equivalents, None where it did not run]} aligned
@@ -1100,7 +1159,7 @@ def verdict_113(rows, ring, io=None):
       (KL(A12) - KL(E2)) over the rows where KL(A12) != KL(E2), and 1 - b.
     - Amendments 2-3, computed and never adopted: io_bytes_per_token (and at 4 KiB sectors), from `io` ({arm: [ring_io_question
       per row or None]}) the median per bin of each question's p95 / p99 per layer-step I/O bytes, and the RAM-cache sizing
-      {R: C = 48 + R, its RAM bytes, the median misses and p95 on the decision bin}."""
+      {R: C + R at the ring C, its RAM bytes, the median misses and p95 on the decision bin}."""
     io = io or {}
     def kl(a):
         return [r['kl_mean'][a] for r in rows if a in r['kl_mean'] and 'A12' in r['kl_mean']]
@@ -1126,22 +1185,7 @@ def verdict_113(rows, ring, io=None):
                         ssd_frac_max=max((rows[i]['ssd_frac'][a] for i in dec), default=None),
                         vram_max=max((rows[i]['vram_frac_ring'].get(a, rows[i]['vram_frac'][a]) for i in dec), default=None),
                         misses_median=_median([ring[a][i] for i in dec]) if a in ring and dec else None)
-        t = table[a]
-        t['io_bytes_per_token'] = None if t['misses_median'] is None else t['misses_median'] * page_bytes(a) * IO_LAYERS
-        t['io_bytes_per_token_4k'] = None if t['misses_median'] is None else (
-            t['misses_median'] * units_per_page(a) * read_unit_bytes_4k(a) * IO_LAYERS)
-        q = io.get(a)
-        for k in ('p95', 'p99'):
-            t[f'io_{k}'] = None if q is None else {
-                b: _median(v) if (v := [q[i][k] for i in idx if q[i] is not None and longctx.long_bin(rows[i]['window_end'])
-                                        == b]) else None for b in ('decision', 'context')}
-        rq = [q[i]['ram'] for i in dec if q[i] is not None and q[i]['ram'] is not None] if q else []
-        t['ram_cache'] = {R: dict(C=RING_C[a] + R, misses_median=_median([x[R]['misses'] for x in rq]),
-                                  io_p95_median=_median([x[R]['p95'] for x in rq]),
-                                  **{form: dict(ram_bytes=ram_cache_bytes(a, R, form), mem_total_nvme=max(
-                                      rows[i]['mem_total_nvme'][a] + ram_cache_bytes(a, R, form)
-                                      / (KV_BYTES_BF16_PER_TOKEN * rows[i]['window_end']) for i in dec))
-                                     for form in ('exclusive', 'inclusive')}) for R in RAM_R} if rq else None
+        table[a].update(_io_cols(rows, a, idx, dec, table[a]['misses_median'], io.get(a)))
     out['table'] = table
     res = {}
     for a in (x for x in CANDIDATES_113 if x in have):
@@ -1236,9 +1280,9 @@ def _lines_113(v):
                  f'{IO_LAYERS} layers, computed, not measured')
     lines.append("Amendment 3 (computed, never adopted): io B/token at 4 KiB sectors (Direct I/O; A16's 8,704-B unit reads "
                  "12,288 B); p95 / p99 of per layer-step I/O bytes, each question's over every (step >= 1, layer), median per "
-                 'bin; RAM-cache sizing: a 48-Page VRAM ring + a RAM LRU of R Pages sends to NVMe the misses of one LRU of '
-                 '48 + R (an inclusive LRU, the stack property), whether the RAM cache is exclusive (a victim cache of R Pages) '
-                 'or inclusive (48 + R Pages); mem_total max (decision bin) is the NVMe tier mem_total plus the RAM cache')
+                 'bin; RAM-cache sizing: a ring of C Pages + a RAM LRU of R Pages: NVMe sees the misses of one LRU of '
+                 'C + R (an inclusive LRU, the stack property), whether the RAM cache is exclusive (a victim cache of R Pages) '
+                 'or inclusive (C + R Pages); mem_total max (decision bin) is the NVMe tier mem_total plus the RAM cache')
     lines.append(f"{'arm':<4} {'io B/token 4 KiB':>16} {'p95 dec':>11} {'p99 dec':>11} {'p95 ctx':>11} {'p99 ctx':>11}")
     for a, t in v['table'].items():
         p95, p99 = t['io_p95'] or {}, t['io_p99'] or {}
@@ -1367,7 +1411,7 @@ def ring_io(src, rows):
         for a in (a for a in out if a in r['kl_mean']):
             if f'sel_{a}' not in logs:
                 raise ValueError(f'{npz}: no {a} selection log (sel_{a})')
-            out[a][i] = ring_io_question(a, logs[f'sel_{a}'])
+            out[a][i] = ring_io_question(a, logs[f'sel_{a}'], c=ring_c(a, r.get('ring_c')))
     return out
 
 
@@ -1506,6 +1550,20 @@ def _arms(text):
     return tuple(a for a in ORDER if a in names)
 
 
+def _ring_c_arg(text):
+    """--ring-c: a comma list of ARM=C, each a ring arm and C pages at least the arm's M in page-equivalents (#121)."""
+    out = {}
+    for part in text.split(','):
+        name, _, c = part.partition('=')
+        if name not in RING_C or not c.isdigit():
+            raise argparse.ArgumentTypeError(f'{part!r}: want ARM=C with ARM one of {sorted(RING_C)} and C an integer')
+        need = m_pages(name, budget(name, T_128K, W_RECENT))
+        if int(c) < need:
+            raise argparse.ArgumentTypeError(f'{part!r}: C {c} < the M of {need:g} page-equivalents')
+        out[name] = int(c)
+    return out
+
+
 def parse_args(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     a.add_argument('--report', help='DIR of ablation summaries: write the readout (report.json) into --out, then stop')
@@ -1520,6 +1578,8 @@ def parse_args(argv=None):
     a.add_argument('--longest', action='store_true', help='only the id with the largest census window end (the smoke)')
     a.add_argument('--arms', type=_arms, default=ORDER, help=f"comma-separated, of {','.join(ORDER)} (default: all); E1 "
                    'always runs as the reference')
+    a.add_argument('--ring-c', type=_ring_c_arg, default=None, help='#121: ARM=C[,ARM=C]: the C in pages of a ring arm '
+                   f'(default ablation.RING_C; #121 runs {",".join(f"{k}={v}" for k, v in RING_C_121.items())})')
     a.add_argument('--device', default='cuda')
     a.add_argument('--prefill-check', type=int, metavar='N', help='#108: before the replay, the chunked prefill against the '
                    f'one-shot over the first row\'s N tokens ({arms.PREFILL_CHUNK} < N <= {arms.PREFILL_CHUNK_ABOVE}); '
@@ -1558,7 +1618,7 @@ def main(argv=None):
                 raise SystemExit('--prefill-check: no row selected')
             prefill_check(model, tokens_of(rows[0]), args.prefill_check, args.out)
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
-            build=f'{BUILD_LABEL} · {args.card}', names=args.arms)
+            build=f'{BUILD_LABEL} · {args.card}', names=args.arms, ring_c=args.ring_c)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e

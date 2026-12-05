@@ -121,7 +121,8 @@ def churn_keys(arm):
 def validate_ablation(rec):
     km = rec.get('kl_mean') if isinstance(rec, dict) else None
     churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
-    _check(rec, {**ABLATION, **churn}, 'ablation summary')
+    rc = {'ring_c': (dict,)} if isinstance(rec, dict) and 'ring_c' in rec else {}   # #121; a #113 row has none (RING_C)
+    _check(rec, {**ABLATION, **churn, **rc}, 'ablation summary')
     arms = set(rec['kl_mean'])
     if not arms or not arms <= set(ABLATION_ARMS) or set(rec['kl_p99']) != arms or set(rec['vram_frac']) != arms \
             or set(rec['vram_frac_128k']) != arms:
@@ -142,6 +143,8 @@ def validate_ablation(rec):
     ring = {a for a in RING_ARMS if a in arms}
     if set(rec['vram_frac_ring']) != ring or not all(isinstance(v, float) for v in rec['vram_frac_ring'].values()):
         raise ValueError(f'ablation summary: vram_frac_ring is not {{arm: float}} for the ring arms {sorted(ring)}')
+    if rc and (set(rec['ring_c']) != ring or not all(type(v) is int and v > 0 for v in rec['ring_c'].values())):
+        raise ValueError(f"ablation summary: ring_c {rec['ring_c']} is not {{arm: int pages}} for the ring arms {sorted(ring)}")
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')
