@@ -70,6 +70,7 @@ from phase1a.constants import (
     P,
     g1_miss_budget,
 )
+from phase1a.data import half_of
 from phase1a.quant import (
     BITS,
     G2,
@@ -812,6 +813,24 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
               f'reserved_gb={reserved:.2f}', flush=True)
         done.append(row['id'])
     return done
+
+
+def check_half(rows, heldout_issue):
+    """#121: the census rows a replay reads are of one half, each id hashing there (data.half_of); held-out rows of the long
+    pool only under #121's registration (heldout_issue == LONG_HELDOUT_ISSUE), and that registration reads held-out only.
+    Returns the half. Refuses before any model or token loads."""
+    lying = [r['id'] for r in rows if half_of(r['id']) != r['half']]
+    if lying:
+        raise SystemExit(f'census rows whose id hashes to the other half: {lying[:5]}')
+    halves = {r['half'] for r in rows}
+    if len(halves) > 1:
+        raise SystemExit(f'a replay of dev and held-out rows together: {sorted(halves)}')
+    half = halves.pop() if halves else 'dev'
+    try:
+        longctx.check_half_issue(half, heldout_issue)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    return half
 
 
 def select_rows(cen, ids, longest=False):
@@ -1580,6 +1599,8 @@ def parse_args(argv=None):
                    'always runs as the reference')
     a.add_argument('--ring-c', type=_ring_c_arg, default=None, help='#121: ARM=C[,ARM=C]: the C in pages of a ring arm '
                    f'(default ablation.RING_C; #121 runs {",".join(f"{k}={v}" for k, v in RING_C_121.items())})')
+    a.add_argument('--heldout-issue', type=int, default=None, help='#121: the registration that reads the held-out half of '
+                   'the long pool; refused on a development census, and a held-out census is refused without it')
     a.add_argument('--device', default='cuda')
     a.add_argument('--prefill-check', type=int, metavar='N', help='#108: before the replay, the chunked prefill against the '
                    f'one-shot over the first row\'s N tokens ({arms.PREFILL_CHUNK} < N <= {arms.PREFILL_CHUNK_ABOVE}); '
@@ -1605,6 +1626,7 @@ def main(argv=None):
     cen = schema.validate_census(json.loads(Path(args.census).read_text(encoding='utf-8')))
     if cen['w_recent'] is None:
         raise SystemExit(f"{args.census}: no W_recent was chosen (decision {cen['decision']})")
+    check_half(cen['rows'], args.heldout_issue)                   # #121: the whole census, before any row is chosen
     rows = select_rows(cen, cen['gate_ids'] if args.census_ids else args.ids, longest=args.longest)
     rows = rows[:args.limit] if args.limit else rows
 

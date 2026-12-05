@@ -51,6 +51,7 @@ LONG_TARGETS = (72_000, 118_000)
 LONG_T_MAX = 131_072
 LONG_BINS = (('context', 64_000, 96_000, False), ('decision', 120_000, 131_072, True))
 LONG_PER_BIN = 9
+LONG_HELDOUT_ISSUE = 121                             # #121: the one registration that reads LongBench v2's held-out half
 LONG_PILOT = 6                                       # #108: the pilot's rows at the 118K target
 
 # Gates (plan G)
