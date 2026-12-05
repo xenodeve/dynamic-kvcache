@@ -21,15 +21,22 @@ CAPACITIES = schema.CACHE_C
 
 def lru_misses(sel, C):
     """sel [steps, layers, M] page ids -> int64 misses [steps, layers]."""
+    ids = lru_miss_ids(sel, C)
+    return np.array([[len(x) for x in step] for step in ids], dtype=np.int64).reshape(sel.shape[:2])
+
+
+def lru_miss_ids(sel, C):
+    """sel [steps, layers, M] page ids -> [steps][layers] int64 arrays of the ids each step misses, in the log's order
+    (#126: the NVMe replay reads exactly these)."""
     steps, layers, m = sel.shape
     if C < m:
         raise ValueError(f'C {C} < M {m}: a step must fit in the cache')
-    out = np.zeros((steps, layers), dtype=np.int64)
+    out = [[None] * layers for _ in range(steps)]
     for ly in range(layers):
         cache = OrderedDict()                        # least recent first
         for t in range(steps):
             s = [int(p) for p in sel[t, ly]]
-            out[t, ly] = sum(p not in cache for p in s)
+            out[t][ly] = np.array([p for p in s if p not in cache], dtype=np.int64)
             for p in s:
                 cache[p] = None
                 cache.move_to_end(p)
