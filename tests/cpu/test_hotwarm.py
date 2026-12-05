@@ -91,12 +91,36 @@ def test_prefetch_reads_per_token_respect_the_cap():
     assert res['prefetch_reads'].max() <= 5 and res['prefetch_reads'].sum() > 0
 
 
-def test_the_cap_is_one_step_of_what_the_reader_delivers_in_reads_or_bytes():
-    # #126: about 26k reads/s on one thread (A16's plateau) and about 1.5 GB/s (A12): A16 is bound by reads, not bytes
+def test_the_cap_is_one_step_of_what_the_reader_delivers_in_requests_or_bytes():
+    # #126: about 26k reads/s on one thread (A16's plateau) and about 1.5 GB/s (A12). A16's prefetches are coalesced: a
+    # request is up to one span (4 head-units, 49,152 B), so the cap counts requests and is still bound by the read rate
     for arm in hw.ARMS:
-        ub = nr.ARMS[arm]['unit_bytes']
-        assert hw.cap_units(arm) == int(T_STEP * min(hw.READ_RATE, hw.PREFETCH_BW / ub))
-    assert hw.cap_units('A16') == 317 and hw.cap_units('A12') == 131
+        req = nr.ARMS[arm]['unit_bytes'] * hw.CAP_SPAN.get(arm, 1)
+        assert hw.cap_units(arm) == int(T_STEP * min(hw.READ_RATE, hw.PREFETCH_BW / req))
+    assert hw.CAP_SPAN == {'A16': 4} and hw.cap_units('A16') == 317 and hw.cap_units('A12') == 131
+
+
+def test_with_a_span_the_cap_charges_one_request_per_span_of_a_layer():
+    sel = np.array([[[0, 1, 2, 3], [20, 21, 22, 23]], [[40, 41, 42, 43], [40, 41, 42, 43]]], dtype=np.int16)
+    per_unit = hw.simulate(sel, 4, 0, 8, predictors=('cross',), cap=1)
+    per_span = hw.simulate(sel, 4, 0, 8, predictors=('cross',), cap=1, span=4)
+    assert per_unit['warm_hits'][1, 1] == 1 and per_span['warm_hits'][1, 1] == 4
+    assert per_span['prefetch_reads'][1] == 4                          # bytes still count every unit
+
+
+def test_in_the_union_each_capped_predictor_has_its_own_share_of_the_cap():
+    # step 1: temporal (issued first) finds 4 fresh units; cross then needs 2 for layer 1. A shared cap of 4 would go to
+    # temporal alone; with a share each (2 + 2), cross still lands both
+    sel = np.array([[[10, 11], [12, 13]], [[1, 2], [1, 2]]], dtype=np.int16)
+    res = hw.simulate(sel, 2, 0, 8, predictors=('cross', 'temporal'), cap=4)
+    assert res['warm_hits'][1, 1] == 2 and res['prefetch_reads'][1] == 4
+
+
+def test_a16_prefetch_requests_are_coalesced_runs_of_one_span():
+    ub = nr.ARMS['A16']['unit_bytes']
+    got = hw._prefetch_reqs('A16', [(0, 4), (0, 5), (0, 7), (1, 4)])
+    assert got == [(nr.offset('A16', 0, 4), 2 * ub), (nr.offset('A16', 0, 7), ub), (nr.offset('A16', 1, 4), ub)]
+    assert hw._prefetch_reqs('A12', [(0, 5), (0, 6)]) == [(nr.offset('A12', 0, 5), 139_264), (nr.offset('A12', 0, 6), 139_264)]
 
 
 def test_metrics_precision_recall_and_prefetch_bytes():
@@ -274,6 +298,37 @@ def test_the_stage_2_cli_replays_the_curve_and_a16s_hot_only_anchors(tmp_path):
     assert anchors == {(lv, c) for lv in (0, 32, 80) for c in (False, True)}
     assert all(r['split'] == 0 and r['predictors'] == [] for r in a16 if r['anchor'])
     assert 'Hot-only' in (out / 'stage2.md').read_text(encoding='utf-8') and 'rule' in res
+
+
+def test_the_replay_cli_filters_levels_and_tags_its_output(tmp_path):
+    dev = _ids('dev', 2)
+    _write_rows(tmp_path / 'r', dev, arms=('A12', 'A20', 'A16'), steps=20, m=None)
+    out = tmp_path / 'out'
+    assert hw.main(['sweep', '--rows', str(tmp_path / 'r'), '--out', str(out), '--workers', '1', '--levels', '0,32,80']) == 0
+    assert hw.main(['replay', '--stage1', str(out / 'stage1.json'), '--rows', str(tmp_path / 'r'), '--out', str(out),
+                    '--step-every', '8', '--pace', '0', '--levels', '32', '--tag', 'unpaced'], io=FakeIO()) == 0
+    res = json.loads((out / 'stage2-unpaced.json').read_text(encoding='utf-8'))
+    assert {r['ram_pages'] for r in res['runs']} == {32} and res['meta']['pace'] == 0 and res['meta']['bg'] == 'thread'
+    assert (out / 'stage2-unpaced.md').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows unbuffered I/O')
+def test_the_background_process_reads_its_jobs_on_its_own_handle(tmp_path):
+    import multiprocessing as mp
+
+    from phase0 import winio
+    path = tmp_path / 'tiny.store'
+    winio.WinIO().write_store(path, 16 * 4096, chunk=8192)
+    ctx = mp.get_context('spawn')
+    jobs, out = ctx.Queue(), ctx.Queue()
+    proc = ctx.Process(target=hw._bg_worker, args=(str(path), 8192, 2, jobs, out))
+    proc.start()
+    for job in ([(0, 4096), (8192, 8192)], [(4096 * 5, 4096)], None):
+        jobs.put(job)
+    got = out.get(timeout=60)
+    proc.join(60)
+    winio.WinIO().remove(path)
+    assert got['reads'] == 3 and got['error'] is None and proc.exitcode == 0
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows unbuffered I/O')
