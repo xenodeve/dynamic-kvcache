@@ -534,3 +534,66 @@ def test_the_readout_says_what_this_round_cannot_claim():
     out = _report(_nvme(_rows()))[1]
     for s in ('decode latency', 'prefetch', 'SSD write cost', 'not measured'):
         assert s in out, s
+
+
+# --- Amendment 3: tail I/O, 4 KiB alignment, RAM-cache sizing --------------------------------------------------------------
+
+def test_read_units_round_up_to_4_kib_sectors():
+    assert ablation.read_unit_bytes('A12') == ablation.read_unit_bytes_4k('A12') == 139_264         # 34 sectors
+    assert ablation.read_unit_bytes('A20') == ablation.read_unit_bytes_4k('A20') == 81_920          # 20 sectors, no scale
+    assert ablation.RES_BITS == 5 and ablation.PAGE_BYTES_RES5 == 4_096 * 20
+    assert ablation.read_unit_bytes('A16') == 8_704 and ablation.read_unit_bytes_4k('A16') == 12_288   # +41%
+    assert ablation.units_per_page('A16') == 16 and ablation.units_per_page('A12') == 1
+
+
+def _cycle(m, steps=9, layers=2, sets=3):
+    """Pages cycling through `sets` disjoint sets of m: an LRU of < 2m misses every step, of >= sets*m only the cold ones."""
+    return np.stack([np.tile(np.arange(m, dtype=np.int16) + (t % sets) * m, (layers, 1)) for t in range(steps)])
+
+
+def test_one_questions_ring_io_has_the_tail_and_the_ram_cache_sizes():
+    q = ablation.ring_io_question('A12', _cycle(32))
+    assert q['misses'] == 32.0                                               # C = 48 holds 1.5 sets: 32 misses every step
+    assert q['p95'] == q['p99'] == 32 * 139_264                              # per layer-step bytes
+    assert set(q['ram']) == {80, 144, 208}
+    r = q['ram'][80]                                                         # C = 128 holds all 3 sets: steps 1, 2 cold
+    assert r['misses'] == pytest.approx(2 * 32 / 8) and r['p95'] == 32 * 139_264
+    q16 = ablation.ring_io_question('A16', _cycle(512))                       # 512 units = 32 page-equivalents
+    assert q16['misses'] == pytest.approx(32.0) and q16['p95'] == 512 * 8_704
+    assert 'A19' not in ablation.RAM_CACHE_ARMS and ablation.ring_io_question('A19', _cycle(96))['ram'] is None
+
+
+def _io(rows, p95=1e6, p99=2e6):
+    q = dict(misses=1.0, p95=p95, p99=p99, ram={R: dict(misses=0.5, p95=p95 / 2) for R in ablation.RAM_R})
+    return {a: [dict(q, ram=None if a not in ablation.RAM_CACHE_ARMS else q['ram']) if a in r['kl_mean'] else None
+                for r in rows] for a in schema.RING_ARMS}
+
+
+def test_the_readout_reports_the_tail_the_4k_bytes_and_the_ram_cache():
+    rows = _rows()
+    rep = ablation.build_report(rows, {'A12': {c: [1.0] * len(rows) for c in schema.CACHE_C}}, None,
+                                _ring(rows, dict(A16=2.0)), _io(rows))
+    v, out = rep['verdict_113'], ablation.table(rep)
+    t = v['table']
+    assert t['A12']['io_p95'] == dict(decision=1e6, context=1e6) and t['A12']['io_p99']['decision'] == 2e6
+    assert t['A16']['io_bytes_per_token_4k'] == pytest.approx(2.0 * 16 * 12_288 * 8)
+    assert t['A12']['io_bytes_per_token_4k'] == t['A12']['io_bytes_per_token']
+    rc = t['A20']['ram_cache'][80]
+    assert rc == dict(C=128, ram_bytes=80 * 81_920 * 8, misses_median=0.5, io_p95_median=5e5)
+    assert t['A19']['ram_cache'] is None and t['E2']['io_p95'] is None
+    for s in ('p95', 'p99', '4 KiB', 'R = 80', 'inclusive LRU'):
+        assert s in out, s
+
+
+def test_the_113_report_end_to_end_reads_the_tail_from_the_selection_logs(tmp_path):
+    rows = _rows(n_dec=2, n_ctx=1)
+    d = tmp_path / 'abl'
+    d.mkdir()
+    for r in rows:
+        (d / f"longbench2-{r['id']}.json").write_text(json.dumps(r))
+        logs = {f'sel_{a}': _cycle(ablation.budget(a, DEC_T, W_RECENT))
+                for a in set(schema.SEL_ARMS + schema.RING_ARMS) & set(r['kl_mean'])}
+        np.savez_compressed(d / f"longbench2-{r['id']}.npz", kl=np.zeros(1), **logs)
+    t = ablation.write_report(d, tmp_path / 'rep')['verdict_113']['table']
+    assert t['A12']['io_p95']['decision'] == 32 * 139_264 and t['A20']['io_p99']['context'] == 32 * 81_920
+    assert t['A12']['ram_cache'][80]['misses_median'] == pytest.approx(8.0)
