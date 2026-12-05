@@ -493,7 +493,7 @@ def _replay_on(fg, bg_of, cfg, sims, steps_of, q_fg, repeats, merge, pace):
         cold = one([nr.COLD_STEPS] * len(sims))
     finally:
         done = bg.finish()
-    return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=done, prefetch_dropped=stats['dropped'])
+    return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=done, prefetch_dropped=stats['dropped'], raw=runs)
 
 
 def _anchor(r):
@@ -532,6 +532,7 @@ def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEA
                 sims, steps_of = _sims(cfg, rows, step_every)
                 for merge in cfg.get('coalesce_runs', (False,)):
                     r = _replay_on(fg, bg_of, cfg, sims, steps_of, q_fg, repeats, merge, pace)
+                    r.pop('raw')
                     r.update(arm=arm, ram_pages=cfg['ram_pages'], split=cfg['split'], predictors=list(cfg['predictors']),
                              mem_total=mem_total(arm, cfg['ram_pages']), coalesce=merge, pace=pace, bg=bg_mode)
                     r['anchor'] = _anchor(r)
@@ -548,6 +549,72 @@ def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEA
     finally:
         io.remove(path)
     return out
+
+
+def expand(cfgs, coalesce=(False,), bg='thread'):
+    """One run per (cfg, background mode, coalescing). bg 'both': a predictor config in a thread and in a process; a Hot-only
+    config issues no prefetch, so it runs once (thread)."""
+    out = []
+    for c in cfgs:
+        modes = ('thread',) if not c['predictors'] else ('thread', 'process') if bg == 'both' else (bg,)
+        out += [dict(c, bg=m, coalesce=merge) for m in modes for merge in coalesce]
+    return out
+
+
+def _log_line(r):
+    return (f"{r['arm']} R {r['ram_pages']} split {r['split']} {'+'.join(r['predictors']) or 'none'} {r['bg']}"
+            f"{' coalesced' if r['coalesce'] else ''}: p50 {r['token_ms']['p50']:.3f} p95 {r['token_ms']['p95']:.3f} "
+            f"p99 {r['token_ms']['p99']:.3f} ms (p95 {r['spread']['token_p95'][0]:.2f}-{r['spread']['token_p95'][1]:.2f}); "
+            f"cold p95 {r['cold']['token_ms']['p95']:.2f}; bg {r['prefetch_reads_done']} read, {r['prefetch_dropped']} dropped")
+
+
+def replay_interleaved(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=5, step_every=nr.STEP_EVERY, log=print,
+                       pace=PACE):
+    """Amendment 2: expanded configs of one arm, `repeats` passes each, round-robin (pass r of every config before pass r + 1),
+    so a disturbance that varies over time cannot land on one config. Returns (runs, order [(config, pass)])."""
+    if not cfgs:
+        return [], []
+    arm = cfgs[0]['arm']
+    path = Path(store_dir) / f'hotwarm-127-{arm}.store'
+    passes, order, colds, done, dropped = [[] for _ in cfgs], [], [None] * len(cfgs), [0] * len(cfgs), [0] * len(cfgs)
+    try:
+        io.write_store(path, nr.store_bytes(arm))
+        ub = _spec(arm)['unit_bytes']
+        fg = io.open(path, max_bytes=ub * (4 if arm == 'A16' else 1), q=q_fg)
+        bg_bytes = ub * CAP_SPAN.get(arm, 1)
+        bg = io.open(path, max_bytes=bg_bytes, q=q_bg)
+        try:
+            sims = {}
+            for c in cfgs:
+                k = (c['ram_pages'], c['split'], tuple(c['predictors']))
+                if k not in sims:
+                    sims[k] = _sims(c, rows, step_every)
+            for rpt in range(repeats):
+                for i, c in enumerate(cfgs):
+                    def bg_of(c=c):
+                        return _ThreadBG(bg, q_bg) if c['bg'] == 'thread' else _ProcBG(path, bg_bytes, q_bg)
+                    r = _replay_on(fg, bg_of, c, *sims[(c['ram_pages'], c['split'], tuple(c['predictors']))], q_fg, 1,
+                                   c['coalesce'], pace)
+                    passes[i] += r['raw']
+                    colds[i] = colds[i] or r['cold']
+                    done[i] += r['prefetch_reads_done']
+                    dropped[i] += r['prefetch_dropped']
+                    order.append((i, rpt))
+                log(f'pass {rpt + 1} of {repeats} done')
+        finally:
+            fg.close()
+            bg.close()
+    finally:
+        io.remove(path)
+    runs = []
+    for i, c in enumerate(cfgs):
+        r = dict(nr.aggregate(passes[i]), cold=colds[i], prefetch_reads_done=done[i], prefetch_dropped=dropped[i], arm=arm,
+                 ram_pages=c['ram_pages'], split=c['split'], predictors=list(c['predictors']),
+                 mem_total=mem_total(arm, c['ram_pages']), coalesce=c['coalesce'], pace=pace, bg=c['bg'])
+        r['anchor'] = _anchor(r)
+        runs.append(r)
+        log(_log_line(r))
+    return runs, order
 
 
 def replay_config(io, cfg, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY,
@@ -641,7 +708,9 @@ def main(argv=None, io=None):
     p.add_argument('--pace', type=float, default=PACE, help='seconds of stand-in compute after each token (0: unpaced)')
     p.add_argument('--levels', default=None, help='only these H + W levels, comma-separated')
     p.add_argument('--tag', default='', help='output stage2-<tag>.json / .md')
-    p.add_argument('--bg', choices=('thread', 'process'), default='thread', help='the background prefetch reader')
+    p.add_argument('--bg', choices=('thread', 'process', 'both'), default='thread',
+                   help="the background prefetch reader ('both': with --interleave, each predictor config in each)")
+    p.add_argument('--interleave', type=int, default=0, help='N passes of every config, round-robin (Amendment 2)')
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -659,7 +728,9 @@ def main(argv=None, io=None):
         from phase0.winio import WinIO
         io = WinIO()
     s1 = json.loads(Path(a.stage1).read_text(encoding='utf-8'))
-    runs = []
+    if a.bg == 'both' and not a.interleave:
+        ap.error("--bg both needs --interleave")
+    runs, order = [], []
     for arm in arms:
         rows = load_rows(a.rows, _spec(arm)['sel'])
         curve = s1['arms'][arm]['curve']
@@ -676,12 +747,19 @@ def main(argv=None, io=None):
             curve = curve + [c for i, c in enumerate(extra) if c not in curve and c not in extra[:i]]
         cfgs = [dict(c, predictors=tuple(c['predictors']), coalesce_runs=(False, True) if arm == 'A16' else (False,))
                 for c in curve]
-        runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every, pace=a.pace, bg_mode=a.bg)
+        if a.interleave:
+            got, ordr = replay_interleaved(io, expand(cfgs, cfgs[0]['coalesce_runs'] if cfgs else (False,), a.bg), rows, out,
+                                           repeats=a.interleave, step_every=a.step_every, pace=a.pace)
+            order += [(i + len(runs), rpt) for i, rpt in ordr]
+            runs += got
+        else:
+            runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every, pace=a.pace, bg_mode=a.bg)
     by_arm = {arm: [r for r in runs if r['arm'] == arm] for arm in arms}
     verdict = rule(by_arm)
     stem = f'stage2-{a.tag}' if a.tag else 'stage2'
-    meta = dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q, pace=a.pace, bg=a.bg, levels=a.levels)
-    (out / f'{stem}.json').write_text(json.dumps(dict(meta=meta, runs=runs, rule=verdict), indent=1) + '\n', encoding='utf-8')
+    meta = dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q, pace=a.pace, bg=a.bg, levels=a.levels, interleave=a.interleave)
+    (out / f'{stem}.json').write_text(json.dumps(dict(meta=meta, runs=runs, rule=verdict, order=order), indent=1) + '\n',
+                                      encoding='utf-8')
     (out / f'{stem}.md').write_text(stage2_table(runs, verdict, a.pace, a.bg), encoding='utf-8')
     print(verdict['line'])
     return 0
