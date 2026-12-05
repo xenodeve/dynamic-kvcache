@@ -414,7 +414,7 @@ Implementation calls (#50-#55 and the Colab bundle; made with the advisor while 
 - **Positions are absolute** indices into the full sequence, prompt included; `think_end` is the index of `</think>`
   (`phase1a/schema.py`). The `L` bins use K = 1,000, so the exercised bound 16,192 sits in 16-20K and the fallback's
   13,632 in `< 16K` (`phase1a/constants.py`).
-- **`verify`** also runs `ruff` (`sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q
+- **`verify`** also runs `ruff` (`sh scripts/check-docs.sh && uv run ruff check phase0 phase1a tests && uv run pytest -q
   tests/cpu`), a superset of slice 2's line.
 - **Axis 1's rotary pairs take the tighter of two exact bounds:** box + rotation slack, or the radial term ‖q_pair‖·r
   (the RFC's Hybrid bound). Both bound the same pair term, so the min is a valid and tighter bound; it changes E5-E7's selector from the

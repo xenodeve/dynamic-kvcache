@@ -57,9 +57,9 @@ pyproject.toml, uv.lock   the harness's dependencies
 
 | What | Command |
 |---|---|
-| Fast verify (same as `.claude/t4.json` `"verify"`) | `sh scripts/check-docs.sh && uv run ruff check phase1a tests && uv run pytest -q tests/cpu` |
+| Fast verify (same as `.claude/t4.json` `"verify"`) | `sh scripts/check-docs.sh && uv run ruff check phase0 phase1a tests && uv run pytest -q tests/cpu` |
 | Docs only (CI `docs`) | `sh scripts/check-docs.sh` |
-| Lint (CI `test`) | `uv run ruff check phase1a tests` |
+| Lint (CI `test`) | `uv run ruff check phase0 phase1a tests` |
 | CPU tests (CI `test`) | `uv run pytest -q tests/cpu` |
 | Enable the pre-push guards in this clone | `git config core.hooksPath .githooks` |
 | Read an issue | `gh issue view <n> --comments` |

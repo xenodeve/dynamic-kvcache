@@ -1,0 +1,542 @@
+"""#127: the two-tier RAM cache (developer's design, 2026-12-06), offline sizing and predictor study.
+
+Three tiers per full-attention layer, one discrete step x layer simulator over the logged selections (`sel_<arm>`):
+- the VRAM ring holds C units (the arm's ring, ablation.ring_units); LRU, its victims go to Hot;
+- Hot (RAM, H units) holds units actually used: ring victims and promoted Warm hits; LRU;
+- Warm (RAM, W units) holds units predicted to be needed soon, read from NVMe off the critical path; LRU, and a prediction
+  expires TTL steps after it was issued; a hit moves the unit into the ring (from there to Hot). Mispredictions stay in
+  Warm and never evict Hot.
+A selected unit is served from the ring, then Hot, then Warm, else it is a critical-path NVMe miss. With W = 0 the ring
+and Hot are one exclusive LRU of C + H: #126's RAM cache of R (cache_sim.lru_misses at C + R).
+
+Predictors (issued at least one full-attention layer before the layer that needs them):
+- cross: after layer l serves step t, its selection is prefetched for layers l+1 ... 7 at step t (model layers L+4,
+  L+8, ...), nearest layer first;
+- temporal: at the start of step t, the units any layer selected at step t-1, for every layer, where not already held.
+  The literal reading (a layer's own t-1 selection not in its ring) is empty: C >= M keeps S(t-1) in the ring;
+- heavy: HEAVY_LABEL (the rows carry no prefill attention).
+Every prefetch that finds its unit already in the ring, Hot or Warm reads nothing (a Warm one is refreshed). The
+cross and temporal reads of one token share one cap (CAP_BYTES in the arm's read units); the heavy load is one-off.
+
+Rows: development only (#113's run-t1131d, #108's run-labl1a); a held-out id is refused. The #121 held-out rows
+(run-h1211c) are not used to choose anything.
+
+Stage 2 replays the chosen configurations' critical-path misses with #126's reader (foreground, timed) while their
+prefetch reads run in a background thread at BG_Q; A16 may coalesce the adjacent head-units of one span into one
+request."""
+import argparse
+import json
+import queue
+import sys
+import threading
+from collections import Counter, OrderedDict
+from multiprocessing import Pool
+from pathlib import Path
+
+import numpy as np
+
+from phase0 import nvme_replay as nr
+from phase1a import ablation, longctx
+from phase1a.constants import T_STEP
+from phase1a.data import half_of
+
+ARMS = ('A16', 'A12', 'A20')                      # #127: A16 at C = 64 (the design), A12 and A20 at 48 (nr.ARMS's)
+BAR_MEM = ablation.BAR_MEM                        # the worth-it bar's mem_total <= 0.60
+RAM_LEVELS = (0, 32, 80, 160, 320, 480, 640, 960, 1280)   # H + W per layer in Pages, then the budget's own maximum
+SPLITS = (0, 0.25, 0.5, 0.75)                     # W / (H + W)
+PRED_SETS = (('cross',), ('temporal',), ('heavy',), ('cross', 'temporal', 'heavy'))
+TTL = 2                                           # a prediction issued at step t serves steps t .. t + TTL
+HEAVY_K = 16
+HEAVY_LABEL = ('heavy hitters, a stand-in: the units selected most often in the first K decode steps (K = 16), loaded '
+               'into Warm at step K (the rows carry no prefill attention)')
+PREFETCH_BW = 1.5e9                               # B/s: #126's A12 throughput at Q 4, about 1.5 GB/s
+CAP_BYTES = round(T_STEP * PREFETCH_BW)           # one decode step (12.2 ms) of it per token: about 18.3 MB
+BG_Q, BG_QUEUE, FG_Q = 8, 4, 32                   # stage 2: the background reader's Q and queued tokens; the foreground Q
+DEV_FOLDERS = ('C:/Strata-exp/dkv-p1a/run-t1131d/ab/ablation-113/ablation',     # #113's 15 rows (A12, A16, A20)
+               'C:/Strata-exp/dkv-p1a/run-labl1a/ab/ablation-long/ablation')    # #108's rows (A12)
+NOT_USED = 'The #121 held-out rows (run-h1211c) are not used to choose anything: development rows only.'
+_HUGE = 1 << 62
+
+
+def _spec(arm):
+    return nr.ARMS[arm]
+
+
+def units_per_page(arm):
+    return ablation.units_per_page(_spec(arm)['sel'])
+
+
+def ring_units(arm):
+    return ablation.ring_units(_spec(arm)['sel'], c=_spec(arm)['c'])
+
+
+def cap_units(arm):
+    return CAP_BYTES // _spec(arm)['unit_bytes']
+
+
+def split_units(arm, ram_pages, split):
+    """(H, W) in the arm's units for H + W = ram_pages Pages per layer."""
+    total = round(ram_pages * units_per_page(arm))
+    w = round(split * total)
+    return total - w, w
+
+
+def _per_page(arm):
+    s = _spec(arm)
+    return ablation.ram_cache_bytes(s['sel'], 1, 'exclusive', s['c']) / (ablation.KV_BYTES_BF16_PER_TOKEN * ablation.T_128K)
+
+
+def mem_total(arm, ram_pages):
+    """The NVMe tier's mem_total at 128K (ablation.mem_total_nvme, the arm's ring of C) plus H + W Pages of RAM over the 8
+    layers (ablation.ram_cache_bytes, exclusive: the cache holds its own Pages)."""
+    s = _spec(arm)
+    m = ablation.budget(s['sel'], ablation.T_128K, ablation.W_RECENT)
+    base = ablation.mem_total_nvme(s['sel'], ablation.T_128K, m, w_recent=ablation.W_RECENT, c=s['c'])
+    return base + ram_pages * _per_page(arm)
+
+
+def max_ram_pages(arm):
+    """The most H + W Pages per layer within mem_total <= BAR_MEM, and no more than the store holds beyond the ring."""
+    budget = int((BAR_MEM - mem_total(arm, 0)) / _per_page(arm) + 1e-9)
+    return min(budget, nr.n_units(arm) // units_per_page(arm) - _spec(arm)['c'])
+
+
+def ram_levels(arm, levels=RAM_LEVELS):
+    top = max_ram_pages(arm)
+    return sorted({x for x in levels if x < top} | {0, top}) if levels == RAM_LEVELS else sorted(x for x in levels if x <= top)
+
+
+def configs(arm, levels=None):
+    out = []
+    for r in ram_levels(arm) if levels is None else ram_levels(arm, tuple(levels)):
+        out.append(dict(arm=arm, ram_pages=r, split=0, predictors=()))
+        if r:
+            out += [dict(arm=arm, ram_pages=r, split=s, predictors=p) for s in SPLITS[1:] for p in PRED_SETS]
+    return out
+
+
+# --- the simulator -------------------------------------------------------------------------------------------------------------
+
+def simulate(sel, c, h, w, predictors=(), ttl=TTL, cap=None, heavy_k=HEAVY_K, record=(), extra=None):
+    """sel int [steps, layers, M] -> misses and warm_hits [steps, layers] (critical-path NVMe misses; Warm hits),
+    prefetch_reads [steps] (cross + temporal + extra), heavy_reads, and for the steps in `record` the missed keys per layer
+    ('critical') and the prefetch reads issued ('prefetch', (layer, key)). extra: {step: {layer: keys}} predictions
+    injected at a step's start (tests)."""
+    steps, layers, m = sel.shape
+    if c < m:
+        raise ValueError(f'C {c} < M {m}: a step must fit in the ring')
+    sl = sel.tolist()
+    rings = [OrderedDict() for _ in range(layers)]
+    hots = [OrderedDict() for _ in range(layers)]
+    warms = [OrderedDict() for _ in range(layers)]
+    misses = np.zeros((steps, layers), dtype=np.int64)
+    whits = np.zeros((steps, layers), dtype=np.int64)
+    pre = np.zeros(steps, dtype=np.int64)
+    record, rec, heavy_reads = set(record), {}, 0
+    cross, temporal, heavy = ('cross' in predictors) and w, ('temporal' in predictors) and w, ('heavy' in predictors) and w
+    state = dict(left=0)
+
+    def fetch(ly, keys, expiry, capped, r):
+        ring, hot, warm = rings[ly], hots[ly], warms[ly]
+        n = 0
+        for p in keys:
+            if capped and state['left'] <= 0:
+                break
+            if p in ring or p in hot:
+                continue
+            if p in warm:
+                warm[p] = max(expiry, warm[p])
+                warm.move_to_end(p)
+                continue
+            warm[p] = expiry
+            n += 1
+            if capped:
+                state['left'] -= 1
+            if r is not None:
+                r['prefetch'].append((ly, p))
+            if len(warm) > w:
+                warm.popitem(last=False)
+        return n
+
+    for t in range(steps):
+        state['left'] = _HUGE if cap is None else cap
+        r = dict(critical=[], prefetch=[]) if t in record else None
+        if r is not None:
+            rec[t] = r
+        if extra and t in extra:
+            for ly, keys in extra[t].items():
+                pre[t] += fetch(ly, keys, t + ttl, False, r)
+        if heavy and t == heavy_k:
+            for ly in range(layers):
+                cnt = Counter(p for s in sl[:heavy_k] for p in s[ly])
+                top = [p for p, _ in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:w]]
+                heavy_reads += fetch(ly, top, _HUGE, False, r)
+        if temporal and t:
+            prev = sorted(set().union(*sl[t - 1]))
+            for ly in range(layers):
+                pre[t] += fetch(ly, prev, t + ttl, True, r)
+        for ly in range(layers):
+            ring, hot, warm = rings[ly], hots[ly], warms[ly]
+            while warm:
+                k0 = next(iter(warm))
+                if warm[k0] >= t:
+                    break
+                warm.popitem(last=False)
+            missed, nh = [], 0
+            for p in sl[t][ly]:
+                if p in ring:
+                    ring.move_to_end(p)
+                    continue
+                if p in hot:
+                    del hot[p]
+                else:
+                    e = warm.pop(p, None)
+                    if e is not None and e >= t:
+                        nh += 1
+                    else:
+                        missed.append(p)
+                ring[p] = None
+            misses[t, ly], whits[t, ly] = len(missed), nh
+            while len(ring) > c:
+                k0, _ = ring.popitem(last=False)
+                if h:
+                    hot[k0] = None
+            while len(hot) > h:
+                hot.popitem(last=False)
+            if r is not None:
+                r['critical'].append(np.array(missed, dtype=np.int64))
+            if cross:
+                for tgt in range(ly + 1, layers):
+                    pre[t] += fetch(tgt, sl[t][ly], t + ttl, True, r)
+    return dict(misses=misses, warm_hits=whits, prefetch_reads=pre, heavy_reads=heavy_reads, record=rec)
+
+
+# --- metrics -------------------------------------------------------------------------------------------------------------------
+
+def row_metrics(res, arm):
+    """One row, from step 1 (step 0 is the cold fill): the mean critical misses per layer-step (units and Pages), the
+    Warm hits, the prefetch reads (every NVMe read off the critical path, heavy included: waste counts) and their bytes
+    per token at the arm's read unit."""
+    mis, wh = res['misses'][1:], res['warm_hits'][1:]
+    tokens = mis.shape[0]
+    units = int(res['prefetch_reads'].sum()) + int(res['heavy_reads'])
+    return dict(misses_mean=float(mis.mean()), misses_mean_pages=float(mis.mean()) / units_per_page(arm),
+                misses=int(mis.sum()), warm_hits=int(wh.sum()), prefetch_units=units, tokens=tokens,
+                prefetch_bytes_per_token=units * _spec(arm)['unit_bytes'] / tokens)
+
+
+def pooled(ms):
+    wh, mi, pu = (sum(m[k] for m in ms) for k in ('warm_hits', 'misses', 'prefetch_units'))
+    return dict(precision=wh / pu if pu else None, recall=wh / (wh + mi) if wh + mi else None)
+
+
+def _median(xs):
+    return float(np.median(xs)) if xs else None
+
+
+def run_config(cfg, rows):
+    arm = cfg['arm']
+    h, w = split_units(arm, cfg['ram_pages'], cfg['split'])
+    ms = []
+    for r in rows:
+        res = simulate(r['sel'], ring_units(arm), h, w, predictors=cfg['predictors'], cap=cap_units(arm))
+        ms.append(dict(row_metrics(res, arm), bin=longctx.long_bin(r['T'])))
+    bins = {}
+    for b in ('decision', 'context', 'all'):
+        sub = [m for m in ms if b == 'all' or m['bin'] == b]
+        bins[b] = dict(n=len(sub), misses_median=_median([m['misses_mean'] for m in sub]),
+                       misses_median_pages=_median([m['misses_mean_pages'] for m in sub]))
+    tok = sum(m['tokens'] for m in ms)
+    return dict(cfg, predictors=list(cfg['predictors']), H=h, W=w, mem_total=mem_total(arm, cfg['ram_pages']), bins=bins,
+                **pooled(ms), prefetch_bytes_per_token=sum(m['prefetch_units'] for m in ms) * _spec(arm)['unit_bytes'] / tok)
+
+
+# --- rows ----------------------------------------------------------------------------------------------------------------------
+
+def load_rows(folders, sel_arm):
+    """Every development row holding sel_<arm>, the first folder's file where an id repeats; sorted by id. A held-out id
+    is refused (#127: held-out chooses nothing)."""
+    rows = {}
+    for d in folders:
+        for f in sorted(Path(d).glob('*.npz')):
+            meta = json.loads(f.with_suffix('.json').read_text(encoding='utf-8'))
+            q = meta['id']
+            if half_of(q) != 'dev':
+                raise ValueError(f'{f}: id {q} is of the held-out half; #127 chooses on development rows only')
+            if q in rows:
+                continue
+            with np.load(f) as z:
+                if f'sel_{sel_arm}' in z.files:
+                    rows[q] = dict(id=q, T=int(meta['window_end']), sel=z[f'sel_{sel_arm}'], src=str(d))
+    return [rows[q] for q in sorted(rows)]
+
+
+# --- stage 1 -------------------------------------------------------------------------------------------------------------------
+
+_ROWS = {}
+
+
+def _init(rows):
+    _ROWS.update(rows)
+
+
+def _task(cfg):
+    return run_config(cfg, _ROWS[cfg['arm']])
+
+
+def best_of(cfgs):
+    ok = [c for c in cfgs if c['mem_total'] <= BAR_MEM]
+    return min(ok, key=lambda c: (c['bins']['all']['misses_median'], c['mem_total']))
+
+
+def sweep(rows_by_arm, workers=8, levels=None, log=print):
+    tasks = [c for arm in rows_by_arm for c in configs(arm, levels)]
+    log(f'{len(tasks)} configurations over {[(a, len(r)) for a, r in rows_by_arm.items()]} rows')
+    if workers > 1:
+        with Pool(workers, initializer=_init, initargs=(rows_by_arm,)) as pool:
+            done = list(pool.imap(_task, tasks, chunksize=1))
+    else:
+        _init(rows_by_arm)
+        done = [_task(c) for c in tasks]
+    out = {}
+    for arm in rows_by_arm:
+        cs = [c for c in done if c['arm'] == arm]
+        curve = [best_of([c for c in cs if c['ram_pages'] == r]) for r in sorted({c['ram_pages'] for c in cs})]
+        out[arm] = dict(rows=[r['id'] for r in rows_by_arm[arm]], configs=cs, curve=curve, best=best_of(cs))
+    return out
+
+
+def _cfg_name(c):
+    return f"R {c['ram_pages']} (H {c['H']}, W {c['W']}), split {c['split']}, {'+'.join(c['predictors']) or 'none'}"
+
+
+def stage1_table(res):
+    lines = ['# #127 stage 1: Hot + Warm RAM cache, offline (CPU), development rows', '', NOT_USED, '',
+             f'- Predictors: cross-layer, temporal (S(t-1) of every layer: the literal own-layer reading is empty), and '
+             f'{HEAVY_LABEL}.', f'- Prediction TTL {TTL} steps; prefetch cap {CAP_BYTES / 1e6:.1f} MB a token '
+             f'({T_STEP * 1e3:.1f} ms at {PREFETCH_BW / 1e9:.1f} GB/s) in the arm\'s read units; a prefetch counts only if '
+             'issued at least one full-attention layer before the layer that needs it.',
+             '- Misses: critical-path NVMe misses per layer-step from step 1, the median of per-question means, in units '
+             '(A16: head-units; Pages for A12 / A20) and Pages.', '']
+    for arm, a in res['arms'].items():
+        b = a['best']
+        lines += [f'## {arm} ({len(a["rows"])} rows): best {_cfg_name(b)}, mem_total {b["mem_total"]:.4f}, misses (all) '
+                  f'{b["bins"]["all"]["misses_median"]:.3f}', '',
+                  '| H+W Pages | mem_total | best config | misses all | decision | context | Pages all | precision | recall '
+                  '| prefetch MB/token |', '|---|---|---|---|---|---|---|---|---|---|']
+        for c in a['curve']:
+            bn = c['bins']
+
+            def f(x, spec='.3f'):
+                return '-' if x is None else format(x, spec)
+            lines.append(f"| {c['ram_pages']} | {c['mem_total']:.4f} | split {c['split']}, "
+                         f"{'+'.join(c['predictors']) or 'none'} | {f(bn['all']['misses_median'])} | "
+                         f"{f(bn['decision']['misses_median'])} | {f(bn['context']['misses_median'])} | "
+                         f"{f(bn['all']['misses_median_pages'])} | {f(c['precision'])} | {f(c['recall'])} | "
+                         f"{c['prefetch_bytes_per_token'] / 1e6:.2f} |")
+        lines.append('')
+    return '\n'.join(lines) + '\n'
+
+
+# --- stage 2 -------------------------------------------------------------------------------------------------------------------
+
+def coalesce(keys):
+    """A16: runs of adjacent head-units of one span (key // 4) as (first key, count); sorted keys in."""
+    out = []
+    for k in sorted(int(x) for x in keys):
+        if out and k == out[-1][0] + out[-1][1] and k // 4 == out[-1][0] // 4:
+            out[-1] = (out[-1][0], out[-1][1] + 1)
+        else:
+            out.append((k, 1))
+    return out
+
+
+def _reqs(arm, ly, keys, merge):
+    ub = _spec(arm)['unit_bytes']
+    if merge:
+        return [(nr.offset(arm, ly, k), n * ub) for k, n in coalesce(keys)]
+    return [(nr.offset(arm, ly, k), ub) for k in keys]
+
+
+def _background(reader, q, jobs, stats):
+    while True:
+        reqs = jobs.get()
+        if reqs is None:
+            return
+        reader.read_reqs(reqs, q)
+        stats['reads'] += len(reqs)
+
+
+def _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge):
+    arm, ub = cfg['arm'], _spec(cfg['arm'])['unit_bytes']
+    jobs, stats = queue.Queue(maxsize=BG_QUEUE), dict(reads=0, dropped=0)
+    th = threading.Thread(target=_background, args=(bg, q_bg, jobs, stats), daemon=True)
+    th.start()
+
+    def one(steps):
+        out = dict(token_s=[], layer_s=[], bytes=0, reads=0, read_s=0.0)
+        for sim, st in zip(sims, steps, strict=True):
+            for t in st:
+                rec = sim['record'][t]
+                pf = [(nr.offset(arm, ly, k), ub) for ly, k in rec['prefetch']]
+                if pf:
+                    try:
+                        jobs.put_nowait(pf)
+                    except queue.Full:
+                        stats['dropped'] += len(pf)
+                tok = 0.0
+                for ly, keys in enumerate(rec['critical']):
+                    reqs = _reqs(arm, ly, keys, merge)
+                    s = fg.read_reqs(reqs, q_fg) if reqs else 0.0
+                    out['layer_s'].append(s)
+                    out['bytes'] += sum(n for _, n in reqs)
+                    out['reads'] += len(reqs)
+                    tok += s
+                out['token_s'].append(tok)
+                out['read_s'] += tok
+        return nr.summarize(out)
+    try:
+        runs = [one(steps_of) for _ in range(repeats)]
+        cold = one([nr.COLD_STEPS] * len(sims))
+    finally:
+        jobs.put(None)
+        th.join()
+    return dict(nr.aggregate(runs), cold=cold, prefetch_reads_done=stats['reads'], prefetch_dropped=stats['dropped'])
+
+
+def _sims(cfg, rows, step_every):
+    arm = cfg['arm']
+    h, w = split_units(arm, cfg['ram_pages'], cfg['split'])
+    steps_of = [nr.sampled_steps(r['sel'].shape[0], step_every) for r in rows]
+    sims = [simulate(r['sel'], ring_units(arm), h, w, predictors=tuple(cfg['predictors']), cap=cap_units(arm),
+                     record=st + nr.COLD_STEPS) for r, st in zip(rows, steps_of, strict=True)]
+    return sims, steps_of
+
+
+def replay_arm(io, cfgs, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY, log=print):
+    """Each (cfg, coalesce) of one arm on one store, written once and deleted after."""
+    if not cfgs:
+        return []
+    arm = cfgs[0]['arm']
+    path = Path(store_dir) / f'hotwarm-127-{arm}.store'
+    out = []
+    try:
+        io.write_store(path, nr.store_bytes(arm))
+        ub = _spec(arm)['unit_bytes']
+        fg = io.open(path, max_bytes=ub * (4 if arm == 'A16' else 1), q=q_fg)
+        bg = io.open(path, max_bytes=ub, q=q_bg)
+        try:
+            for cfg in cfgs:
+                sims, steps_of = _sims(cfg, rows, step_every)
+                for merge in cfg.get('coalesce_runs', (False,)):
+                    r = _replay_on(fg, bg, cfg, sims, steps_of, q_fg, q_bg, repeats, merge)
+                    r.update(arm=arm, ram_pages=cfg['ram_pages'], split=cfg['split'], predictors=list(cfg['predictors']),
+                             mem_total=mem_total(arm, cfg['ram_pages']), coalesce=merge)
+                    out.append(r)
+                    log(f"{arm} R {cfg['ram_pages']} split {cfg['split']} {'+'.join(cfg['predictors']) or 'none'}"
+                        f"{' coalesced' if merge else ''}: p50 {r['token_ms']['p50']:.3f} p95 {r['token_ms']['p95']:.3f} "
+                        f"p99 {r['token_ms']['p99']:.3f} ms (p95 {r['spread']['token_p95'][0]:.2f}-"
+                        f"{r['spread']['token_p95'][1]:.2f}); cold p95 {r['cold']['token_ms']['p95']:.2f}; "
+                        f"bg {r['prefetch_reads_done']} read, {r['prefetch_dropped']} dropped")
+        finally:
+            fg.close()
+            bg.close()
+    finally:
+        io.remove(path)
+    return out
+
+
+def replay_config(io, cfg, rows, store_dir, q_fg=FG_Q, q_bg=BG_Q, repeats=nr.REPEATS, step_every=nr.STEP_EVERY,
+                  coalesce=False):
+    return replay_arm(io, [dict(cfg, coalesce_runs=(coalesce,))], rows, store_dir, q_fg, q_bg, repeats, step_every,
+                      log=lambda *_: None)[0]
+
+
+def rule(res):
+    """#127's registered rule: the smallest mem_total whose A16 critical-path p95 <= T_STEP with mem_total <= BAR_MEM; else
+    A12 or A20 is the fallback, compared."""
+    thr = T_STEP * 1e3
+
+    def ok(rs):
+        return [r for r in rs if r['token_ms']['p95'] <= thr and r['mem_total'] <= BAR_MEM]
+    a16 = ok(res.get('A16', []))
+    if a16:
+        c = min(a16, key=lambda r: (r['mem_total'], r['token_ms']['p95']))
+        return dict(met=True, choice=c, line=f"A16 meets the rule: smallest mem_total {c['mem_total']:.4f} with critical-path "
+                    f"p95 {c['token_ms']['p95']:.2f} ms <= {thr:.1f} ms{' (coalesced)' if c.get('coalesce') else ''}")
+    alt = {a: min(ok(res.get(a, [])), key=lambda r: (r['mem_total'], r['token_ms']['p95']), default=None) for a in ('A12', 'A20')}
+    parts = [f"{a}: none" if c is None else f"{a}: mem_total {c['mem_total']:.4f}, p95 {c['token_ms']['p95']:.2f} ms"
+             for a, c in alt.items()]
+    return dict(met=False, choice=None, fallback=alt,
+                line=f"no A16 configuration has critical-path p95 <= {thr:.1f} ms within mem_total <= {BAR_MEM}: fallback "
+                     f"A12 / A20 (KL about 1.38x E2S per #121), compared: {'; '.join(parts)}")
+
+
+def stage2_table(runs, verdict):
+    lines = ['# #127 stage 2: critical-path NVMe replay of the remaining misses (development rows)', '', NOT_USED, '',
+             f'Foreground: the critical-path misses, Q {FG_Q}, timed. Background: the same tokens\' prefetch reads in a '
+             f'thread at Q {BG_Q} (a token\'s batch dropped when {BG_QUEUE} are queued). Every figure is the median of '
+             f'{nr.REPEATS} repeats; min-max the spread; cold = step 1, apart. SSD time only: no GPU, PCIe copy or overlap.',
+             '', '| arm | H+W Pages | mem_total | split | predictors | coalesced | token p50 | p95 | p99 | p50 min-max | '
+             'p95 min-max | cold p50 / p95 / p99 | bg reads | dropped |', '|---' * 14 + '|']
+    for r in runs:
+        t, sp, cd = r['token_ms'], r['spread'], r['cold']['token_ms']
+        lines.append(f"| {r['arm']} | {r['ram_pages']} | {r['mem_total']:.4f} | {r['split']} | "
+                     f"{'+'.join(r['predictors']) or 'none'} | {'yes' if r['coalesce'] else 'no'} | {t['p50']:.3f} | "
+                     f"{t['p95']:.3f} | {t['p99']:.3f} | {sp['token_p50'][0]:.3f}-{sp['token_p50'][1]:.3f} | "
+                     f"{sp['token_p95'][0]:.3f}-{sp['token_p95'][1]:.3f} | {cd['p50']:.2f} / {cd['p95']:.2f} / {cd['p99']:.2f} "
+                     f"| {r['prefetch_reads_done']} | {r['prefetch_dropped']} |")
+    lines += ['', f"## The registered rule: **{verdict['line']}**", '']
+    return '\n'.join(lines) + '\n'
+
+
+# --- CLI -----------------------------------------------------------------------------------------------------------------------
+
+def main(argv=None, io=None):
+    ap = argparse.ArgumentParser(prog='phase0.hotwarm', description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('sweep', help='stage 1: the offline sweep (CPU)')
+    p.add_argument('--rows', nargs='+', default=list(DEV_FOLDERS), help='development row folders, first wins on a repeat')
+    p.add_argument('--out', required=True)
+    p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--levels', default=None, help='H + W Pages, comma-separated (default RAM_LEVELS and the budget max)')
+    p.add_argument('--arms', default=','.join(ARMS))
+    p = sub.add_parser('replay', help="stage 2: each arm's curve replayed on NVMe")
+    p.add_argument('--stage1', required=True)
+    p.add_argument('--rows', nargs='+', default=list(DEV_FOLDERS))
+    p.add_argument('--out', required=True)
+    p.add_argument('--arms', default=','.join(ARMS))
+    p.add_argument('--step-every', type=int, default=nr.STEP_EVERY)
+    a = ap.parse_args(argv)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    arms = [x for x in a.arms.split(',') if x]
+    if a.cmd == 'sweep':
+        rows = {arm: load_rows(a.rows, _spec(arm)['sel']) for arm in arms}
+        levels = None if a.levels is None else tuple(int(x) for x in a.levels.split(','))
+        res = dict(meta=dict(rows=a.rows, not_used=NOT_USED, heavy=HEAVY_LABEL, ttl=TTL, cap_bytes=CAP_BYTES,
+                             bar_mem=BAR_MEM), arms=sweep(rows, a.workers, levels))
+        (out / 'stage1.json').write_text(json.dumps(res, indent=1) + '\n', encoding='utf-8')
+        (out / 'stage1.md').write_text(stage1_table(res), encoding='utf-8')
+        return 0
+    if io is None:
+        from phase0.winio import WinIO
+        io = WinIO()
+    s1 = json.loads(Path(a.stage1).read_text(encoding='utf-8'))
+    runs = []
+    for arm in arms:
+        rows = load_rows(a.rows, _spec(arm)['sel'])
+        cfgs = [dict(c, predictors=tuple(c['predictors']), coalesce_runs=(False, True) if arm == 'A16' else (False,))
+                for c in s1['arms'][arm]['curve']]
+        runs += replay_arm(io, cfgs, rows, out, step_every=a.step_every)
+    by_arm = {arm: [r for r in runs if r['arm'] == arm] for arm in arms}
+    verdict = rule(by_arm)
+    (out / 'stage2.json').write_text(json.dumps(dict(meta=dict(not_used=NOT_USED, fg_q=FG_Q, bg_q=BG_Q), runs=runs,
+                                                     rule=verdict), indent=1) + '\n', encoding='utf-8')
+    (out / 'stage2.md').write_text(stage2_table(runs, verdict), encoding='utf-8')
+    print(verdict['line'])
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
