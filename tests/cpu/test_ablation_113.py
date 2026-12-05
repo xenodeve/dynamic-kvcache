@@ -270,6 +270,7 @@ def _summary(i, kl, T, mem=None, ring=None):
                 vram_frac_cache={a: {str(c): 0.25 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
                 vram_frac_cache_128k={a: {str(c): 0.25 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
                 ram_frac={a: 0.3 for a in kl}, mem_total={a: (mem or {}).get(a, 0.55) for a in kl},
+                ssd_frac={a: 0.3 for a in kl}, mem_total_nvme={a: 0.25 for a in kl},
                 vram_frac_ring={a: (ring or {}).get(a, 0.24) for a in schema.RING_ARMS if a in kl},
                 **{k: 1.0 for a in schema.CHURN_ARMS if a in kl for k in schema.churn_keys(a)})
 
@@ -346,7 +347,7 @@ def test_the_worth_it_bar_reads_kl_vs_e2_mem_total_and_vram_for_a12_and_each_ado
     assert b['A15']['ratio_e2_median'] == pytest.approx(1.375) and b['A15']['met']            # 0.55 / 0.4, mem 0.55
     assert b['A16']['ratio_e2_median'] == pytest.approx(1.75) and not b['A16']['met']
     assert b['A16']['mem_total_max'] == 0.77 and not b['A16']['mem_met']
-    assert 'A16: better than A12, not worth its memory' in out
+    assert 'A16 on the RAM tier: better than A12, not worth its memory' in out
     assert 'A15 meets the bar' in out
 
 
@@ -466,3 +467,70 @@ def test_a_108_style_report_is_unchanged_by_113():
             r[k]['E3S'] = 0.25
     rep = ablation.build_report(rows, {'A12': {c: [1.0] * 18 for c in schema.CACHE_C}}, None)
     assert 'verdict_108' in rep and 'verdict_113' not in rep
+
+
+# --- Amendment 2: the NVMe tier --------------------------------------------------------------------------------------------
+
+def test_the_nvme_tier_moves_the_refine_copy_to_ssd_and_keeps_a_32_mib_bounce_buffer_in_ram():
+    T, kw = 131_072, dict(w_recent=W_RECENT)
+    kv_bf16 = T * 8 * 4 * 256 * 2 * 2                                    # bf16 K + V bytes, 8 full layers: 4 GiB here
+    assert ablation.KV_BYTES_BF16_PER_TOKEN == 32_768 and ablation.BOUNCE_BYTES == 32 * 2 ** 20
+    assert ablation.bounce_frac('A12', T, M, **kw) == pytest.approx(32 * 2 ** 20 / kv_bf16)
+    assert ablation.ssd_frac('A12', T, M, **kw) == pytest.approx(ablation.ram_frac('A12', T, M, **kw))   # the same copy
+    assert ablation.ssd_frac('A12', T, M, **kw) == pytest.approx(8.5 / 16, abs=0.01)
+    assert ablation.ssd_frac('A20', T, M, **kw) == pytest.approx(5 / 16, abs=0.01)
+    assert ablation.mem_total_nvme('A12', T, M, **kw) == pytest.approx(ablation.vram_frac_ring('A12', T, M, **kw)
+                                                                       + 32 * 2 ** 20 / kv_bf16)
+    for name in ('E2', 'E1b'):                                          # no refine copy: no SSD, no bounce buffer
+        m = ablation.budget(name, T, W_RECENT)
+        assert ablation.ssd_frac(name, T, m, **kw) == ablation.bounce_frac(name, T, m, **kw) == 0.0
+        assert ablation.mem_total_nvme(name, T, m, **kw) == ablation.mem_total(name, T, m, **kw)
+
+
+def test_the_summary_records_both_tiers(tiny):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, names=('E2', 'A12', 'A20'))
+    schema.validate_ablation(s)
+    assert set(s['ssd_frac']) == set(s['mem_total_nvme']) == {'E2', 'A12', 'A20'}
+    assert s['ssd_frac']['A12'] == s['ram_frac']['A12'] and s['mem_total_nvme']['E2'] == s['mem_total']['E2']
+    assert s['mem_total_nvme']['A12'] == pytest.approx(s['vram_frac_ring']['A12'] + 32 * 2 ** 20 / (32_768 * 264))
+    bad = {**s, 'mem_total_nvme': {'E2': 0.5}}
+    with pytest.raises(ValueError):
+        schema.validate_ablation(bad)
+
+
+def _nvme(rows, mem=None):
+    for r in rows:
+        for a in r['kl_mean']:
+            r['ssd_frac'][a] = r['ram_frac'][a]
+            r['mem_total_nvme'][a] = (mem or {}).get(a, 0.25)
+    return rows
+
+
+def test_the_bar_is_read_on_both_tiers():
+    # A12 / E2 = 1.11 (E2 0.9); RAM tier mem 0.77 > 0.60 misses the bar; NVMe tier mem 0.25 meets it
+    rows = _nvme(_rows(dict(E2=lambda i: 0.9)), mem=dict(A12=0.25))
+    for r in rows:
+        r['mem_total']['A12'] = 0.77
+    v, out, _ = _report(rows)
+    b = v['bar']['A12']
+    assert not b['met'] and b['nvme']['met'] and b['nvme']['mem_total_max'] == 0.25
+    assert v['design'] is None and v['design_nvme'] == 'A12'
+    assert 'NVMe tier' in out and 'RAM tier' in out
+
+
+def test_the_io_bytes_per_token_are_ring_misses_times_refine_bytes_times_8_layers():
+    rows = _nvme(_rows(dict(A16=_wins(18), A20=lambda i: 1.0)))
+    v, out, _ = _report(rows, _ring(rows, dict(A12=2.0, A16=2.0, A20=2.0)))
+    t = v['table']
+    assert t['A12']['io_bytes_per_token'] == pytest.approx(2.0 * 139_264 * 8)
+    assert t['A16']['io_bytes_per_token'] == pytest.approx(2.0 * 139_264 * 8)          # page-equivalent misses, equal bytes
+    assert t['A20']['io_bytes_per_token'] == pytest.approx(2.0 * 81_920 * 8)
+    assert t['E2']['io_bytes_per_token'] is None and 'io B/token' in out
+
+
+def test_the_readout_says_what_this_round_cannot_claim():
+    out = _report(_nvme(_rows()))[1]
+    for s in ('decode latency', 'prefetch', 'SSD write cost', 'not measured'):
+        assert s in out, s

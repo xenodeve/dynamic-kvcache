@@ -453,6 +453,7 @@ def _summary(qid, kl, a3_share=0.2, commit='abc', churn=(2.0, 1.0, 4.0)):
              vram_frac_cache={a: {str(c): 0.5 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
              vram_frac_cache_128k={a: {str(c): 0.4 for c in schema.CACHE_C} for a in schema.SEL_ARMS if a in kl},
              ram_frac={a: 0.0 for a in kl}, mem_total={a: 0.5 for a in kl},           # #113
+             ssd_frac={a: 0.0 for a in kl}, mem_total_nvme={a: 0.5 for a in kl},      # #113 Amendment 2
              vram_frac_ring={a: 0.25 for a in schema.RING_ARMS if a in kl})
     for a in schema.CHURN_ARMS:                                          # churn (mean, med, p90), only for an arm that ran
         if a in kl:
