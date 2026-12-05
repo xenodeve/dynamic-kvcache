@@ -397,6 +397,12 @@ RAM_R = (80, 144, 208)
 RAM_CACHE_ARMS = tuple(a for a in RING_C if RING_C[a] == 48)   # A19's ring is 3 x 48: not this sizing
 
 
+def ram_cache_bytes(name, R, form):
+    """#113 Amendment 3: the RAM cache's bytes over the 8 full layers at the arm's refine Page: an exclusive (victim) cache
+    holds R Pages, an inclusive one 48 + R (it repeats the ring). Both leave NVMe the misses of an LRU of 48 + R."""
+    return (R if form == 'exclusive' else RING_C[name] + R) * page_bytes(name) * IO_LAYERS
+
+
 def units_per_page(name):
     """Read units per page-equivalent: A16's 16 (64 tokens x 4 KV heads / 16-token, 1-head units), else 1."""
     return round(1 / m_pages(name, 1))
@@ -1126,9 +1132,12 @@ def verdict_113(rows, ring, io=None):
                 b: _median(v) if (v := [q[i][k] for i in idx if q[i] is not None and longctx.long_bin(rows[i]['window_end'])
                                         == b]) else None for b in ('decision', 'context')}
         rq = [q[i]['ram'] for i in dec if q[i] is not None and q[i]['ram'] is not None] if q else []
-        t['ram_cache'] = {R: dict(C=RING_C[a] + R, ram_bytes=R * page_bytes(a) * IO_LAYERS,
-                                  misses_median=_median([x[R]['misses'] for x in rq]),
-                                  io_p95_median=_median([x[R]['p95'] for x in rq])) for R in RAM_R} if rq else None
+        t['ram_cache'] = {R: dict(C=RING_C[a] + R, misses_median=_median([x[R]['misses'] for x in rq]),
+                                  io_p95_median=_median([x[R]['p95'] for x in rq]),
+                                  **{form: dict(ram_bytes=ram_cache_bytes(a, R, form), mem_total_nvme=max(
+                                      rows[i]['mem_total_nvme'][a] + ram_cache_bytes(a, R, form)
+                                      / (KV_BYTES_BF16_PER_TOKEN * rows[i]['window_end']) for i in dec))
+                                     for form in ('exclusive', 'inclusive')}) for R in RAM_R} if rq else None
     out['table'] = table
     res = {}
     for a in (x for x in CANDIDATES_113 if x in have):
@@ -1224,15 +1233,19 @@ def _lines_113(v):
     lines.append("Amendment 3 (computed, never adopted): io B/token at 4 KiB sectors (Direct I/O; A16's 8,704-B unit reads "
                  "12,288 B); p95 / p99 of per layer-step I/O bytes, each question's over every (step >= 1, layer), median per "
                  'bin; RAM-cache sizing: a 48-Page VRAM ring + a RAM LRU of R Pages sends to NVMe the misses of one LRU of '
-                 '48 + R (an inclusive LRU, the stack property)')
+                 '48 + R (an inclusive LRU, the stack property), whether the RAM cache is exclusive (a victim cache of R Pages) '
+                 'or inclusive (48 + R Pages); mem_total max (decision bin) is the NVMe tier mem_total plus the RAM cache')
     lines.append(f"{'arm':<4} {'io B/token 4 KiB':>16} {'p95 dec':>11} {'p99 dec':>11} {'p95 ctx':>11} {'p99 ctx':>11}")
     for a, t in v['table'].items():
         p95, p99 = t['io_p95'] or {}, t['io_p99'] or {}
         lines.append(f"{a:<4} {f(t['io_bytes_per_token_4k'], '>16.0f')} {f(p95.get('decision'), '>11.0f')} "
                      f"{f(p99.get('decision'), '>11.0f')} {f(p95.get('context'), '>11.0f')} {f(p99.get('context'), '>11.0f')}")
         for R, c in (t['ram_cache'] or {}).items():
-            lines.append(f"     R = {R} (C = {c['C']}): RAM {c['ram_bytes'] / 2 ** 20:.1f} MiB, NVMe misses (dec) "
-                         f"{c['misses_median']:.2f}, p95 {c['io_p95_median']:.0f} B")
+            ex, inc = c['exclusive'], c['inclusive']
+            lines.append(f"     R = {R} (C = {c['C']}): NVMe misses (dec) {c['misses_median']:.2f}, p95 "
+                         f"{c['io_p95_median']:.0f} B; exclusive (victim) {R} Pages RAM {ex['ram_bytes'] / 2 ** 20:.1f} MiB, "
+                         f"NVMe-tier mem_total max {ex['mem_total_nvme']:.4f}; inclusive {c['C']} Pages RAM "
+                         f"{inc['ram_bytes'] / 2 ** 20:.1f} MiB, mem_total max {inc['mem_total_nvme']:.4f}")
     if 'noise_floor' in v:
         nf = v['noise_floor']
         lines.append(f"noise floor: median KL(E1b) / median KL(A12) {nf['ratio']:.3f}{'; tripped' if nf['tripped'] else ''} "
