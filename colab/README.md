@@ -866,6 +866,8 @@ non-refined rows masked, is exact there.
 - #135: E2 (q8_0) and E3 (q4_0, the sink and the tail too) are the plain dense arms. E2 is L's and LR's bar; E3 gives the
   same-row ratio A16 / E3 (`standard_135` and the readout's table). Each arm's top-1 flip rate per question is in
   `flip_rate`. E3 and the flip rate are reported only.
+- StrataFlux's KL convention (App. A): per question, KL over the bf16 reference's top 1,024 tokens plus one "other"
+  bucket (`kl_top1024`, `ablation.kl_topk`). Reported only, never gated.
 - Both #131 stages carry `EXPECT_COMMIT`, empty in the repo, and refuse an unpinned plan (`expect_commit`).
 - Pin the plan to the commit you pack. A squash merge changes the SHA, so pin the HEAD of the checkout that was packed.
 

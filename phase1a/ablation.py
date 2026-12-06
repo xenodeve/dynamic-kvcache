@@ -223,6 +223,7 @@ NEW_131 = ('A16L', 'A16R', 'A16LR')
 ARMS_131 = ('E2', 'E3', 'E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')
 RING_C_131 = dict(A16=64, A16L=64, A16R=64, A16LR=64)
 PLAN_ARMS_131 = ARMS_131                       # #135: the plan runs exactly the arms the readout requires
+TOPK_SF = 1024                                 # StrataFlux App. A: KL over the reference's top 1,024 plus 'other'
 UNIT_ARMS_131 = ('A16', 'A16L', 'A16R', 'A16LR')
 LOSSES_131 = 10
 ROWS_131 = 15
@@ -827,7 +828,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share, churn, sels, lates, s2s, units, flips = {}, True, None, {}, {}, {}, {}, {}, {}
+    kl, partition, share, churn, sels, lates, s2s, units, flips, top1024 = {}, True, None, {}, {}, {}, {}, {}, {}, {}
     for name in names:
         arm, attention = _arm(name)
         if not log_133 and attention is AblationAttention:
@@ -845,6 +846,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         finite[name], n_steps[name] = bool(torch.isfinite(r.logits).all()), r.logits.shape[0]
         kl[name], flip, s2 = _kl_flip_s2(lp1, r.logits)
         flips[name] = float(flip.float().mean())          # #135: the top-1 flip rate, reported only
+        top1024[name] = float(kl_topk(lp1, r.logits).double().mean())   # StrataFlux's KL convention, reported only
         if log_133:                               # #133 Step 1: S2 per step, every arm; S1 and the ranks, every unit arm
             s2s[name] = s2.numpy().astype(np.float32)
             if hasattr(r, 's1'):
@@ -881,6 +883,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw, c=c)) for n, c in rc.items()},
                    ring_c=rc, **({'late': late} if late else {}),
                    flip_rate={n: flips.get(n, math.nan) for n in names},
+                   kl_top1024={n: top1024.get(n, math.nan) for n in names},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -1183,9 +1186,10 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
     else:
         rep['verdict'] = verdict(rows, ran, cache, untrusted)
-    if all('flip_rate' in r for r in rows):        # #135: every arm's top-1 flip rate per question, reported only
-        rep['flip_rate'] = {a: dict(per_question={r['id']: r['flip_rate'][a] for r in rows},
-                                    median=_median([r['flip_rate'][a] for r in rows])) for a in ran}
+    for k in ('flip_rate', 'kl_top1024'):      # #135's top-1 flip rate, StrataFlux's top-1,024 KL: per question, reported only
+        if all(k in r for r in rows):
+            rep[k] = {a: dict(per_question={r['id']: r[k][a] for r in rows}, median=_median([r[k][a] for r in rows]))
+                      for a in ran}
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
@@ -1459,6 +1463,24 @@ def verdict_121(rows, ring, io=None):
     return out
 
 
+def kl_topk(lp_ref, logits, k=TOPK_SF, chunk=64):
+    """Per step, StrataFlux's truncated KL (App. A), reported only: the reference's top k tokens by lp_ref (log-probs) and one
+    "other" bucket holding the rest of each distribution's mass, KL(p_ref || p_arm) over those k + 1 outcomes, in fp64. It
+    is never above the full KL (bucketing loses information). Returns a CPU float32 tensor [steps]."""
+    out = []
+    for i in range(0, logits.shape[0], chunk):
+        lr = torch.log_softmax(lp_ref[i:i + chunk].double(), -1)   # renormalised: a bf16/fp32 lp_ref sums to 1 only roughly,
+        lp = torch.log_softmax(logits[i:i + chunk].double(), -1)   # and the gap would land in 'other'
+        idx = torch.topk(lr, min(k, lr.shape[-1]), -1).indices
+        a, b = lr.gather(-1, idx), lp.gather(-1, idx)
+        pa, pb = a.exp(), b.exp()
+        oa = (1 - pa.sum(-1)).clamp_min(0)
+        ob = (1 - pb.sum(-1)).clamp_min(1e-300)
+        other = torch.where(oa > 0, oa * (oa.clamp_min(1e-300).log() - ob.log()), torch.zeros_like(oa))
+        out.append(((pa * (a - b)).sum(-1) + other).float().cpu())
+    return torch.cat(out)
+
+
 def verdict_131(rows, ring, io=None):
     """#131's reading rule (registered on the issue before any run), on #113's 15 dev rows (DEV_ROWS_131). Refuses another
     row, a row without one of ARMS_131, and A16 or a variant at a ring C other than RING_C_131's 64.
@@ -1509,6 +1531,8 @@ def verdict_131(rows, ring, io=None):
                  ratio_a16_median=_ratio_med(rows, a, 'A16'),
                  flip_rate_median=(_median([r['flip_rate'][a] for r in rows]) if all('flip_rate' in r for r in rows)
                                    else None),
+                 kl_top1024_median=(_median([r['kl_top1024'][a] for r in rows]) if all('kl_top1024' in r for r in rows)
+                                    else None),
                  vram_max=max(r['vram_frac_ring'][a] if a in r['vram_frac_ring'] else r['vram_frac'][a] for r in rows),
                  mem_total_max=max(r['mem_total'][a] for r in rows),
                  mem_total_nvme_max=max(r['mem_total_nvme'][a] for r in rows),
@@ -2025,6 +2049,8 @@ def table(rep):
         std = [f"#135 (reported, not a #131 gate): {a} median KL / E2 {_fmt(v['ratio_e2_median'])}, KL / E3 "
                f"{_fmt(v['ratio_e3_median'])}" for a, v in rep['standard_135'].items()]
         std += [f"#135 top-1 flip rate, median over rows: {a} {v['median']:.4f}" for a, v in rep.get('flip_rate', {}).items()]
+        std += [f"StrataFlux top-1024 + other KL (reported, not gated), median over rows: {a} {v['median']:.4g}"
+                for a, v in rep.get('kl_top1024', {}).items()]
         return '\n'.join(_lines_131(rep['verdict_131']) + std + ['', 'the general per-arm tables (context, not #131 gates):']
                          + lines)
     if 'verdict_108' in rep:                            # #108's rows: its verdict in place of #103's and #105's
