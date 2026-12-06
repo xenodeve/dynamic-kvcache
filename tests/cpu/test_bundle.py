@@ -157,7 +157,7 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
 # allocator slack room); LONGBENCH makes setup assert LongBench v2; ARMS is read by the two ablation-long stages only
 LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='stage', LONGBENCH='1', ARMS='E3S,E1b,A12')
 ARMS_121 = 'E2,E2S,E1b,E3S,A12,A16,A20'
-ARMS_131 = 'E2S,E3S,A16,A16L,A16R,A16LR'
+ARMS_131 = 'E2,E3,E2S,E3S,A16,A16L,A16R,A16LR'   # #135: E2 and E3, reported only
 
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
@@ -1372,8 +1372,8 @@ def test_setup_asserts_longbench_only_when_the_plan_sets_it():
     ('plan-long-gen-72-ho.json', dict(preflight=5, setup=60, **{'gen-long-72-ho': 165}), 240, 52.4),
     ('plan-long-121.json', dict(preflight=5, setup=60, **{'census-long-ho': 5, 'ablation-121-smoke': 15,
                                                           'ablation-121': 145}), 240, 52.4),
-    ('plan-long-131.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-131-smoke': 15,
-                                                          'ablation-131': 145}), 240, 52.4)])
+    ('plan-long-131.json', dict(preflight=5, setup=50, **{'census-long': 5, 'ablation-131-smoke': 15,   # #135
+                                                          'ablation-131': 155}), 240, 52.4)])
 def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes, cu):
     plan = _plan(name)
     assert {s['name']: s['budget_min'] for s in plan['stages']} == budgets
@@ -1628,8 +1628,8 @@ def test_the_131_stages_replay_113s_15_dev_rows_at_c_64_into_their_own_folders()
 def test_the_131_plan_runs_the_registered_arms_from_113s_census_pack(tmp_path):
     from phase1a import ablation
     arms_ = _plan('plan-long-131.json')['stages'][0]['env']['ARMS'].split(',')
-    assert ablation._arms(','.join(arms_)) == tuple(a for a in ablation.ORDER if a in ablation.ARMS_131)
-    assert set(arms_) == set(ablation.ARMS_131)
+    assert ablation._arms(','.join(arms_)) == tuple(a for a in ablation.ORDER if a in ablation.PLAN_ARMS_131)
+    assert set(arms_) == set(ablation.PLAN_ARMS_131) == set(ablation.ARMS_131) | {'E2', 'E3'}
     t113 = _pulled(tmp_path / 'run-t1131d', 'preflight.tar.gz', 'setup.tar.gz', 'census-long.tar.gz',
                    'ablation-113-smoke.tar.gz', 'ablation-113.tar.gz')
     plan = _plan('plan-long-131.json')

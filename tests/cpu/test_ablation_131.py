@@ -397,3 +397,36 @@ def test_run_and_the_report_on_the_tiny_model_read_131s_rows_from_their_npz(tiny
     assert v['n'] == 1 and '15' in v['note'] and v['table']['A16L']['misses_median'] is not None
     assert v['table']['A16L']['io_bytes_per_token'] is not None and v['table']['A16L']['late']['steps_median'] > 0
     assert (tmp_path / 'rep' / 'report.json').exists() and '#131 readout' in ablation.table(rep)
+
+
+# --- #135: the plain dense E2 and E3 beside #131's arms, and every arm's top-1 flip rate (reported, never gated) --------------
+
+def test_the_verdict_is_identical_with_e2_and_e3_present_and_they_are_reported():
+    base = _rows({'A16L': _split(10, 1.10)})
+    more = _rows({'A16L': _split(10, 1.10), 'E2': lambda i: 0.8, 'E3': lambda i: 3.0}, arms_=ARMS + ('E2', 'E3'))
+    ring = {a: [1.0] * 15 for a in schema.RING_ARMS if a in base[0]['kl_mean']}
+    assert ablation.verdict_131(more, ring) == ablation.verdict_131(base, ring)
+    rep = ablation.build_report(more, {}, None, ring)
+    assert rep['verdict_131'] == ablation.verdict_131(base, ring)
+    std = rep['standard_135']
+    assert std['A16']['ratio_e2_median'] == pytest.approx(1 / 0.8) and std['A16']['ratio_e3_median'] == pytest.approx(1 / 3)
+    assert std['A16L']['ratio_e2_median'] == pytest.approx(np.median([x / 0.8 for x in [1.10] * 10 + [0.9] * 5]))
+    assert set(std) == set(ablation.UNIT_ARMS_131)
+    assert '#135' in ablation.table(rep)
+
+
+def test_the_flip_rate_is_recorded_per_arm_and_reported_per_question(tiny):
+    model, tokens, _ = tiny
+    s, arr = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                   small=RUN_SMALL, names=('E2', 'E3', 'A16'), ring_c=dict(A16=3))
+    assert set(s['flip_rate']) == {'E2', 'E3', 'A16'} and all(0 <= v <= 1 for v in s['flip_rate'].values())
+    rows = _rows({'A16L': _split(10, 1.10)})
+    for i, r in enumerate(rows):
+        r['flip_rate'] = {a: i / 100 for a in r['kl_mean']}
+        schema.validate_ablation(r)
+    rep = ablation.build_report(rows, {}, None, {a: [1.0] * 15 for a in schema.RING_ARMS if a in rows[0]['kl_mean']})
+    fr = rep['flip_rate']
+    assert set(fr) == set(ARMS) and fr['A16']['per_question'][rows[3]['id']] == pytest.approx(0.03)
+    assert fr['A16']['median'] == pytest.approx(0.07)
+    with pytest.raises(ValueError, match='flip_rate'):
+        schema.validate_ablation({**rows[0], 'flip_rate': {'A16': 0.1}})
