@@ -159,7 +159,7 @@
    "name": "ruler-137",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ruler-137",
    "out": "/content/dkv-out/ruler-137",
-   "budget_min": 205,
+   "budget_min": 195,
    "env": {
     "CARD": "A100",
     "BATCH": "6",

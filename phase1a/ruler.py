@@ -19,7 +19,8 @@ any row ran:
 - an item is right (✓) when every reference is in the answer (string_match_all = 1, Amendment 2); accuracy is the mean
   string_match_all x 100, RULER's own number.
 - the smoke uses rows 300-303 (Amendment 2: neither pilot nor main, no score written; main N <= 300) and logs whether E1
-  emits EOS; the main run stops before any row when the smoke's seconds project it past --budget-min (190, Amendment 2).
+  emits EOS; the main run stops before any row when the smoke's seconds project it past --budget-min (Amendment 2's
+  190, set to 180 in PR #144's review so the plan keeps a 10 min margin).
 """
 import argparse
 import json
@@ -347,6 +348,15 @@ def run_pilot(model, tokenizer, out, *, rows_of, eos, layout=LAYOUT, k=K, item=r
     return s
 
 
+def read_inputs(smoke_dir, pilot_dir):
+    """The main run's inputs, (smoke.json, pilot.json), each refused with a clear message when missing (a resumed session
+    whose packs did not restore)."""
+    f = Path(smoke_dir) / 'smoke.json'
+    if not f.exists():
+        raise SystemExit(f'{f} is missing: the main run projects its time from the smoke (ruler-137-smoke\'s pack)')
+    return json.loads(f.read_text(encoding='utf-8')), _read_pilot(pilot_dir)
+
+
 def _read_pilot(pilot_dir):
     f = Path(pilot_dir) / 'pilot.json'
     if not f.exists():
@@ -400,7 +410,8 @@ def verdict_137(pilot_items, main_items, n):
     run with fewer than n x kept x lengths complete items is partial, never a pass."""
     ps = pilot_summary(pilot_items)
     kept = ps['kept']
-    items = [r for r in main_items if r['task'] in kept and all('correct' in r['arms'].get(a, {}) for a in ARMS_137)]
+    items = [r for r in main_items if r['task'] in kept and r['index'] < n    # PR #144 review: no stale rows of a larger N
+             and all('correct' in r['arms'].get(a, {}) for a in ARMS_137)]
     want = n * len(kept) * len(SETS)
     ok = [{a: r['arms'][a]['correct'] for a in ARMS_137} for r in items]
     loss = sum(x['E2'] and not x['A16'] for x in ok) - sum(x['A16'] and not x['E2'] for x in ok)
@@ -427,7 +438,8 @@ def verdict_137(pilot_items, main_items, n):
     discordant = [dict(set=r['set'], task=r['task'], index=r['index'], **x) for r, x in zip(items, ok, strict=True)
                   if len(set(x.values())) > 1]
     capped = {a: sum(r['arms'][a]['capped'] for r in items) for a in ARMS_137}
-    return dict(n=n, kept=kept, dropped=ps['dropped'], fast_cut=ps['fast_cut'], r=ps['r'], gap3=ps['gap3'],
+    return dict(n=n, kept=kept, dropped=ps['dropped'], e1_longest=ps['e1_longest'], fast_cut=ps['fast_cut'], r=ps['r'],
+                gap3=ps['gap3'],
                 n_pilot=ps['n_pilot'], max_new_main=ps['max_new_main'], n_main=len(ok), want=want, partial=partial,
                 accuracy={a: acc(items, a) for a in ARMS_137}, h1=h1, h2=h2, outcome=outcome, table=table,
                 e1_vs_e2=dict(e1_only=sum(x['E1'] and not x['E2'] for x in ok), e2_only=sum(x['E2'] and not x['E1'] for x in ok)),
@@ -456,7 +468,8 @@ def lines_137(v):
         out.append(f'{lab}: measured {mm[0]:,}-{mm[1]:,} tokens (Qwen3.5 tokenizer)' if mm else f'{lab}: no rows read')
     out.append(f"deviation: {v['deviation']}")
     out.append(f"pilot: kept {v['kept']}; dropped {v['dropped'] or 'none'}; fast cut (E1 right of 4) {v['fast_cut']}; "
-               f"main max_new {v['max_new_main']}")
+               f"E1's longest pilot answer {v['e1_longest']} tokens to its first newline (over every pilot row, the dropped "
+               f"tasks' too: the larger cap, the safe side) -> main max_new {v['max_new_main']}")
     out.append(f"reported, not gated: E1 vs E2 on the main items: E1 only right {v['e1_vs_e2']['e1_only']}, E2 only right "
                f"{v['e1_vs_e2']['e2_only']}; answers stopped at max_new {v['capped']}")
     out.append(f"{'set/task':<24} " + ' '.join(f'{x:>13}' for x in ARMS_137))
@@ -530,8 +543,8 @@ def main(argv=None):
         elif args.cmd == 'pilot':
             run_pilot(model, tokenizer, args.out, **kw)
         else:
-            smoke = json.loads((Path(args.smoke) / 'smoke.json').read_text(encoding='utf-8'))
-            check_budget(smoke, _read_pilot(args.pilot), args.n, budget_min=args.budget_min)
+            smoke, pilot = read_inputs(args.smoke, args.pilot)
+            check_budget(smoke, pilot, args.n, budget_min=args.budget_min)
             run_main(model, tokenizer, args.out, args.pilot, n=args.n, **kw)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)

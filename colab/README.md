@@ -986,7 +986,10 @@ Amendment 1's addendum. The harness is
     longest pilot answer up to its first newline)) (Amendment 2).
   - A capped pilot answer is re-run once at 4x. It is then scored like any other.
 - `ruler-137`: the main run over the kept tasks, round-robin over row x length x task, resumable.
-  - It stops (exit 3) if the smoke's seconds project it past 190 min at the pilot's `max_new` (Amendment 2).
+  - It needs the smoke's and the pilot's packs. A missing `smoke.json` or `pilot.json` stops it with a message.
+  - It stops (exit 3) if the smoke's seconds project it past 180 min at the pilot's `max_new` (Amendment 2's 190, lowered
+    in PR #144's review so the plan keeps a 10 min margin).
+  - `verdict_137` reads only main rows below N; rows left by a run at a larger N are ignored.
   - Then `verdict_137` runs:
     - H1: `loss` <= max(2, ceil(N_main r / 2)).
     - H2: net win over E3 > 0 when gap3 >= 2, else >= 0.
@@ -994,7 +997,7 @@ Amendment 1's addendum. The harness is
 
 **The plans** (A100 80 GB only, `MIN_MIB` 70000, both pinned):
 - `plan-ruler-137-pilot.json`: smoke and pilot, 115 min.
-- `plan-ruler-137.json`: the main run and its report, 240 min.
+- `plan-ruler-137.json`: the main run and its report, 230 min.
 
 Between the two, record the pilot's drops, r, gap3 and `max_new` on #137.
 

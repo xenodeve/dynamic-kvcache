@@ -543,15 +543,16 @@ ruler-137-pilot)   # #137: the pilot, rows 400-403, E1 / E2 / E3 only: E1 first 
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all four arms, round-robin, resumable; it stops
-  # (exit 3) when the smoke's seconds project it past --budget-min 190 (Amendment 2) at the pilot's max_new; then
+  # (exit 3) when the smoke's seconds project it past --budget-min 180 (Amendment 2's 190, lowered in PR #144's review
+  # for the plan's 10 min margin) at the pilot's max_new; then
   # verdict_137 (CPU)
   expect_commit
   N=${N:?the plan sets N}
-  need setup ruler-137-pilot; restored; rm -f $O/ruler-137.ok; vram_on
+  need setup ruler-137-smoke ruler-137-pilot; restored; rm -f $O/ruler-137.ok; vram_on
   kernels_rec
   commit_once
   run $O/ruler.log $RULER_CLI main --model "$(model)" --out $O/ruler --pilot $OUT/ruler-137-pilot/ruler \
-    --smoke $OUT/ruler-137-smoke/ruler --n $N --budget-min 190 --card $CARD --commit $COMMIT
+    --smoke $OUT/ruler-137-smoke/ruler --n $N --budget-min 180 --card $CARD --commit $COMMIT
   run $O/report.log $RULER_CLI report --pilot $OUT/ruler-137-pilot/ruler --main $O/ruler --out $O/report --n $N
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
