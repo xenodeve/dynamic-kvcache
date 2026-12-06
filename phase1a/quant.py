@@ -23,6 +23,9 @@ BITS = {'q8_0': (QK * 8 + 16) / QK, 'q4_0': (QK * 4 + 16) / QK, 'q2g64': _asym_b
 # #113: A17's V-only Hadamard shadow (k3v3h) and A18's clipped-K shadow (k3v3c) keep k3v3's layout, so its bits; A20's
 # residual is 5 bits per value with no scale of its own (it is derived from the shadow's step)
 BITS.update(k3v3h=BITS['k3v3'], k3v3c=BITS['k3v3'])
+# #132: KVarN 2/2 and 3/3 as registered (App. D: two FP8 scales and one FP16 zero-point per 128 values, 2 + 32 / 128);
+# the release's fp16 layout is phase1a.kvarn.meta_bits
+BITS.update(kvarn22=2.25, kvarn33=3.25)
 RES_BITS = 5
 
 

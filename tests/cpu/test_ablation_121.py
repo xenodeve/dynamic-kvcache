@@ -31,7 +31,7 @@ def _row(ws, we, qid='7', half='dev'):
 # --- E2S: E2 as E3S is to E3 ------------------------------------------------------------------------------------------------
 
 def test_e2s_is_e3s_with_a_q8_0_shadow_at_m_0():
-    assert schema.ABLATION_ARMS[-4] == 'E2S' and ablation.ORDER == schema.ABLATION_ARMS
+    assert schema.ABLATION_ARMS[-8] == 'E2S' and ablation.ORDER == schema.ABLATION_ARMS
     e3s = ablation.ABL['E3S']
     assert ablation.ABL['E2S'] == ablation.AblArm('E2S', e3s.cold, shadow='q8_0') and e3s.shadow == 'q4_0'
     assert ablation.budget('E2S', 125_000, W_RECENT) == ablation.budget('E3S', 125_000, W_RECENT) == 0

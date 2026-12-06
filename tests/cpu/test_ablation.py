@@ -331,7 +331,8 @@ def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
                                                       'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105
                                                       'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113
                                                       'E2S',                                            # #121
-                                                      'A16L', 'A16R', 'A16LR')                          # #131
+                                                      'A16L', 'A16R', 'A16LR',                          # #131
+                                                      'SF22', 'SF33', 'SF22-B', 'SFA16')                # #132
     assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
@@ -809,7 +810,8 @@ def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
 def test_a7_and_a8_record_churn_and_e3s_does_not():
     assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0
                                  'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113
-                                 'A16L', 'A16R', 'A16LR')                                                      # #131
+                                 'A16L', 'A16R', 'A16LR',                                                      # #131
+                                 'SFA16')                                                                      # #132
 
 
 @pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])
@@ -1372,9 +1374,10 @@ def test_the_105_arms_are_a6s_design_with_their_shadow_and_a_q8_0_refine():
         a = ablation.ABL[name]
         assert (a.cold, a.select, a.shadow, a.refine, a.kv) == ('shadow', 'mix', sh, 'q8_0', 'bf16'), name
         assert ablation.budget(name, 37_236, W_RECENT) == 32
-    assert all(a.refine == 'bf16' for n, a in ablation.ABL.items() if n not in want and n not in ablation.RING_C)   # #113
+    assert all(a.refine == 'bf16' for n, a in ablation.ABL.items()                                     # #113; #132's nest4
+               if n not in want and n not in ablation.RING_C and n not in ablation.NEW_132)
     assert ablation._arm('E1b') == (arms.ARMS['E1'], arms.ArmAttention)          # E1's own arm and path
-    assert schema.ABLATION_ARMS[-17:-11] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')                   # #113 follows
+    assert schema.ABLATION_ARMS[-21:-15] == ('E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')                   # #113 follows
     assert set(Q8_ARMS) <= set(schema.CHURN_ARMS) and 'E1b' not in schema.CHURN_ARMS
     assert ablation._arms('E3,E3S,E1b,A6q,A11,A12,A13,A14') == ('E3', 'E3S', 'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14')
 

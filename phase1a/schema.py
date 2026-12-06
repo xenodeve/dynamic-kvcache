@@ -46,7 +46,8 @@ ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', '
                  'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105: E1 recomputed (the noise floor), the q8_0-refine arms
                  'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: the q8_0 floor, A12's refinements and A20
                  'E2S',                     # #121: E2 with the sink and the tail bf16, as E3S is to E3 (the A-arms' floor)
-                 'A16L', 'A16R', 'A16LR')   # #131: A16 with the late refine, with A20's residual, and both
+                 'A16L', 'A16R', 'A16LR',   # #131: A16 with the late refine, with A20's residual, and both
+                 'SF22', 'SF33', 'SF22-B', 'SFA16')   # #132: StrataFlux's KVarN shadow and nested refine
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
@@ -106,13 +107,15 @@ def validate_replay(rec):
 
 
 CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0, whose churn is recorded
-              'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20', 'A16L', 'A16R', 'A16LR')
+              'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20', 'A16L', 'A16R', 'A16LR',
+              'SFA16')   # #132: SF22, SF33 and SF22-B fetch every step (no ring), so no churn is recorded
 SEL_ARMS = ('A6', 'A7', 'A9', 'A10',   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
             'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
 CACHE_C = (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #103 (#105: 48, 96; #108: 160, 192, 224): the VRAM page
                                                      # cache capacities simulated, pages per layer
 RING_ARMS = ('A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: each logged (sel_<arm>) and read at its own ring
-             'A16L', 'A16R', 'A16LR')                          # #131
+             'A16L', 'A16R', 'A16LR',                          # #131
+             'SFA16')                                          # #132
 LATE_ARMS = ('A16L', 'A16LR')   # #131: the late-refine arms, each with its per-question late summary (`late`)
 LATE_KEYS = ('steps', 'units_mean', 'kl_late', 'kl_all', 'mass_median', 'mass_p99',
              'units_mean_1', 'mass_median_1', 'mass_p99_1')   # _1: from step 1, the cold step 0 left out

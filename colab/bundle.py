@@ -29,7 +29,8 @@ RESUMABLE = ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout',
              'gen-long-pilot', 'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke',   # #108
              'ablation-long', 'ablation-113-smoke', 'ablation-113',   # #113, named apart from #108's
              'gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho', 'ablation-121-smoke',   # #121: held-out
-             'ablation-121', 'ablation-131-smoke', 'ablation-131')   # #131: dev rows, pinned as #121's
+             'ablation-121', 'ablation-131-smoke', 'ablation-131',   # #131: dev rows, pinned as #121's
+             'ablation-132-smoke', 'ablation-132')                   # #132: StrataFlux's arms, the same rows, pinned
 MEM_FRACTION = 0.9                 # of the card's memory: allocator slack and activations (a stated margin, not measured)
 
 

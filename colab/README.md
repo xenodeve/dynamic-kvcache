@@ -892,3 +892,53 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
 - 15 rows take about 150 min. `ablation-131` has 155 min; setup has 50, since run-t1131d's took about 7.
 - The smoke prints each arm's `seconds=`; read it before the run.
 - A cut is a resume by row.
+
+## #132: StrataFlux's arms (KVarN shadow, nested +4/+4 refine) on #113's 15 dev rows
+
+**The arms** (`phase1a/ablation.py`, registered on #132 before any run; KVarN in `phase1a/kvarn.py`):
+- **SF22 / SF33:** a KVarN 2/2 or 3/3 shadow of the eligible tokens, tiled in 128-token groups from the arm's sink (the last
+  partial group from the overlapping tile of the last 128 tokens, `kvarn.decode_span`). The first 128 tokens stay bf16.
+  Each step selects 1/128 of the 2-token groups per KV head (fixed at the window end), scored by the max over the GQA
+  query heads of the softmax against the resident keys (Eq. 7, `unit_select(agg='max')`). The selected groups are attended
+  at the nested refine: each code's interval split into 16 sub-intervals, the refined value its middle (`refine='nest4'`).
+- **SF22-B:** SF22 at A16's budget, 2,048 tokens per KV head.
+- **SFA16** (Amendment 1): KVarN 3/3 with A16's sink 64, tail 1,024 and 16-token units per KV head, at ring C 64.
+- The replay never quantises a decoded token, so SF22, SF33 and SF22-B keep a bf16 tail of W_recent 640 (the 512 decode
+  steps plus one group), not StrataFlux's 128-token block. It is counted in their VRAM, as every arm's tail is.
+- **Memory** as registered: VRAM = (2.25 or 3.25 x eligible + 16 x bf16 tokens) / (16 T), with no staging term (SFA16 adds
+  its ring of 64 pages at 4 bits); RAM = 4 bits per eligible token. The release's fp16 metadata would be 0.3125 (K) and
+  0.25 (V) bits a value (`kvarn.meta_bits`), not counted.
+- **SF33:** KVarN at 3/3 has no published KVarN result (the paper and the release validate k4v2 and 2/2).
+
+**The readout** (`verdict_132`, in `ablation-132`'s report):
+- **Each SF arm passes** on median KL / E2 <= 1.5, VRAM max < 0.28125 and mem_total max <= 0.60 (RAM counted).
+- **SFA16's secondary target** stays on E2S: median KL / E2S <= 1.05, KL / A16 < 1, and A16 beating it on at most 5 rows.
+- Any pass: a speed slice next. None: the KL gap against A16 is recorded and A16 stays. Fewer than 15 rows is `partial`.
+- The table prints KL / E2, KL / E3, KL / E2S, KL / A16, the flip rate, VRAM only, `mem_total` on both tiers; the report
+  adds the top-1,024 KL per question (`kl_top1024`).
+
+**The plan** (`plan-long-132.json`, one A100 session): preflight, setup, census-long (restored), `ablation-132-smoke`,
+`ablation-132`. `ARMS=E2,E3,E2S,E3S,A16,SF22,SF33,SF22-B,SFA16`. Both #132 stages carry `EXPECT_COMMIT` and refuse an
+unpinned plan.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+C=$(git rev-parse HEAD)
+uv run python colab/bundle.py pin --plan colab/plan-long-132.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --local C:/Strata-exp/dkv-p1a/run-long-132-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-132-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-132-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# a session cut inside ablation-132: the same pinned plan again, its own pull added last (rows written are kept)
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-132-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-132-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-132-2.json
+```
+
+**A100 estimate** (run-t1131d per row: prefill 27-30 s, E1 31 s, E2 37 s, A16 81-85 s):
+- E2, E3, E2S and E3S at about 30-37 s each, A16 and the four SF arms at about A16's 85 s, the prefill and E1: about 650 s a
+  row; the KVarN encode (Sinkhorn per 128-token tile, once per arm and row) is not measured.
+- 15 rows take about 163 min. `ablation-132` has 165 min; setup has 40, since run-t1131d's took about 7.
+- The smoke prints each arm's `seconds=`; read it before the run. A cut is a resume by row.
