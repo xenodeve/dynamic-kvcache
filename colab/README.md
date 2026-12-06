@@ -1087,17 +1087,25 @@ python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-
 
 ## #147: A16R's held-out confirmation (#121's 18 held-out rows)
 
-**The rule** is registered on #147 before any run. A16R (A16 with A20's 5-bit residual in place of the q8_0 refine) was
-adopted on #113's dev rows (#131's rule R), so it is confirmed on held-out rows as A16 was on #121.
+**The rule** is registered on #147 before any run, and amended once before any run (Amendment 1). A16R (A16 with A20's
+5-bit residual in place of the q8_0 refine) was adopted on #113's dev rows (#131's rule R); #132 passed SFA16 (KVarN 3/3
+with the nested +4 refine at A16's units) on the same rows at the same KL. One held-out run decides between them.
 - Rows: #121's 18 held-out rows (`HELDOUT_ROWS_121`, the gate_ids of run-h1211c's held-out census), no other row.
-- Arms: E2, E3, E2S, A16 and A16R at ring C = 64, in one run, so A16 is re-measured under the same harness and build.
-- Confirmed when all three hold (`verdict_147`): median KL / E2 <= 1.5; median KL / A16 <= 1.10; A16 beats A16R on at
-  most 12 of 18 rows (#131's 10 of 15 at n = 18). Below 18 rows the readout is partial and the bars do not move.
+- Arms: E2, E3, E2S, A16, A16R and SFA16 at ring C = 64, in one run, so A16 is re-measured under the same harness and build.
+- Each candidate (A16R, SFA16) is confirmed on its own when all three hold against same-run A16 (`verdict_147`): median
+  KL / E2 <= 1.5; median KL / A16 <= 1.10; A16 beats it on at most 12 of 18 rows (#131's 10 of 15 at n = 18). Below 18
+  rows the readout is partial, the bars do not move and nothing is picked.
+- **The pick** (`pick_147`), among the confirmed candidates, by this order and not by held-out KL (KL ties sit inside
+  #132's run-to-run noise): 1. the lower mem_total with the refine store in RAM, scale metadata counted (`META_BITS_132`
+  for SFA16's KVarN fp16 scales; k3v3 already counts its own); 2. the lower raw refine bytes per token (the read units'
+  own bytes x reads, not 4 KiB sectors); 3. the lower VRAM, metadata counted. None confirmed: A16 stays the design point.
+  The readout prints the pick and each candidate's three order values.
 - Reported, not gated: KL / E3, KL / E2S, the top-1 flip, p99 KL, VRAM, mem_total with the refine store in RAM and on
-  NVMe, and I/O per token. The readout also states the dev-vs-held-out gap against #131's dev readout.
-- If it fails, A16 stays the design point.
-- **The fast cut** (`--fast-cut-147`): from 6 rows on, a median KL / A16 over 1.25 stops the run (exit 3, STOP written,
-  fail-closed). Pull, then root-cause.
+  NVMe, and I/O per token, raw beside the 4 KiB sector figure. The readout also states A16R's dev-vs-held-out gap against
+  #131's dev readout.
+- **The fast cut** (`--fast-cut-147`), per candidate: from 6 rows on, a median KL / A16 over 1.25 drops that candidate
+  (it stays dropped and is never picked). Both dropped stops the run (exit 3, STOP written, fail-closed). Pull, then
+  root-cause.
 
 **The held-out guard.** `--heldout-issue 147` replays #121's held-out census under #121's half rule (held-out only, never
 dev rows), and `check_registration` holds the census's gate_ids to `HELDOUT_ROWS_121` and every id read to those 18, before
@@ -1105,9 +1113,10 @@ any model loads. Generation and the census CLI still take #121's registration al
 
 **The stages** (pinned): `ablation-147-smoke` runs the prefill check, then E1 and the arms on the longest held-out row,
 printing each arm's `seconds=` and the peak. `ablation-147` runs the 18 rows, resumable, then the readout. The plan
-`plan-ablation-147.json` (A100 80 GB, `MIN_MIB` 70000, 185 min) restores #121's held-out packs: both generations (the
+`plan-ablation-147.json` (A100 80 GB, `MIN_MIB` 70000, 215 min) restores #121's held-out packs: both generations (the
 token files) and the census. It is pinned: `pin` writes the commit into every stage's `EXPECT_COMMIT`. Its `_comment`
-holds the budget estimate from #131's per-arm seconds: about 93 min for the 18 rows.
+holds the budget estimate from #131's per-arm seconds: about 93 min for the 18 rows, plus about 26 min for SFA16 (87 s a
+row, #132's smoke).
 
 ```sh
 uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle

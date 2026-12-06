@@ -574,8 +574,8 @@ diag-146)   # #146: the length diagnostics, offline, no gate: #113's 15 dev rows
     ${ARMS:+--arms "$ARMS"}
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-ablation-147-smoke)   # #147: A16R's held-out confirmation, registered before any run. The prefill check first, then E1
-  # and ARMS (E2, E3, E2S, A16, A16R) on the longest of #121's 18 held-out rows (the census's gate_ids, which
+ablation-147-smoke)   # #147: the held-out confirmation, registered before any run (as amended). The prefill check first,
+  # then E1 and ARMS (E2, E3, E2S, A16, A16R, SFA16) on the longest of #121's 18 held-out rows (the census's gate_ids, which
   # check_registration holds to HELDOUT_ROWS_121 before any model loads): its peak and each arm's
   # seconds. #121's held-out packs restored (census-long-ho and both generations); replayed under #147's registration, not
   # #121's: the census is #121's frozen read, so this stage is not held to its commit (it runs at its own pinned one)
@@ -584,18 +584,18 @@ ablation-147-smoke)   # #147: A16R's held-out confirmation, registered before an
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 147 \
-    --ring-c A16=64,A16R=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation --longest \
+    --ring-c A16=64,A16R=64,SFA16=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation --longest \
     ${ARMS:+--arms "$ARMS"} --prefill-check 16000
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 ablation-147)   # #147: the 18 held-out rows, resumable row by row, with the registered fast cut (--fast-cut-147: from 6 rows
-  # on, median KL / A16 over 1.25 stops, exit 3, fail-closed); then #147's readout (verdict_147)
+  # on, a median KL / A16 over 1.25 drops a candidate; both dropped stops, exit 3, fail-closed); then #147's readout
   expect_commit
   need ablation-147-smoke; restored; rm -f $O/ablation-147.ok; vram_on
   kernels_rec
   commit_once
   run $O/ablation.log $ABLATION --census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 147 \
-    --ring-c A16=64,A16R=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation --fast-cut-147 \
+    --ring-c A16=64,A16R=64,SFA16=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation --fast-cut-147 \
     ${ARMS:+--arms "$ARMS"}
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
