@@ -10,11 +10,15 @@ Each number carries its register: **measured**, **derived** (arithmetic on measu
 
 **Policy (developer, 2026-12-06): compare in the common convention first.** From #131 on, the **primary** comparison of every readout uses the conventions papers use:
 - plain q4_0 (E3) and plain q8_0 (E2) run on the same rows;
-- KL against bf16 and the top-1 flip rate;
-- KV VRAM as a fraction of bf16;
+- KL against bf16 (ours is over the full vocabulary, stricter than the truncated KL some papers use) and the top-1 flip rate;
+- KV VRAM as a fraction of bf16, in DKV's inclusive accounting (bf16 windows, ring and scales counted), against plain q4_0 at 0.28125;
 - later, task accuracy with free-running decode.
 
-The stricter comparisons (E3S, E2S, `mem_total` with RAM counted) become **secondary**. They are reported after the primary numbers, as the "harder bar".
+The stricter comparators (E3S, E2S) become **secondary**. They are reported after the primary numbers, as the "harder bar".
+
+**The primary bar is easier, and that is stated, not hidden.** E3 is about 3× easier to beat than E3S (#105), and E2 is easier than E2S (0.962). A gate that moves to E3 or E2 is **re-registered with its own threshold**, checked so that it does not land on a value already known. For example, A16 is already 1.045 against E2 on dev. A threshold is never carried over unchanged.
+
+**Total memory is not demoted.** `mem_total` ≤ 0.60 with RAM counted stays the developer's target and gate. VRAM-only is reported beside it for comparison with papers that count only GPU memory.
 
 Rules for runs that have not started are amended before they run. A gate is never relaxed after its data has been seen, so past readings keep their registered verdicts.
 
@@ -65,11 +69,15 @@ Measured unless marked; the hypotheses are replaced by same-row measurements fro
 
 **นโยบาย (ผู้พัฒนา, 2026-12-06): เทียบแบบที่ใช้กันทั่วไปก่อน** ตั้งแต่ #131 เป็นต้นไป การเปรียบเทียบ**หลัก**ของทุก readout ใช้แบบเดียวกับที่ paper ใช้:
 - q4_0 ล้วน (E3) และ q8_0 ล้วน (E2) รันบนแถวเดียวกัน
-- KL เทียบ bf16 และอัตราที่ top-1 เปลี่ยน
-- VRAM ของ KV เป็นสัดส่วนของ bf16
+- KL เทียบ bf16 (ของเราคิดบน vocab ทั้งหมด ซึ่งเข้มกว่า KL แบบตัด vocab ที่บาง paper ใช้) และอัตราที่ top-1 เปลี่ยน
+- VRAM ของ KV เป็นสัดส่วนของ bf16 ตามวิธีนับแบบรวมของ DKV (นับหน้าต่าง bf16, ring และ scale) เทียบกับ q4_0 ล้วนที่ 0.28125
 - ภายหลังเพิ่มความแม่นของงานแบบ decode เอง
 
-การเปรียบเทียบที่เข้มกว่า (E3S, E2S และ `mem_total` ที่นับ RAM) เป็นตัว**รอง** รายงานต่อจากตัวหลักในฐานะ "เกณฑ์ที่ยากกว่า"
+ตัวเทียบที่เข้มกว่า (E3S, E2S) เป็นตัว**รอง** รายงานต่อจากตัวหลักในฐานะ "เกณฑ์ที่ยากกว่า"
+
+**เกณฑ์หลักง่ายกว่า และต้องบอกไว้ตรงๆ ไม่ซ่อน** E3 ชนะง่ายกว่า E3S ราว 3 เท่า (#105) และ E2 ง่ายกว่า E2S (0.962) gate ที่ย้ายไปเทียบ E3 หรือ E2 ต้อง**ลงทะเบียนใหม่พร้อม threshold ของตัวเอง** และตรวจว่าไม่ได้ตั้งไว้ตรงกับค่าที่รู้อยู่แล้ว เช่น A16 เทียบ E2 บน dev ได้ 1.045 อยู่แล้ว ห้ามยก threshold เดิมมาใช้โดยไม่เปลี่ยน
+
+**memory รวมไม่ถูกลดเป็นตัวรอง** `mem_total` ≤ 0.60 ที่นับ RAM ยังเป็นเป้าและ gate ของผู้พัฒนา ส่วน VRAM อย่างเดียวรายงานคู่กันไว้เทียบกับ paper ที่นับแค่ memory บน GPU
 
 กฎของรอบที่ยังไม่ได้รันจะแก้ก่อนรัน gate จะไม่ถูกผ่อนหลังจากเห็นข้อมูลแล้ว ดังนั้นผลในอดีตคง verdict ตามที่ลงทะเบียนไว้
 
