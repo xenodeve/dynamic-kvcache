@@ -588,8 +588,8 @@ ablation-147-smoke)   # #147: the held-out confirmation, registered before any r
     ${ARMS:+--arms "$ARMS"} --prefill-check 16000
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-ablation-147)   # #147: the 18 held-out rows, resumable row by row, with the registered fast cut (--fast-cut-147: from 6 rows
-  # on, a median KL / A16 over 1.25 drops a candidate; both dropped stops, exit 3, fail-closed); then #147's readout
+ablation-147)   # #147: the 18 held-out rows, resumable row by row, with the registered fast cut (--fast-cut-147: once, after
+  # 6 rows in run order, a median KL / A16 over 1.25 drops a candidate; both dropped stops, exit 3, fail-closed); then #147's readout
   expect_commit
   need ablation-147-smoke; restored; rm -f $O/ablation-147.ok; vram_on
   kernels_rec

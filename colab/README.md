@@ -1103,9 +1103,10 @@ with the nested +4 refine at A16's units) on the same rows at the same KL. One h
 - Reported, not gated: KL / E3, KL / E2S, the top-1 flip, p99 KL, VRAM, mem_total with the refine store in RAM and on
   NVMe, and I/O per token, raw beside the 4 KiB sector figure. The readout also states A16R's dev-vs-held-out gap against
   #131's dev readout.
-- **The fast cut** (`--fast-cut-147`), per candidate: from 6 rows on, a median KL / A16 over 1.25 drops that candidate
-  (it stays dropped and is never picked). Both dropped stops the run (exit 3, STOP written, fail-closed). Pull, then
-  root-cause.
+- **The fast cut** (`--fast-cut-147`), per candidate, checked once: after the first 6 rows in run order (`HELDOUT_ROWS_121`'s
+  order, not the id order the summaries are read in), a median KL / A16 over 1.25 drops that candidate. A drop is
+  permanent and the candidate is never picked; later rows neither drop nor restore one. Both dropped stops the run (exit 3,
+  STOP written, fail-closed). Pull, then root-cause.
 
 **The held-out guard.** `--heldout-issue 147` replays #121's held-out census under #121's half rule (held-out only, never
 dev rows), and `check_registration` holds the census's gate_ids to `HELDOUT_ROWS_121` and every id read to those 18, before

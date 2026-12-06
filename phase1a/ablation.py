@@ -274,8 +274,8 @@ TURN_ID = 248045
 # (HELDOUT_ROWS_121), E2, E3, E2S, A16, A16R and SFA16 (Amendment 1) at ring C = 64 in one run. Each candidate
 # (CANDIDATES_147) is confirmed on its own when the median KL / E2 <= BAR_E2, the median KL / A16 <= RATIO_147 and A16 beats
 # it on at most LOSSES_147 rows (#131's 10 of 15 at n = 18); the bars do not move at another n. The design point is picked
-# among the confirmed by pick_147's order (not by held-out KL); none confirmed, A16 stays. Fast cut, per candidate: from
-# FAST_CUT_ROWS_147 rows on, a median KL / A16 over FAST_CUT_147 drops it; both dropped stops the run.
+# among the confirmed by pick_147's order (not by held-out KL); none confirmed, A16 stays. Fast cut, per candidate, checked
+# once after FAST_CUT_ROWS_147 rows in run order: a median KL / A16 over FAST_CUT_147 drops it; both dropped stops the run.
 ARMS_147 = ('E2', 'E3', 'E2S', 'A16', 'A16R', 'SFA16')
 RING_C_147 = dict(A16=64, A16R=64, SFA16=64)
 CANDIDATES_147 = ('A16R', 'SFA16')
@@ -1841,14 +1841,18 @@ def pick_147(confirmed, order):
 
 
 def fast_drops_147(rows):
-    """#147's fast cut, per candidate (as amended): a candidate whose median KL / A16 is over FAST_CUT_147 on the first k rows,
-    for any k from FAST_CUT_ROWS_147 on, is dropped (and stays dropped). {candidate: the reason, else None}."""
+    """#147's fast cut, per candidate (as amended): checked once, on the first FAST_CUT_ROWS_147 rows in run order
+    (HELDOUT_ROWS_121's, not the id order the summaries are read in); a candidate whose median KL / A16 there is over
+    FAST_CUT_147 is dropped for good. Fewer rows: none dropped. {candidate: the reason, else None}."""
+    first = sorted(rows, key=lambda r: HELDOUT_ROWS_121.index(r['id']))[:FAST_CUT_ROWS_147]
     out = {a: None for a in CANDIDATES_147}
-    for k in range(FAST_CUT_ROWS_147, len(rows) + 1):
-        for a in CANDIDATES_147:
-            x = _ratio_med(rows[:k], a, 'A16')
-            if out[a] is None and x is not None and x > FAST_CUT_147:
-                out[a] = f'#147 fast cut: {a} dropped, median KL / A16 {x:.3f} > {FAST_CUT_147} after {k} rows'
+    if len(first) < FAST_CUT_ROWS_147:
+        return out
+    for a in CANDIDATES_147:
+        x = _ratio_med(first, a, 'A16')
+        if x is not None and x > FAST_CUT_147:
+            out[a] = (f'#147 fast cut: {a} dropped, median KL / A16 {x:.3f} > {FAST_CUT_147} after {FAST_CUT_ROWS_147} '
+                      'rows (run order)')
     return out
 
 
@@ -2010,7 +2014,8 @@ def _lines_147(v):
               f"{r['ratio_e2_median'] - d['ratio_e2_median']:+.3f}, KL / A16 "
               f"{r['ratio_a16_median'] - d['ratio_a16_median']:+.3f}",
               'fast cut: ' + ('; '.join(x for x in v['fast_cut'].values() if x)
-                              or f'none dropped (median KL / A16 <= {FAST_CUT_147}, or under {FAST_CUT_ROWS_147} rows)'),
+                              or f'none dropped (median KL / A16 <= {FAST_CUT_147} on the first {FAST_CUT_ROWS_147} rows in '
+                                 f'run order, or under {FAST_CUT_ROWS_147} rows)'),
               'memory: mem max holds the refine store in RAM, nvme max on NVMe (ssd max its share); I/O per token from the '
               'ring misses, raw (the read units\' own bytes) and at 4 KiB sectors']
     lines += _table_lines(v['table'])
@@ -2605,9 +2610,9 @@ def parse_args(argv=None):
     a.add_argument('--truncate', type=int, metavar='N', help="#146: replay each row cut to N tokens (the sink and the last "
                    'N - sink up to the window end; truncate_input); default: the full row')
     a.add_argument('--log-146', action='store_true', help=f'#146: log wsh / cov / bias per step and layer for {DIAG_146}')
-    a.add_argument('--fast-cut-147', action='store_true', help=f'#147: stop (exit 3) once both candidates are dropped: from '
-                   f'{FAST_CUT_ROWS_147} rows on, a median KL / A16 over {FAST_CUT_147} drops one (fast_cut_147); with '
-                   '--heldout-issue 147 only')
+    a.add_argument('--fast-cut-147', action='store_true', help=f'#147: stop (exit 3) once both candidates are dropped: after '
+                   f'{FAST_CUT_ROWS_147} rows in run order, a median KL / A16 over {FAST_CUT_147} drops one (fast_cut_147); '
+                   'with --heldout-issue 147 only')
     args = a.parse_args(argv)
     if args.truncate is not None and args.truncate < 1:
         a.error(f'--truncate {args.truncate}: want a positive token count')
