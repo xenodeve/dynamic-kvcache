@@ -822,3 +822,73 @@ A12 66, A16 81-82, A20 66. E3S is about 36 s (run-labl1a: 190 s a decision row f
 - The estimates: gen-118-ho about 61 min (13 CU), gen-72-ho about 95 min (21 CU), plan-long-121 128-138 min (28-30 CU).
   The ablation fits one session with about 100 min of margin, so it is not split by bin. A cut is a resume by row.
 - The held-out rows are other questions: their lengths, and so the generation times, may differ from #108's dev rows.
+
+## #131 the late refine and the 5-bit residual on A16 (dev rows)
+
+Registered on #131 before any run. The rows are the 15 #113 dev rows that `ablation-113` finished
+(`ablation.DEV_ROWS_131`, run-t1131d), passed as `--ids` against the same census (`census-long`, restored from run-t1131d).
+A16 and its three variants run at ring C = 64, which is 1,024 units. The held-out half is never read.
+
+**The arms** (`phase1a/ablation.py`):
+- **A16L**: A16 with the late refine. A selected unit that is not in the layer's ring is attended from the k3v3 shadow on
+  that step. It then enters the ring and is attended at q8_0 from the next step on.
+  - The ring is an LRU of unit keys, updated as `cache_sim.lru_misses`, so the late counts are the LRU misses of the arm's
+    own selection log.
+  - Step 0's ring is empty, so every unit is late there. This is the issue's worst case: no prefetch.
+- **A16R**: A16 with A20's 5-bit residual (`quant.residual_refine`) in place of the q8_0 refine.
+  - A unit costs 5,120 B (8,192 B at 4 KiB).
+- **A16LR**: both.
+- **Comparators:** A16; E2 (plain q8_0) and E3 (plain q4_0) are primary; E2S and E3S are the secondary, harder bar.
+- **Logs per late arm:**
+  - `late_<arm>`: the late units, `[steps, layers]`.
+  - `late_mass_<arm>`: the final pass's attention weight on the late rows, per query head, `[steps, layers, heads]`.
+  - The summary's `late` holds the steps with a late unit, the KL on those steps and on all steps, and the late mass
+    median and p99. The units and the mass are also given from step 1 (`_1`), because step 0's ring is cold.
+
+**The readout** (`verdict_131`, in `ablation-131`'s report):
+- **L:** median KL / E2 (plain q8_0) <= 1.5, median KL / A16 <= 1.10, and A16 beating A16L on at most 10 of 15 rows.
+  The pre-run amendment (2026-12-06, `docs/measurement-strictness.md`) made E2 the bar; KL / E2S is the secondary bar,
+  reported in each rule and never gated.
+- **R:** the last two for A16R.
+- **LR:** read under L's rule only when L and R both pass.
+- The one-sided sign test of A16 beating each arm is reported, not gated. At another n the bars do not move.
+- The table prints KL / E2, KL / E3, KL / E2S, KL / A16, the median top-1 flip rate, VRAM only, `mem_total` on both
+  tiers, `ssd_frac`, the ring misses and the I/O per token.
+
+**Eq. 8** (`ablation.eq8`, CPU only): StrataFlux's correction equals the mixed dense softmax on the tiny model's rows and at
+logits far above 88. In fp32 the literal form subtracts the refined rows' shadow terms from Z_s. When the corrected normaliser
+falls to about fp32 epsilon × Z_s, only rounding is left. That happens when the refined rows held nearly all the shadow mass
+and the refine lowers their logits; the test case halves them, and the error is 3e5. The direct form, which sums the
+non-refined rows masked, is exact there.
+
+**The plan** (`plan-long-131.json`, one A100 session): preflight, setup, census-long (restored), `ablation-131-smoke`,
+`ablation-131`. `ARMS=E2,E3,E2S,E3S,A16,A16L,A16R,A16LR`.
+- #135: E2 (q8_0) and E3 (q4_0, the sink and the tail too) are the plain dense arms. E2 is L's and LR's bar; E3 gives the
+  same-row ratio A16 / E3 (`standard_135` and the readout's table). Each arm's top-1 flip rate per question is in
+  `flip_rate`. E3 and the flip rate are reported only.
+- StrataFlux's KL convention (App. A): per question, KL over the bf16 reference's top 1,024 tokens plus one "other"
+  bucket (`kl_top1024`, `ablation.kl_topk`). Reported only, never gated.
+- Both #131 stages carry `EXPECT_COMMIT`, empty in the repo, and refuse an unpinned plan (`expect_commit`).
+- Pin the plan to the commit you pack. A squash merge changes the SHA, so pin the HEAD of the checkout that was packed.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+C=$(git rev-parse HEAD)
+uv run python colab/bundle.py pin --plan colab/plan-long-131.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --local C:/Strata-exp/dkv-p1a/run-long-131-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-131-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# a session cut inside ablation-131: the same pinned plan again, its own pull added last (rows written are kept)
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-131-1 \
+  --local C:/Strata-exp/dkv-p1a/run-long-131-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-2.json
+```
+
+**A100 estimate** (#113's run-t1131d, measured per row: prefill 27 s, E1 31 s, E2 37 s, A16 81 s, A12 66 s):
+- 6 arms at about A16's 81 s, plus E2 and E3 at about 30-37 s each, the prefill and E1: about 610 s a row.
+- 15 rows take about 150 min. `ablation-131` has 155 min; setup has 50, since run-t1131d's took about 7.
+- The smoke prints each arm's `seconds=`; read it before the run.
+- A cut is a resume by row.

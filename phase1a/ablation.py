@@ -46,7 +46,8 @@ import json
 import math
 import sys
 import time
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -112,6 +113,8 @@ class AblArm:
     rank: str = 'mass'           # #113 A15: 'sv' ranks pages by sum of p x the token's V3 scale (sv_mass)
     unit: int | None = None      # #113 A16: the selection unit in tokens (a fetch unit of `unit` tokens), None: a page
     per_head: bool = False       # #113 A16: the units selected per KV head (pages.oracle with n_kv), else for every head
+    late: bool = False           # #131 A16L: a selected unit not in the ring is attended from the shadow on that step
+    ring: int | None = None      # #131: the late arm's ring C in page-equivalents (run_question sets the run's C)
 
 
 ABL = {a.name: a for a in (
@@ -126,7 +129,10 @@ ABL = {a.name: a for a in (
     # #113: each A12 plus one change (registered on the issue before any run)
     *(AblArm(n, 'shadow', select='mix', shadow=kw.pop('shadow', 'k3v3'), refine=kw.pop('refine', 'q8_0'), **kw)
       for n, kw in (('A15', dict(rank='sv')), ('A16', dict(unit=16, per_head=True)), ('A17', dict(shadow='k3v3h')),
-                    ('A18', dict(shadow='k3v3c')), ('A19', {}), ('A20', dict(refine='res5')))))}
+                    ('A18', dict(shadow='k3v3c')), ('A19', {}), ('A20', dict(refine='res5')))),
+    # #131: A16 with the late refine, with A20's 5-bit residual in place of the q8_0 refine, and both (registered)
+    *(AblArm(n, 'shadow', select='mix', shadow='k3v3', refine=r, unit=16, per_head=True, late=lt)
+      for n, r, lt in (('A16L', 'q8_0', True), ('A16R', 'res5', False), ('A16LR', 'res5', True))))}
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
@@ -151,7 +157,8 @@ REFINE_BITS = {'bf16': 16, 'q8_0': BITS['q8_0'], 'res5': RES_BITS}   # resident 
 DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (registered on the issue before any run)
 # #113: every ring arm's Delta-Page Ring Buffer at #108's design C = 48 pages, in page-equivalent bytes: A16's 768 units of
 # (1 KV head x 16 tokens) are 48 pages' bytes; A19 (M = 96) scales its ring x3. A20's ring holds r (5 bits) for its pages.
-RING_C = dict(A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48)
+RING_C = dict(A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48,
+              A16L=64, A16R=64, A16LR=64)     # #131: A16's three variants at its #121 C = 64 (1,024 units)
 # #121: the ring C per arm of the held-out run (registered on #121): A16 at C = 64 (1,024 units, equal bytes), A12 and A20 at
 # 48. A run records each ring arm's C in its rows (`ring_c`); every ring byte, VRAM, miss and I/O column reads the row's C.
 RING_C_121 = dict(A12=48, A16=64, A20=48)
@@ -207,6 +214,23 @@ TIE_KL = 1.05                                     # rule 4: within 5% of the bes
 ARMS_121 = ('E1b', 'E2', 'E2S', 'E3S', 'A12', 'A16', 'A20')
 ALPHA_121 = 0.05
 SECONDARY_NOTE = 'chosen on dev rows already seen'
+# #131's reading rules (registered on the issue before any run), on #113's 15 dev rows, A16 and its variants at C = 64:
+# L (A16L): median KL / E2 <= BAR_E2, median KL / A16 <= A20_RATIO, A16 beating it on at most LOSSES_131 rows; R (A16R):
+# the last two; LR (A16LR): read only when L and R both pass, under L's rule. The bars do not move at another n.
+# Pre-run amendment (developer, 2026-12-06, docs/measurement-strictness.md): the bar is plain q8_0 (E2), the common
+# convention; KL / E2S is the secondary bar, reported only. E3 (plain q4_0) and #135's columns are reported only.
+NEW_131 = ('A16L', 'A16R', 'A16LR')
+ARMS_131 = ('E2', 'E3', 'E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')
+RING_C_131 = dict(A16=64, A16L=64, A16R=64, A16LR=64)
+PLAN_ARMS_131 = ARMS_131                       # #135: the plan runs exactly the arms the readout requires
+TOPK_SF = 1024                                 # StrataFlux App. A: KL over the reference's top 1,024 plus 'other'
+UNIT_ARMS_131 = ('A16', 'A16L', 'A16R', 'A16LR')
+LOSSES_131 = 10
+ROWS_131 = 15
+DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e39821e116aacb1cee1', '66f2d224821e116aacb2bb8a',
+                '672494e5bb02136c067d7697', '66f2616e821e116aacb28e0c', '66f947abbb02136c067c4ea6', '6725d898bb02136c067d82d6',
+                '66f94f9ebb02136c067c4fde', '66ec3644821e116aacb1c312', '66eb873c5a08c7b9b35dd849', '66ec2df6821e116aacb1bb7b',
+                '66fcf36fbb02136c067c919e', '66efaf70821e116aacb234bd', '66f3d10b821e116aacb2f14f')   # run-t1131d's, census order
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -339,6 +363,38 @@ def unit_select(w, tok, unit, m, n_kv=None, per_head=True):
     if m % n_kv:
         raise ValueError(f'a unit budget of {m} is not divisible by the {n_kv} KV heads')
     return pages.oracle(mass, m // n_kv, n_kv)
+
+
+def eq8(q, k_s, v_s, rows, k_r, v_r, scaling, direct=False):
+    """#131: StrataFlux's Eq. 8, fp32. The shadow-only softmax (logits l_s over every row of k_s / v_s, the all-shadow mix)
+    corrected on each KV head's refined rows: their shadow terms leave the numerator and the normaliser and their refined
+    terms enter, o = (sum e^l_s v_s - sum_R e^l_s v_s + sum_R e^l_r v_r) / (Z_s - sum_R e^l_s + sum_R e^l_r), with one max
+    over the union of l_s and l_r. q [n_q, D]; k_s / v_s [n_kv, T, D]; rows [n_kv, R] distinct positions per head; k_r / v_r
+    [n_kv, R, D] their refined rows -> [n_q, D], arms._dense's grouping.
+    Algebraically one mixed dense softmax. In fp32 the subtraction leaves only rounding once the corrected normaliser falls
+    to about eps·Z_s: refined rows that held nearly all of the shadow's mass, their logits lowered by the refine (tests: x0.5
+    logits on rows holding > 0.999 of the mass, error 3e5).
+    `direct`: the non-refined rows' shadow terms summed directly (masked), not as Z_s less the refined rows': exact there,
+    but the shadow pass must then know the refined rows."""
+    n_q, d = q.shape
+    n_kv = k_s.shape[0]
+    qg = q.float().view(n_kv, n_q // n_kv, d)
+    v_s, v_r = v_s.float(), v_r.float()
+    ls = torch.einsum('grd,gtd->grt', qg, k_s.float()) * scaling
+    lr = torch.einsum('grd,gtd->grt', qg, k_r.float()) * scaling
+    lsr = ls.gather(2, rows[:, None, :].expand(-1, qg.shape[1], -1))
+    m = torch.maximum(ls.amax(-1, keepdim=True), lr.amax(-1, keepdim=True))
+    es, er, esr = (ls - m).exp(), (lr - m).exp(), (lsr - m).exp()
+    vsr = v_s.gather(1, rows[..., None].expand(-1, -1, d))
+    if direct:
+        keep = torch.ones(n_kv, k_s.shape[1], device=q.device).scatter(1, rows, 0.0)[:, None, :]
+        num = torch.einsum('grt,gtd->grd', es * keep, v_s) + torch.einsum('grt,gtd->grd', er, v_r)
+        z = (es * keep).sum(-1) + er.sum(-1)
+    else:
+        num = (torch.einsum('grt,gtd->grd', es, v_s) - torch.einsum('grt,gtd->grd', esr, vsr)
+               + torch.einsum('grt,gtd->grd', er, v_r))
+        z = es.sum(-1) - esr.sum(-1) + er.sum(-1)
+    return (num / z[..., None]).reshape(n_q, d)
 
 
 def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
@@ -519,9 +575,12 @@ def attend(q, ke, ve, scale, kc=None, vc=None, bias=None):
 
 class AblationAttention(arms.ArmAttention):
     """A1, A2, A4, A5, E3S, A6, A6b behind the seam; the parent's precompute, `_kv` and dense path are reused unchanged."""
+    LOG_133 = True                               # #133 Step 1: a unit arm's S1 and top 2x-budget units (read only)
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
+        if self.LOG_133 and getattr(arm, 'unit', None) and arm.per_head:
+            self.res.s1, self.res.rank_mass, self.res.rank_ids = {}, {}, {}
         self.k_pre, self.v_pre, self.sums, self.sh, self.ref, self.sv = pre.k_pre, pre.v, {}, {}, {}, {}
         if arm.refine == 'res5':                 # #113 A20: the shadow + its 5-bit residual, once, at the window start
             b_k, b_v = KIVI[arm.shadow]
@@ -544,6 +603,11 @@ class AblationAttention(arms.ArmAttention):
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
                 self.sh[ly] = shadow_kv(k.float(), v.float(), arm.shadow, self.P)
+        if getattr(arm, 'late', False):          # #131: the ring per layer, across the window's steps
+            if arm.ring is None:
+                raise ValueError(f'{arm.name}: a late-refine arm needs its ring C (run_question sets the run\'s)')
+            self.ring = {}
+            self.res.late, self.res.late_mass = {}, {}
 
     def _sparse(self, layer, q, k, v, scaling):
         T = k.shape[1]
@@ -589,10 +653,53 @@ class AblationAttention(arms.ArmAttention):
         mv = v.to(torch.float32, copy=True)
         mv[:, tok] = self.sh[layer][1].index_select(1, tok)
         idx = rows[..., None].expand(-1, -1, k.shape[-1])
-        rk, rv = self.ref[layer]
-        mk = mix.scatter(1, idx, rk.gather(1, idx))
-        mv = mv.scatter(1, idx, rv.gather(1, idx))
-        return arms._dense(q, mk, mv, scaling)[0]
+        rk, rv = (x.gather(1, idx) for x in self.ref[layer])
+        late = None
+        if self.arm.late:                        # #131 A16L: a late unit's rows stay the shadow's on this step
+            late = self._late(layer, (start // U) * n_kv + torch.arange(n_kv, device=dev)[:, None], keys, U)
+            lt = late.repeat_interleave(U, 1)[..., None]                     # [n_kv, units·U, 1], aligned with rows
+            rk, rv = torch.where(lt, mix.gather(1, idx), rk), torch.where(lt, mv.gather(1, idx), rv)
+        out, wf = arms._dense(q, mix.scatter(1, idx, rk), mv.scatter(1, idx, rv), scaling)
+        if hasattr(self.res, 's1'):              # #133: read from w and wf only; nothing above depends on it
+            self._log_133(layer, w, wf, tok, rows, U, n_kv, None if late is None else lt)
+        if late is not None:                     # the attended (final) weights on the late rows, per query head
+            on = wf.gather(2, rows[:, None, :].expand(-1, wf.shape[1], -1)) * lt[:, None, :, 0]
+            self.res.late_mass.setdefault(layer, []).append(on.sum(-1).flatten().tolist())
+        return out
+
+    def _log_133(self, layer, w, wf, tok, rows, U, n_kv, lt):
+        """#133 Step 1. S1 [n_q]: the final pass's mass on the eligible tokens not refined (a late unit's rows count as not
+        refined). The ranks: each KV head's top 2·(M / n_kv) units by the selection mass (unit_select's, w summed over the
+        head's query group), descending, ties to the lower unit (pages.top_m's order); masses and absolute unit ids
+        (token // U). Kept on the device, to the host once in unit_logs."""
+        grp = wf.shape[1]
+        refined = wf.gather(2, rows[:, None, :].expand(-1, grp, -1))
+        if lt is not None:
+            refined = refined * ~lt[:, None, :, 0]
+        self.res.s1.setdefault(layer, []).append((wf[..., tok].sum(-1) - refined.sum(-1)).flatten())
+        gm = w[:, tok].reshape(w.shape[0], -1, U).sum(-1).reshape(n_kv, -1, tok.numel() // U).sum(1)
+        order = torch.sort(gm, dim=-1, descending=True, stable=True).indices[:, :2 * (self.M // n_kv)]
+        self.res.rank_mass.setdefault(layer, []).append(gm.gather(1, order))
+        self.res.rank_ids.setdefault(layer, []).append(tok[order * U] // U)
+
+    def _late(self, layer, kmat, keys, U):
+        """#131: [n_kv, units] bool, each selected unit (kmat: its key unit·n_kv + head, per head in `start`'s order) not in the
+        layer's ring before this step. The ring is an LRU of arm.ring·P·N_KV_HEADS / U unit keys (budget's count, 1,024 at
+        C = 64), updated as cache_sim.lru_misses: the step's sorted keys moved to the end, then the front evicted to the
+        capacity; so the late counts are lru_misses of the arm's own selection log. Step 0's ring is empty: every unit late."""
+        cap = self.arm.ring * self.P * N_KV_HEADS // U
+        if cap < keys.numel():
+            raise ValueError(f'{self.arm.name}: a ring of {cap} units is smaller than a step\'s {keys.numel()}')
+        ring = self.ring.setdefault(layer, OrderedDict())
+        late = torch.tensor([[k not in ring for k in row] for row in kmat.tolist()], dtype=torch.bool,
+                            device=kmat.device).reshape(kmat.shape)
+        for k in keys.tolist():
+            ring[k] = None
+            ring.move_to_end(k)
+        while len(ring) > cap:
+            ring.popitem(last=False)
+        self.res.late.setdefault(layer, []).append(int(late.sum()))
+        return late
 
     def _attend_pages(self, layer, q, k, v, scaling, T, ids, tail, sel):
         """The selected pages exact with the sink and the tail; the other eligible pages from the shadow, or dropped."""
@@ -650,6 +757,45 @@ def _arm(name):
     return arms.ARMS[{'A3': 'E4', 'E1b': 'E1'}.get(name, name)], arms.ArmAttention
 
 
+def late_arrays(res):
+    """#131: (late units [steps, layers], late mass [steps, layers, query heads]) in layer order, from a late arm's decode
+    Result."""
+    lys = sorted(res.late)
+    return (np.array([res.late[ly] for ly in lys], dtype=np.int64).T,
+            np.array([res.late_mass[ly] for ly in lys], dtype=np.float64).transpose(1, 0, 2))
+
+
+class _NoLog133(AblationAttention):
+    """#133: the same attention with Step 1's logging off (the test that it changes no KL)."""
+    LOG_133 = False
+
+
+def unit_logs(res):
+    """#133 Step 1: (S1 float32 [steps, layers, n_q], rank masses float16 and rank unit ids int16 [steps, layers, n_kv, 2k])
+    from a unit arm's decode Result, layers in order."""
+    lys = sorted(res.s1)
+
+    def st(d, dtype):
+        return torch.stack([torch.stack(d[ly]) for ly in lys], 1).cpu().numpy().astype(dtype)
+    return st(res.s1, np.float32), st(res.rank_mass, np.float16), st(res.rank_ids, np.int16)
+
+
+def rank_log_bytes(*, steps, layers, n_kv, k):
+    """#133: the rank log's bytes for one unit arm and row before compression: a float16 mass and an int16 id a unit."""
+    return steps * layers * n_kv * k * (2 + 2)
+
+
+def late_summary(late, mass, kl):
+    """#131: one question's late columns: steps with a late unit in any layer, late units per layer-step, the mean KL on those
+    steps (NaN with none) and on every step, the median and p99 of the late mass over every (step, layer, query head) cell;
+    the units and the mass again from step 1 (_1), step 0's ring being cold (as the ring-miss columns count)."""
+    on = late.sum(1) > 0
+    return dict(steps=int(on.sum()), units_mean=float(late.mean()), kl_late=float(kl[on].mean()) if on.any() else math.nan,
+                kl_all=float(kl.mean()), mass_median=float(np.median(mass)), mass_p99=float(np.percentile(mass, 99)),
+                units_mean_1=float(late[1:].mean()), mass_median_1=float(np.median(mass[1:])),
+                mass_p99_1=float(np.percentile(mass[1:], 99)))
+
+
 def a3_share(selected, t0, P, sink, w_recent):
     """Mean over steps of |exact positions| / T, the cache holding T = t0 + i + 1 at step i; from A3's logged selection."""
     sel = selected[min(selected)]
@@ -661,7 +807,8 @@ def a3_share(selected, t0, P, sink, w_recent):
     return sum(shares) / len(shares)
 
 
-def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
+def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None,
+                 log_133=True):
     """Returns (ablation summary, arrays) for the arms `names` (after E1, the reference). `small` overrides P / sink / M / steps /
     w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None). #121: `ring_c` {arm: C}
     sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it."""
@@ -679,11 +826,17 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     e1 = arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], M=s['M'], **kw)
     clock.lap('E1')
     lp1 = torch.log_softmax(e1.logits, -1)
+    gap = max(float((lp1[i:i + 64].double().exp().sum(-1) - 1).abs().max()) for i in range(0, lp1.shape[0], 64))
+    print(f"{row['id']} lp1 normalisation: max |sum(exp(lp1)) - 1| {gap:.3e} (renormalised before every KL)", flush=True)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share, churn, sels = {}, True, None, {}, {}
+    kl, partition, share, churn, sels, lates, s2s, units, flips, top1024 = {}, True, None, {}, {}, {}, {}, {}, {}, {}
     for name in names:
         arm, attention = _arm(name)
+        if not log_133 and attention is AblationAttention:
+            attention = _NoLog133
+        if getattr(arm, 'late', False):           # #131: the late arm's ring at the run's C
+            arm = replace(arm, ring=rc[name])
         try:
             r = arms.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **kw)
         except ValueError as e:
@@ -693,17 +846,27 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             partition = False
             break
         finite[name], n_steps[name] = bool(torch.isfinite(r.logits).all()), r.logits.shape[0]
-        kl[name] = _kl_flip_s2(lp1, r.logits)[0]
+        kl[name], flip, s2 = _kl_flip_s2(lp1, r.logits)
+        flips[name] = float(flip.float().mean())          # #135: the top-1 flip rate, reported only
+        top1024[name] = float(kl_topk(lp1, r.logits).double().mean())   # StrataFlux's KL convention, reported only
+        if log_133:                               # #133 Step 1: S2 per step, every arm; S1 and the ranks, every unit arm
+            s2s[name] = s2.numpy().astype(np.float32)
+            if hasattr(r, 's1'):
+                units[name] = unit_logs(r)
         if name == 'A3':
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
         if name in schema.CHURN_ARMS:
             churn[name] = misses_array(r.misses)
         if name in schema.SEL_ARMS or name in schema.RING_ARMS:
             sels[name] = selection_array(r.selected, m[name])
+        if name in schema.LATE_ARMS:
+            lates[name] = late_arrays(r)
         del r
         clock.lap(name)
     del pre, lp1
     kl = torch.stack([kl.get(n, torch.full((steps,), math.nan)) for n in names])
+    late = {n: late_summary(*lates[n], kl[i].numpy()) if n in lates else dict.fromkeys(schema.LATE_KEYS, math.nan)
+            for i, n in enumerate(names) if n in schema.LATE_ARMS}
     summary = dict(pool=row['pool'], id=row['id'], **({'half': row['half']} if 'half' in row else {}),
                    window_start=ws, window_end=we,
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
@@ -720,7 +883,9 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    ssd_frac={n: float(ssd_frac(n, we, m[n], **kw)) for n in names},
                    mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw, c=rc.get(n))) for n in names},
                    vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw, c=c)) for n, c in rc.items()},
-                   ring_c=rc,
+                   ring_c=rc, **({'late': late} if late else {}),
+                   flip_rate={n: flips.get(n, math.nan) for n in names},
+                   kl_top1024={n: top1024.get(n, math.nan) for n in names},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -728,7 +893,10 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         summary.update(zip(schema.churn_keys(name), churn_stats(churn[name]) if name in churn else (math.nan,) * 3,
                            strict=True))
     arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy(),
-               **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()})
+               **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()},
+               **{f'late_{n}': u for n, (u, _) in lates.items()}, **{f'late_mass_{n}': w for n, (_, w) in lates.items()},
+               **{f's2_{n}': s for n, s in s2s.items()}, **{f's1_{n}': u[0] for n, u in units.items()},
+               **{f'rank_mass_{n}': u[1] for n, u in units.items()}, **{f'rank_ids_{n}': u[2] for n, u in units.items()})
     return schema.validate_ablation(summary), arr
 
 
@@ -1006,7 +1174,11 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and any(r.get('half') == 'heldout' or 'E2S' in r['kl_mean'] for r in rows):   # #121
+    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_131):   # #131, before #121's E2S
+        rep['verdict_131'] = verdict_131(rows, ring or {}, io or {})
+        rep['standard_135'] = {a: {f'ratio_{c.lower()}_median': _ratio_med(rows, a, c) for c in ('E2', 'E3')}
+                               for a in UNIT_ARMS_131}        # #135: reported, never gated (None: E2 / E3 not run)
+    elif rep['pool'] == longctx.POOL and any(r.get('half') == 'heldout' or 'E2S' in r['kl_mean'] for r in rows):   # #121
         rep['verdict_121'] = verdict_121(rows, ring or {}, io or {})
     elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
         if not any('A12' in r['kl_mean'] for r in rows):                                     # every rule reads vs A12
@@ -1016,6 +1188,10 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
     else:
         rep['verdict'] = verdict(rows, ran, cache, untrusted)
+    for k in ('flip_rate', 'kl_top1024'):      # #135's top-1 flip rate, StrataFlux's top-1,024 KL: per question, reported only
+        if all(k in r for r in rows):
+            rep[k] = {a: dict(per_question={r['id']: r[k][a] for r in rows}, median=_median([r[k][a] for r in rows]))
+                      for a in ran}
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
@@ -1287,6 +1463,140 @@ def verdict_121(rows, ring, io=None):
                           b_note='b needs A19 (3x the refine budget), which is not an arm of #121: not computed')
     out['diagnostics'] = diag
     return out
+
+
+def kl_topk(lp_ref, logits, k=TOPK_SF, chunk=64):
+    """Per step, StrataFlux's truncated KL (App. A), reported only: the reference's top k tokens by lp_ref (log-probs) and one
+    "other" bucket holding the rest of each distribution's mass, KL(p_ref || p_arm) over those k + 1 outcomes, in fp64. It
+    is never above the full KL (bucketing loses information). Returns a CPU float32 tensor [steps]."""
+    out = []
+    for i in range(0, logits.shape[0], chunk):
+        lr = torch.log_softmax(lp_ref[i:i + chunk].double(), -1)   # renormalised: a bf16/fp32 lp_ref sums to 1 only roughly,
+        lp = torch.log_softmax(logits[i:i + chunk].double(), -1)   # and the gap would land in 'other'
+        idx = torch.topk(lr, min(k, lr.shape[-1]), -1).indices
+        a, b = lr.gather(-1, idx), lp.gather(-1, idx)
+        pa, pb = a.exp(), b.exp()
+        oa = (1 - pa.sum(-1)).clamp_min(0)
+        ob = (1 - pb.sum(-1)).clamp_min(1e-300)
+        other = torch.where(oa > 0, oa * (oa.clamp_min(1e-300).log() - ob.log()), torch.zeros_like(oa))
+        out.append(((pa * (a - b)).sum(-1) + other).float().cpu())
+    return torch.cat(out)
+
+
+def verdict_131(rows, ring, io=None):
+    """#131's reading rule (registered on the issue before any run), on #113's 15 dev rows (DEV_ROWS_131). Refuses another
+    row, a row without one of ARMS_131, and A16 or a variant at a ring C other than RING_C_131's 64.
+    - rule(a): the median per-question KL(a) / KL(E2) <= BAR_E2 (gated for L and LR), the median KL(a) / KL(A16) <=
+      A20_RATIO, and A16 beating a (a lower KL) on at most LOSSES_131 rows; ties are no win. The one-sided sign test of A16
+      beating a is reported, not gated.
+    - L: rule(A16L) with the E2 bar; R: rule(A16R) without it; LR: rule(A16LR) under L's, only when L and R both pass.
+      KL / E2S, the secondary (harder) bar, is reported in each rule and never gated (the pre-run amendment).
+    - reported per arm: n, the median KL and its ratios to E2, E3, E2S and A16; the median top-1 flip rate (rows that
+      record it); VRAM only (vram_max: the ring's, for a ring arm; max over rows); mem_total and its NVMe tier (max),
+      ssd_frac (max, the NVMe store); the ring misses (median, page-equivalents) and _io_cols; for the late arms the medians
+      over rows of their late columns (late_summary). At n other than ROWS_131 the bars do not move."""
+    io = io or {}
+    other = [r['id'] for r in rows if r['id'] not in DEV_ROWS_131 or half_of(r['id']) != 'dev'
+             or r.get('half', 'dev') != 'dev']
+    if other:
+        raise ValueError(f"#131 readout: rows not among #113's 15 dev rows (DEV_ROWS_131): {other[:5]}")
+    lacking = {r['id']: [a for a in ARMS_131 if a not in r['kl_mean']] for r in rows}
+    lacking = {q: a for q, a in lacking.items() if a}
+    if lacking:
+        raise ValueError(f'#131 readout: rows without an arm #131 requires ({ARMS_131}): {dict(list(lacking.items())[:5])}')
+    for a, c in RING_C_131.items():
+        if ring_c_of(rows, a) != c:
+            raise ValueError(f'#131 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
+
+    def rule(a, e2_gated):
+        _, x, y = _pairs(rows, 'A16', a)
+        st = sign_test(x, y)                       # A16's KL lower is A16's win
+        e = dict(arm=a, n=len(x), ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_a16_median=_ratio_med(rows, a, 'A16'),
+                 ratio_e2s_median=_ratio_med(rows, a, 'E2S'), a16_wins=st['wins'], a16_losses=st['losses'], ties=st['ties'],
+                 p_a16_beats=st['p'], e2_gated=e2_gated)
+        e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
+        e['ratio_met'] = e['ratio_a16_median'] <= A20_RATIO
+        e['wins_met'] = st['wins'] <= LOSSES_131
+        e['met'] = (e['e2_met'] or not e2_gated) and e['ratio_met'] and e['wins_met']
+        return e
+
+    n = len(rows)
+    out = dict(n=n, losses_bar=LOSSES_131, l=rule('A16L', True), r=rule('A16R', False),
+               note='' if n == ROWS_131 else f'n = {n}, not the registered {ROWS_131}; the bars do not move',
+               partial=n < ROWS_131)
+    out['lr'] = rule('A16LR', True) if out['l']['met'] and out['r']['met'] else None
+    table = {}
+    for a in ARMS_131:
+        idx = list(range(n))
+        mis = _median([ring[a][i] for i in idx]) if a in ring else None
+        t = dict(n=n, kl_median=_median([r['kl_mean'][a] for r in rows]), ratio_e2_median=_ratio_med(rows, a, 'E2'),
+                 ratio_e3_median=_ratio_med(rows, a, 'E3'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
+                 ratio_a16_median=_ratio_med(rows, a, 'A16'),
+                 flip_rate_median=(_median([r['flip_rate'][a] for r in rows]) if all('flip_rate' in r for r in rows)
+                                   else None),
+                 kl_top1024_median=(_median([r['kl_top1024'][a] for r in rows]) if all('kl_top1024' in r for r in rows)
+                                    else None),
+                 vram_max=max(r['vram_frac_ring'][a] if a in r['vram_frac_ring'] else r['vram_frac'][a] for r in rows),
+                 mem_total_max=max(r['mem_total'][a] for r in rows),
+                 mem_total_nvme_max=max(r['mem_total_nvme'][a] for r in rows),
+                 ssd_frac_max=max(r['ssd_frac'][a] for r in rows), c=ring_c_of(rows, a) if a in RING_C else None,
+                 misses_median=mis)
+        t.update(_io_cols(rows, a, idx, idx, mis, io.get(a)))
+        t['late'] = None
+        if a in schema.LATE_ARMS:
+            col = {k: [r['late'][a][k] for r in rows] for k in schema.LATE_KEYS}
+            t['late'] = dict(steps_median=_median(col['steps']), units_mean_median=_median(col['units_mean']),
+                             kl_late_median=_median(col['kl_late']), kl_all_median=_median(col['kl_all']),
+                             mass_median=_median(col['mass_median']), mass_p99=_median(col['mass_p99']),
+                             mass_p99_max=max(col['mass_p99']), units_mean_1_median=_median(col['units_mean_1']),
+                             mass_median_1=_median(col['mass_median_1']), mass_p99_1=_median(col['mass_p99_1']))
+        table[a] = t
+    out['table'] = table
+    return out
+
+
+def _fmt(x):
+    return '-' if x is None else f'{x:.3f}'
+
+
+def _lines_131(v):
+    def f(x, spec):
+        return '-' if x is None else format(x, spec)
+
+    def met(x):
+        return 'met' if x else 'not met'
+    lines = [('PARTIAL readout: fewer rows than the registered 15, not a verdict. ' if v.get('partial') else '')
+             + f"#131 readout (registered before any run): #113's dev rows, n {v['n']}; A16 and its variants at ring C 64"
+             + (f"; {v['note']}" if v['note'] else '')]
+    for key, label in (('l', 'L (A16L, the late refine as the miss policy)'), ('r', 'R (A16R, non-inferior to A16)'),
+                       ('lr', 'LR (A16LR, under L\'s rule)')):
+        e = v[key]
+        if e is None:
+            lines.append(f'{label}: not read (L and R must both pass)')
+            continue
+        e2 = met(e['e2_met']) if e['e2_gated'] else 'reported, not gated'
+        lines.append(f"{label}: KL / E2 {e['ratio_e2_median']:.3f} <= {BAR_E2} {e2}; KL / A16 {e['ratio_a16_median']:.3f} "
+                     f"<= {A20_RATIO} {met(e['ratio_met'])}; A16 beats it on {e['a16_wins']} of {e['n']} (losses "
+                     f"{e['a16_losses']}, ties {e['ties']}, one-sided p {e['p_a16_beats']:.4f}) <= {v['losses_bar']} "
+                     f"{met(e['wins_met'])}: {met(e['met'])}; the secondary bar KL / E2S {e['ratio_e2s_median']:.3f} (reported)")
+    lines.append(f"{'arm':<6} {'KL med':>9} {'KL/E2':>7} {'KL/E3':>7} {'KL/E2S':>7} {'KL/A16':>7} {'flip':>7} {'VRAM max':>8} "
+                 f"{'mem max':>8} {'nvme max':>8} {'ssd max':>8} {'misses':>7} {'IO B/tok 4k':>12}")
+    for a, t in v['table'].items():
+        lines.append(f"{a:<6} {t['kl_median']:>9.4g} {f(t['ratio_e2_median'], '>7.3f')} {f(t['ratio_e3_median'], '>7.3f')} "
+                     f"{f(t['ratio_e2s_median'], '>7.3f')} {f(t['ratio_a16_median'], '>7.3f')} "
+                     f"{f(t['flip_rate_median'], '>7.4f')} {t['vram_max']:>8.4f} {t['mem_total_max']:>8.4f} "
+                     f"{t['mem_total_nvme_max']:>8.4f} {t['ssd_frac_max']:>8.4f} "
+                     f"{f(t['misses_median'], '>7.2f')} {f(t['io_bytes_per_token_4k'], '>12,.0f')}")
+    for a, t in v['table'].items():
+        lt = t['late']
+        if lt:
+            lines.append(f"{a} late units (medians over rows; step 0's ring is cold, so every unit is late there): steps with "
+                         f"a late unit {lt['steps_median']:g}, late units per layer-step {lt['units_mean_median']:.2f}; KL on "
+                         f"those steps {lt['kl_late_median']:.4g} vs every step {lt['kl_all_median']:.4g}; late attention "
+                         f"mass median {lt['mass_median']:.4f}, p99 {lt['mass_p99']:.4f} (row max {lt['mass_p99_max']:.4f})")
+            lines.append(f"{a} from step 1 (the ring warm): late units per layer-step {lt['units_mean_1_median']:.2f}; late "
+                         f"mass median {lt['mass_median_1']:.4f}, p99 {lt['mass_p99_1']:.4f} (per query head cells)")
+    return lines
 
 
 def _lines_121(v):
@@ -1739,6 +2049,14 @@ def table(rep):
                      f"{nf['e3s_median']:.3g}){'; measurement problem first' if nf['tripped'] else ''}; rule: at >= "
                      f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
                      f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
+    if 'verdict_131' in rep:
+        std = [f"#135 (reported, not a #131 gate): {a} median KL / E2 {_fmt(v['ratio_e2_median'])}, KL / E3 "
+               f"{_fmt(v['ratio_e3_median'])}" for a, v in rep['standard_135'].items()]
+        std += [f"#135 top-1 flip rate, median over rows: {a} {v['median']:.4f}" for a, v in rep.get('flip_rate', {}).items()]
+        std += [f"StrataFlux top-1024 + other KL (reported, not gated), median over rows: {a} {v['median']:.4g}"
+                for a, v in rep.get('kl_top1024', {}).items()]
+        return '\n'.join(_lines_131(rep['verdict_131']) + std + ['', 'the general per-arm tables (context, not #131 gates):']
+                         + lines)
     if 'verdict_108' in rep:                            # #108's rows: its verdict in place of #103's and #105's
         return '\n'.join(lines + _lines_108(rep['verdict_108']))
     if 'verdict_113' in rep:

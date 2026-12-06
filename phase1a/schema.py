@@ -45,7 +45,8 @@ REPLAY = {
 ABLATION_ARMS = ('E3', 'E4', 'A1', 'A2', 'A3', 'A4', 'A5', 'E3S', 'A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',
                  'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105: E1 recomputed (the noise floor), the q8_0-refine arms
                  'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: the q8_0 floor, A12's refinements and A20
-                 'E2S')                     # #121: E2 with the sink and the tail bf16, as E3S is to E3 (the A-arms' floor)
+                 'E2S',                     # #121: E2 with the sink and the tail bf16, as E3S is to E3 (the A-arms' floor)
+                 'A16L', 'A16R', 'A16LR')   # #131: A16 with the late refine, with A20's residual, and both
 ABLATION_INVARIANTS = ('finite', 'kl_nonneg', 'steps', 'partition')
 ABLATION = {
     'pool': POOLS, 'id': _STR, 'window_start': _INT, 'window_end': _INT, 'kl_mean': (dict,), 'kl_p99': (dict,),
@@ -105,12 +106,16 @@ def validate_replay(rec):
 
 
 CHURN_ARMS = ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0, whose churn is recorded
-              'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')
+              'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20', 'A16L', 'A16R', 'A16LR')
 SEL_ARMS = ('A6', 'A7', 'A9', 'A10',   # #103: arms whose selected page ids are logged (npz sel_<arm>) for the cache
             'A6q', 'A11', 'A12', 'A13', 'A14')   # #105
 CACHE_C = (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #103 (#105: 48, 96; #108: 160, 192, 224): the VRAM page
                                                      # cache capacities simulated, pages per layer
-RING_ARMS = ('A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113: each logged (sel_<arm>) and read at its own ring
+RING_ARMS = ('A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: each logged (sel_<arm>) and read at its own ring
+             'A16L', 'A16R', 'A16LR')                          # #131
+LATE_ARMS = ('A16L', 'A16LR')   # #131: the late-refine arms, each with its per-question late summary (`late`)
+LATE_KEYS = ('steps', 'units_mean', 'kl_late', 'kl_all', 'mass_median', 'mass_p99',
+             'units_mean_1', 'mass_median_1', 'mass_p99_1')   # _1: from step 1, the cold step 0 left out
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
@@ -123,7 +128,9 @@ def validate_ablation(rec):
     churn = {k: _FLOAT for a in CHURN_ARMS if isinstance(km, dict) and a in km for k in churn_keys(a)}   # only arms that ran
     rc = {'ring_c': (dict,)} if isinstance(rec, dict) and 'ring_c' in rec else {}   # #121; a #113 row has none (RING_C)
     hf = {'half': (str,)} if isinstance(rec, dict) and 'half' in rec else {}        # #121; a row before it has none (dev)
-    _check(rec, {**ABLATION, **churn, **rc, **hf}, 'ablation summary')
+    lt = {'late': (dict,)} if isinstance(rec, dict) and 'late' in rec else {}       # #131; required with a late arm
+    fr = {k: (dict,) for k in ('flip_rate', 'kl_top1024') if isinstance(rec, dict) and k in rec}   # #135, #131; optional
+    _check(rec, {**ABLATION, **churn, **rc, **hf, **lt, **fr}, 'ablation summary')
     if hf and rec['half'] not in ('dev', 'heldout'):
         raise ValueError(f"ablation summary: half {rec['half']!r} is not 'dev' or 'heldout'")
     arms = set(rec['kl_mean'])
@@ -148,6 +155,18 @@ def validate_ablation(rec):
         raise ValueError(f'ablation summary: vram_frac_ring is not {{arm: float}} for the ring arms {sorted(ring)}')
     if rc and (set(rec['ring_c']) != ring or not all(type(v) is int and v > 0 for v in rec['ring_c'].values())):
         raise ValueError(f"ablation summary: ring_c {rec['ring_c']} is not {{arm: int pages}} for the ring arms {sorted(ring)}")
+    late = {a for a in LATE_ARMS if a in arms}
+    if late or lt:
+        got = rec.get('late')
+        if not isinstance(got, dict) or set(got) != late or not all(
+                isinstance(e, dict) and set(e) == set(LATE_KEYS)
+                and all(isinstance(e[k], (int, float)) and not isinstance(e[k], bool) for k in LATE_KEYS)
+                for e in got.values()):
+            raise ValueError(f'ablation summary: late is not {{arm: {{{", ".join(LATE_KEYS)}}}}} for the late arms '
+                             f'{sorted(late)}')
+    for k in fr:
+        if set(rec[k]) != arms or not all(isinstance(v, float) for v in rec[k].values()):
+            raise ValueError(f'ablation summary: {k} is not {{arm: float}} for every arm that ran ({sorted(arms)})')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

@@ -471,5 +471,27 @@ ablation-121)   # #121: the held-out registered rows (up to 9 per bin), resumabl
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
+ablation-131-smoke)   # #131: the prefill check first, then E1 and the plan's ARMS on the longest of #113's 15 dev rows:
+  # its peak and each arm's seconds. A16, A16L, A16R and A16LR at C = 64 (#131's registration); pinned (EXPECT_COMMIT)
+  expect_commit
+  need setup census-long; restored; rm -f $O/ablation-131-smoke.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --ids 66f2a414821e116aacb2a3af 66fa190bbb02136c067c5d32 66ec5e39821e116aacb1cee1 66f2d224821e116aacb2bb8a 672494e5bb02136c067d7697 66f2616e821e116aacb28e0c 66f947abbb02136c067c4ea6 6725d898bb02136c067d82d6 66f94f9ebb02136c067c4fde 66ec3644821e116aacb1c312 66eb873c5a08c7b9b35dd849 66ec2df6821e116aacb1bb7b 66fcf36fbb02136c067c919e 66efaf70821e116aacb234bd 66f3d10b821e116aacb2f14f \
+    --ring-c A16=64,A16L=64,A16R=64,A16LR=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation --longest \
+    ${ARMS:+--arms "$ARMS"} --prefill-check 16000
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ablation-131)   # #131: #113's 15 dev rows (DEV_ROWS_131), resumable row by row; then #131's readout (verdict_131)
+  expect_commit
+  need ablation-131-smoke; restored; rm -f $O/ablation-131.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --ids 66f2a414821e116aacb2a3af 66fa190bbb02136c067c5d32 66ec5e39821e116aacb1cee1 66f2d224821e116aacb2bb8a 672494e5bb02136c067d7697 66f2616e821e116aacb28e0c 66f947abbb02136c067c4ea6 6725d898bb02136c067d82d6 66f94f9ebb02136c067c4fde 66ec3644821e116aacb1c312 66eb873c5a08c7b9b35dd849 66ec2df6821e116aacb1bb7b 66fcf36fbb02136c067c919e 66efaf70821e116aacb234bd 66f3d10b821e116aacb2f14f \
+    --ring-c A16=64,A16L=64,A16R=64,A16LR=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation \
+    ${ARMS:+--arms "$ARMS"}
+  run $O/report.log $ABLATION --report $O/ablation --out $O/report
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
 *) echo "unknown stage $STAGE"; exit 2 ;;
 esac
