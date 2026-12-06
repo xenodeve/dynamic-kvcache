@@ -953,17 +953,24 @@ Amendment 1's addendum. The harness is
 - `lighteval/RULER-65536-Qwen-3` and `lighteval/RULER-131072-Qwen-3` at pinned revisions. Each of the 8 parquets has its
   sha256 checked by `setup` (`RULER=1`).
 - Splits: niah_single_2, niah_multikey_2, niah_multikey_3 and vt, all 500 rows each.
-- The raw text is read with no chat template.
+- Each row is put in Qwen3.5's non-thinking chat format (Amendment 3, `ruler.chat`), as RULER formats chat models:
+  - the user turn holds the text up to the answer prefix;
+  - the assistant turn opens with an empty think block, then the answer prefix.
+  - The first smoke used the raw text (2026-12-06). It stopped because E1 opened `<think>`.
 - With the Qwen3.5 tokenizer, rows 0-23 and 400-403 measure 64,734-68,023 tokens and 130,466-136,378 tokens. The readout
   names the sets "RULER-65K set (65–68K)" and "RULER-131K set (≈ 136K)".
 - `LONG_T_MAX` does not gate this path.
 
 **One item:**
 - The prefill runs over [0, L − K), once, in exact bf16.
-- Each arm then decodes free-running. The last K = 98 prompt tokens are teacher-forced through the arm, then the arm
+- Each arm then decodes free-running. The last K = 110 prompt tokens are teacher-forced through the arm, then the arm
   continues greedy to an EOS id or `max_new`.
-- K is the longest question suffix (from the last question marker) over all 4,000 rows of the four splits, measured with
-  the Qwen3.5 tokenizer. A longer suffix is refused.
+- K = 110 has three parts:
+  - 98, the longest question suffix (from the last question marker) over all 4,000 rows of the four splits, measured
+    with the Qwen3.5 tokenizer on the raw text;
+  - the 9-token chat tail (`ruler.CHAT_POST`);
+  - a 3-token margin.
+- A longer suffix is refused.
 - An item is right when every reference is in the answer (string_match_all = 1, Amendment 2). Accuracy is the mean
   string_match_all x 100.
 - A capped answer is scored by substring like any other (Amendment 2). A right answer followed by run-on text stays right.
