@@ -945,10 +945,10 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
 - 15 rows take about 163 min. `ablation-132` has 165 min; setup has 40, since run-t1131d's took about 7.
 - The smoke prints each arm's `seconds=`; read it before the run. A cut is a resume by row.
 
-## #137: RULER task accuracy with free-running decode (E1, E2, E3, A16)
+## #137: RULER task accuracy with free-running decode (E1, E2, E3, A16, SFA16)
 
-**The rule** is registered on #137 (c7452164668) with Amendments 1 and 2, before any row ran. Amendment 2 replaces
-Amendment 1's addendum. The harness is
+**The rule** is registered on #137 (c7452164668) with Amendments 1-4, before any main row ran. Amendment 2 replaces
+Amendment 1's addendum; Amendment 4 adds `SFA16` (#147's picked design point) beside `A16`. The harness is
 `phase1a/ruler.py`; the decode is `arms.free_decode`.
 
 **The data:**
@@ -977,11 +977,11 @@ Amendment 1's addendum. The harness is
 - An item is right when every reference is in the answer (string_match_all = 1, Amendment 2). Accuracy is the mean
   string_match_all x 100.
 - A capped answer is scored by substring like any other (Amendment 2). A right answer followed by run-on text stays right.
-- A16's ring misses at C 64 are counted from its selection log, not simulated.
+- `A16` and `SFA16`'s ring misses at C 64 are counted from their selection logs, not simulated.
 
 **The rows:**
 - The smoke uses rows 300-303 (Amendment 2), the pilot 400-403 and the main run 0..N−1. The three sets are disjoint.
-- A16 is refused on any pilot row and in the pilot stage.
+- `A16` and `SFA16` are refused on any pilot row and in the pilot stage.
 
 **The stages:**
 - `ruler-137-smoke`: the longest smoke row of the 131K set first.
@@ -997,10 +997,10 @@ Amendment 1's addendum. The harness is
   - A capped pilot answer is re-run once at 4x. It is then scored like any other.
 - `ruler-137`: the main run over the kept tasks, round-robin over row x length x task, resumable.
   - It needs the smoke's and the pilot's packs. A missing `smoke.json` or `pilot.json` stops it with a message.
-  - It stops (exit 3) if the smoke's seconds project it past 180 min at the pilot's `max_new` (Amendment 2's 190, lowered
-    in PR #144's review so the plan keeps a 10 min margin).
+  - It stops (exit 3) if the smoke's seconds project it past 220 min at the pilot's `max_new` (Amendment 4: raised from 180
+    for the fifth arm `SFA16`'s worst-case 136K projection; stage budget stays 195 min and resumes item by item).
   - `verdict_137` reads only main rows below N; rows left by a run at a larger N are ignored.
-  - Then `verdict_137` runs:
+  - Then `verdict_137` runs for each DKV arm (`A16`, `SFA16`):
     - H1: `loss` <= max(2, ceil(N_main r / 2)).
     - H2: net win over E3 > 0 when gap3 >= 2, else >= 0.
     - A cut run reads `partial`.
