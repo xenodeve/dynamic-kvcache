@@ -6,6 +6,26 @@
 
 ---
 
+## Top-level docs synced with the latest results (2026-12-06), branch `docs/sync-latest`
+
+**Goal:** #140. README, CONTEXT, CLAUDE, PRODUCT, the RFC status line, the ledger and the vault no longer say "nothing measured". They lead with the common-convention number: A16's median KL is 1.064× plain `q8_0`. `docs/benchmarks.md` gains the Phase 0 replay section (#126, #127). The ledger gains Track 3c for #131, #132, #133 and #137.
+
+## #134 merged: #131's harness, late refine and the A20 residual on A16 (2026-12-06), `d7c36d7`
+
+**Goal:** #131. Adds A16L, A16R and A16LR, the Eq. 8 miss path, `verdict_131` (KL/E2 ≤ 1.5, E2S reported), `kl_topk`, the flip rate, and the `_kl_flip_s2` reference renormalisation. The GPU run is queued on Colab.
+
+## Measurement strictness recorded (2026-12-06), PRs #136 (`ff17407`) and #138 (`4c6968f`)
+
+**Goal:** #135. `docs/measurement-strictness.md` lists 8 stricter and 6 more lenient axes, with each number in the common convention. #138 fixed #136 forward: `mem_total` stays a gate, and easier primary bars are re-registered. #136 was merged before the reviewer saw its final head, which is a process skip.
+
+## #127 Hot / Warm RAM cache (2026-12-06), PR #130 `278f0e0`
+
+**Goal:** #127. The pick is 80 Hot Pages with coalesced reads: p95 9.54 ms per token against an assumed 12.2 ms, `mem_total` 0.2704. Cross-layer prefetch was disqualified, not measured.
+
+## #126 NVMe replay microbenchmark (2026-12-06), PR #128 `300e9d6`
+
+**Goal:** #126. A16's p50 is 4.69 ms per token at R = 80 on held-out, against 12.2 ms. Its p95 is 28 ms, from many 12 KB reads. That led to #127.
+
 ## #121 held-out gate PASSED (2026-12-06), branch `docs/121-heldout-result`
 
 **Goal:** #121. DKV passes Phase -1A on 18 LongBench v2 held-out rows at harness `8c7c16f`.

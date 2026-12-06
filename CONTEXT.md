@@ -26,7 +26,7 @@ _Avoid_: page fault, sync fetch
 
 ## Architecture as proposed — 2026-12-03
 
-**Status: proposal only.** Source: `docs/master-plan.md`. Nothing below is built or measured.
+**Status: proposal.** Source: `docs/master-plan.md`. No engine is built, and nothing below is measured on one. The offline trace replay of Phase -1A passed on held-out (#121, 2026-12-06): the A16 design, a 3.5-bit VRAM shadow with 16-token refine units read from a `q8_0` copy on NVMe, has median KL 1.064× plain `q8_0` at 0.244 of bf16 VRAM (computed). Results are in `docs/benchmarks.md`.
 
 ### Scope
 
@@ -102,7 +102,7 @@ _ไม่ควรใช้_: page fault, sync fetch
 
 ## สถาปัตยกรรมตามข้อเสนอ — 2026-12-03
 
-**สถานะ: เป็นข้อเสนอเท่านั้น** ที่มา: `docs/master-plan.md` ทุกอย่างด้านล่างยังไม่ได้สร้างหรือวัด
+**สถานะ: เป็นข้อเสนอ** ที่มา: `docs/master-plan.md` ยังไม่ได้สร้าง engine และยังไม่มีอะไรด้านล่างที่วัดบน engine การ replay trace แบบ offline ของ Phase -1A ผ่านบน held-out แล้ว (#121, 2026-12-06): ดีไซน์ A16 ซึ่งเก็บ shadow 3.5 bit ใน VRAM และอ่าน unit ละ 16 token จากสำเนา `q8_0` บน NVMe มี median KL เป็น 1.064 เท่าของ `q8_0` ล้วน ที่ VRAM 0.244 ของ bf16 (ค่าคำนวณ) ผลอยู่ใน `docs/benchmarks.md`
 
 ### ขอบเขต
 
