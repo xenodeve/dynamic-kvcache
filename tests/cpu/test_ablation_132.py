@@ -301,3 +301,28 @@ def test_the_131_readout_is_untouched_by_the_132_arms():
     from test_ablation_131 import _split as split_131
     v = ablation.verdict_131(rows_131({'A16L': split_131(10, 1.10)}), {})
     assert v['l']['met'] and 'arms' not in v and dataclasses.is_dataclass(ablation.ABL['A16'])
+
+
+# --- review of PR #139: the deviations from StrataFlux, and VRAM with the fp16 scale metadata ---------------------------------
+
+def test_the_readout_names_the_four_deviations_from_strataflux():
+    v = ablation.verdict_132(_rows(), {})
+    d = v['deviations']
+    assert len(d) == 4
+    assert '640' in d[0] and '128-token' in d[0] and '512' in d[0] and 'favours' in d[0] and '128 tail' in d[0]
+    assert 'window end' in d[1] and '0.7%' in d[1]
+    assert 'replay re-implementation' in d[2] and 'kernels' in d[2]
+    assert 'fp16' in d[3] and 'not counted' in d[3]
+    text = '\n'.join(ablation._lines_132(v))
+    assert 'Deviations from StrataFlux' in text and all(x in text for x in d)
+
+
+def test_the_readout_reports_vram_with_the_simulated_fp16_scales():
+    assert ablation.META_BITS_132 == pytest.approx((kvarn.meta_bits('k', 256) + kvarn.meta_bits('v', 256)) / 2) == 0.28125
+    v = ablation.verdict_132(_rows(), {})
+    we = 80_000                                            # _summary's window end
+    for a, vram, lay in (('SF22', 0.25, (128, 640)), ('SFA16', 0.244, (SINK, W_RECENT))):
+        elig = ablation._eligible(we, P, *lay)
+        assert v['arms'][a]['vram_meta_max'] == pytest.approx(vram + 0.28125 * elig / (16 * we)), a
+    assert v['arms']['SF22']['vram_meta_max'] > v['arms']['SF22']['vram_max']
+    assert 'VRAM incl. fp16 meta' in '\n'.join(ablation._lines_132(v))

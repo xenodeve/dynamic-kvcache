@@ -1,6 +1,7 @@
 """#132: KVarN's quantiser ported to torch (phase1a/kvarn.py), and StrataFlux's nested +4/+4 refinement on top of it.
 
-The reference single-tile Sinkhorn below is copied verbatim from huawei-csl/KVarN at commit 7586257
+The reference single-tile Sinkhorn below has its logic copied verbatim (type hints, docstring and device arg removed) from
+huawei-csl/KVarN at commit 7586257
 (vllm/model_executor/layers/quantization/kvarn/sinkhorn.py, Copyright contributors to the vLLM project, Apache License 2.0)
 so the port is checked against the released code, not against our reading of it."""
 import pytest
@@ -9,7 +10,7 @@ import torch
 from phase1a import kvarn
 from phase1a.quant import hadamard
 
-# --- the released reference (verbatim, Apache-2.0) ----------------------------------------------------------------------------
+# --- the released reference (logic verbatim; type hints, docstring, device arg removed; Apache-2.0) ---------------------------
 _CLIP_STD_MIN, _CLIP_STD_MAX, _LOG_S_MIN, _LOG_S_MAX = 1e-3, 1e3, -0.3, 10.0
 
 
@@ -137,3 +138,15 @@ def test_the_metadata_is_stored_at_fp16_as_the_release_does():
 def test_a_partial_group_is_refused():
     with pytest.raises(ValueError, match='group'):
         kvarn.encode(torch.randn(2, 200, 32), 2, 'k')
+
+
+def test_a_tile_whose_imbalance_ties_every_round_keeps_the_last_state_as_the_release_does():
+    # (-1)^(i + j): every row and every column has the same std, so the imbalance is exactly 2 at every round; the release
+    # keeps a state when imb <= best, so the last round's scales win (with < they would stay at 1)
+    i, j = torch.meshgrid(torch.arange(128), torch.arange(32), indexing='ij')
+    tile = ((-1.0) ** (i + j)).float()[None]
+    _, s_col, s_row = kvarn.variance_normalize(tile)
+    _, rc, rr = _ref_variance_normalize(tile[0])
+    torch.testing.assert_close(s_col[0], rc)
+    torch.testing.assert_close(s_row[0], rr)
+    assert not torch.allclose(s_col, torch.ones_like(s_col)) and torch.equal(s_col, s_col[..., :1].expand_as(s_col))
