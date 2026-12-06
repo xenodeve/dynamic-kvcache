@@ -21,7 +21,7 @@ SMALL = dict(P=16, sink=16, w_recent=32)
 T0, STEPS, M_UNITS = 240, 24, 12
 RUN_SMALL = dict(P=16, sink=16, w_recent=32, M=3, steps=24)   # A16's budget: 3·16·N_KV_HEADS / 16 = 12 units
 NEW = ('A16L', 'A16R', 'A16LR')
-ARMS = ('E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')
+ARMS = ('E2', 'E3', 'E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')   # pre-run amendment: E2 is the bar, E3 reported
 
 
 @pytest.fixture(scope='module')
@@ -303,7 +303,7 @@ def _summary(qid, kl, late=None, rc=None):
 
 
 def _rows(kl=None, ids=None, arms_=ARMS, **kw):
-    """Every arm 1.0 unless given ({arm: f(i)}): KL / E2S = KL / A16 = the arm's own KL."""
+    """Every arm 1.0 unless given ({arm: f(i)}): KL / E2 = KL / A16 = the arm's own KL."""
     f = {**{a: (lambda i: 1.0) for a in arms_}, **(kl or {})}
     ids = ablation.DEV_ROWS_131 if ids is None else ids
     return [schema.validate_ablation(_summary(q, {a: float(f[a](i)) for a in arms_}, **kw)) for i, q in enumerate(ids)]
@@ -319,15 +319,15 @@ def test_l_is_met_at_its_three_bounds_and_not_one_past_any():
     assert v['l']['ratio_a16_median'] == pytest.approx(1.10) and v['l']['a16_wins'] == 10 and v['l']['met']
     assert not ablation.verdict_131(_rows({'A16L': _split(11, 1.05)}), {})['l']['met']            # 11 A16 wins
     assert not ablation.verdict_131(_rows({'A16L': _split(8, 1.11)}), {})['l']['met']             # median 1.11
-    v = ablation.verdict_131(_rows({'A16L': lambda i: 1.5, 'A16': lambda i: 1.5}), {})              # KL / E2S exactly 1.5
-    assert v['l']['ratio_e2s_median'] == pytest.approx(1.5) and v['l']['met']
+    v = ablation.verdict_131(_rows({'A16L': lambda i: 1.5, 'A16': lambda i: 1.5}), {})              # KL / E2 exactly 1.5
+    assert v['l']['ratio_e2_median'] == pytest.approx(1.5) and v['l']['met']
     v = ablation.verdict_131(_rows({'A16L': lambda i: 1.51, 'A16': lambda i: 1.51}), {})
-    assert v['l']['ratio_a16_median'] == pytest.approx(1.0) and not v['l']['met']                  # only E2S's bar fails
+    assert v['l']['ratio_a16_median'] == pytest.approx(1.0) and not v['l']['met']                  # only E2's bar fails
 
 
-def test_r_has_no_e2s_bar_and_the_same_non_inferiority():
+def test_r_has_no_e2_bar_and_the_same_non_inferiority():
     v = ablation.verdict_131(_rows({'A16R': lambda i: 2.0, 'A16': lambda i: 2.0}), {})
-    assert v['r']['ratio_e2s_median'] == pytest.approx(2.0) and v['r']['met']
+    assert v['r']['ratio_e2_median'] == pytest.approx(2.0) and v['r']['met']
     assert ablation.verdict_131(_rows({'A16R': _split(10, 1.10)}), {})['r']['met']
     assert not ablation.verdict_131(_rows({'A16R': _split(11, 1.05)}), {})['r']['met']
     assert not ablation.verdict_131(_rows({'A16R': _split(8, 1.11)}), {})['r']['met']
@@ -341,7 +341,7 @@ def test_lr_is_read_only_when_l_and_r_both_pass_and_then_under_ls_rule():
     v = ablation.verdict_131(_rows({'A16LR': _split(11, 1.05)}), {})
     assert v['lr'] is not None and not v['lr']['met'] and v['lr']['a16_wins'] == 11
     v = ablation.verdict_131(_rows({'A16LR': lambda i: 1.6, 'A16': lambda i: 1.6}), {})
-    assert v['lr'] is not None and not v['lr']['met']                                                # L's E2S bar applies
+    assert v['lr'] is not None and not v['lr']['met']                                                # L's E2 bar applies
 
 
 def test_the_readout_reports_the_sign_test_the_late_columns_and_the_memory():
@@ -354,8 +354,11 @@ def test_the_readout_reports_the_sign_test_the_late_columns_and_the_memory():
     assert lt['kl_late_median'] == pytest.approx(1.10) and lt['steps_median'] == 512
     for a in ARMS:
         t = v['table'][a]
-        assert {'kl_median', 'ratio_e2s_median', 'ratio_a16_median', 'mem_total_max', 'mem_total_nvme_max', 'ssd_frac_max',
-                'io_bytes_per_token', 'io_bytes_per_token_4k'} <= set(t), a
+        assert {'kl_median', 'ratio_e2_median', 'ratio_e3_median', 'ratio_e2s_median', 'ratio_a16_median', 'flip_rate_median',
+                'vram_max', 'mem_total_max', 'mem_total_nvme_max', 'ssd_frac_max', 'io_bytes_per_token',
+                'io_bytes_per_token_4k'} <= set(t), a
+    assert v['table']['A16L']['vram_max'] == pytest.approx(0.244) and v['table']['E2']['vram_max'] == pytest.approx(0.25)
+    assert v['table']['A16']['flip_rate_median'] is None                                    # rows without flip_rate
     assert v['table']['A16']['late'] is None and v['n'] == 15 and v['note'] == ''
 
 
@@ -366,7 +369,8 @@ def test_the_readout_keeps_its_bars_below_15_rows():
 
 @pytest.mark.parametrize('bad, match', [
     (lambda: _rows(ids=('0' * 24,) + ablation.DEV_ROWS_131[1:]), 'dev rows'),
-    (lambda: _rows(arms_=('E2S', 'A16', 'A16L', 'A16R', 'A16LR')), 'E3S'),
+    (lambda: _rows(arms_=('E2', 'E3', 'E2S', 'A16', 'A16L', 'A16R', 'A16LR')), 'E3S'),
+    (lambda: _rows(arms_=('E3', 'E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')), "'E2'"),
     (lambda: _rows(rc=dict(A16=48)), 'ring C')])
 def test_the_readout_refuses_rows_that_are_not_131s(bad, match):
     with pytest.raises(ValueError, match=match):
@@ -401,13 +405,12 @@ def test_run_and_the_report_on_the_tiny_model_read_131s_rows_from_their_npz(tiny
 
 # --- #135: the plain dense E2 and E3 beside #131's arms, and every arm's top-1 flip rate (reported, never gated) --------------
 
-def test_the_verdict_is_identical_with_e2_and_e3_present_and_they_are_reported():
-    base = _rows({'A16L': _split(10, 1.10)})
-    more = _rows({'A16L': _split(10, 1.10), 'E2': lambda i: 0.8, 'E3': lambda i: 3.0}, arms_=ARMS + ('E2', 'E3'))
-    ring = {a: [1.0] * 15 for a in schema.RING_ARMS if a in base[0]['kl_mean']}
-    assert ablation.verdict_131(more, ring) == ablation.verdict_131(base, ring)
+def test_standard_135_reports_a16_and_its_variants_over_e2_and_e3():
+    # the pre-run amendment made E2 the gate's bar, so its presence is required; E3 and standard_135 stay reported only
+    more = _rows({'A16L': _split(10, 1.10), 'E2': lambda i: 0.8, 'E3': lambda i: 3.0})
+    ring = {a: [1.0] * 15 for a in schema.RING_ARMS if a in more[0]['kl_mean']}
     rep = ablation.build_report(more, {}, None, ring)
-    assert rep['verdict_131'] == ablation.verdict_131(base, ring)
+    assert rep['verdict_131'] == ablation.verdict_131(more, ring)
     std = rep['standard_135']
     assert std['A16']['ratio_e2_median'] == pytest.approx(1 / 0.8) and std['A16']['ratio_e3_median'] == pytest.approx(1 / 3)
     assert std['A16L']['ratio_e2_median'] == pytest.approx(np.median([x / 0.8 for x in [1.10] * 10 + [0.9] * 5]))
@@ -430,3 +433,28 @@ def test_the_flip_rate_is_recorded_per_arm_and_reported_per_question(tiny):
     assert fr['A16']['median'] == pytest.approx(0.07)
     with pytest.raises(ValueError, match='flip_rate'):
         schema.validate_ablation({**rows[0], 'flip_rate': {'A16': 0.1}})
+
+
+# --- the pre-run amendment (developer, 2026-12-06; docs/measurement-strictness.md): the common convention is primary -------
+
+def test_the_e2_bar_is_plain_q8_0_and_e2s_is_only_the_secondary_bar_reported():
+    # E2S far below E2 (so KL / E2S = 10) does not move the verdict; E2 does
+    v = ablation.verdict_131(_rows({'E2S': lambda i: 0.1}), {})
+    assert v['l']['met'] and v['l']['ratio_e2s_median'] == pytest.approx(10.0) and v['l']['ratio_e2_median'] == 1.0
+    assert v['lr']['met'] and v['lr']['ratio_e2s_median'] == pytest.approx(10.0)
+    v = ablation.verdict_131(_rows({'E2': lambda i: 0.5}), {})                    # KL / E2 = 2 > 1.5
+    assert not v['l']['e2_met'] and not v['l']['met'] and v['r']['met'] and v['lr'] is None
+    assert ablation.BAR_E2 == 1.5
+
+
+def test_e3_and_the_flip_rate_are_reported_and_do_not_move_the_verdict():
+    base = _rows({'A16L': _split(10, 1.10)})
+    ring = {a: [1.0] * 15 for a in schema.RING_ARMS if a in base[0]['kl_mean']}
+    more = _rows({'A16L': _split(10, 1.10), 'E3': lambda i: 3.0})
+    for i, r in enumerate(more):
+        r['flip_rate'] = {a: i / 100 for a in r['kl_mean']}
+    v, w = ablation.verdict_131(base, ring), ablation.verdict_131(more, ring)
+    assert {k: w[k] for k in ('l', 'r', 'lr')} == {k: v[k] for k in ('l', 'r', 'lr')}
+    assert w['table']['A16']['ratio_e3_median'] == pytest.approx(1 / 3) and w['table']['A16']['flip_rate_median'] == 0.07
+    text = ablation.table(ablation.build_report(more, {}, None, ring))
+    assert 'KL / E2 ' in text and 'KL/E3' in text and 'flip' in text and 'VRAM' in text

@@ -1629,7 +1629,7 @@ def test_the_131_plan_runs_the_registered_arms_from_113s_census_pack(tmp_path):
     from phase1a import ablation
     arms_ = _plan('plan-long-131.json')['stages'][0]['env']['ARMS'].split(',')
     assert ablation._arms(','.join(arms_)) == tuple(a for a in ablation.ORDER if a in ablation.PLAN_ARMS_131)
-    assert set(arms_) == set(ablation.PLAN_ARMS_131) == set(ablation.ARMS_131) | {'E2', 'E3'}
+    assert set(arms_) == set(ablation.PLAN_ARMS_131) == set(ablation.ARMS_131) and {'E2', 'E3'} <= set(arms_)
     t113 = _pulled(tmp_path / 'run-t1131d', 'preflight.tar.gz', 'setup.tar.gz', 'census-long.tar.gz',
                    'ablation-113-smoke.tar.gz', 'ablation-113.tar.gz')
     plan = _plan('plan-long-131.json')
