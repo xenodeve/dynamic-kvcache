@@ -877,13 +877,14 @@ C=$(git rev-parse HEAD)
 uv run python colab/bundle.py pin --plan colab/plan-long-131.json --commit $C \
   --write C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
   --local C:/Strata-exp/dkv-p1a/run-long-131-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-131-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 # a session cut inside ablation-131: the same pinned plan again, its own pull added last (rows written are kept)
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-131-1 \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
+  C:/Strata-exp/dkv-p1a/run-long-131-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-131-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-2.json
 ```
 
@@ -927,13 +928,14 @@ C=$(git rev-parse HEAD)
 uv run python colab/bundle.py pin --plan colab/plan-long-132.json --commit $C \
   --write C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
   --local C:/Strata-exp/dkv-p1a/run-long-132-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-132-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-132-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 # a session cut inside ablation-132: the same pinned plan again, its own pull added last (rows written are kept)
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-132-1 \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
+  C:/Strata-exp/dkv-p1a/run-long-132-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-132-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-132-2.json
 ```
 
@@ -1070,7 +1072,7 @@ C=$(git rev-parse HEAD)
 uv run python colab/bundle.py pin --plan colab/plan-diag-146.json --commit $C \
   --write C:/Strata-exp/dkv-p1a/plan-diag-146-pinned.json
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-diag-146-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
   --local C:/Strata-exp/dkv-p1a/run-diag-146-1 --write C:/Strata-exp/dkv-p1a/plan-run-diag-146-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-diag-146-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
