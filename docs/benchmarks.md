@@ -286,7 +286,7 @@ These are **I/O measurements, not quality**. The replay reads A16's, A12's and A
 | A12's KV VRAM is below q4 KV at 128K | Computed only: at C = 48, `vram_frac` ≤ 0.2394 at the decision-bin rows' own T (120–131K), below 0.28125 ([#108][c108]). No VRAM byte measured; at T 19–37K the computed value is 0.37, above q4, so the claim holds at long context only | #108 |
 | A12's Delta-Page Ring Buffer size C | C = 48, chosen by #108's rule 4 on long-context rows; a measured engine has no number | #108 |
 | A16 combined with A20's residual format | Not run yet: registered as A16R in #131, which is queued for Colab | #131 |
-| A16 against plain q4_0 (E3) on the same rows | Not measured: #121 read E3S, not E3. On dev E3/E3S is 3.10 ([#105][c105]), so the gap to plain q4_0 is likely larger than A16's 2.9× vs E3S (hypothesis) | #131 |
+| A16 against plain q4_0 (E3) on the same rows | Not measured: #121 read E3S, not E3. On dev E3/E3S is 3.10 ([#105][c105]), so the gap to plain q4_0 is likely larger than A16's 2.9× vs E3S (hypothesis); #131 measures it on dev rows | #131 |
 | NVMe stall on a real engine | Replay-measured only (#126, #127, below). The 12.2 ms step budget is an assumption (ADR 0001 `T_STEP`) until the dense NVFP4 baseline measures it | Phase 0 |
 | Held-out beyond LongBench v2 | Only #121's 18 rows (T 64–131K); the OlympiadBench held-out half is unread | – |
 | Phase 0 (quality, needle and long reasoning on the engine, RFC §6) | No engine exists. Task accuracy with free-running decode is #137 | `docs/master-plan.md` §6, #137 |
