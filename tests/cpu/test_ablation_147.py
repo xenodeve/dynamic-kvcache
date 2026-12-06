@@ -163,6 +163,30 @@ def test_the_fast_cut_drops_each_candidate_on_its_own_and_stops_when_both_are_dr
     assert 'fast cut' in ablation.fast_cut_147(both[:6]) and ablation.fast_cut_147(both[:5]) is None
 
 
+def test_the_fast_cut_reads_the_first_6_rows_in_run_order_not_in_id_order():
+    # PR #149 review: the report and the run's stop read the summaries sorted by file name, i.e. by id; the registered
+    # "first 6 rows" are the run's (HELDOUT_ROWS_121's order). Run-order rows 0-5 at 1.0; the lowest ids outside them
+    # (run rows 7, 9, 17, 8 and 15: five of the six lowest ids, the sixth is run row 3) at 1.4
+    bad = {7, 9, 17, 8, 15}
+    rows = _rows({a: (lambda i: 1.4 if i in bad else 1.0) for a in CANDS})
+    by_id = sorted(rows, key=lambda r: r['id'])
+    assert [IDS_121.index(r['id']) for r in by_id[:6]] == [7, 9, 17, 3, 8, 15]          # id order: 5 of 6 at 1.4
+    assert ablation.fast_drops_147(by_id) == {a: None for a in CANDS} and ablation.fast_cut_147(by_id) is None
+    first6 = [r for r in by_id if IDS_121.index(r['id']) < 6]
+    assert ablation.fast_drops_147(first6) == {a: None for a in CANDS}
+
+
+def test_the_fast_cut_is_checked_once_at_6_rows():
+    # coordinator's reading of "> 1.25 after 6 rows" (PR #149 review): one check, at exactly 6 run-order rows; later rows
+    # neither drop a candidate nor undo a drop
+    late = _rows({'A16R': lambda i: 1.0 if i < 6 else 2.0})                             # bad only after row 6
+    assert ablation.fast_drops_147(late)['A16R'] is None
+    assert ablation.fast_drops_147(late[:5])['A16R'] is None
+    early = _rows({'A16R': lambda i: 2.0 if i < 6 else 0.5})                            # bad at 6, recovers by 18
+    d = ablation.fast_drops_147(early)['A16R']
+    assert d is not None and 'after 6 rows' in d
+
+
 def test_a_dropped_candidate_stays_dropped_and_is_never_picked():
     rows = _rows({'A16R': lambda i: 2.0 if i < 6 else 0.5, 'SFA16': _split(12, 1.05)})   # A16R recovers
     v = ablation.verdict_147(rows, {})
@@ -239,6 +263,29 @@ def test_the_147_registration_takes_its_18_rows_and_nothing_else():
         ablation.check_registration(_census(IDS_121), list(IDS_121) + ['x'], 147)
     ablation.check_registration(_census(('a', 'b')), ['a'], 121)                              # other registrations: no check
     ablation.check_registration(_census(('a', 'b')), ['a'], None)
+
+
+def test_main_refuses_an_id_outside_the_18_before_the_model_loads(tmp_path, monkeypatch):
+    # PR #149 review (security): main's check_registration call is what keeps a 147 replay on the 18 rows. The outsider is
+    # in the census and hashes held-out, so without the call select_rows would take it and the model would load
+    outsider = next(q for q in (f'66f0{i:04d}821e116aacb0{i:04d}' for i in range(10_000)) if half_of(q) == 'heldout')
+    row = dict(pool='longbench2', half='heldout', rank=0, stratum='gate', window_start=0, window_end=512, l_bin='>=64K',
+               ngram8_ratio=0.9, exercised_1024=True, exercised_512=True, tok='x.npy')
+    cen = dict(rows=[dict(row, id=q) for q in IDS_121 + (outsider,)], w_recent=1024, decision='long', r=1.0, r_prime=None,
+               gate_ids=list(IDS_121), reason='x')
+    (tmp_path / 'c.json').write_text(json.dumps(cen))
+    monkeypatch.setattr(ablation, 'load_model', lambda *a, **k: pytest.fail('the model loaded'))
+    monkeypatch.setattr(ablation, 'run', lambda *a, **k: pytest.fail('the replay ran'))
+    base = ['--model', 'm', '--census', str(tmp_path / 'c.json'), '--out', str(tmp_path / 'o'), '--card', 'A100',
+            '--commit', 'x', '--heldout-issue', '147']
+    with pytest.raises(SystemExit, match='147'):
+        ablation.main(base + ['--ids', outsider])
+    with pytest.raises(SystemExit, match='147'):
+        ablation.main(base + ['--ids', IDS_121[0], outsider])
+    cen['gate_ids'] = list(IDS_121) + [outsider]               # a gate row: without the call, select_rows takes it
+    (tmp_path / 'c.json').write_text(json.dumps(cen))
+    with pytest.raises(SystemExit, match='147'):
+        ablation.main(base + ['--census-ids'])
 
 
 def test_the_cli_takes_the_147_registration_and_its_fast_cut():
