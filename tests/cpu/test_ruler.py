@@ -77,7 +77,7 @@ def test_free_running_e1_equals_greedy_generate(model):
     assert stop == 'max_new' and gen == want.tolist()
 
 
-@pytest.mark.parametrize('name', ['E1', 'E2', 'E3', 'A16'])
+@pytest.mark.parametrize('name', ['E1', 'E2', 'E3', 'A16', 'SFA16'])
 def test_each_step_is_the_teacher_forced_decode_of_the_arms_own_tokens(model, name):
     # the prompt tail teacher-forced through the arm, then each generated token is the argmax after the arm's own previous
     # tokens: arms.decode over tail + gen[:-1] gives the same logits, and its argmax past the tail is gen
@@ -215,7 +215,8 @@ def test_an_item_runs_every_arm_on_one_prefill_and_records_it(model, tmp_path):
         e = rec['arms'][a]
         assert e['n_gen'] == len(e['ids']) <= NEW and e['stop'] in ('eos', 'max_new') and e['max_new'] == NEW
         assert e['score'] == ruler.score(e['text'], ROW['outputs']) and e['correct'] == ruler.correct(e['score'])
-    assert rec['arms']['A16']['ring_misses'] >= 0                    # counted, not simulated (every unit is served)
+    for cand in ruler.CANDS_137:
+        assert rec['arms'][cand]['ring_misses'] >= 0                  # counted, not simulated (every unit is served)
     assert json.loads(ruler.item_path(tmp_path, 65536, 'niah_single_2', 7).read_text()) == rec
 
 
@@ -231,10 +232,11 @@ def test_an_item_is_resumed_arm_by_arm(model, tmp_path):
     assert _item(model, tmp_path, ('E1', 'E2'), decode=spy) == rec and len(calls) == 1     # nothing left: no prefill either
 
 
+@pytest.mark.parametrize('cand', ['A16', 'SFA16'])
 @pytest.mark.parametrize('index, stage', [(400, 'main'), (499, 'main'), (7, 'pilot'), (401, 'pilot')])
-def test_a16_never_runs_on_a_pilot_row_or_in_the_pilot(model, tmp_path, index, stage):
+def test_a16_never_runs_on_a_pilot_row_or_in_the_pilot(model, tmp_path, cand, index, stage):
     with pytest.raises(ValueError, match='A16'):
-        _item(model, tmp_path, ('E1', 'A16'), stage=stage, row={**ROW, 'index': index})
+        _item(model, tmp_path, ('E1', cand), stage=stage, row={**ROW, 'index': index})
 
 
 def test_long_t_max_does_not_gate_the_ruler_path(model, tmp_path, monkeypatch):
@@ -463,11 +465,16 @@ def test_the_main_run_stops_when_its_projection_does_not_fit():
     smoke = dict(prefill_seconds=30.0, arms={a: dict(seconds=10.0, n_steps=100) for a in ruler.ARMS_137})
     pilot = dict(kept=list(ruler.TASKS), max_new_main=64)
     m = ruler.project_minutes(smoke, pilot, n=12, k=98)
-    # 96 items x (30 s + 4 arms x 0.1 s x (98 + 64) steps)
-    assert m == pytest.approx(96 * (30 + 4 * 0.1 * 162) / 60)
+    # 96 items x (30 s + 5 arms x 0.1 s x (98 + 64) steps)
+    assert m == pytest.approx(96 * (30 + len(ruler.ARMS_137) * 0.1 * 162) / 60)
     ruler.check_budget(smoke, pilot, n=12, k=98, budget_min=m + 1)
     with pytest.raises(Stop, match='projected'):
         ruler.check_budget(smoke, pilot, n=12, k=98, budget_min=m - 1)
+    # Amendment 4 resume: smoke from before SFA16 was added projects SFA16 at the slowest smoked arm's rate (A16)
+    pre_a4 = dict(prefill_seconds=30.0, arms=dict(E1=dict(seconds=5.0, n_steps=100), E2=dict(seconds=6.0, n_steps=100),
+                                                  E3=dict(seconds=6.0, n_steps=100), A16=dict(seconds=20.0, n_steps=100)))
+    assert ruler.project_minutes(pre_a4, pilot, n=12, k=98) == pytest.approx(
+        96 * (30 + (0.05 + 0.06 + 0.06 + 0.20 + 0.20) * 162) / 60)
 
 
 def _main(n, pat):
@@ -481,7 +488,7 @@ def _main(n, pat):
     return out
 
 
-ALL = dict(E1=True, E2=True, E3=True, A16=True)
+ALL = dict(E1=True, E2=True, E3=True, A16=True, SFA16=True)
 
 
 def _v(pilot_e2_wrong=0, gap3=0, main=None, n=12):
@@ -569,3 +576,14 @@ def test_the_e1_e2_comparison_and_the_discordance_table_are_reported_not_gated()
 
 def test_math_ceil_bound_matches_the_rule_text():
     assert ruler.h1_bound(96, 0.3) == max(2, math.ceil(96 * 0.3 / 2)) == 15
+
+
+def test_sfa16_verdict_is_evaluated_independently_beside_a16():
+    # Amendment 4: SFA16 gets its own H1/H2/outcome; failing SFA16 fails overall outcome even when A16 passes
+    v = _v(pilot_e2_wrong=0, main=_main(12, lambda i: {**ALL, 'SFA16': i >= 3}))
+    assert v['cands']['A16']['outcome'] == 'pass'
+    assert v['cands']['SFA16']['h1'] == dict(loss=3, bound=2, met=False)
+    assert v['cands']['SFA16']['outcome'] == 'fail'
+    assert v['outcome'] == 'fail'
+    text = '\n'.join(ruler.lines_137(v))
+    assert 'SFA16' in text and 'H1 (SFA16,' in text and 'H1 (A16,' in text

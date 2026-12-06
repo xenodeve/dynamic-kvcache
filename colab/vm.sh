@@ -542,9 +542,9 @@ ruler-137-pilot)   # #137: the pilot, rows 400-403, E1 / E2 / E3 only: E1 first 
   run $O/ruler.log $RULER_CLI pilot --model "$(model)" --out $O/ruler --card $CARD --commit $COMMIT
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all four arms, round-robin, resumable; it stops
-  # (exit 3) when the smoke's seconds project it past --budget-min 180 (Amendment 2's 190, lowered in PR #144's review
-  # for the plan's 10 min margin) at the pilot's max_new; then
+ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all five arms (Amendment 4: SFA16 beside A16),
+  # round-robin, resumable; stops (exit 3) when the worst-case 136K projection passes --budget-min 220 at the pilot's max_new
+  # (stage budget remains 195 min; 65K items and actual answer lengths run faster, and the stage resumes item by item); then
   # verdict_137 (CPU)
   expect_commit
   N=${N:?the plan sets N}
@@ -552,7 +552,7 @@ ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all fo
   kernels_rec
   commit_once
   run $O/ruler.log $RULER_CLI main --model "$(model)" --out $O/ruler --pilot $OUT/ruler-137-pilot/ruler \
-    --smoke $OUT/ruler-137-smoke/ruler --n $N --budget-min 180 --card $CARD --commit $COMMIT
+    --smoke $OUT/ruler-137-smoke/ruler --n $N --budget-min 220 --card $CARD --commit $COMMIT
   run $O/report.log $RULER_CLI report --pilot $OUT/ruler-137-pilot/ruler --main $O/ruler --out $O/report --n $N
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;

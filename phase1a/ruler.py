@@ -1,7 +1,6 @@
-"""#137: RULER task accuracy with free-running decode, E1 (bf16), E2 (plain q8_0), E3 (plain q4_0) and A16 (as #121).
+"""#137: RULER task accuracy with free-running decode, E1 (bf16), E2 (plain q8_0), E3 (plain q4_0), A16 (#121) and SFA16 (#147).
 
-The rule is registered on #137 (c7452164668) with its Amendment 1 (c7452224931) and Amendment 2 (c7452547851), before
-any row ran:
+The rule is registered on #137 (c7452164668) with Amendments 1-4, before any main row ran:
 
 - data: lighteval's RULER sets tokenised for Qwen3 (`SETS`, pinned), in Qwen3.5's non-thinking chat format (`chat`); four splits
   (`TASKS`). Measured with the Qwen3.5 tokenizer they are 65-68K and about 136K tokens: the readout names them by
@@ -65,8 +64,9 @@ K = 110                                        # Amendment 3: 98 measured raw + 
 MAX_NEW_PILOT = 64
 RERUN = 4                                      # Amendment 1: a capped pilot answer is re-run once at 4x its cap
 MAIN_MIN_NEW, MAIN_MAX_NEW = 64, 256          # Amendment 2: the main run's max_new lies in [64, 256]
-ARMS_137 = ('E1', 'E2', 'E3', 'A16')
-PILOT_ARMS = ('E1', 'E2', 'E3')                # A16 never runs on the pilot
+ARMS_137 = ('E1', 'E2', 'E3', 'A16', 'SFA16')  # Amendment 4: #147 picked SFA16, added beside A16 before any main row
+CANDS_137 = ('A16', 'SFA16')                   # DKV arms: never run on the pilot or on pilot rows
+PILOT_ARMS = ('E1', 'E2', 'E3')                # DKV arms never run on the pilot
 PILOT_ROWS, MIN_ROWS = (400, 401, 402, 403), 404
 FAST_CUT_SLOTS = (0, 1)                        # E1 first on the first 2 pilot rows per task per length
 PILOT_INDEX = range(400, 500)                  # the pilot's index range: A16 is refused on any of these rows
@@ -193,12 +193,12 @@ def item_path(out, L, task, index):
     return Path(out) / 'items' / f'{L}-{task}-{index:03d}.json'
 
 
-def _ring_misses(selected, m):
-    """A16's ring misses, counted (not simulated: every selected unit is served): mean LRU misses per (step >= 1, layer) cell
-    at #121's C = 64 (ring_units: 1,024 units), from the int64 selection log (keys reach past int16 at 136K)."""
+def _ring_misses(name, selected, m):
+    """A DKV arm's ring misses, counted (not simulated: every selected unit is served): mean LRU misses per (step >= 1, layer)
+    cell at #121/#147's C = 64 (ring_units: 1,024 units), from the int64 selection log (keys reach past int16 at 136K)."""
     lys = sorted(selected)
     sel = np.array([selected[ly] for ly in lys], dtype=np.int64).reshape(len(lys), -1, m).transpose(1, 0, 2)
-    cells = cache_sim.lru_misses(sel, ablation.ring_units('A16', c=RING_C_137))[1:].ravel()
+    cells = cache_sim.lru_misses(sel, ablation.ring_units(name, c=RING_C_137))[1:].ravel()
     return float(cells.mean()) if cells.size else 0.0
 
 
@@ -216,8 +216,8 @@ def run_item(model, tokenizer, row, L, task, names, out, *, stage, max_new, eos,
     emitted EOS and stops when E1 opens <think>."""
     if stage not in STAGES:
         raise ValueError(f'stage {stage!r}: want one of {STAGES}')
-    if 'A16' in names and (stage == 'pilot' or row['index'] in PILOT_INDEX):
-        raise ValueError(f"A16 never runs on the pilot: stage {stage}, row {row['index']}")
+    if any(a in CANDS_137 for a in names) and (stage == 'pilot' or row['index'] in PILOT_INDEX):
+        raise ValueError(f"DKV arms ({', '.join(CANDS_137)}) never run on the pilot: stage {stage}, row {row['index']}")
     path = item_path(out, L, task, row['index'])
     rec = json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
     todo = [a for a in names if rec is None or a not in rec['arms']]
@@ -264,8 +264,8 @@ def run_item(model, tokenizer, row, L, task, names, out, *, stage, max_new, eos,
         else:                                   # Amendment 2: a capped answer is scored by substring like any other
             e['score'] = score(e['text'], rec['refs'])
             e['correct'] = correct(e['score'])
-        if name == 'A16' and res.selected:
-            e['ring_misses'] = _ring_misses(res.selected, m)
+        if name in CANDS_137 and res.selected:
+            e['ring_misses'] = _ring_misses(name, res.selected, m)
         rec['arms'][name] = e
         del res
         write_json_atomic(path, rec)
@@ -398,11 +398,17 @@ def run_main(model, tokenizer, out, pilot_dir, *, n, rows_of, eos, layout=LAYOUT
                      eos=eos, layout=layout, k=k, commit=commit, card=card)
 
 
-def project_minutes(smoke, pilot, n, k=K):
+def project_minutes(smoke, pilot, n, k=K, arms_137=ARMS_137):
     """The main run's minutes from the smoke's measured seconds (the longest row, every arm): per item the prefill plus
-    each arm's seconds per step x (K + max_new) steps, times n x kept tasks x lengths."""
-    per = smoke['prefill_seconds'] + sum(e['seconds'] / e['n_steps'] * (k + pilot['max_new_main'])
-                                         for e in smoke['arms'].values())
+    each arm's seconds per step x (K + max_new) steps, times n x kept tasks x lengths. An arm added after the smoke
+    (Amendment 4: SFA16 on run-q1372b's smoke) is projected at the slowest smoked arm's per-step rate."""
+    s_arms = smoke['arms']
+    fallback = max(s_arms.values(), key=lambda e: e['seconds'] / e['n_steps']) if s_arms else None
+    per = smoke['prefill_seconds'] + sum(
+        (s_arms[a] if a in s_arms else fallback)['seconds']
+        / (s_arms[a] if a in s_arms else fallback)['n_steps']
+        * (k + pilot['max_new_main'])
+        for a in arms_137)
     return n * len(pilot['kept']) * len(SETS) * per / 60
 
 
@@ -424,23 +430,30 @@ def read_items(d):
     return [json.loads(f.read_text(encoding='utf-8')) for f in sorted((Path(d) / 'items').glob('*.json'))]
 
 
+def _cand_verdict(ok, cand, r, gap3, partial):
+    loss = sum(x['E2'] and not x[cand] for x in ok) - sum(x[cand] and not x['E2'] for x in ok)
+    bound = h1_bound(len(ok), r) if ok else math.nan
+    net = sum(x[cand] and not x['E3'] for x in ok) - sum(x['E3'] and not x[cand] for x in ok)
+    sep = gap3 >= 2
+    h1 = dict(loss=loss, bound=bound, met=bool(ok) and loss <= bound)
+    h2 = dict(net=net, separated=sep, met=bool(ok) and (net > 0 if sep else net >= 0))
+    outcome = 'partial' if partial else ('pass' if h1['met'] and h2['met'] else 'fail')
+    return dict(h1=h1, h2=h2, outcome=outcome)
+
+
 def verdict_137(pilot_items, main_items, n):
-    """H1 and H2 on the main items of the pilot's kept tasks (each with every arm scored), and the reported-only tables. A
-    run with fewer than n x kept x lengths complete items is partial, never a pass."""
+    """H1 and H2 on the main items of the pilot's kept tasks (each with every arm scored), for each DKV arm (A16, SFA16),
+    and the reported-only tables. A run with fewer than n x kept x lengths complete items is partial, never a pass."""
     ps = pilot_summary(pilot_items)
     kept = ps['kept']
     items = [r for r in main_items if r['task'] in kept and r['index'] < n    # PR #144 review: no stale rows of a larger N
              and all('correct' in r['arms'].get(a, {}) for a in ARMS_137)]
     want = n * len(kept) * len(SETS)
     ok = [{a: r['arms'][a]['correct'] for a in ARMS_137} for r in items]
-    loss = sum(x['E2'] and not x['A16'] for x in ok) - sum(x['A16'] and not x['E2'] for x in ok)
-    bound = h1_bound(len(ok), ps['r']) if ok else math.nan
-    net = sum(x['A16'] and not x['E3'] for x in ok) - sum(x['E3'] and not x['A16'] for x in ok)
-    sep = ps['gap3'] >= 2
-    h1 = dict(loss=loss, bound=bound, met=bool(ok) and loss <= bound)
-    h2 = dict(net=net, separated=sep, met=bool(ok) and (net > 0 if sep else net >= 0))
     partial = len(items) < want
-    outcome = 'partial' if partial else ('pass' if h1['met'] and h2['met'] else 'fail')
+    cands = {a: _cand_verdict(ok, a, ps['r'], ps['gap3'], partial) for a in CANDS_137}
+    h1, h2 = cands['A16']['h1'], cands['A16']['h2']
+    outcome = 'partial' if partial else ('pass' if all(c['outcome'] == 'pass' for c in cands.values()) else 'fail')
 
     def acc(rs, a):
         return 100 * sum(r['arms'][a]['score'] for r in rs) / len(rs) if rs else math.nan
@@ -460,28 +473,33 @@ def verdict_137(pilot_items, main_items, n):
     return dict(n=n, kept=kept, dropped=ps['dropped'], e1_longest=ps['e1_longest'], fast_cut=ps['fast_cut'], r=ps['r'],
                 gap3=ps['gap3'],
                 n_pilot=ps['n_pilot'], max_new_main=ps['max_new_main'], n_main=len(ok), want=want, partial=partial,
-                accuracy={a: acc(items, a) for a in ARMS_137}, h1=h1, h2=h2, outcome=outcome, table=table,
+                accuracy={a: acc(items, a) for a in ARMS_137}, h1=h1, h2=h2, cands=cands, outcome=outcome, table=table,
                 e1_vs_e2=dict(e1_only=sum(x['E1'] and not x['E2'] for x in ok), e2_only=sum(x['E2'] and not x['E1'] for x in ok)),
                 discordant=discordant, lengths=lengths, capped=capped, deviation=DEVIATION)
 
 
 def lines_137(v):
-    """The readout: accuracy against E2 and E3 first (the common convention), then the rule, the labels, the deviation and
-    the reported-only tables."""
+    """The readout: accuracy against E2 and E3 first (the common convention), then the rule per DKV arm, the labels, the
+    deviation and the reported-only tables."""
     a = v['accuracy']
 
     def met(x):
         return 'met' if x else 'NOT met'
     out = [f"accuracy (RULER string_match_all, mean x100; ✓ = every reference found, Amendment 2) over {v['n_main']} main "
-           f"items: A16 {a['A16']:.1f} vs E2 (q8_0) "
-           f"{a['E2']:.1f} and E3 (q4_0) {a['E3']:.1f}; E1 (bf16) {a['E1']:.1f}",
-           f"H1 (non-inferior to q8): loss #(E2✓ A16✗) - #(E2✗ A16✓) = {v['h1']['loss']} <= max(2, ceil(N_main r / 2)) = "
-           f"{v['h1']['bound']} (r {v['r']:.4f} from {v['n_pilot']} pilot items): {met(v['h1']['met'])}",
-           f"H2 (against q4): net #(A16✓ E3✗) - #(A16✗ E3✓) = {v['h2']['net']} "
-           + (f"> 0 (the pilot's gap3 {v['gap3']} >= 2)" if v['h2']['separated'] else
-              f">= 0 (the pilot's gap3 {v['gap3']} < 2: RULER did not separate q8 from q4 on this model)")
-           + f": {met(v['h2']['met'])}",
-           f"outcome: {v['outcome']}" + (f" ({v['n_main']} of {v['want']} main items complete)" if v['partial'] else '')]
+           f"items: SFA16 {a['SFA16']:.1f} and A16 {a['A16']:.1f} vs E2 (q8_0) "
+           f"{a['E2']:.1f} and E3 (q4_0) {a['E3']:.1f}; E1 (bf16) {a['E1']:.1f}"]
+    for cand in CANDS_137:
+        c = v['cands'][cand]
+        out += [
+            f"H1 ({cand}, non-inferior to q8): loss #(E2✓ {cand}✗) - #(E2✗ {cand}✓) = {c['h1']['loss']} <= "
+            f"max(2, ceil(N_main r / 2)) = {c['h1']['bound']} (r {v['r']:.4f} from {v['n_pilot']} pilot items): "
+            f"{met(c['h1']['met'])}",
+            f"H2 ({cand}, against q4): net #({cand}✓ E3✗) - #({cand}✗ E3✓) = {c['h2']['net']} "
+            + (f"> 0 (the pilot's gap3 {v['gap3']} >= 2)" if c['h2']['separated'] else
+               f">= 0 (the pilot's gap3 {v['gap3']} < 2: RULER did not separate q8 from q4 on this model)")
+            + f": {met(c['h2']['met'])}",
+            f"outcome ({cand}): {c['outcome']}"]
+    out.append(f"outcome: {v['outcome']}" + (f" ({v['n_main']} of {v['want']} main items complete)" if v['partial'] else ''))
     for L, lab in SET_LABEL.items():
         mm = v['lengths'][L]
         out.append(f'{lab}: measured {mm[0]:,}-{mm[1]:,} tokens (Qwen3.5 tokenizer)' if mm else f'{lab}: no rows read')

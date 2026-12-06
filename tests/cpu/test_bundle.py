@@ -1750,7 +1750,7 @@ def test_the_ruler_plans_fit_one_session_on_an_a100_80(name):
 def test_the_main_runs_projection_budget_sits_inside_its_stage():
     stage = next(s for s in _plan('plan-ruler-137.json')['stages'] if s['name'] == 'ruler-137')
     m = _joined('ruler-137')
-    assert '--budget-min 180' in m and stage['budget_min'] == 195          # the report and the pulls take the rest
+    assert '--budget-min 220' in m and stage['budget_min'] == 195          # Amendment 4: 5-arm projection; stage resumes
 
 
 def test_setup_fetches_the_pinned_ruler_sets_only_when_the_plan_asks():
