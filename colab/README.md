@@ -945,7 +945,8 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
 
 ## #137: RULER task accuracy with free-running decode (E1, E2, E3, A16)
 
-**The rule** is registered on #137 (c7452164668) with Amendment 1 and its addendum, before any row ran. The harness is
+**The rule** is registered on #137 (c7452164668) with Amendments 1 and 2, before any row ran. Amendment 2 replaces
+Amendment 1's addendum. The harness is
 `phase1a/ruler.py`; the decode is `arms.free_decode`.
 
 **The data:**
@@ -963,12 +964,13 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
   continues greedy to an EOS id or `max_new`.
 - K is the longest question suffix (from the last question marker) over all 4,000 rows of the four splits, measured with
   the Qwen3.5 tokenizer. A longer suffix is refused.
-- An item is right when every reference is in the answer (string_match_all = 1). Accuracy is the mean string_match_all
-  x 100.
+- An item is right when every reference is in the answer (string_match_all = 1, Amendment 2). Accuracy is the mean
+  string_match_all x 100.
+- A capped answer is scored by substring like any other (Amendment 2). A right answer followed by run-on text stays right.
 - A16's ring misses at C 64 are counted from its selection log, not simulated.
 
 **The rows:**
-- The smoke uses rows 300-303, the pilot 400-403 and the main run 0..N−1. The three sets are disjoint.
+- The smoke uses rows 300-303 (Amendment 2), the pilot 400-403 and the main run 0..N−1. The three sets are disjoint.
 - A16 is refused on any pilot row and in the pilot stage.
 
 **The stages:**
@@ -976,14 +978,15 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
   - It runs the prefill check, then all four arms, and prints each arm's seconds and the peak.
   - It writes no score.
   - E1 opening `<think>` stops the run (exit 3).
+  - It logs whether E1 emitted EOS (`smoke: E1 emitted EOS: yes / no`).
 - `ruler-137-pilot`: E1 runs first on 2 rows per task per length.
   - A task with 0 of those 4 right is dropped.
   - The others run E1, E2 and E3 on all 8 pilot rows. A task with E1 right on fewer than 25% of them is dropped.
-  - `pilot.json` freezes the kept tasks, r, gap3 (surviving tasks only) and the main `max_new` = max(64, 2 x E1's longest
-    pilot answer).
-  - A capped pilot answer is re-run once at 4x. If it is still capped, it is scored wrong and logged.
+  - `pilot.json` freezes the kept tasks, r, gap3 (surviving tasks only) and the main `max_new` = min(256, max(64, 2 x E1's
+    longest pilot answer up to its first newline)) (Amendment 2).
+  - A capped pilot answer is re-run once at 4x. It is then scored like any other.
 - `ruler-137`: the main run over the kept tasks, round-robin over row x length x task, resumable.
-  - It stops (exit 3) if the smoke's seconds project it past 190 min at the pilot's `max_new`.
+  - It stops (exit 3) if the smoke's seconds project it past 190 min at the pilot's `max_new` (Amendment 2).
   - Then `verdict_137` runs:
     - H1: `loss` <= max(2, ceil(N_main r / 2)).
     - H2: net win over E3 > 0 when gap3 >= 2, else >= 0.

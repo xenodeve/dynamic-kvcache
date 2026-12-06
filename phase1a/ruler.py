@@ -1,6 +1,7 @@
 """#137: RULER task accuracy with free-running decode, E1 (bf16), E2 (plain q8_0), E3 (plain q4_0) and A16 (as #121).
 
-The rule is registered on #137 (c7452164668) with its Amendment 1 (c7452224931), before any row ran:
+The rule is registered on #137 (c7452164668) with its Amendment 1 (c7452224931) and Amendment 2 (c7452547851), before
+any row ran:
 
 - data: lighteval's RULER sets tokenised for Qwen3 (`SETS`, pinned), the raw text with no chat template; four splits
   (`TASKS`). Measured with the Qwen3.5 tokenizer they are 65-68K and about 136K tokens: the readout names them by
@@ -10,12 +11,15 @@ The rule is registered on #137 (c7452164668) with its Amendment 1 (c7452224931),
   question suffix of the four splits, measured over all their rows; a longer one is refused.
 - the pilot (rows 400-403, E1 / E2 / E3 only): E1 first on 2 rows per task per length; a task with E1 right on 0 of those
   4 is dropped (the fast cut), else it runs the full pilot and is dropped when E1 is right on fewer than 25% of its 8. The
-  pilot fixes r, gap3 (surviving tasks only) and the main run's max_new (max(64, 2 x the longest E1 pilot answer)); a pilot
-  answer that hits its cap is re-run once at 4x, and one still capped then is scored wrong and logged.
+  pilot fixes r, gap3 (surviving tasks only) and the main run's max_new (Amendment 2: min(256, max(64, 2 x E1's longest
+  pilot answer up to its first newline))); a pilot answer that hits its cap is re-run once at 4x. A capped answer is scored
+  by substring like any other (Amendment 2: RULER scores by substring, so a right answer with run-on text stays right).
 - the main run (rows 0..N-1, all four arms, round-robin over length x task), then verdict_137: H1 (loss vs E2 <=
   max(2, ceil(N_main r / 2))) and H2 (net win over E3 > 0 when gap3 >= 2, else >= 0).
-- an item is right (✓) when every reference is in the answer (string_match_all = 1); accuracy is the mean string_match_all
-  x 100, RULER's own number.
+- an item is right (✓) when every reference is in the answer (string_match_all = 1, Amendment 2); accuracy is the mean
+  string_match_all x 100, RULER's own number.
+- the smoke uses rows 300-303 (Amendment 2: neither pilot nor main, no score written; main N <= 300) and logs whether E1
+  emits EOS; the main run stops before any row when the smoke's seconds project it past --budget-min (190, Amendment 2).
 """
 import argparse
 import json
@@ -53,13 +57,13 @@ MARK_COUNT = {'vt': 2}
 K = 98
 MAX_NEW_PILOT = 64
 RERUN = 4                                      # Amendment 1: a capped pilot answer is re-run once at 4x its cap
-MAIN_MIN_NEW = 64
+MAIN_MIN_NEW, MAIN_MAX_NEW = 64, 256          # Amendment 2: the main run's max_new lies in [64, 256]
 ARMS_137 = ('E1', 'E2', 'E3', 'A16')
 PILOT_ARMS = ('E1', 'E2', 'E3')                # A16 never runs on the pilot
 PILOT_ROWS, MIN_ROWS = (400, 401, 402, 403), 404
 FAST_CUT_SLOTS = (0, 1)                        # E1 first on the first 2 pilot rows per task per length
 PILOT_INDEX = range(400, 500)                  # the pilot's index range: A16 is refused on any of these rows
-SMOKE_ROWS = (300, 301, 302, 303)              # the smoke's candidates: disjoint from the pilot and from main (0..N-1)
+SMOKE_ROWS = (300, 301, 302, 303)              # Amendment 2: the smoke's rows, disjoint from the pilot and main (0..N-1)
 MAIN_MAX_N = SMOKE_ROWS[0]
 N_MAIN = 12
 DROP_BELOW = 0.25
@@ -157,6 +161,15 @@ def correct(s):
 
 # --- one item ---------------------------------------------------------------------------------------------------------------
 
+def line_tokens(tokenizer, gen):
+    """Amendment 2: an answer's length up to its first newline: the tokens before the first one whose text holds a line
+    break (the whole answer when none does)."""
+    for i, t in enumerate(gen):
+        if '\n' in tokenizer.decode([t], skip_special_tokens=True):
+            return i
+    return len(gen)
+
+
 def item_path(out, L, task, index):
     return Path(out) / 'items' / f'{L}-{task}-{index:03d}.json'
 
@@ -180,7 +193,8 @@ def run_item(model, tokenizer, row, L, task, names, out, *, stage, max_new, eos,
              think=None, decode=arms.free_decode, commit=None, card=None):
     """One RULER row: the arms in `names` not yet in its record, on one prefill, written as each finishes. A16 is refused in
     the pilot and on any pilot row. The pilot re-runs a capped answer once at RERUN x (a still-capped one is scored and
-    flagged `capped` and scored wrong, Amendment 1's addendum); the smoke writes no score and stops when E1 opens <think>."""
+    flagged `capped`, and scored by substring like any other, Amendment 2); the smoke writes no score, logs whether E1
+    emitted EOS and stops when E1 opens <think>."""
     if stage not in STAGES:
         raise ValueError(f'stage {stage!r}: want one of {STAGES}')
     if 'A16' in names and (stage == 'pilot' or row['index'] in PILOT_INDEX):
@@ -218,17 +232,17 @@ def run_item(model, tokenizer, row, L, task, names, out, *, stage, max_new, eos,
                 cap, rerun = cap * RERUN, True
                 continue
             break
-        e = dict(ids=[int(x) for x in gen], text=tokenizer.decode(gen, skip_special_tokens=True), n_gen=len(gen), stop=stop,
-                 max_new=cap, rerun=rerun, capped=stop == 'max_new', seconds=round(sec, 3), n_steps=k + len(gen) - 1)
+        e = dict(ids=[int(x) for x in gen], text=tokenizer.decode(gen, skip_special_tokens=True), n_gen=len(gen),
+                 n_line=line_tokens(tokenizer, gen), stop=stop, max_new=cap, rerun=rerun, capped=stop == 'max_new',
+                 seconds=round(sec, 3), n_steps=k + len(gen) - 1)
         if stage == 'smoke':
             if name == 'E1' and think is not None and int(think) in e['ids']:
                 raise Stop(f'E1 opened <think> (id {think}) on the smoke row: the raw prompt is answered in thinking mode')
+            if name == 'E1':                    # Amendment 2: the raw prompt may not end in EOS
+                print(f"smoke: E1 emitted EOS: {'yes' if stop == 'eos' else 'no'} ({e['n_gen']} tokens, first newline after "
+                      f"{e['n_line']})", flush=True)
             del e['text']
-        elif stage == 'pilot' and e['capped']:   # Amendment 1's addendum: still capped at RERUN x: wrong, logged, no raise
-            e['score'], e['correct'] = 0.0, False
-            print(f"  {L} {task} {row['index']} {name}: still capped at {cap} tokens after the {RERUN}x re-run: scored "
-                  'wrong (record it on #137)', flush=True)
-        else:
+        else:                                   # Amendment 2: a capped answer is scored by substring like any other
             e['score'] = score(e['text'], rec['refs'])
             e['correct'] = correct(e['score'])
         if name == 'A16' and res.selected:
@@ -295,10 +309,10 @@ def pilot_summary(items, tasks=TASKS):
     c = [{a: r['arms'][a]['correct'] for a in PILOT_ARMS} for r in sel]
     r_ = sum(x['E1'] != x['E2'] for x in c) / len(c) if c else math.nan
     gap3 = sum(x['E2'] and not x['E3'] for x in c) - sum(x['E3'] and not x['E2'] for x in c)
-    longest = max((r['arms']['E1']['n_gen'] for r in items), default=0)
+    longest = max((r['arms']['E1']['n_line'] for r in items), default=0)      # Amendment 2: to the first newline
     capped = sorted({f"{r['set']}/{r['task']}/{r['index']}/{a}" for r in items for a, e in r['arms'].items() if e['capped']})
     return dict(fast_cut=fast, dropped=dropped, kept=kept, n_pilot=len(c), r=r_, gap3=gap3, e1_longest=longest,
-                max_new_main=max(MAIN_MIN_NEW, 2 * longest), capped=capped)
+                max_new_main=min(MAIN_MAX_NEW, max(MAIN_MIN_NEW, 2 * longest)), capped=capped)
 
 
 def run_pilot(model, tokenizer, out, *, rows_of, eos, layout=LAYOUT, k=K, item=run_item, commit=None, card=None):
@@ -329,7 +343,7 @@ def run_pilot(model, tokenizer, out, *, rows_of, eos, layout=LAYOUT, k=K, item=r
     s['rows'] = {f'{L}/{t}': list(v) for (L, t), v in prow.items()}
     write_json_atomic(Path(out) / 'pilot.json', s)
     print(f"pilot: kept {s['kept']}, dropped {s['dropped']}; r {s['r']:.4f} over {s['n_pilot']} items, gap3 {s['gap3']}; "
-          f"E1's longest answer {s['e1_longest']} tokens, main max_new {s['max_new_main']}", flush=True)
+          f"E1's longest answer to its first newline {s['e1_longest']} tokens, main max_new {s['max_new_main']}", flush=True)
     return s
 
 
@@ -427,7 +441,8 @@ def lines_137(v):
 
     def met(x):
         return 'met' if x else 'NOT met'
-    out = [f"accuracy (RULER string_match_all, mean x100) over {v['n_main']} main items: A16 {a['A16']:.1f} vs E2 (q8_0) "
+    out = [f"accuracy (RULER string_match_all, mean x100; ✓ = every reference found, Amendment 2) over {v['n_main']} main "
+           f"items: A16 {a['A16']:.1f} vs E2 (q8_0) "
            f"{a['E2']:.1f} and E3 (q4_0) {a['E3']:.1f}; E1 (bf16) {a['E1']:.1f}",
            f"H1 (non-inferior to q8): loss #(E2✓ A16✗) - #(E2✗ A16✓) = {v['h1']['loss']} <= max(2, ceil(N_main r / 2)) = "
            f"{v['h1']['bound']} (r {v['r']:.4f} from {v['n_pilot']} pilot items): {met(v['h1']['met'])}",

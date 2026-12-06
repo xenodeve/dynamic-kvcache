@@ -522,9 +522,10 @@ ablation-132)   # #132: #113's 15 dev rows (DEV_ROWS_132), resumable row by row;
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
-ruler-137-smoke)   # #137: the longest of the smoke rows (300-303, disjoint from the pilot's and the main run's) in the
+ruler-137-smoke)   # #137: the longest of the smoke rows (300-303, Amendment 2: neither pilot nor main rows) in the
   # RULER-131K set first: the prefill check, then E1, E2, E3 and A16 free-running on it: its peak and each arm's seconds
-  # (the main run's projection reads them); no score is written, and E1 opening <think> stops the run (exit 3)
+  # (the main run's projection reads them); no score is written; it logs whether E1 emitted EOS (Amendment 2), and E1
+  # opening <think> stops the run (exit 3)
   expect_commit
   need setup; restored; rm -f $O/ruler-137-smoke.ok; vram_on
   kernels_rec
@@ -542,7 +543,8 @@ ruler-137-pilot)   # #137: the pilot, rows 400-403, E1 / E2 / E3 only: E1 first 
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all four arms, round-robin, resumable; it stops
-  # (exit 3) when the smoke's seconds project it past its budget at the pilot's max_new; then verdict_137 (CPU)
+  # (exit 3) when the smoke's seconds project it past --budget-min 190 (Amendment 2) at the pilot's max_new; then
+  # verdict_137 (CPU)
   expect_commit
   N=${N:?the plan sets N}
   need setup ruler-137-pilot; restored; rm -f $O/ruler-137.ok; vram_on
