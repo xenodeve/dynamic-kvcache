@@ -366,8 +366,9 @@ def eq8(q, k_s, v_s, rows, k_r, v_r, scaling, direct=False):
     terms enter, o = (sum e^l_s v_s - sum_R e^l_s v_s + sum_R e^l_r v_r) / (Z_s - sum_R e^l_s + sum_R e^l_r), with one max
     over the union of l_s and l_r. q [n_q, D]; k_s / v_s [n_kv, T, D]; rows [n_kv, R] distinct positions per head; k_r / v_r
     [n_kv, R, D] their refined rows -> [n_q, D], arms._dense's grouping.
-    Algebraically one mixed dense softmax, but in fp32 the subtraction cancels where the refined rows held nearly all of the
-    shadow's mass and the refine lowers their logits (tests: x0.5 logits on rows holding > 0.999 of the mass, error 3e5).
+    Algebraically one mixed dense softmax. In fp32 the subtraction leaves only rounding once the corrected normaliser falls
+    to about eps·Z_s: refined rows that held nearly all of the shadow's mass, their logits lowered by the refine (tests: x0.5
+    logits on rows holding > 0.999 of the mass, error 3e5).
     `direct`: the non-refined rows' shadow terms summed directly (masked), not as Z_s less the refined rows': exact there,
     but the shadow pass must then know the refined rows."""
     n_q, d = q.shape
@@ -651,9 +652,9 @@ class AblationAttention(arms.ArmAttention):
             lt = late.repeat_interleave(U, 1)[..., None]                     # [n_kv, units·U, 1], aligned with rows
             rk, rv = torch.where(lt, mix.gather(1, idx), rk), torch.where(lt, mv.gather(1, idx), rv)
         out, wf = arms._dense(q, mix.scatter(1, idx, rk), mv.scatter(1, idx, rv), scaling)
-        if late is not None:                     # the attended (final) weights on the late rows, mean over query heads
+        if late is not None:                     # the attended (final) weights on the late rows, per query head
             on = wf.gather(2, rows[:, None, :].expand(-1, wf.shape[1], -1)) * lt[:, None, :, 0]
-            self.res.late_mass.setdefault(layer, []).append(float(on.sum(-1).mean()))
+            self.res.late_mass.setdefault(layer, []).append(on.sum(-1).flatten().tolist())
         return out
 
     def _late(self, layer, kmat, keys, U):
@@ -732,18 +733,22 @@ def _arm(name):
 
 
 def late_arrays(res):
-    """#131: (late units, late mass), each [steps, layers] in layer order, from a late arm's decode Result."""
+    """#131: (late units [steps, layers], late mass [steps, layers, query heads]) in layer order, from a late arm's decode
+    Result."""
     lys = sorted(res.late)
     return (np.array([res.late[ly] for ly in lys], dtype=np.int64).T,
-            np.array([res.late_mass[ly] for ly in lys], dtype=np.float64).T)
+            np.array([res.late_mass[ly] for ly in lys], dtype=np.float64).transpose(1, 0, 2))
 
 
 def late_summary(late, mass, kl):
     """#131: one question's late columns: steps with a late unit in any layer, late units per layer-step, the mean KL on those
-    steps (NaN with none) and on every step, the median and p99 of the late mass over every (step, layer) cell."""
+    steps (NaN with none) and on every step, the median and p99 of the late mass over every (step, layer, query head) cell;
+    the units and the mass again from step 1 (_1), step 0's ring being cold (as the ring-miss columns count)."""
     on = late.sum(1) > 0
     return dict(steps=int(on.sum()), units_mean=float(late.mean()), kl_late=float(kl[on].mean()) if on.any() else math.nan,
-                kl_all=float(kl.mean()), mass_median=float(np.median(mass)), mass_p99=float(np.percentile(mass, 99)))
+                kl_all=float(kl.mean()), mass_median=float(np.median(mass)), mass_p99=float(np.percentile(mass, 99)),
+                units_mean_1=float(late[1:].mean()), mass_median_1=float(np.median(mass[1:])),
+                mass_p99_1=float(np.percentile(mass[1:], 99)))
 
 
 def a3_share(selected, t0, P, sink, w_recent):
@@ -1448,7 +1453,8 @@ def verdict_131(rows, ring, io=None):
             t['late'] = dict(steps_median=_median(col['steps']), units_mean_median=_median(col['units_mean']),
                              kl_late_median=_median(col['kl_late']), kl_all_median=_median(col['kl_all']),
                              mass_median=_median(col['mass_median']), mass_p99=_median(col['mass_p99']),
-                             mass_p99_max=max(col['mass_p99']))
+                             mass_p99_max=max(col['mass_p99']), units_mean_1_median=_median(col['units_mean_1']),
+                             mass_median_1=_median(col['mass_median_1']), mass_p99_1=_median(col['mass_p99_1']))
         table[a] = t
     out['table'] = table
     return out
@@ -1486,6 +1492,8 @@ def _lines_131(v):
                          f"a late unit {lt['steps_median']:g}, late units per layer-step {lt['units_mean_median']:.2f}; KL on "
                          f"those steps {lt['kl_late_median']:.4g} vs every step {lt['kl_all_median']:.4g}; late attention "
                          f"mass median {lt['mass_median']:.4f}, p99 {lt['mass_p99']:.4f} (row max {lt['mass_p99_max']:.4f})")
+            lines.append(f"{a} from step 1 (the ring warm): late units per layer-step {lt['units_mean_1_median']:.2f}; late "
+                         f"mass median {lt['mass_median_1']:.4f}, p99 {lt['mass_p99_1']:.4f} (per query head cells)")
     return lines
 
 

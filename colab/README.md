@@ -841,9 +841,9 @@ A16 and its three variants run at ring C = 64, which is 1,024 units. The held-ou
 - **Comparators:** A16, E2S and E3S.
 - **Logs per late arm:**
   - `late_<arm>`: the late units, `[steps, layers]`.
-  - `late_mass_<arm>`: the final pass's attention weight on the late rows, the mean over query heads.
+  - `late_mass_<arm>`: the final pass's attention weight on the late rows, per query head, `[steps, layers, heads]`.
   - The summary's `late` holds the steps with a late unit, the KL on those steps and on all steps, and the late mass
-    median and p99.
+    median and p99. The units and the mass are also given from step 1 (`_1`), because step 0's ring is cold.
 
 **The readout** (`verdict_131`, in `ablation-131`'s report):
 - **L:** median KL / E2S <= 1.5, median KL / A16 <= 1.10, and A16 beating A16L on at most 10 of 15 rows.
@@ -853,8 +853,10 @@ A16 and its three variants run at ring C = 64, which is 1,024 units. The held-ou
 - The table prints KL / E2S, KL / A16, `mem_total` on both tiers, `ssd_frac`, the ring misses and the I/O per token.
 
 **Eq. 8** (`ablation.eq8`, CPU only): StrataFlux's correction equals the mixed dense softmax on the tiny model's rows and at
-logits far above 88. In fp32 the literal form cancels where the refined rows held nearly all the shadow mass and the refine
-halves their logits (error 3e5). The direct form, which sums the non-refined rows masked, is exact there.
+logits far above 88. In fp32 the literal form subtracts the refined rows' shadow terms from Z_s. When the corrected normaliser
+falls to about fp32 epsilon × Z_s, only rounding is left. That happens when the refined rows held nearly all the shadow mass
+and the refine lowers their logits; the test case halves them, and the error is 3e5. The direct form, which sums the
+non-refined rows masked, is exact there.
 
 **The plan** (`plan-long-131.json`, one A100 session): preflight, setup, census-long (restored), `ablation-131-smoke`,
 `ablation-131`. `ARMS=E2S,E3S,A16,A16L,A16R,A16LR`.

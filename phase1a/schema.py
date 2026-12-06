@@ -114,7 +114,8 @@ CACHE_C = (32, 48, 64, 96, 128, 160, 192, 224, 256)   # #103 (#105: 48, 96; #108
 RING_ARMS = ('A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: each logged (sel_<arm>) and read at its own ring
              'A16L', 'A16R', 'A16LR')                          # #131
 LATE_ARMS = ('A16L', 'A16LR')   # #131: the late-refine arms, each with its per-question late summary (`late`)
-LATE_KEYS = ('steps', 'units_mean', 'kl_late', 'kl_all', 'mass_median', 'mass_p99')
+LATE_KEYS = ('steps', 'units_mean', 'kl_late', 'kl_all', 'mass_median', 'mass_p99',
+             'units_mean_1', 'mass_median_1', 'mass_p99_1')   # _1: from step 1, the cold step 0 left out
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 

@@ -94,7 +94,8 @@ def test_a16l_attends_a_first_selected_unit_from_the_shadow_then_from_the_refine
     torch.testing.assert_close(o1, a16(), atol=1e-5, rtol=1e-5)          # step 1: the same units, now in the ring at q8_0
     assert not torch.allclose(o0, o1, atol=1e-4)
     assert late.res.late[ly] == [M_UNITS, 0]
-    assert late.res.late_mass[ly][1] == 0.0 and 0 < late.res.late_mass[ly][0] <= 1
+    m0, m1 = (np.array(x) for x in late.res.late_mass[ly])                 # per query head
+    assert m0.shape == m1.shape == (8,) and (m1 == 0).all() and ((m0 > 0) & (m0 <= 1 + 1e-6)).all()
 
 
 def test_a16l_marks_late_per_kv_head_a_unit_resident_for_one_head_and_late_for_the_other(tiny):
@@ -162,15 +163,19 @@ def test_one_question_through_the_131_arms_logs_the_late_units_and_their_mass(ti
     assert set(s['late']) == {'A16L', 'A16LR'}
     for a in ('A16L', 'A16LR'):
         late, mass = arr[f'late_{a}'], arr[f'late_mass_{a}']
-        assert late.shape == mass.shape == arr[f'sel_{a}'].shape[:2] and late.shape[0] == STEPS
+        assert late.shape == arr[f'sel_{a}'].shape[:2] and late.shape[0] == STEPS
+        assert mass.shape == (*late.shape, 8)                              # [steps, layers, query heads]
         np.testing.assert_array_equal(late, cache_sim.lru_misses(arr[f'sel_{a}'].astype(np.int64), 12))
         e = s['late'][a]
         steps = late.sum(1) > 0
         kl = arr['kl'][list(arr['arms']).index(a)]
         assert e['steps'] == int(steps.sum()) and e['units_mean'] == pytest.approx(float(late.mean()))
         assert e['kl_late'] == pytest.approx(float(kl[steps].mean())) and e['kl_all'] == pytest.approx(float(kl.mean()))
-        assert e['mass_median'] == pytest.approx(float(np.median(mass)))
+        assert e['mass_median'] == pytest.approx(float(np.median(mass)))     # every (step, layer, query head) cell
         assert e['mass_p99'] == pytest.approx(float(np.percentile(mass, 99)))
+        assert e['units_mean_1'] == pytest.approx(float(late[1:].mean()))    # from step 1: the cold step 0 left out
+        assert e['mass_median_1'] == pytest.approx(float(np.median(mass[1:])))
+        assert e['mass_p99_1'] == pytest.approx(float(np.percentile(mass[1:], 99)))
         assert ((mass >= 0) & (mass <= 1 + 1e-6)).all() and (mass[late == 0] == 0).all()
     assert 'late_A16' not in arr and 'late_A16R' not in arr
 
@@ -291,7 +296,8 @@ def _summary(qid, kl, late=None, rc=None):
                 ssd_frac={a: 0.3 for a in kl}, mem_total_nvme={a: 0.25 for a in kl},
                 vram_frac_ring={a: 0.244 for a in schema.RING_ARMS if a in kl},
                 ring_c={a: (rc or ablation.RING_C_131).get(a, 64) for a in schema.RING_ARMS if a in kl},
-                late={a: {**dict(steps=512, units_mean=60.0, kl_late=kl[a], kl_all=kl[a], mass_median=0.02, mass_p99=0.2),
+                late={a: {**dict(steps=512, units_mean=60.0, kl_late=kl[a], kl_all=kl[a], mass_median=0.02, mass_p99=0.2,
+                                 units_mean_1=59.0, mass_median_1=0.02, mass_p99_1=0.2),
                          **(late or {})} for a in schema.LATE_ARMS if a in kl},
                 **{k: 1.0 for a in schema.CHURN_ARMS if a in kl for k in schema.churn_keys(a)})
 
@@ -344,6 +350,7 @@ def test_the_readout_reports_the_sign_test_the_late_columns_and_the_memory():
     assert (st['a16_wins'], st['a16_losses'], st['ties']) == (10, 5, 0) and 0 < st['p_a16_beats'] < 1
     lt = v['table']['A16L']['late']
     assert lt['mass_median'] == pytest.approx(0.03) and lt['mass_p99'] == pytest.approx(0.4)
+    assert lt['units_mean_1_median'] == pytest.approx(59.0) and lt['mass_p99_1'] == pytest.approx(0.2)
     assert lt['kl_late_median'] == pytest.approx(1.10) and lt['steps_median'] == 512
     for a in ARMS:
         t = v['table'][a]
@@ -374,3 +381,19 @@ def test_build_report_reads_131s_rows_with_verdict_131_not_121s():
     text = ablation.table(rep)
     assert '#131 readout' in text and 'L (A16L' in text and 'LR' in text
     assert not math.isnan(rep['verdict_131']['table']['A16L']['io_bytes_per_token'])
+
+
+def test_run_and_the_report_on_the_tiny_model_read_131s_rows_from_their_npz(tiny, tmp_path, monkeypatch):
+    # the real path end to end: run writes the rows and npz, write_report reads sel_<arm> through ring_io at the recorded
+    # C and serialises verdict_131. The tiny row's id is #131's first, so the row guard passes.
+    model, tokens, _ = tiny
+    rc = dict(A16=3, A16L=3, A16R=3, A16LR=3)
+    row = _row(240, 264, qid=ablation.DEV_ROWS_131[0])
+    ablation.run(model, [row], lambda r: tokens, tmp_path / 'abl', w_recent=1024, card='cpu', commit='abc', build='tiny',
+                 small=RUN_SMALL, names=ablation._arms(','.join(ARMS)), ring_c=rc)
+    monkeypatch.setattr(ablation, 'RING_C_131', rc)                       # the tiny run's C, not the plan's 64
+    rep = ablation.write_report(tmp_path / 'abl', tmp_path / 'rep')
+    v = rep['verdict_131']
+    assert v['n'] == 1 and '15' in v['note'] and v['table']['A16L']['misses_median'] is not None
+    assert v['table']['A16L']['io_bytes_per_token'] is not None and v['table']['A16L']['late']['steps_median'] > 0
+    assert (tmp_path / 'rep' / 'report.json').exists() and '#131 readout' in ablation.table(rep)
