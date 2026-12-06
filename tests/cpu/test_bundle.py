@@ -45,16 +45,22 @@ LONG_131_STAGES = HEAD[:2] + ('census-long', 'ablation-131-smoke', 'ablation-131
 # #132: StrataFlux's arms on the same 15 dev rows (the census restored); pinned as #131's
 LONG_132_STAGES = HEAD[:2] + ('census-long', 'ablation-132-smoke', 'ablation-132')
 HO_STAGES = ('gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho', 'ablation-121-smoke', 'ablation-121')
-PINNED_STAGES = HO_STAGES + LONG_131_STAGES[3:] + LONG_132_STAGES[3:]
+# #137: RULER, free-running decode; the pilot (and its smoke) in one session, the main run in another, so the pilot's drops
+# are recorded on the issue before any main row runs; both pinned
+RULER_PILOT_STAGES = HEAD[:2] + ('ruler-137-smoke', 'ruler-137-pilot')
+RULER_MAIN_STAGES = HEAD[:2] + ('ruler-137',)
+PINNED_STAGES = HO_STAGES + LONG_131_STAGES[3:] + LONG_132_STAGES[3:] + RULER_PILOT_STAGES[2:] + RULER_MAIN_STAGES[2:]
 STAGES = (A100_STAGES + L4_STAGES[len(HEAD):] + ABL_STAGES[2:] + LONG_PILOT_STAGES[2:] + LONG_GEN_118[2:] + LONG_GEN_72[2:]
-          + LONG_ABL_STAGES[2:] + LONG_113_STAGES[3:] + HO_STAGES + LONG_131_STAGES[3:] + LONG_132_STAGES[3:])
+          + LONG_ABL_STAGES[2:] + LONG_113_STAGES[3:] + HO_STAGES + LONG_131_STAGES[3:] + LONG_132_STAGES[3:]
+          + RULER_PILOT_STAGES[2:] + RULER_MAIN_STAGES[2:])
 # #91 review: the L4 smoke runs alone first, so its long-trace replay peak is read before any A100 time is spent
 PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3],
          'plan-ablation.json': ABL_STAGES, 'plan-long-pilot.json': LONG_PILOT_STAGES,
          'plan-long-gen-118.json': LONG_GEN_118, 'plan-long-gen-72.json': LONG_GEN_72, 'plan-long-abl.json': LONG_ABL_STAGES,
          'plan-long-113.json': LONG_113_STAGES, 'plan-long-gen-118-ho.json': HO_GEN_118,
          'plan-long-gen-72-ho.json': HO_GEN_72, 'plan-long-121.json': LONG_121_STAGES,
-         'plan-long-131.json': LONG_131_STAGES, 'plan-long-132.json': LONG_132_STAGES}
+         'plan-long-131.json': LONG_131_STAGES, 'plan-long-132.json': LONG_132_STAGES,
+         'plan-ruler-137-pilot.json': RULER_PILOT_STAGES, 'plan-ruler-137.json': RULER_MAIN_STAGES}
 # #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
 # reversed); a dev-read STOP still blocks the held-out replay.
 NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
@@ -69,7 +75,9 @@ NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-d
          'gen-long-118-ho': {'setup'}, 'gen-long-72-ho': {'setup'}, 'census-long-ho': {'gen-long-118-ho', 'gen-long-72-ho'},
          'ablation-121-smoke': {'setup', 'census-long-ho'}, 'ablation-121': {'ablation-121-smoke'},
          'ablation-131-smoke': {'setup', 'census-long'}, 'ablation-131': {'ablation-131-smoke'},
-         'ablation-132-smoke': {'setup', 'census-long'}, 'ablation-132': {'ablation-132-smoke'}}
+         'ablation-132-smoke': {'setup', 'census-long'}, 'ablation-132': {'ablation-132-smoke'},
+         'ruler-137-smoke': {'setup'}, 'ruler-137-pilot': {'ruler-137-smoke'},
+         'ruler-137': {'setup', 'ruler-137-smoke', 'ruler-137-pilot'}}
 
 
 def _git(cwd, *args):
@@ -162,6 +170,8 @@ LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='s
 ARMS_121 = 'E2,E2S,E1b,E3S,A12,A16,A20'
 ARMS_131 = 'E2,E3,E2S,E3S,A16,A16L,A16R,A16LR'   # #135: E2 and E3, reported only
 ARMS_132 = 'E2,E3,E2S,E3S,A16,SF22,SF33,SF22-B,SFA16'
+# #137: RULER=1 makes setup fetch the 8 pinned RULER parquets (stages after setup are offline); N the main rows per task
+RULER_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='stage', RULER='1', N='12', EXPECT_COMMIT='')
 
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
@@ -177,7 +187,8 @@ ARMS_132 = 'E2,E3,E2S,E3S,A16,SF22,SF33,SF22-B,SFA16'
       for name in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json')),
     ('plan-long-121.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'EXPECT_COMMIT': ''}, 13.1),
     ('plan-long-131.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_131, 'EXPECT_COMMIT': ''}, 13.1),
-    ('plan-long-132.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_132, 'EXPECT_COMMIT': ''}, 13.1)])
+    ('plan-long-132.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_132, 'EXPECT_COMMIT': ''}, 13.1),
+    ('plan-ruler-137-pilot.json', 'A100', RULER_ENV, 13.1), ('plan-ruler-137.json', 'A100', RULER_ENV, 13.1)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -321,7 +332,7 @@ def test_resumable_stages_follow_the_stage_order():
                            'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke', 'ablation-long',
                            'ablation-113-smoke', 'ablation-113', 'gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho',
                            'ablation-121-smoke', 'ablation-121', 'ablation-131-smoke', 'ablation-131',
-                           'ablation-132-smoke', 'ablation-132')
+                           'ablation-132-smoke', 'ablation-132', 'ruler-137-smoke', 'ruler-137-pilot', 'ruler-137')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
@@ -1697,3 +1708,40 @@ def test_the_readme_gives_the_132_run_commands():
     assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json '
             '--pulled C:/Strata-exp/dkv-p1a/run-t1131d') in sec
     assert 'verdict_132' in sec and 'seconds=' in sec and 'no published KVarN result' in sec
+
+
+# --- #137: RULER ------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name', ['plan-ruler-137-pilot.json', 'plan-ruler-137.json'])
+def test_the_ruler_plans_fit_one_session_on_an_a100_80(name):
+    plan = _plan(name)
+    assert plan['gpu'] == 'A100' and plan['max_minutes'] <= 240
+    assert sum(s['budget_min'] for s in plan['stages']) <= plan['max_minutes'] - 10   # PR #144 review: a 10 min margin
+    assert all(s['env']['MIN_MIB'] == '70000' for s in plan['stages'])     # an A100 40 GB is refused at preflight
+
+
+def test_the_main_runs_projection_budget_sits_inside_its_stage():
+    stage = next(s for s in _plan('plan-ruler-137.json')['stages'] if s['name'] == 'ruler-137')
+    m = _joined('ruler-137')
+    assert '--budget-min 180' in m and stage['budget_min'] == 195          # the report and the pulls take the rest
+
+
+def test_setup_fetches_the_pinned_ruler_sets_only_when_the_plan_asks():
+    b = _joined('setup')
+    assert '${RULER:+' in b or '[ -n "${RULER:-}" ]' in b
+    assert 'phase1a.ruler fetch' in b or '$RULER_CLI fetch' in b
+    assert b.index('fetch') > b.index('snapshot_download')
+
+
+def test_the_ruler_smoke_runs_the_prefill_check_and_every_arm_on_the_longest_smoke_row():
+    b = _joined('ruler-137-smoke')
+    assert '$RULER_CLI smoke' in b and '--prefill-check 16000' in b and 'commit_once' in b
+    assert b.index('commit_once') < b.index('$RULER_CLI')
+
+
+def test_the_ruler_pilot_and_main_run_their_own_commands_resumably():
+    p, m = _joined('ruler-137-pilot'), _joined('ruler-137')
+    assert '$RULER_CLI pilot' in p and 'A16' not in p
+    assert '$RULER_CLI main' in m and '--pilot $OUT/ruler-137-pilot' in m and '--n $N' in m and '--budget-min' in m
+    assert '$RULER_CLI report' in m and m.index('$RULER_CLI main') < m.index('$RULER_CLI report')
+    assert all(s in B.RESUMABLE for s in ('ruler-137-smoke', 'ruler-137-pilot', 'ruler-137'))
