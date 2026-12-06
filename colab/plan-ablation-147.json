@@ -1,0 +1,208 @@
+{
+ "_comment": "#147 budget, an estimate from #131's measured A100 seconds per arm (run-l1312d, 8 arms a row): at 121-129K prefill 27-30 s, E1 30, E2 36, E3 37, E2S 36, A16 83-86, A16R 83-86 s, about 334 s a row for E1 and the 5 arms; at 76-84K prefill 11-13 s, A16 and A16R 67-70 s, about 286 s. #121's 18 held-out rows are 9 at 75-80K and 9 at 120-130K: 9 x 334 + 9 x 286 = 5,580 s, 93 min. Amendment 1 adds SFA16 at about 87 s a row (#132's smoke): 18 x 87 = 1,566 s, 26 min, so 119 min, plus a model load and the report: stage budget 140. The smoke: the 130,344-token row with the prefill check, about 8 min, 9.5 with SFA16: 15. Plan: 5 + 40 + 5 + 15 + 140 + the 10 min margin = 215 min at 13.1 CU/h = 46.9 CU. The issue's own estimate: about 6 min a row, 110 min, plus about 26 min for SFA16.",
+ "session": "dkv-p1a-ablation-147",
+ "gpu": "A100",
+ "max_minutes": 215,
+ "max_cu": 46.9,
+ "poll_s": 120,
+ "rate_guess": 13.1,
+ "local": "C:/Strata-exp/dkv-p1a/run-ablation-147-1",
+ "new_wait_total_s": 5400,
+ "uploads": [
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-__init__.py",
+   "/content/p1a-__init__.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-ablation.py",
+   "/content/p1a-ablation.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-arms.py",
+   "/content/p1a-arms.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-bound.py",
+   "/content/p1a-bound.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-cache_sim.py",
+   "/content/p1a-cache_sim.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-census.py",
+   "/content/p1a-census.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-constants.py",
+   "/content/p1a-constants.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-data.py",
+   "/content/p1a-data.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-foveated.py",
+   "/content/p1a-foveated.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-generate.py",
+   "/content/p1a-generate.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-kvarn.py",
+   "/content/p1a-kvarn.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-longctx.py",
+   "/content/p1a-longctx.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-loops.py",
+   "/content/p1a-loops.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-pages.py",
+   "/content/p1a-pages.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-pass1.py",
+   "/content/p1a-pass1.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-quant.py",
+   "/content/p1a-quant.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-replay.py",
+   "/content/p1a-replay.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-replay_attn.py",
+   "/content/p1a-replay_attn.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-report.py",
+   "/content/p1a-report.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-rope.py",
+   "/content/p1a-rope.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-ruler.py",
+   "/content/p1a-ruler.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-schema.py",
+   "/content/p1a-schema.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-tiny.py",
+   "/content/p1a-tiny.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-__init__.py",
+   "/content/colab-__init__.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-bundle.py",
+   "/content/colab-bundle.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-preflight.py",
+   "/content/colab-preflight.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-vm.sh",
+   "/content/colab-vm.sh"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/MANIFEST.json",
+   "/content/MANIFEST.json"
+  ]
+ ],
+ "stages": [
+  {
+   "name": "preflight",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh preflight",
+   "out": "/content/dkv-out/preflight",
+   "budget_min": 5,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
+    "EXPECT_COMMIT": ""
+   }
+  },
+  {
+   "name": "setup",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh setup",
+   "out": "/content/dkv-out/setup",
+   "budget_min": 40,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
+    "EXPECT_COMMIT": ""
+   },
+   "setup": true
+  },
+  {
+   "name": "census-long-ho",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-long-ho",
+   "out": "/content/dkv-out/census-long-ho",
+   "budget_min": 5,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
+    "EXPECT_COMMIT": ""
+   }
+  },
+  {
+   "name": "ablation-147-smoke",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-147-smoke",
+   "out": "/content/dkv-out/ablation-147-smoke",
+   "budget_min": 15,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
+    "EXPECT_COMMIT": ""
+   }
+  },
+  {
+   "name": "ablation-147",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-147",
+   "out": "/content/dkv-out/ablation-147",
+   "budget_min": 140,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
+    "EXPECT_COMMIT": ""
+   }
+  }
+ ]
+}
