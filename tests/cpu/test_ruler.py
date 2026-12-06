@@ -249,13 +249,45 @@ def test_a_capped_pilot_answer_is_rerun_at_four_times_the_cap(model, tmp_path):
     assert e['max_new'] == ruler.RERUN * NEW and e['n_gen'] == 3 and e['rerun'] and not e['capped']
 
 
-def test_an_answer_still_capped_at_four_times_is_scored_wrong_and_logged_never_rerun_again(model, tmp_path, capsys):
-    # Amendment 1's addendum: no further cap raise; the answer counts as wrong whatever it holds
+class LineTok(WordTok):
+    """WordTok, with id 9 decoding to a line break (a run-on answer's next line)."""
+
+    def decode(self, ids, skip_special_tokens=True):
+        return ' '.join('x\ny' if int(i) == 9 else super(LineTok, self).decode([i]) for i in ids)
+
+
+def _dec(ids, stop):
+    def dec(model, pre, tail, arm, *, max_new, eos, **kw):
+        return list(ids), stop, arms.Result(logits=torch.empty(0))
+    return dec
+
+
+def test_an_answer_still_capped_at_four_times_is_scored_by_substring_never_rerun_again(model, tmp_path):
+    # Amendment 2 (replacing Amendment 1's addendum): a capped answer is scored like any other, on what was generated
     dec, calls = _fake_decode([99, 99, 99])
     rec = _item(model, tmp_path, ('E1',), stage='pilot', row={**ROW, 'index': 400}, decode=dec)
     e = rec['arms']['E1']
-    assert calls == [NEW, ruler.RERUN * NEW] and e['capped'] and e['score'] == 0.0 and e['correct'] is False
-    assert 'still capped' in capsys.readouterr().out
+    assert calls == [NEW, ruler.RERUN * NEW] and e['capped'] and e['n_gen'] == ruler.RERUN * NEW
+    assert e['score'] == ruler.score(e['text'], ROW['outputs']) and e['correct'] == ruler.correct(e['score'])
+    hit = ruler.run_item(model, WordTok(), {**ROW, 'index': 401}, 65536, 'niah_single_2', ('E1',), tmp_path, stage='pilot',
+                         max_new=NEW, eos=(), layout=LAY, k=KS, decode=_dec([WordTok()._id('1234567')] + [5] * 40, 'max_new'))
+    assert hit['arms']['E1']['capped'] and hit['arms']['E1']['correct']     # right, then run-on text: still right
+
+
+def test_an_answers_length_is_counted_up_to_its_first_newline(model, tmp_path):
+    rec = ruler.run_item(model, LineTok(), {**ROW, 'index': 400}, 65536, 'niah_single_2', ('E1',), tmp_path, stage='pilot',
+                         max_new=NEW, eos=(), layout=LAY, k=KS, decode=_dec([5, 5, 9, 5, 5], 'eos'))
+    assert rec['arms']['E1']['n_gen'] == 5 and rec['arms']['E1']['n_line'] == 2
+    rec = ruler.run_item(model, LineTok(), {**ROW, 'index': 401}, 65536, 'niah_single_2', ('E1',), tmp_path, stage='pilot',
+                         max_new=NEW, eos=(), layout=LAY, k=KS, decode=_dec([5, 5, 5], 'eos'))
+    assert rec['arms']['E1']['n_line'] == 3                                  # no newline: the whole answer
+
+
+@pytest.mark.parametrize('stop, word', [('eos', 'yes'), ('max_new', 'no')])
+def test_the_smoke_logs_whether_e1_emitted_eos(model, tmp_path, capsys, stop, word):
+    rec = _item(model, tmp_path, ('E1',), stage='smoke', row={**ROW, 'index': ruler.SMOKE_ROWS[0]}, think=77,
+                decode=_dec([5, 5], stop))
+    assert f'E1 emitted EOS: {word}' in capsys.readouterr().out and rec['arms']['E1']['stop'] == stop
 
 
 def test_the_smoke_writes_no_score_and_refuses_a_think_opening(model, tmp_path):
@@ -275,8 +307,8 @@ def _rec(L, task, index, slot=None, **right):
     a = {}
     for arm, v in right.items():
         ok, n = v if isinstance(v, tuple) else (v, 4)
-        a[arm] = dict(ids=[5] * n, text='', n_gen=n, stop='eos', max_new=64, score=float(ok), correct=bool(ok), seconds=1.0,
-                      rerun=False, capped=False)
+        a[arm] = dict(ids=[5] * n, text='', n_gen=n, n_line=n, stop='eos', max_new=64, score=float(ok), correct=bool(ok),
+                      seconds=1.0, rerun=False, capped=False)
     return dict(set=L, task=task, index=index, slot=slot, n_tokens=65_000 if L == 65536 else 136_000, k_row=40, k=98,
                 refs=['x'], arms=a)
 
@@ -320,13 +352,16 @@ def test_r_and_gap3_count_only_the_surviving_tasks():
     assert s['r'] == pytest.approx(3 / 24) and s['gap3'] == 4
 
 
-def test_main_max_new_is_twice_the_longest_e1_pilot_answer_at_least_64():
+def test_main_max_new_is_twice_the_longest_e1_pilot_answer_to_its_first_newline_between_64_and_256():
+    # Amendment 2: min(256, max(64, 2 x E1's longest pilot answer up to its first newline)); run-on text does not count
     e1 = {t: [True] * 8 for t in ruler.TASKS}
     items = _pilot(e1)
     assert ruler.pilot_summary(items)['max_new_main'] == 64
-    items[3]['arms']['E1'].update(n_gen=50, ids=[5] * 50)
+    items[3]['arms']['E1'].update(n_gen=256, n_line=50, ids=[5] * 256)
     s = ruler.pilot_summary(items)
     assert s['e1_longest'] == 50 and s['max_new_main'] == 100
+    items[5]['arms']['E1'].update(n_gen=200, n_line=200, ids=[5] * 200)
+    assert ruler.pilot_summary(items)['max_new_main'] == ruler.MAIN_MAX_NEW == 256
 
 
 def test_the_pilot_runs_the_fast_cut_first_and_never_a16(tmp_path):
