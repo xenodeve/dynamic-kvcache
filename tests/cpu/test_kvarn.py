@@ -73,6 +73,11 @@ def test_the_sinkhorn_scales_stay_in_the_released_log_clip():
     torch.testing.assert_close(bal * s_col * s_row, _kv(2).reshape(-1, 128, 32) * 1e4, rtol=1e-5, atol=1e-2)
 
 
+def _ulps(c):
+    """fp32 rounding of the balanced values themselves (measured excess 3e-7 at |b| about 3): 4 ulps of |b|."""
+    return 4 * torch.finfo(torch.float32).eps * c.balanced.abs()
+
+
 # --- the code: Hadamard, tiles, RTN; the nested refinement ----------------------------------------------------------------------
 
 @pytest.mark.parametrize('kind', ['k', 'v'])
@@ -81,7 +86,7 @@ def test_the_codes_and_the_base_error_bound_per_tile(kind, bits):
     c = kvarn.encode(_kv(3), bits, kind, meta_fp16=False)
     assert c.q.min() >= 0 and c.q.max() <= 2 ** bits - 1 and c.r.min() >= 0 and c.r.max() <= 15
     err = (c.balanced - kvarn.base_balanced(c)).abs()
-    assert (err <= c.scale / 2 * (1 + 1e-5) + 1e-7).all()            # round to nearest: half a step
+    assert (err <= c.scale / 2 + _ulps(c)).all()                     # round to nearest: half a step
 
 
 @pytest.mark.parametrize('kind', ['k', 'v'])
@@ -91,7 +96,7 @@ def test_the_nested_refinement_is_within_a_32nd_of_the_codes_interval(kind, bits
     # middle, so |x - x_ref| <= interval / 32, the interval being the RTN step
     c = kvarn.encode(_kv(4), bits, kind, meta_fp16=False)
     err = (c.balanced - kvarn.refined_balanced(c)).abs()
-    assert (err <= c.scale / 32 * (1 + 1e-5) + 1e-7).all()
+    assert (err <= c.scale / 32 + _ulps(c)).all()
     assert err.max() > c.scale.min() / 64                              # the bound is reached, not vacuous
     # and in the tensor's own (rotated) domain: each element's interval is the row step times both Sinkhorn scales
     x_rot = _kv(4) @ hadamard(32)
