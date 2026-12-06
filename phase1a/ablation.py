@@ -40,6 +40,8 @@ CENSUS --out DIR --card C --commit SHA [--ids ...] [--limit N] [--longest]` repl
 their census windows (one prefill, E1 first as the reference, then the arms in ORDER, or `--arms A,B,...`), fail-closed
 and resumable; `python -m phase1a.ablation --report DIR --out REPORTDIR` writes the registered readout. #108 PR 2:
 `--prefill-check N` first compares the chunked prefill with the one-shot one on the first row (prefill_check).
+#146: `--log-146` logs the A16 family's shadow share, coverage and Jensen bias per step and layer (AblationAttention._log_146);
+`--truncate N` replays each row cut to N tokens around its unchanged window (truncate_input).
 """
 import argparse
 import json
@@ -49,6 +51,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -77,6 +80,7 @@ from phase1a.quant import (
     G2,
     KIVI,
     RES_BITS,
+    hadamard,
     kivi_k,
     kivi_k_clip,
     kivi_k_steps,
@@ -258,6 +262,13 @@ DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e3
                 '66f94f9ebb02136c067c4fde', '66ec3644821e116aacb1c312', '66eb873c5a08c7b9b35dd849', '66ec2df6821e116aacb1bb7b',
                 '66fcf36fbb02136c067c919e', '66efaf70821e116aacb234bd', '66f3d10b821e116aacb2f14f')   # run-t1131d's, census order
 DEV_ROWS_132 = DEV_ROWS_131
+# #146: the length diagnostics (offline, no gate) on the same 15 dev rows, never held-out: --log-146 logs these arms' wsh / cov /
+# bias; the diag-146 stage replays E1, E2 and A16 at 32K, 64K and full length (--truncate)
+DIAG_146 = ('A16', 'A16L', 'A16R', 'A16LR', 'SFA16')
+# #146 (PR #148 review): Qwen3.5's <|im_start|>; its last one before the window opens the assistant turn, so the user turn (the
+# question at its end) is the prompt before it. A long row's token file reads: <|im_start|> at 0, the user turn, <|im_end|>,
+# <|im_start|>assistant, <think> ... </think> at the window end (checked on run-g1181b's 66f2a414821e116aacb2a3af)
+TURN_ID = 248045
 # #132 (PR #139 review): the release's fp16 scale metadata, K 0.3125 and V 0.25 bits a value at head_dim 256, mean 0.28125;
 # reported beside VRAM and mem_total (vram_meta_max, mem_meta_max), never gated: the registered accounting has none
 META_BITS_132 = (kvarn.meta_bits('k', HEAD_DIM) + kvarn.meta_bits('v', HEAD_DIM)) / 2
@@ -408,6 +419,12 @@ def sv_mass(w, s_v, ids, P):
     return (w[:, tok] * s_q[:, tok]).sum(-1)
 
 
+def unit_mass(w, tok, unit, n_kv):
+    """[n_kv, units]: w [n_q, T] on the eligible tokens `tok`, summed per unit of `unit` tokens and over each KV head's
+    query group (unit_select's 'sum' score; #133's rank log and #146's coverage)."""
+    return w[:, tok].reshape(w.shape[0], -1, unit).sum(-1).reshape(n_kv, -1, tok.numel() // unit).sum(1)
+
+
 def unit_select(w, tok, unit, m, n_kv=None, per_head=True, agg='sum'):
     """#113 A16: the top units of `unit` consecutive eligible tokens (`tok`, ascending) by attention mass: per KV head over its
     query group, m / n_kv each ([n_kv, m / n_kv] unit columns, ascending), or one set for every head ([1, m]). #132: agg
@@ -422,6 +439,20 @@ def unit_select(w, tok, unit, m, n_kv=None, per_head=True, agg='sum'):
     if agg == 'max':
         return pages.top_m(mass.reshape(n_kv, -1, mass.shape[-1]).amax(1), m // n_kv)
     return pages.oracle(mass, m // n_kv, n_kv)
+
+
+def jensen_bias(a, step, exact=True):
+    """#146 D1: b = log E[exp(a·δ)] per key, for a key error δ uniform in [-Δ_c / 2, Δ_c / 2] on each channel c, independent:
+    a [n_kv, grp, D] the scaled query (scaling·q, so b is in logit units), step Δ [n_kv, N, D] -> b [n_kv, grp, N].
+    exact: Σ_c log(sinh(x_c) / x_c), x_c = |a_c|·Δ_c / 2, elementwise over [n_kv, grp, N, D] (the series x² / 6 - x⁴ / 180
+    below x = 0.1); else the second-order Σ_c a_c²·Δ_c² / 24, one matmul. log(sinh x / x) <= x² / 6; both 0 at Δ_c = 0."""
+    if not exact:
+        return torch.einsum('grd,gnd->grn', a.square(), step.square()) / 24
+    x = a[:, :, None, :].abs() * step[:, None, :, :] / 2
+    small = x < 0.1
+    xs = torch.where(small, 1.0, x)
+    big = xs + torch.log(-torch.expm1(-2 * xs)) - math.log(2) - torch.log(xs)
+    return torch.where(small, x.square() / 6 - x.pow(4) / 180, big).sum(-1)
 
 
 def eq8(q, k_s, v_s, rows, k_r, v_r, scaling, direct=False):
@@ -637,17 +668,31 @@ class AblationAttention(arms.ArmAttention):
     """A1, A2, A4, A5, E3S, A6, A6b behind the seam; the parent's precompute, `_kv` and dense path are reused unchanged."""
     LOG_133 = True                               # #133 Step 1: a unit arm's S1 and top 2x-budget units (read only)
 
-    def __init__(self, arm, pre, inv, **kw):
+    def __init__(self, arm, pre, inv, *, log_146=False, **kw):
         super().__init__(arm, pre, inv, **kw)
         if self.LOG_133 and getattr(arm, 'unit', None) and arm.per_head and arm.unit >= 16:   # #132: not 2-token units
             self.res.s1, self.res.rank_mass, self.res.rank_ids = {}, {}, {}
         self.k_pre, self.v_pre, self.sums, self.sh, self.ref, self.sv = pre.k_pre, pre.v, {}, {}, {}, {}
+        self.log_146, self.kstep = log_146, {}
+        if log_146:                              # #146: the unit arms on a KIVI or a KVarN shadow only
+            if not getattr(arm, 'unit', None) or not (arm.shadow in KIVI or arm.refine == 'nest4'):
+                raise ValueError(f'{arm.name}: the #146 logs are for the unit arms on a KIVI or KVarN shadow ({DIAG_146})')
+            self.res.wsh, self.res.cov, self.res.bias = {}, {}, {}
+            if arm.shadow in KIVI:               # one step per (page, channel) on the absolute grid: [n_kv, pages, D]
+                b_k = KIVI[arm.shadow][0]
+                self.kstep = {ly: kivi_k_steps(pre.cache.layers[ly].keys[0].float(), b_k, self.P)[1][:, ::self.P].clone()
+                              for ly in pre.k_pre}
         if arm.refine == 'nest4':                # #132: the KVarN shadow and its nested refine, tiled from the arm's sink
             bits = {'kvarn22': 2, 'kvarn33': 3}[arm.shadow]
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
-                (sk, rk), (sv, rv) = (kvarn.decode_span(x, bits, kind, start=self.sink) for x, kind in ((k, 'k'), (v, 'v')))
+                sk, rk, *step = kvarn.decode_span(k, bits, 'k', start=self.sink, steps=log_146)
+                sv, rv = kvarn.decode_span(v, bits, 'v', start=self.sink)
                 self.sh[ly], self.ref[ly] = (sk, sv), (rk, rv)
+                if log_146:                      # #146: [n_kv, T, D], in the rotated domain
+                    self.kstep[ly] = step[0]
+            if log_146:
+                self.h146 = hadamard(k.shape[-1], device=k.device)
         elif arm.refine == 'res5':               # #113 A20: the shadow + its 5-bit residual, once, at the window start
             b_k, b_v = KIVI[arm.shadow]
             for ly in pre.k_pre:
@@ -704,8 +749,8 @@ class AblationAttention(arms.ArmAttention):
         if self.P % U:
             raise ValueError(f'the unit {U} does not divide P {self.P}')
         tok = pages.page_tokens(ids, self.P).flatten()
-        start = tok[unit_select(w, tok, U, self.M, n_kv, per_head=self.arm.per_head, agg=self.arm.head_agg) * U]
-        start = start.expand(n_kv, -1)
+        cols = unit_select(w, tok, U, self.M, n_kv, per_head=self.arm.per_head, agg=self.arm.head_agg).expand(n_kv, -1)
+        start = tok[cols * U]
         keys = ((start // U) * n_kv + torch.arange(n_kv, device=dev)[:, None]).flatten().sort().values
         prev = self.prev.get(layer)
         self.res.misses.setdefault(layer, []).append(None if prev is None else pages.misses_reuse(keys, prev)[0])
@@ -729,6 +774,8 @@ class AblationAttention(arms.ArmAttention):
         out, wf = arms._dense(q, mix.scatter(1, idx, rk), mv.scatter(1, idx, rv), scaling)
         if hasattr(self.res, 's1'):              # #133: read from w and wf only; nothing above depends on it
             self._log_133(layer, w, wf, tok, rows, U, n_kv, None if late is None else lt)
+        if self.log_146:                         # #146: read from q, w and wf only, as #133's
+            self._log_146(layer, q * scaling, w, wf, tok, rows, cols, U, None if late is None else lt)
         if late is not None:                     # the attended (final) weights on the late rows, per query head
             on = wf.gather(2, rows[:, None, :].expand(-1, wf.shape[1], -1)) * lt[:, None, :, 0]
             self.res.late_mass.setdefault(layer, []).append(on.sum(-1).flatten().tolist())
@@ -744,10 +791,35 @@ class AblationAttention(arms.ArmAttention):
         if lt is not None:
             refined = refined * ~lt[:, None, :, 0]
         self.res.s1.setdefault(layer, []).append((wf[..., tok].sum(-1) - refined.sum(-1)).flatten())
-        gm = w[:, tok].reshape(w.shape[0], -1, U).sum(-1).reshape(n_kv, -1, tok.numel() // U).sum(1)
+        gm = unit_mass(w, tok, U, n_kv)
         order = torch.sort(gm, dim=-1, descending=True, stable=True).indices[:, :2 * (self.M // n_kv)]
         self.res.rank_mass.setdefault(layer, []).append(gm.gather(1, order))
         self.res.rank_ids.setdefault(layer, []).append(tok[order * U] // U)
+
+    def _log_146(self, layer, a, w, wf, tok, rows, cols, U, lt):
+        """#146, one scalar each per step and layer. wsh: the final pass's mass on the shadow-served tokens (eligible, not in
+        the KV head's refined rows; a late unit's rows are shadow-served, as S1 counts them), mean over query heads: the w
+        in w + w(1 - w)·b. cov: per KV head, the selection mass (w summed over the head's query group and per unit, the 'sum'
+        score; SFA16's too) on the selected units, a late one included, over the eligible mass; mean over KV heads. bias:
+        per query head, jensen_bias weighted by the final mass over the shadow-served tokens (0 for a head with none),
+        mean over query heads; exact (log-sinh) on a KIVI shadow's per-(page, channel) steps, second order on KVarN's
+        per-element steps in its rotated domain (a·H, so a·δ is unchanged). `a` is scaling·q."""
+        n_kv, grp, T = wf.shape
+        shadow = torch.zeros(n_kv, T, dtype=torch.bool, device=wf.device)
+        shadow[:, tok] = True
+        shadow.scatter_(1, rows, torch.zeros_like(rows, dtype=torch.bool) if lt is None else lt[..., 0])
+        ws = wf[..., tok] * shadow[:, None, tok]                          # [n_kv, grp, eligible]
+        wsh = ws.sum(-1)
+        gm = unit_mass(w, tok, U, n_kv)
+        cov = gm.gather(1, cols).sum(-1) / gm.sum(-1)
+        a = a.float().view(n_kv, grp, -1)
+        if self.arm.refine == 'nest4':
+            b = jensen_bias(a @ self.h146, self.kstep[layer], exact=False)[..., tok]
+        else:
+            b = jensen_bias(a, self.kstep[layer]).index_select(2, tok // self.P)
+        bias = (ws * b).sum(-1) / wsh.clamp_min(1e-30)                    # 0 for a head with no shadow mass
+        for log, x in ((self.res.wsh, wsh), (self.res.cov, cov), (self.res.bias, bias)):
+            log.setdefault(layer, []).append(x.mean())
 
     def _late(self, layer, kmat, keys, U):
         """#131: [n_kv, units] bool, each selected unit (kmat: its key unit·n_kv + head, per head in `start`'s order) not in the
@@ -840,11 +912,38 @@ class _NoLog133(AblationAttention):
 def unit_logs(res):
     """#133 Step 1: (S1 float32 [steps, layers, n_q], rank masses float16 and rank unit ids int16 [steps, layers, n_kv, 2k])
     from a unit arm's decode Result, layers in order."""
-    lys = sorted(res.s1)
+    return (_stack_logs(res.s1, np.float32), _stack_logs(res.rank_mass, np.float16),
+            _stack_logs(res.rank_ids, np.int16))
 
-    def st(d, dtype):
-        return torch.stack([torch.stack(d[ly]) for ly in lys], 1).cpu().numpy().astype(dtype)
-    return st(res.s1, np.float32), st(res.rank_mass, np.float16), st(res.rank_ids, np.int16)
+
+def _stack_logs(d, dtype):
+    """{layer: [steps] device tensors} -> numpy [steps, layers, ...] in layer order, to the host once."""
+    return torch.stack([torch.stack(d[ly]) for ly in sorted(d)], 1).cpu().numpy().astype(dtype)
+
+
+def diag_logs(res):
+    """#146: (wsh, cov, bias) float16 [steps, layers], layers in order, from a unit arm's decode Result (_log_146)."""
+    return tuple(_stack_logs(d, np.float16) for d in (res.wsh, res.cov, res.bias))
+
+
+def truncate_input(tokens, row, n, *, sink, w_recent):
+    """#146: the row's input cut to n tokens, the first `sink` and the last n - sink up to the window end, so the window and
+    the whole trace are the same tokens, at positions [n - steps, n). Returns (tokens [n], a copy of the row with the window
+    moved there, prompt_kept: the user-turn tokens kept before the assistant turn, whose end holds the question). Refuses an n
+    not below the row's T (run the full row), one whose prefill holds less than the sink and W_recent, and a cut at or after
+    the assistant turn (the last TURN_ID before the window; none found counts as cut): the question would be lost."""
+    ws, we = row['window_start'], row['window_end']
+    if n >= we:
+        raise ValueError(f"truncate {n}: not below the row's T {we}; run the full row without --truncate")
+    if n - (we - ws) < sink + w_recent:
+        raise ValueError(f'truncate {n}: a prefill of {n - (we - ws)} holds less than the sink {sink} and W_recent {w_recent}')
+    cut = we - (n - sink)
+    turns = (tokens[:ws] == TURN_ID).nonzero()
+    kept = int(turns[-1]) - cut if len(turns) else -1
+    if kept <= 0:
+        raise ValueError(f'truncate {n}: the cut at {cut} is not before the assistant turn '
+                         f"({int(turns[-1]) if len(turns) else 'none found'}): the question would not be kept")
+    return (torch.cat([tokens[:sink], tokens[cut:we]]), {**row, 'window_start': n - (we - ws), 'window_end': n}, kept)
 
 
 def rank_log_bytes(*, steps, layers, n_kv, k):
@@ -875,13 +974,19 @@ def a3_share(selected, t0, P, sink, w_recent):
 
 
 def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None,
-                 log_133=True):
+                 log_133=True, log_146=False, truncate=None):
     """Returns (ablation summary, arrays) for the arms `names` (after E1, the reference). `small` overrides P / sink / M / steps /
     w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None). #121: `ring_c` {arm: C}
-    sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it."""
+    sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it. #146:
+    `log_146` adds the DIAG_146 arms' wsh / cov / bias arrays; `truncate` N replays truncate_input's N tokens (every arm, E1
+    included), the summary's window the replayed one, with `truncate`, the row's true T (`t_full`) and the prompt tokens
+    kept before the assistant turn (`prompt_kept`)."""
     names = tuple(names)
     rc = {n: ring_c_(n, ring_c) for n in names if n in schema.RING_ARMS}
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
+    t_full, prompt_kept = row['window_end'], None
+    if truncate is not None:
+        tokens, row, prompt_kept = truncate_input(tokens, row, truncate, sink=s['sink'], w_recent=s.get('w_recent', w_recent))
     ws, we, steps = row['window_start'], row['window_end'], s['steps']
     if we - ws != steps:
         raise ValueError(f'window [{ws}, {we}) is not {steps} steps')
@@ -899,10 +1004,13 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
     kl, partition, share, churn, sels, lates, s2s, units, flips, top1024 = {}, True, None, {}, {}, {}, {}, {}, {}, {}
+    diags = {}
     for name in names:
         arm, attention = _arm(name)
         if not log_133 and attention is AblationAttention:
             attention = _NoLog133
+        if log_146 and name in DIAG_146:
+            attention = partial(attention, log_146=True)
         if getattr(arm, 'late', False):           # #131: the late arm's ring at the run's C
             arm = replace(arm, ring=rc[name])
         try:
@@ -929,6 +1037,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             sels[name] = selection_array(r.selected, m[name])
         if name in schema.LATE_ARMS:
             lates[name] = late_arrays(r)
+        if hasattr(r, 'wsh'):
+            diags[name] = diag_logs(r)
         del r
         clock.lap(name)
     del pre, lp1
@@ -937,6 +1047,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             for i, n in enumerate(names) if n in schema.LATE_ARMS}
     summary = dict(pool=row['pool'], id=row['id'], **({'half': row['half']} if 'half' in row else {}),
                    window_start=ws, window_end=we,
+                   **({'truncate': truncate, 't_full': t_full, 'prompt_kept': prompt_kept} if truncate else {}),
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
@@ -964,7 +1075,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()},
                **{f'late_{n}': u for n, (u, _) in lates.items()}, **{f'late_mass_{n}': w for n, (_, w) in lates.items()},
                **{f's2_{n}': s for n, s in s2s.items()}, **{f's1_{n}': u[0] for n, u in units.items()},
-               **{f'rank_mass_{n}': u[1] for n, u in units.items()}, **{f'rank_ids_{n}': u[2] for n, u in units.items()})
+               **{f'rank_mass_{n}': u[1] for n, u in units.items()}, **{f'rank_ids_{n}': u[2] for n, u in units.items()},
+               **{f'{k}_{n}': x for n, d in diags.items() for k, x in zip(('wsh', 'cov', 'bias'), d, strict=True)})
     return schema.validate_ablation(summary), arr
 
 
@@ -1009,9 +1121,10 @@ def churn_stats(mis):
     return float(np.mean(cells)), _median(cells), _pct(cells, 90)
 
 
-def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
+def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None, log_146=False,
+        truncate=None):
     """Every row in order, skipping questions already written (a written one must hold every requested arm: arms are
-    never merged into it); development only, so always fail-closed."""
+    never merged into it; #146: and the logs asked for, at the same truncation); development only, so always fail-closed."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / 'STOP').exists():
@@ -1031,6 +1144,7 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             logs = set(np.load(npz).files) if npz.exists() else set()
             missing += [f'{a} selection log' for a in names if (a in schema.SEL_ARMS or a in schema.RING_ARMS)
                         and f'sel_{a}' not in logs]
+            missing += [f'{a} #146 logs' for a in names if log_146 and a in DIAG_146 and f'wsh_{a}' not in logs]
             if missing:
                 raise SystemExit(f'{out / stem}.json was written without {missing}: refusing to merge arms into it '
                                  '(write these arms to another --out)')
@@ -1039,13 +1153,16 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
             if other:
                 raise SystemExit(f'{out / stem}.json was written at another ring C {other}: refusing to resume it at '
                                  f'{ {a: ring_c_(a, ring_c) for a in other} } (write to another --out)')
+            if have.get('truncate') != truncate:
+                raise SystemExit(f"{out / stem}.json was written at truncate {have.get('truncate')}: refusing to resume it "
+                                 f'at truncate {truncate} (write to another --out)')
             continue
         t0 = time.time()
         cuda = torch.cuda.is_available()
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         summary, arr = run_question(model, tokens_of(row), row, w_recent=w_recent, card=card, commit=commit, build=build,
-                                    small=small, names=names, ring_c=ring_c)
+                                    small=small, names=names, ring_c=ring_c, log_146=log_146, truncate=truncate)
         bad = [k for k, v in summary['invariants'].items() if not v]
         if bad:
             (out / 'STOP').write_text(f'{stem}: invariants failed: {bad}\n')
@@ -2306,7 +2423,12 @@ def parse_args(argv=None):
     a.add_argument('--prefill-check', type=int, metavar='N', help='#108: before the replay, the chunked prefill against the '
                    f'one-shot over the first row\'s N tokens ({arms.PREFILL_CHUNK} < N <= {arms.PREFILL_CHUNK_ABOVE}); '
                    'a failure stops (exit 3)')
+    a.add_argument('--truncate', type=int, metavar='N', help="#146: replay each row cut to N tokens (the sink and the last "
+                   'N - sink up to the window end; truncate_input); default: the full row')
+    a.add_argument('--log-146', action='store_true', help=f'#146: log wsh / cov / bias per step and layer for {DIAG_146}')
     args = a.parse_args(argv)
+    if args.truncate is not None and args.truncate < 1:
+        a.error(f'--truncate {args.truncate}: want a positive token count')
     if args.prefill_check is not None and not arms.PREFILL_CHUNK < args.prefill_check <= arms.PREFILL_CHUNK_ABOVE:
         a.error(f'--prefill-check {args.prefill_check}: want over {arms.PREFILL_CHUNK} (two chunks at least) and at most '
                 f'{arms.PREFILL_CHUNK_ABOVE} (the one-shot path)')
@@ -2341,7 +2463,8 @@ def main(argv=None):
                 raise SystemExit('--prefill-check: no row selected')
             prefill_check(model, tokens_of(rows[0]), args.prefill_check, args.out)
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
-            build=f'{BUILD_LABEL} · {args.card}', names=args.arms, ring_c=args.ring_c)
+            build=f'{BUILD_LABEL} · {args.card}', names=args.arms, ring_c=args.ring_c, log_146=args.log_146,
+            truncate=args.truncate)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e

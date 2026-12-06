@@ -141,16 +141,20 @@ def meta_bits(kind, head_dim, group=G_KVARN):
     return (2 * rows + other) * 16 / (head_dim * group)
 
 
-def decode_span(x, bits, kind, *, start=0, group=G_KVARN):
+def decode_span(x, bits, kind, *, start=0, group=G_KVARN, steps=False):
     """#132: (base, refined) [n_kv, T, D] fp32 for a prefix x [n_kv, T, D]: tokens before `start` (the arm's bf16 sink) are
     x's own; from `start` on, whole `group`-token tiles on a grid from `start`, and the last partial group's tokens from the
     overlapping tile of the last `group` tokens (a span shorter than a group is one tile). Each Code is dropped once read, so
-    only the two fp32 results stay alive."""
+    only the two fp32 results stay alive. #146: with `steps`, a third [n_kv, T, D]: each base value's stored RTN step in the
+    rotated domain (x · H), scale_abs · s_other, 0 before `start`."""
     x = x.float()
     base, ref = x.clone(), x.clone()
+    step = torch.zeros_like(x) if steps else None
+    out = (base, ref, step) if steps else (base, ref)
     span = x.shape[1] - start
     if span <= 0:
-        return base, ref
+        return out
+
     g = min(group, span)
     full = span // g * g
 
@@ -158,7 +162,9 @@ def decode_span(x, bits, kind, *, start=0, group=G_KVARN):
         c = encode(x[:, a:b], bits, kind, group=g)
         base[:, keep:b] = decode(c)[:, keep - a:]
         ref[:, keep:b] = decode(c, refined=True)[:, keep - a:]
+        if steps:
+            step[:, keep:b] = _untiles((c.scale_abs * c.s_other).expand_as(c.balanced), c.kind, c.shape)[:, keep - a:]
     put(start, start + full, start)
     if full < span:
         put(x.shape[1] - g, x.shape[1], start + full)
-    return base, ref
+    return out

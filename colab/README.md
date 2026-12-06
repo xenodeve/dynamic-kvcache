@@ -877,13 +877,14 @@ C=$(git rev-parse HEAD)
 uv run python colab/bundle.py pin --plan colab/plan-long-131.json --commit $C \
   --write C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
   --local C:/Strata-exp/dkv-p1a/run-long-131-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-131-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 # a session cut inside ablation-131: the same pinned plan again, its own pull added last (rows written are kept)
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-131-1 \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
+  C:/Strata-exp/dkv-p1a/run-long-131-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-131-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-2.json
 ```
 
@@ -927,13 +928,14 @@ C=$(git rev-parse HEAD)
 uv run python colab/bundle.py pin --plan colab/plan-long-132.json --commit $C \
   --write C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
   --local C:/Strata-exp/dkv-p1a/run-long-132-1 --write C:/Strata-exp/dkv-p1a/plan-run-long-132-1.json
 python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-long-132-1.json \
   --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
 # a session cut inside ablation-132: the same pinned plan again, its own pull added last (rows written are kept)
 uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json \
-  --pulled C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-132-1 \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
+  C:/Strata-exp/dkv-p1a/run-long-132-1 \
   --local C:/Strata-exp/dkv-p1a/run-long-132-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-132-2.json
 ```
 
@@ -1031,3 +1033,54 @@ python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-
 - The pilot takes about 30 min.
 - The main run takes about 116 min at N = 12 and `max_new` 64.
 - A larger `max_new` from the pilot raises the main run's time. The projection then stops it before any row runs.
+
+## #146: length diagnostics (wsh, cov, bias, truncate)
+
+**Offline diagnostics, no new arm and no gate.** They feed #146's two fast cuts: D2 (does the refined share of attention
+fall with T?) and D1 (how large is the Jensen bias of the shadow keys?). Only the survivors are registered as arms, each
+with its rule on #146 before any run.
+
+**The logs** (`--log-146`, the A16 family: A16, A16L, A16R, A16LR, SFA16), float16 [512 steps, layers] in the row npz:
+- `wsh_<arm>`: the arm's own final-pass mass on the shadow-served eligible tokens (not the sink, not the bf16 tail, not a
+  refined unit; a late unit's rows are shadow-served), mean over query heads. The w in w + w(1 - w)b.
+- `cov_<arm>`: per KV head, the selection mass (`mix` weights summed over the head's query group) on the selected units,
+  over the eligible mass; mean over KV heads.
+- `bias_<arm>`: the Jensen bias b = log E[exp(scaling q·δ)], δ uniform within each key's rounding step. It is weighted by
+  the final mass over the shadow-served tokens, then averaged over query heads. k3v3 uses the exact log-sinh form on the
+  per-(page, channel) steps. SFA16 uses the second-order form on KVarN's steps in its rotated domain.
+
+**The truncation** (`--truncate N`): each row keeps its first `sink` tokens and the last N − sink up to the window end, so
+the 512-token window and its question are unchanged. E1 and every arm replay the same N tokens. The row JSON's window is
+the replayed one, with `truncate`, the row's true T (`t_full`) and `prompt_kept`: the user-turn tokens kept before the
+assistant turn (the question is at their end). A cut at or past the assistant turn is refused. A row is never resumed at
+another N.
+
+**What a truncated replay is not** (PR #148 review):
+- At 32K and 64K the model sees a different context than the one the trace was generated with: most of the document is
+  gone, while the trace that was written from it is kept. KL is still against E1 at the same length, on the same tokens,
+  so the comparison is fair, but it is not the trace's own context.
+- 32K takes the one-shot prefill path (a prefill of 32,256 tokens, at most arms.PREFILL_CHUNK_ABOVE = 49,152); 64K and
+  full length take the chunked one. #108's prefill check holds the two to tolerance, but the lengths do not share a path.
+- The stage runs shortest first, so a cut stage loses the full-length runs, not the short ones. The stage resumes row by
+  row and length by length.
+
+**The stage** `diag-146` runs on #113's 15 dev rows only, never held-out. E1 (the reference), E2 and A16 at C = 64 run
+with `--log-146`, at 32K, 64K and full length. Each length goes in its own folder (`t32768`, `t65536`, `full`), shortest
+first. It prints `seconds=` per row and phase, and writes no readout.
+
+**The plan** `plan-diag-146.json` (A100 80 GB, `MIN_MIB` 70000, 195 min) restores #113's census pack. It is pinned:
+`pin` writes the commit into every stage's `EXPECT_COMMIT`. Its
+`_comment` holds the budget estimate: about 123 min for the stage, from run-t1131d's per-step seconds, every row taken at
+125K. The `--log-146` pass is not measured; its 5 min is an estimate.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+C=$(git rev-parse HEAD)
+uv run python colab/bundle.py pin --plan colab/plan-diag-146.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-diag-146-pinned.json
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-diag-146-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c C:/Strata-exp/dkv-p1a/run-t1131d \
+  --local C:/Strata-exp/dkv-p1a/run-diag-146-1 --write C:/Strata-exp/dkv-p1a/plan-run-diag-146-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-diag-146-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+```
