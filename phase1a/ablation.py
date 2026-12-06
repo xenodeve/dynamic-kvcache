@@ -62,6 +62,7 @@ from phase1a.constants import (
     BUILD_LABEL,
     HEAD_DIM,
     L_FULL,
+    LONG_HELDOUT_ISSUE,
     N_KV_HEADS,
     PAGE_BYTES_BF16,
     PAGE_BYTES_Q8_0,
@@ -269,6 +270,25 @@ DIAG_146 = ('A16', 'A16L', 'A16R', 'A16LR', 'SFA16')
 # question at its end) is the prompt before it. A long row's token file reads: <|im_start|> at 0, the user turn, <|im_end|>,
 # <|im_start|>assistant, <think> ... </think> at the window end (checked on run-g1181b's 66f2a414821e116aacb2a3af)
 TURN_ID = 248045
+# #147's rule (registered on the issue before any run): A16R's held-out confirmation on #121's 18 held-out rows
+# (HELDOUT_ROWS_121), E2, E3, E2S, A16 and A16R at ring C = 64 in one run. Confirmed when the median KL / E2 <= BAR_E2, the
+# median KL / A16 <= RATIO_147 and A16 beats A16R on at most LOSSES_147 rows (#131's 10 of 15 at n = 18); the bars do not
+# move at another n. Fast cut: from FAST_CUT_ROWS_147 rows on, a median KL / A16 over FAST_CUT_147 stops the run.
+ARMS_147 = ('E2', 'E3', 'E2S', 'A16', 'A16R')
+RING_C_147 = dict(A16=64, A16R=64)
+RATIO_147, LOSSES_147, ROWS_147 = 1.10, 12, 18
+FAST_CUT_147, FAST_CUT_ROWS_147 = 1.25, 6
+HELDOUT_ISSUE_147 = 147
+# #121's held-out census (run-h1211c, census-long-ho/census/longbench2-heldout.json), its gate_ids in order: the only rows
+# #147's registration reads (check_registration holds the census to them before any model loads)
+HELDOUT_ROWS_121 = ('66fa36c9bb02136c067c6517', '66f52d48821e116aacb32cf4', '66f535c5821e116aacb33168',
+                    '66f167c3821e116aacb274f4', '66f3fd3a821e116aacb30533', '66fa415cbb02136c067c671c',
+                    '6723a63bbb02136c067d71a1', '66ec088c821e116aacb194d9', '66f1ae08821e116aacb27c9c',
+                    '66ed4274821e116aacb1f8f1', '67286ab8bb02136c067d92e4', '66f2b11c821e116aacb2aeb6',
+                    '66f950acbb02136c067c5021', '66fd4f54bb02136c067c9987', '6725dc28bb02136c067d8555',
+                    '66f2a7a9821e116aacb2a721', '670fbbd0bb02136c067d2d04', '66f016e6821e116aacb25497')
+# #131's dev readout of A16R (run-l1312d, as quoted on #147): the readout states the dev-vs-held-out gap
+DEV_131_A16R = dict(n=15, ratio_e2_median=1.028, ratio_a16_median=0.992, a16_wins=7)
 # #132 (PR #139 review): the release's fp16 scale metadata, K 0.3125 and V 0.25 bits a value at head_dim 256, mean 0.28125;
 # reported beside VRAM and mem_total (vram_meta_max, mem_meta_max), never gated: the registered accounting has none
 META_BITS_132 = (kvarn.meta_bits('k', HEAD_DIM) + kvarn.meta_bits('v', HEAD_DIM)) / 2
@@ -1122,9 +1142,11 @@ def churn_stats(mis):
 
 
 def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None, log_146=False,
-        truncate=None):
+        truncate=None, stop=None):
     """Every row in order, skipping questions already written (a written one must hold every requested arm: arms are
-    never merged into it; #146: and the logs asked for, at the same truncation); development only, so always fail-closed."""
+    never merged into it; #146: and the logs asked for, at the same truncation); development only, so always fail-closed.
+    #147: `stop` (every summary in `out` -> a reason or None) is read after each row written; a reason writes STOP and
+    stops (fail-closed, not resumed)."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / 'STOP').exists():
@@ -1174,13 +1196,20 @@ def run(model, rows, tokens_of, out, *, w_recent, card, commit, build, small=Non
         print(f"ablation {stem} T={row['window_end']} seconds={time.time() - t0:.1f} peak_gb={peak:.2f} "
               f'reserved_gb={reserved:.2f}', flush=True)
         done.append(row['id'])
+        why = stop and stop([json.loads(p.read_text(encoding='utf-8')) for p in sorted(out.glob('*.json'))
+                             if p.name != PREFILL_CHECK_JSON])
+        if why:
+            (out / 'STOP').write_text(f'{why}\n')
+            raise Stop(why)
     return done
 
 
 def check_half(rows, heldout_issue):
     """#121: the census rows a replay reads are of one half, each id hashing there (data.half_of); held-out rows of the long
     pool only under #121's registration (heldout_issue == LONG_HELDOUT_ISSUE), and that registration reads held-out only.
-    Returns the half. Refuses before any model or token loads."""
+    #147's registration (HELDOUT_ISSUE_147) replays #121's held-out census under the same rule, on its 18 rows only
+    (check_registration); generation and the census keep #121's alone. Returns the half. Refuses before any model or token
+    loads."""
     lying = [r['id'] for r in rows if half_of(r['id']) != r['half']]
     if lying:
         raise SystemExit(f'census rows whose id hashes to the other half: {lying[:5]}')
@@ -1189,10 +1218,23 @@ def check_half(rows, heldout_issue):
         raise SystemExit(f'a replay of dev and held-out rows together: {sorted(halves)}')
     half = halves.pop() if halves else 'dev'
     try:
-        longctx.check_half_issue(half, heldout_issue)
+        longctx.check_half_issue(half, LONG_HELDOUT_ISSUE if heldout_issue == HELDOUT_ISSUE_147 else heldout_issue)
     except ValueError as e:
         raise SystemExit(str(e)) from None
     return half
+
+
+def check_registration(cen, ids, heldout_issue):
+    """#147: its registration reads #121's 18 held-out rows only: the census's gate_ids must be HELDOUT_ROWS_121, in order
+    (a transcription error fails closed), and every id read one of them. Another registration: nothing checked here."""
+    if heldout_issue != HELDOUT_ISSUE_147:
+        return
+    if tuple(cen['gate_ids']) != HELDOUT_ROWS_121:
+        raise SystemExit(f"#147: the census's gate_ids are not #121's 18 held-out rows (HELDOUT_ROWS_121): "
+                         f"{cen['gate_ids'][:3]}...")
+    other = [i for i in ids if i not in HELDOUT_ROWS_121]
+    if other:
+        raise SystemExit(f"#147 reads #121's 18 held-out rows only (HELDOUT_ROWS_121): {other[:5]}")
 
 
 def select_rows(cen, ids, longest=False):
@@ -1359,7 +1401,9 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_132):   # #132, before #131's
+    if rep['pool'] == longctx.POOL and any(r.get('half') == 'heldout' and 'A16R' in r['kl_mean'] for r in rows):   # #147
+        rep['verdict_147'] = verdict_147(rows, ring or {}, io or {})
+    elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_132):   # #132, before #131's
         rep['verdict_132'] = verdict_132(rows, ring or {}, io or {})
     elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_131):   # #131, before #121's E2S
         rep['verdict_131'] = verdict_131(rows, ring or {}, io or {})
@@ -1696,16 +1740,7 @@ def verdict_131(rows, ring, io=None):
             raise ValueError(f'#131 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
 
     def rule(a, e2_gated):
-        _, x, y = _pairs(rows, 'A16', a)
-        st = sign_test(x, y)                       # A16's KL lower is A16's win
-        e = dict(arm=a, n=len(x), ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_a16_median=_ratio_med(rows, a, 'A16'),
-                 ratio_e2s_median=_ratio_med(rows, a, 'E2S'), a16_wins=st['wins'], a16_losses=st['losses'], ties=st['ties'],
-                 p_a16_beats=st['p'], e2_gated=e2_gated)
-        e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
-        e['ratio_met'] = e['ratio_a16_median'] <= A20_RATIO
-        e['wins_met'] = st['wins'] <= LOSSES_131
-        e['met'] = (e['e2_met'] or not e2_gated) and e['ratio_met'] and e['wins_met']
-        return e
+        return _vs_a16(rows, a, e2_gated, A20_RATIO, LOSSES_131)
 
     n = len(rows)
     out = dict(n=n, losses_bar=LOSSES_131, l=rule('A16L', True), r=rule('A16R', False),
@@ -1726,6 +1761,62 @@ def verdict_131(rows, ring, io=None):
         table[a] = t
     out['table'] = table
     return out
+
+
+def _vs_a16(rows, a, e2_gated, ratio_bar, losses_bar):
+    """#131 / #147: arm a against A16: the median KL(a) / KL(E2) <= BAR_E2 (gated when e2_gated), the median KL(a) / KL(A16)
+    <= ratio_bar, and A16 beating a (a lower KL) on at most losses_bar rows; ties are no win. The one-sided sign test of A16
+    beating a and the median KL / E2S are reported, not gated."""
+    _, x, y = _pairs(rows, 'A16', a)
+    st = sign_test(x, y)                       # A16's KL lower is A16's win
+    e = dict(arm=a, n=len(x), ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_a16_median=_ratio_med(rows, a, 'A16'),
+             ratio_e2s_median=_ratio_med(rows, a, 'E2S'), a16_wins=st['wins'], a16_losses=st['losses'], ties=st['ties'],
+             p_a16_beats=st['p'], e2_gated=e2_gated)
+    e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
+    e['ratio_met'] = e['ratio_a16_median'] <= ratio_bar
+    e['wins_met'] = st['wins'] <= losses_bar
+    e['met'] = (e['e2_met'] or not e2_gated) and e['ratio_met'] and e['wins_met']
+    return e
+
+
+def verdict_147(rows, ring, io=None):
+    """#147's rule (registered on the issue before any run): A16R's held-out confirmation on #121's 18 held-out rows
+    (HELDOUT_ROWS_121). Refuses another row (a dev row above all), a row without one of ARMS_147, and A16 or A16R at a ring
+    C other than RING_C_147's 64. Confirmed when _vs_a16(A16R) holds with the E2 bar gated, RATIO_147 and LOSSES_147; at n
+    other than ROWS_147 the bars do not move and the readout is partial. Reported per arm (_arm_cols): the ratios to E2, E3,
+    E2S and A16, the top-1 flip, VRAM, mem_total with the refine store in RAM and on NVMe, ssd_frac, the ring misses and the
+    I/O per token; and the median p99 KL. Also the fast cut's state (fast_cut_147) and #131's dev readout (DEV_131_A16R)."""
+    io = io or {}
+    other = [r['id'] for r in rows if r['id'] not in HELDOUT_ROWS_121 or half_of(r['id']) != 'heldout'
+             or r.get('half') != 'heldout']
+    if other:
+        raise ValueError(f"#147 readout: rows not among #121's 18 held-out rows (HELDOUT_ROWS_121): {other[:5]}")
+    lacking = {r['id']: [a for a in ARMS_147 if a not in r['kl_mean']] for r in rows}
+    lacking = {q: a for q, a in lacking.items() if a}
+    if lacking:
+        raise ValueError(f'#147 readout: rows without an arm #147 requires ({ARMS_147}): {dict(list(lacking.items())[:5])}')
+    for a, c in RING_C_147.items():
+        if ring_c_of(rows, a) != c:
+            raise ValueError(f'#147 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
+    n, r = len(rows), _vs_a16(rows, 'A16R', True, RATIO_147, LOSSES_147)
+    table = {a: dict(_arm_cols(rows, a, ring, io), kl_p99_median=_median([x['kl_p99'][a] for x in rows])) for a in ARMS_147}
+    return dict(n=n, losses_bar=LOSSES_147, r=r, confirmed=r['met'], partial=n < ROWS_147,
+                note='' if n == ROWS_147 else f'n = {n}, not the registered {ROWS_147}; the bars do not move',
+                outcome=('A16R confirmed on the held-out rows' if r['met']
+                         else 'not confirmed: A16 stays the design point'),
+                fast_cut=fast_cut_147(rows), dev=DEV_131_A16R, table=table)
+
+
+def fast_cut_147(rows):
+    """#147's fast cut (registered): from FAST_CUT_ROWS_147 rows on, a median KL(A16R) / KL(A16) over FAST_CUT_147 stops the
+    run (run's `stop`, --fast-cut-147). Returns the reason, else None."""
+    if len(rows) < FAST_CUT_ROWS_147:
+        return None
+    x = _ratio_med(rows, 'A16R', 'A16')
+    if x is None or x <= FAST_CUT_147:
+        return None
+    return (f'#147 fast cut: median KL / A16 {x:.3f} > {FAST_CUT_147} after {len(rows)} rows: stop, pull and root-cause '
+            '(registered on #147)')
 
 
 def _vram_only(r, a):
@@ -1846,6 +1937,33 @@ def _lines_131(v):
                          f"mass median {lt['mass_median']:.4f}, p99 {lt['mass_p99']:.4f} (row max {lt['mass_p99_max']:.4f})")
             lines.append(f"{a} from step 1 (the ring warm): late units per layer-step {lt['units_mean_1_median']:.2f}; late "
                          f"mass median {lt['mass_median_1']:.4f}, p99 {lt['mass_p99_1']:.4f} (per query head cells)")
+    return lines
+
+
+def _lines_147(v):
+    def met(x):
+        return 'met' if x else 'not met'
+    e, d, t = v['r'], v['dev'], v['table']['A16R']
+    lines = [('PARTIAL readout: fewer rows than the registered 18, not a verdict. ' if v['partial'] else '')
+             + f"#147 readout (registered before any run): A16R's held-out confirmation on #121's held-out rows, n {v['n']}; "
+             + 'A16 and A16R at ring C 64' + (f"; {v['note']}" if v['note'] else ''),
+             f"A16R: KL / E2 {e['ratio_e2_median']:.3f} <= {BAR_E2} {met(e['e2_met'])}; KL / E3 {_fmt(t['ratio_e3_median'])} "
+             f"(reported); KL / A16 {e['ratio_a16_median']:.3f} <= {RATIO_147} {met(e['ratio_met'])}; A16 beats it on "
+             f"{e['a16_wins']} of {e['n']} (losses {e['a16_losses']}, ties {e['ties']}, one-sided p {e['p_a16_beats']:.4f}) "
+             f"<= {v['losses_bar']} {met(e['wins_met'])}: {'confirmed' if v['confirmed'] else 'not confirmed'}",
+             f"outcome: {v['outcome']}",
+             f"reported, not gated: KL / E2S {_fmt(e['ratio_e2s_median'])}; top-1 flip {_fmt(t['flip_rate_median'])}; "
+             f"p99 KL {t['kl_p99_median']:.4g} (median over rows)",
+             f"dev rows (#131, n {d['n']}): KL / E2 {d['ratio_e2_median']:.3f}, KL / A16 {d['ratio_a16_median']:.3f}, A16 wins "
+             f"{d['a16_wins']} of {d['n']}; held-out minus dev: KL / E2 {e['ratio_e2_median'] - d['ratio_e2_median']:+.3f}, "
+             f"KL / A16 {e['ratio_a16_median'] - d['ratio_a16_median']:+.3f}",
+             'fast cut: ' + (v['fast_cut'] or f'not tripped (median KL / A16 <= {FAST_CUT_147}, or under '
+                                              f'{FAST_CUT_ROWS_147} rows)'),
+             'memory: mem max holds the refine store in RAM, nvme max on NVMe (ssd max its share); I/O per token from the '
+             'ring misses']
+    lines += _table_lines(v['table'])
+    lines.append(f"{'arm':<6} {'p99 KL med':>11}")
+    lines += [f"{a:<6} {x['kl_p99_median']:>11.4g}" for a, x in v['table'].items()]
     return lines
 
 
@@ -2267,7 +2385,8 @@ def table(rep):
     def f(x, spec):
         return '-' if x is None else format(x, spec)
 
-    kind = 'LongBench v2 held-out rows, #121' if 'verdict_121' in rep else 'exploratory, development rows'
+    kind = ('LongBench v2 held-out rows, #147' if 'verdict_147' in rep else 'LongBench v2 held-out rows, #121'
+            if 'verdict_121' in rep else 'exploratory, development rows')
     lines = [f"ablation readout ({kind}): n {rep['n']}, harness {rep['harness_commit']}, {rep['build']}",
              f"{'arm':<4} {'n':>3} {'KL/E3 med':>10} {'KL/E4 med':>10} {'wins':>5} {'losses':>6} {'p':>8}  (sign test vs E3)"]
     for a, r in rep['arms'].items():
@@ -2337,6 +2456,9 @@ def table(rep):
                      f"{nf['e3s_median']:.3g}){'; measurement problem first' if nf['tripped'] else ''}; rule: at >= "
                      f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
                      f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
+    if 'verdict_147' in rep:
+        return '\n'.join(_lines_147(rep['verdict_147']) + ['', 'the general per-arm tables (context, not #147 gates):']
+                         + lines)
     if 'verdict_132' in rep:
         std = [f"#135 top-1 flip rate, median over rows: {a} {v['median']:.4f}" for a, v in rep.get('flip_rate', {}).items()]
         std += [f"StrataFlux top-1024 + other KL (reported, not gated), median over rows: {a} {v['median']:.4g}"
@@ -2426,9 +2548,13 @@ def parse_args(argv=None):
     a.add_argument('--truncate', type=int, metavar='N', help="#146: replay each row cut to N tokens (the sink and the last "
                    'N - sink up to the window end; truncate_input); default: the full row')
     a.add_argument('--log-146', action='store_true', help=f'#146: log wsh / cov / bias per step and layer for {DIAG_146}')
+    a.add_argument('--fast-cut-147', action='store_true', help=f'#147: stop (exit 3) once, from {FAST_CUT_ROWS_147} rows on, '
+                   f'the median KL(A16R) / KL(A16) is over {FAST_CUT_147} (fast_cut_147); with --heldout-issue 147 only')
     args = a.parse_args(argv)
     if args.truncate is not None and args.truncate < 1:
         a.error(f'--truncate {args.truncate}: want a positive token count')
+    if args.fast_cut_147 and args.heldout_issue != HELDOUT_ISSUE_147:
+        a.error('--fast-cut-147 is #147\'s registered cut: give --heldout-issue 147')
     if args.prefill_check is not None and not arms.PREFILL_CHUNK < args.prefill_check <= arms.PREFILL_CHUNK_ABOVE:
         a.error(f'--prefill-check {args.prefill_check}: want over {arms.PREFILL_CHUNK} (two chunks at least) and at most '
                 f'{arms.PREFILL_CHUNK_ABOVE} (the one-shot path)')
@@ -2450,7 +2576,9 @@ def main(argv=None):
     if cen['w_recent'] is None:
         raise SystemExit(f"{args.census}: no W_recent was chosen (decision {cen['decision']})")
     check_half(cen['rows'], args.heldout_issue)                   # #121: the whole census, before any row is chosen
-    rows = select_rows(cen, cen['gate_ids'] if args.census_ids else args.ids, longest=args.longest)
+    ids = cen['gate_ids'] if args.census_ids else args.ids
+    check_registration(cen, ids, args.heldout_issue)              # #147: #121's 18 held-out rows only
+    rows = select_rows(cen, ids, longest=args.longest)
     rows = rows[:args.limit] if args.limit else rows
 
     def tokens_of(row):                          # #91: the file the census read, a continuation's included
@@ -2464,7 +2592,8 @@ def main(argv=None):
             prefill_check(model, tokens_of(rows[0]), args.prefill_check, args.out)
         run(model, rows, tokens_of, args.out, w_recent=cen['w_recent'], card=args.card, commit=args.commit,
             build=f'{BUILD_LABEL} · {args.card}', names=args.arms, ring_c=args.ring_c, log_146=args.log_146,
-            truncate=args.truncate)
+            truncate=args.truncate,
+            stop=fast_cut_147 if args.fast_cut_147 else None)
     except Stop as e:
         print(f'STOP: {e}', file=sys.stderr)
         raise SystemExit(STOP_EXIT) from e

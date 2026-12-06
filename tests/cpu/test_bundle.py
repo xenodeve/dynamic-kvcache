@@ -1835,14 +1835,13 @@ def test_the_readme_gives_the_146_run_commands():
 
 def test_the_147_stages_replay_121s_18_held_out_rows_under_147s_registration():
     from phase1a import ablation
-    ids = ' '.join(ablation.HELDOUT_ROWS_121)
-    for stage in ABL_147_STAGES[3:]:
+    for stage in ABL_147_STAGES[3:]:          # the census's gate_ids: check_registration holds them to HELDOUT_ROWS_121
         b = _joined(stage)
-        assert (f'--census $OUT/census-long-ho/census/longbench2-heldout.json --ids {ids} --heldout-issue 147') in b, stage
-        assert '--ring-c A16=64,A16R=64' in b and '--census-ids' not in b and 'expect_commit' in b
+        assert ('--census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 147') in b, stage
+        assert '--ring-c A16=64,A16R=64' in b and '--ids' not in b and 'expect_commit' in b
         assert '${ARMS:+--arms "$ARMS"}' in b and 'commit_once' in b and 'kernels_rec' in b and 'restored' in b
         assert '--out $O/ablation' in b and f'rm -f $O/{stage}.ok' in b and 'same_commit_as' not in b
-        assert not set(ablation.DEV_ROWS_131) & set(b.split())
+        assert not set(ablation.DEV_ROWS_131) & set(b.split()) and not set(ablation.HELDOUT_ROWS_121) & set(b.split())
     smoke, main = _joined('ablation-147-smoke'), _joined('ablation-147')
     assert '--longest' in smoke and '--prefill-check 16000' in smoke and '--fast-cut-147' not in smoke
     assert '--longest' not in main and '--fast-cut-147' in main and '$ABLATION --report $O/ablation --out $O/report' in main
@@ -1852,7 +1851,9 @@ def test_the_147_stages_replay_121s_18_held_out_rows_under_147s_registration():
 def test_the_147_plan_runs_the_registered_arms_from_121s_held_out_packs(tmp_path):
     from phase1a import ablation
     plan = _plan('plan-ablation-147.json')
-    assert ablation._arms(plan['stages'][0]['env']['ARMS']) == ablation.ARMS_147
+    arms_ = plan['stages'][0]['env']['ARMS']
+    assert ablation._arms(arms_) == tuple(a for a in ablation.ORDER if a in ablation.ARMS_147)
+    assert set(arms_.split(',')) == set(ablation.ARMS_147)
     assert {s['name']: s['budget_min'] for s in plan['stages']} == {'preflight': 5, 'setup': 40, 'census-long-ho': 5,
                                                                      'ablation-147-smoke': 15, 'ablation-147': 110}
     assert plan['max_minutes'] == 5 + 40 + 5 + 15 + 110 + B.MARGIN_MIN <= 240 and plan['max_cu'] == 40.4
