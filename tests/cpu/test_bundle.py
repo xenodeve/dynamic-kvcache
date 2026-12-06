@@ -1381,7 +1381,8 @@ def test_only_the_long_smoke_checks_the_chunked_prefill_against_the_one_shot_fir
 def test_setup_asserts_longbench_only_when_the_plan_sets_it():
     assert _joined('setup').count('${LONGBENCH:+--long}') == 2              # the first try and the torch-fallback retry
     for name in PLANS:
-        assert all(('LONGBENCH' in s['env']) == name.startswith('plan-long') for s in _plan(name)['stages'])
+        long_ = name.startswith('plan-long') or name == 'plan-diag-146.json'      # #146 replays the long census's rows
+        assert all(('LONGBENCH' in s['env']) == long_ for s in _plan(name)['stages'])
 
 
 @pytest.mark.parametrize('name, budgets, minutes, cu', [

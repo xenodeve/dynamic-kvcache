@@ -1,0 +1,192 @@
+{
+ "_comment": "#146 budget, an estimate from run-t1131d's measured A100 per-step times (E1 60 ms, E2 72 ms, A16 130 ms at 80K and 165 ms at 125K, so about 68 ms + 0.78 ms per 1K tokens; prefill 27-30 s at 125K), every one of the 15 rows taken at 125K (an upper bound): full length 15 x (30 + 31 + 37 + 85 s) = 46 min; 64K 15 x (14 + 31 + 37 + 61 s) = 36 min; 32K 15 x (7 + 31 + 37 + 48 s) = 31 min; E1 and E2 kept at their 125K seconds. Plus the --log-146 pass on A16 (not measured; about +10% of A16, 5 min) and three model loads (5 min): about 123 min, stage budget 135. Plan: 5 + 40 + 5 + 135 + the 10 min margin = 195 min at 13.1 CU/h = 42.6 CU.",
+ "session": "dkv-p1a-diag-146",
+ "gpu": "A100",
+ "max_minutes": 195,
+ "max_cu": 42.6,
+ "poll_s": 120,
+ "rate_guess": 13.1,
+ "local": "C:/Strata-exp/dkv-p1a/run-diag-146-1",
+ "new_wait_total_s": 5400,
+ "uploads": [
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-__init__.py",
+   "/content/p1a-__init__.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-ablation.py",
+   "/content/p1a-ablation.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-arms.py",
+   "/content/p1a-arms.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-bound.py",
+   "/content/p1a-bound.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-cache_sim.py",
+   "/content/p1a-cache_sim.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-census.py",
+   "/content/p1a-census.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-constants.py",
+   "/content/p1a-constants.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-data.py",
+   "/content/p1a-data.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-foveated.py",
+   "/content/p1a-foveated.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-generate.py",
+   "/content/p1a-generate.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-kvarn.py",
+   "/content/p1a-kvarn.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-longctx.py",
+   "/content/p1a-longctx.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-loops.py",
+   "/content/p1a-loops.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-pages.py",
+   "/content/p1a-pages.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-pass1.py",
+   "/content/p1a-pass1.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-quant.py",
+   "/content/p1a-quant.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-replay.py",
+   "/content/p1a-replay.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-replay_attn.py",
+   "/content/p1a-replay_attn.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-report.py",
+   "/content/p1a-report.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-rope.py",
+   "/content/p1a-rope.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-ruler.py",
+   "/content/p1a-ruler.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-schema.py",
+   "/content/p1a-schema.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/p1a-tiny.py",
+   "/content/p1a-tiny.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-__init__.py",
+   "/content/colab-__init__.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-bundle.py",
+   "/content/colab-bundle.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-preflight.py",
+   "/content/colab-preflight.py"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/colab-vm.sh",
+   "/content/colab-vm.sh"
+  ],
+  [
+   "C:/Strata-exp/dkv-p1a/bundle/MANIFEST.json",
+   "/content/MANIFEST.json"
+  ]
+ ],
+ "stages": [
+  {
+   "name": "preflight",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh preflight",
+   "out": "/content/dkv-out/preflight",
+   "budget_min": 5,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,A16",
+    "EXPECT_COMMIT": ""
+   }
+  },
+  {
+   "name": "setup",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh setup",
+   "out": "/content/dkv-out/setup",
+   "budget_min": 40,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,A16",
+    "EXPECT_COMMIT": ""
+   },
+   "setup": true
+  },
+  {
+   "name": "census-long",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh census-long",
+   "out": "/content/dkv-out/census-long",
+   "budget_min": 5,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,A16",
+    "EXPECT_COMMIT": ""
+   }
+  },
+  {
+   "name": "diag-146",
+   "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh diag-146",
+   "out": "/content/dkv-out/diag-146",
+   "budget_min": 135,
+   "env": {
+    "CARD": "A100",
+    "BATCH": "6",
+    "CONT_BATCH": "16",
+    "MIN_MIB": "70000",
+    "FIT": "stage",
+    "LONGBENCH": "1",
+    "ARMS": "E2,A16",
+    "EXPECT_COMMIT": ""
+   }
+  }
+ ]
+}

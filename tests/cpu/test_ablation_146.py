@@ -160,8 +160,9 @@ def test_truncate_keeps_the_sink_and_the_window_and_shifts_the_row():
 
 
 def test_a_truncated_replay_keeps_the_window_ids_and_records_the_true_t(tiny):
-    full_s, full_a = _run(tiny, ('E2', 'A16'))
-    s, a = _run(tiny, ('E2', 'A16'), truncate=208)
+    # #133's rank log keeps 2x the budget, 12 units a KV head: more than the 8 the tiny row holds at 208 tokens
+    full_s, full_a = _run(tiny, ('E2', 'A16'), log_133=False)
+    s, a = _run(tiny, ('E2', 'A16'), truncate=208, log_133=False)
     assert np.array_equal(a['token_ids'], full_a['token_ids'])
     assert (s['window_start'], s['window_end'], s['truncate'], s['t_full']) == (184, 208, 208, T0 + STEPS)
     assert s['invariants'] == full_s['invariants'] and all(s['invariants'].values())

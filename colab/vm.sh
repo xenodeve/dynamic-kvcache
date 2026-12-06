@@ -556,5 +556,23 @@ ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all fo
   run $O/report.log $RULER_CLI report --pilot $OUT/ruler-137-pilot/ruler --main $O/ruler --out $O/report --n $N
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
+diag-146)   # #146: the length diagnostics, offline, no gate: #113's 15 dev rows (DEV_ROWS_131), never held-out. E1 (the
+  # reference) and ARMS (E2, A16) with --log-146 (A16's wsh, cov and bias per step and layer), each row at 32K, 64K
+  # (--truncate) and full length, each length in its own folder, shortest first; resumable row by row. No readout
+  expect_commit
+  need setup census-long; restored; rm -f $O/diag-146.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ablation-t32768.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --ids 66f2a414821e116aacb2a3af 66fa190bbb02136c067c5d32 66ec5e39821e116aacb1cee1 66f2d224821e116aacb2bb8a 672494e5bb02136c067d7697 66f2616e821e116aacb28e0c 66f947abbb02136c067c4ea6 6725d898bb02136c067d82d6 66f94f9ebb02136c067c4fde 66ec3644821e116aacb1c312 66eb873c5a08c7b9b35dd849 66ec2df6821e116aacb1bb7b 66fcf36fbb02136c067c919e 66efaf70821e116aacb234bd 66f3d10b821e116aacb2f14f \
+    --ring-c A16=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/t32768 --truncate 32768 --log-146 \
+    ${ARMS:+--arms "$ARMS"}
+  run $O/ablation-t65536.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --ids 66f2a414821e116aacb2a3af 66fa190bbb02136c067c5d32 66ec5e39821e116aacb1cee1 66f2d224821e116aacb2bb8a 672494e5bb02136c067d7697 66f2616e821e116aacb28e0c 66f947abbb02136c067c4ea6 6725d898bb02136c067d82d6 66f94f9ebb02136c067c4fde 66ec3644821e116aacb1c312 66eb873c5a08c7b9b35dd849 66ec2df6821e116aacb1bb7b 66fcf36fbb02136c067c919e 66efaf70821e116aacb234bd 66f3d10b821e116aacb2f14f \
+    --ring-c A16=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/t65536 --truncate 65536 --log-146 \
+    ${ARMS:+--arms "$ARMS"}
+  run $O/ablation-full.log $ABLATION --census $OUT/census-long/census/longbench2-dev.json --ids 66f2a414821e116aacb2a3af 66fa190bbb02136c067c5d32 66ec5e39821e116aacb1cee1 66f2d224821e116aacb2bb8a 672494e5bb02136c067d7697 66f2616e821e116aacb28e0c 66f947abbb02136c067c4ea6 6725d898bb02136c067d82d6 66f94f9ebb02136c067c4fde 66ec3644821e116aacb1c312 66eb873c5a08c7b9b35dd849 66ec2df6821e116aacb1bb7b 66fcf36fbb02136c067c919e 66efaf70821e116aacb234bd 66f3d10b821e116aacb2f14f \
+    --ring-c A16=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/full --log-146 \
+    ${ARMS:+--arms "$ARMS"}
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
 *) echo "unknown stage $STAGE"; exit 2 ;;
 esac
