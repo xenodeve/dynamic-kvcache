@@ -215,14 +215,14 @@ ARMS_121 = ('E1b', 'E2', 'E2S', 'E3S', 'A12', 'A16', 'A20')
 ALPHA_121 = 0.05
 SECONDARY_NOTE = 'chosen on dev rows already seen'
 # #131's reading rules (registered on the issue before any run), on #113's 15 dev rows, A16 and its variants at C = 64:
-# L (A16L): median KL / E2S <= BAR_E2, median KL / A16 <= A20_RATIO, A16 beating it on at most LOSSES_131 rows; R (A16R):
+# L (A16L): median KL / E2 <= BAR_E2, median KL / A16 <= A20_RATIO, A16 beating it on at most LOSSES_131 rows; R (A16R):
 # the last two; LR (A16LR): read only when L and R both pass, under L's rule. The bars do not move at another n.
+# Pre-run amendment (developer, 2026-12-06, docs/measurement-strictness.md): the bar is plain q8_0 (E2), the common
+# convention; KL / E2S is the secondary bar, reported only. E3 (plain q4_0) and #135's columns are reported only.
 NEW_131 = ('A16L', 'A16R', 'A16LR')
-ARMS_131 = ('E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')
+ARMS_131 = ('E2', 'E3', 'E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')
 RING_C_131 = dict(A16=64, A16L=64, A16R=64, A16LR=64)
-# #135: the plain dense E2 (q8_0) and E3 (q4_0, the sink and the tail too) on the same rows, for the standard-convention
-# ratios A16 / E2 and A16 / E3; reported beside verdict_131, never in it
-PLAN_ARMS_131 = ('E2', 'E3') + ARMS_131
+PLAN_ARMS_131 = ARMS_131                       # #135: the plan runs exactly the arms the readout requires
 UNIT_ARMS_131 = ('A16', 'A16L', 'A16R', 'A16LR')
 LOSSES_131 = 10
 ROWS_131 = 15
@@ -1462,13 +1462,15 @@ def verdict_121(rows, ring, io=None):
 def verdict_131(rows, ring, io=None):
     """#131's reading rule (registered on the issue before any run), on #113's 15 dev rows (DEV_ROWS_131). Refuses another
     row, a row without one of ARMS_131, and A16 or a variant at a ring C other than RING_C_131's 64.
-    - rule(a): the median per-question KL(a) / KL(E2S) <= BAR_E2 (gated for L and LR), the median KL(a) / KL(A16) <=
+    - rule(a): the median per-question KL(a) / KL(E2) <= BAR_E2 (gated for L and LR), the median KL(a) / KL(A16) <=
       A20_RATIO, and A16 beating a (a lower KL) on at most LOSSES_131 rows; ties are no win. The one-sided sign test of A16
       beating a is reported, not gated.
-    - L: rule(A16L) with the E2S bar; R: rule(A16R) without it; LR: rule(A16LR) under L's, only when L and R both pass.
-    - reported per arm: n, the median KL and its ratios to E2S and A16; mem_total and its NVMe tier (max), ssd_frac (max, the
-      NVMe store); the ring misses (median, page-equivalents) and _io_cols; for the late arms the medians over rows of their
-      late columns (late_summary). At n other than ROWS_131 the bars do not move."""
+    - L: rule(A16L) with the E2 bar; R: rule(A16R) without it; LR: rule(A16LR) under L's, only when L and R both pass.
+      KL / E2S, the secondary (harder) bar, is reported in each rule and never gated (the pre-run amendment).
+    - reported per arm: n, the median KL and its ratios to E2, E3, E2S and A16; the median top-1 flip rate (rows that
+      record it); VRAM only (vram_max: the ring's, for a ring arm; max over rows); mem_total and its NVMe tier (max),
+      ssd_frac (max, the NVMe store); the ring misses (median, page-equivalents) and _io_cols; for the late arms the medians
+      over rows of their late columns (late_summary). At n other than ROWS_131 the bars do not move."""
     io = io or {}
     other = [r['id'] for r in rows if r['id'] not in DEV_ROWS_131 or half_of(r['id']) != 'dev'
              or r.get('half', 'dev') != 'dev']
@@ -1482,15 +1484,16 @@ def verdict_131(rows, ring, io=None):
         if ring_c_of(rows, a) != c:
             raise ValueError(f'#131 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
 
-    def rule(a, e2s_gated):
+    def rule(a, e2_gated):
         _, x, y = _pairs(rows, 'A16', a)
         st = sign_test(x, y)                       # A16's KL lower is A16's win
-        e = dict(arm=a, n=len(x), ratio_e2s_median=_ratio_med(rows, a, 'E2S'), ratio_a16_median=_ratio_med(rows, a, 'A16'),
-                 a16_wins=st['wins'], a16_losses=st['losses'], ties=st['ties'], p_a16_beats=st['p'], e2s_gated=e2s_gated)
-        e['e2s_met'] = e['ratio_e2s_median'] <= BAR_E2
+        e = dict(arm=a, n=len(x), ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_a16_median=_ratio_med(rows, a, 'A16'),
+                 ratio_e2s_median=_ratio_med(rows, a, 'E2S'), a16_wins=st['wins'], a16_losses=st['losses'], ties=st['ties'],
+                 p_a16_beats=st['p'], e2_gated=e2_gated)
+        e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
         e['ratio_met'] = e['ratio_a16_median'] <= A20_RATIO
         e['wins_met'] = st['wins'] <= LOSSES_131
-        e['met'] = (e['e2s_met'] or not e2s_gated) and e['ratio_met'] and e['wins_met']
+        e['met'] = (e['e2_met'] or not e2_gated) and e['ratio_met'] and e['wins_met']
         return e
 
     n = len(rows)
@@ -1501,8 +1504,13 @@ def verdict_131(rows, ring, io=None):
     for a in ARMS_131:
         idx = list(range(n))
         mis = _median([ring[a][i] for i in idx]) if a in ring else None
-        t = dict(n=n, kl_median=_median([r['kl_mean'][a] for r in rows]), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
-                 ratio_a16_median=_ratio_med(rows, a, 'A16'), mem_total_max=max(r['mem_total'][a] for r in rows),
+        t = dict(n=n, kl_median=_median([r['kl_mean'][a] for r in rows]), ratio_e2_median=_ratio_med(rows, a, 'E2'),
+                 ratio_e3_median=_ratio_med(rows, a, 'E3'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
+                 ratio_a16_median=_ratio_med(rows, a, 'A16'),
+                 flip_rate_median=(_median([r['flip_rate'][a] for r in rows]) if all('flip_rate' in r for r in rows)
+                                   else None),
+                 vram_max=max(r['vram_frac_ring'][a] if a in r['vram_frac_ring'] else r['vram_frac'][a] for r in rows),
+                 mem_total_max=max(r['mem_total'][a] for r in rows),
                  mem_total_nvme_max=max(r['mem_total_nvme'][a] for r in rows),
                  ssd_frac_max=max(r['ssd_frac'][a] for r in rows), c=ring_c_of(rows, a) if a in RING_C else None,
                  misses_median=mis)
@@ -1538,16 +1546,18 @@ def _lines_131(v):
         if e is None:
             lines.append(f'{label}: not read (L and R must both pass)')
             continue
-        e2s = met(e['e2s_met']) if e['e2s_gated'] else 'reported, not gated'
-        lines.append(f"{label}: KL / E2S {e['ratio_e2s_median']:.3f} <= {BAR_E2} {e2s}; KL / A16 {e['ratio_a16_median']:.3f} "
+        e2 = met(e['e2_met']) if e['e2_gated'] else 'reported, not gated'
+        lines.append(f"{label}: KL / E2 {e['ratio_e2_median']:.3f} <= {BAR_E2} {e2}; KL / A16 {e['ratio_a16_median']:.3f} "
                      f"<= {A20_RATIO} {met(e['ratio_met'])}; A16 beats it on {e['a16_wins']} of {e['n']} (losses "
                      f"{e['a16_losses']}, ties {e['ties']}, one-sided p {e['p_a16_beats']:.4f}) <= {v['losses_bar']} "
-                     f"{met(e['wins_met'])}: {met(e['met'])}")
-    lines.append(f"{'arm':<6} {'KL med':>9} {'KL/E2S':>7} {'KL/A16':>7} {'mem max':>8} {'nvme max':>8} {'ssd max':>8} "
-                 f"{'misses':>7} {'IO B/tok 4k':>12}")
+                     f"{met(e['wins_met'])}: {met(e['met'])}; the secondary bar KL / E2S {e['ratio_e2s_median']:.3f} (reported)")
+    lines.append(f"{'arm':<6} {'KL med':>9} {'KL/E2':>7} {'KL/E3':>7} {'KL/E2S':>7} {'KL/A16':>7} {'flip':>7} {'VRAM max':>8} "
+                 f"{'mem max':>8} {'nvme max':>8} {'ssd max':>8} {'misses':>7} {'IO B/tok 4k':>12}")
     for a, t in v['table'].items():
-        lines.append(f"{a:<6} {t['kl_median']:>9.4g} {f(t['ratio_e2s_median'], '>7.3f')} {f(t['ratio_a16_median'], '>7.3f')} "
-                     f"{t['mem_total_max']:>8.4f} {t['mem_total_nvme_max']:>8.4f} {t['ssd_frac_max']:>8.4f} "
+        lines.append(f"{a:<6} {t['kl_median']:>9.4g} {f(t['ratio_e2_median'], '>7.3f')} {f(t['ratio_e3_median'], '>7.3f')} "
+                     f"{f(t['ratio_e2s_median'], '>7.3f')} {f(t['ratio_a16_median'], '>7.3f')} "
+                     f"{f(t['flip_rate_median'], '>7.4f')} {t['vram_max']:>8.4f} {t['mem_total_max']:>8.4f} "
+                     f"{t['mem_total_nvme_max']:>8.4f} {t['ssd_frac_max']:>8.4f} "
                      f"{f(t['misses_median'], '>7.2f')} {f(t['io_bytes_per_token_4k'], '>12,.0f')}")
     for a, t in v['table'].items():
         lt = t['late']

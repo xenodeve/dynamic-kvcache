@@ -846,11 +846,14 @@ A16 and its three variants run at ring C = 64, which is 1,024 units. The held-ou
     median and p99. The units and the mass are also given from step 1 (`_1`), because step 0's ring is cold.
 
 **The readout** (`verdict_131`, in `ablation-131`'s report):
-- **L:** median KL / E2S <= 1.5, median KL / A16 <= 1.10, and A16 beating A16L on at most 10 of 15 rows.
+- **L:** median KL / E2 (plain q8_0) <= 1.5, median KL / A16 <= 1.10, and A16 beating A16L on at most 10 of 15 rows.
+  The pre-run amendment (2026-12-06, `docs/measurement-strictness.md`) made E2 the bar; KL / E2S is the secondary bar,
+  reported in each rule and never gated.
 - **R:** the last two for A16R.
 - **LR:** read under L's rule only when L and R both pass.
 - The one-sided sign test of A16 beating each arm is reported, not gated. At another n the bars do not move.
-- The table prints KL / E2S, KL / A16, `mem_total` on both tiers, `ssd_frac`, the ring misses and the I/O per token.
+- The table prints KL / E2, KL / E3, KL / E2S, KL / A16, the median top-1 flip rate, VRAM only, `mem_total` on both
+  tiers, `ssd_frac`, the ring misses and the I/O per token.
 
 **Eq. 8** (`ablation.eq8`, CPU only): StrataFlux's correction equals the mixed dense softmax on the tiny model's rows and at
 logits far above 88. In fp32 the literal form subtracts the refined rows' shadow terms from Z_s. When the corrected normaliser
@@ -860,9 +863,9 @@ non-refined rows masked, is exact there.
 
 **The plan** (`plan-long-131.json`, one A100 session): preflight, setup, census-long (restored), `ablation-131-smoke`,
 `ablation-131`. `ARMS=E2,E3,E2S,E3S,A16,A16L,A16R,A16LR`.
-- #135: E2 (q8_0) and E3 (q4_0, the sink and the tail too) are the plain dense arms, for the same-row ratios A16 / E2 and
-  A16 / E3 (`standard_135` in report.json). Each arm's top-1 flip rate per question is in `flip_rate`. Both are
-  reported only, and `verdict_131` does not read them.
+- #135: E2 (q8_0) and E3 (q4_0, the sink and the tail too) are the plain dense arms. E2 is L's and LR's bar; E3 gives the
+  same-row ratio A16 / E3 (`standard_135` and the readout's table). Each arm's top-1 flip rate per question is in
+  `flip_rate`. E3 and the flip rate are reported only.
 - Both #131 stages carry `EXPECT_COMMIT`, empty in the repo, and refuse an unpinned plan (`expect_commit`).
 - Pin the plan to the commit you pack. A squash merge changes the SHA, so pin the HEAD of the checkout that was packed.
 
