@@ -3,6 +3,7 @@ Amendment 1 (c7452224931). CPU only: the tiny model, a word-level fake tokenizer
 import json
 import math
 import re
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -314,6 +315,49 @@ def test_the_smoke_writes_no_score_and_refuses_a_think_opening(model, tmp_path):
         return [77, 5], 'eos', arms.Result(logits=torch.empty(0))
     with pytest.raises(Stop, match='think'):
         _item(model, tmp_path / 't', ('E1',), stage='smoke', row={**ROW, 'index': ruler.SMOKE_ROWS[0]}, think=77, decode=thinks)
+
+
+def test_the_think_guard_reads_the_answer_not_the_prompt(model, tmp_path):
+    # PR #150 NIT: CHAT_POST puts <think> in the prompt tail; only an opened <think> in what E1 generates stops the smoke
+    think = WordTok()._id('<think>')
+    ids, k_row, n = _ids(ROW['input'])
+    assert think in ids[n - KS:].tolist()                                   # the tail decoded from holds <think>
+    rec = _item(model, tmp_path, ('E1',), stage='smoke', row={**ROW, 'index': ruler.SMOKE_ROWS[0]}, think=think,
+                decode=_dec([5, 5], 'eos'))
+    assert rec['arms']['E1']['ids'] == [5, 5]
+
+
+class ChatLongTok(WordTok):
+    """Raw text and its chat form disagree on which row is longest: raw text counts 1,000 minus its words."""
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        enc = super().__call__(text, add_special_tokens, return_offsets_mapping)
+        if ruler.CHAT_POST.strip() in text:
+            return enc
+        return dict(input_ids=[1] * (1000 - len(enc['input_ids'])))
+
+
+def test_the_smoke_picks_and_prints_the_longest_row_by_its_chat_encoded_length(tmp_path, capsys):
+    # PR #150 NIT: the row the model reads is the chat form, so the smoke's longest row is measured on it
+    idx = ruler.SMOKE_ROWS[0]
+    text = dict(niah_single_2=_niah(20), niah_multikey_2=_niah(50), niah_multikey_3=_niah(20), vt=_vt(20))
+    rows = {t: [dict(index=idx, input=text[t], outputs=['1234567'])] for t in ruler.TASKS}
+    seen = []
+
+    def item(model, tok, row, L_, task, names, out, **kw):
+        seen.append(task)
+        return dict(prefill_seconds=1.0, arms={})
+    ruler.run_smoke(None, ChatLongTok(), tmp_path, rows_of=lambda L_, t: rows[t], eos=(), think=None, k=ruler.K, item=item)
+    n = ruler.encode(ChatLongTok(), text['niah_multikey_2'], 'niah_multikey_2', ruler.K)[2]
+    assert seen == ['niah_multikey_2'] and f'niah_multikey_2 {idx}: {n:,} tokens' in capsys.readouterr().out
+
+
+def test_the_readme_labels_137s_measured_ranges_raw_and_states_the_chat_overhead():
+    sec = (Path(__file__).resolve().parents[2] / 'colab' / 'README.md').read_text(encoding='utf-8')
+    sec = ' '.join(sec[sec.index('## #137'):].split())
+    assert 'measure, as raw text (before the chat format), 64,734-68,023 tokens and 130,466-136,378 tokens' in sec
+    assert 'the chat format adds about 12 tokens a row' in sec
+    assert '"RULER-65K set (65–68K)"' in sec and '"RULER-131K set (≈ 136K)"' in sec
 
 
 # --- the pilot, the main run, the verdict ------------------------------------------------------------------------------------

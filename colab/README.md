@@ -959,8 +959,9 @@ Amendment 1's addendum. The harness is
   - the user turn holds the text up to the answer prefix;
   - the assistant turn opens with an empty think block, then the answer prefix.
   - The first smoke used the raw text (2026-12-06). It stopped because E1 opened `<think>`.
-- With the Qwen3.5 tokenizer, rows 0-23 and 400-403 measure 64,734-68,023 tokens and 130,466-136,378 tokens. The readout
-  names the sets "RULER-65K set (65–68K)" and "RULER-131K set (≈ 136K)".
+- With the Qwen3.5 tokenizer, rows 0-23 and 400-403 measure, as raw text (before the chat format), 64,734-68,023 tokens
+  and 130,466-136,378 tokens; the chat format adds about 12 tokens a row. The readout names the sets "RULER-65K set
+  (65–68K)" and "RULER-131K set (≈ 136K)".
 - `LONG_T_MAX` does not gate this path.
 
 **One item:**

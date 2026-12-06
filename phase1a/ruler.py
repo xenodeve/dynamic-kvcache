@@ -282,13 +282,14 @@ def _peak():
 
 def run_smoke(model, tokenizer, out, *, rows_of, eos, think, layout=LAYOUT, k=K, item=run_item, prefill_check=None,
               commit=None, card=None):
-    """The longest of SMOKE_ROWS x TASKS in the largest set, first: the prefill check (optional), then every arm, its
-    seconds and the peak; E1 must not open <think>. Writes smoke.json (the main run's projection reads it)."""
+    """The longest of SMOKE_ROWS x TASKS in the largest set by its chat-encoded length (encode, what the model reads), first:
+    the prefill check (optional), then every arm, its seconds and the peak; E1 must not open <think>. Writes smoke.json (the
+    main run's projection reads it)."""
     L = max(SETS)
-    cands = [(len(tokenizer(r['input'], add_special_tokens=False)['input_ids']), task, r)
+    cands = [(encode(tokenizer, r['input'], task, k)[2], task, r)
              for task in TASKS for r in rows_of(L, task) if r['index'] in SMOKE_ROWS]
     n, task, row = max(cands, key=lambda c: c[0])
-    print(f"smoke: the longest smoke row, {SETS[L][0]} {task} {row['index']}: {n:,} tokens", flush=True)
+    print(f"smoke: the longest smoke row (chat-encoded), {SETS[L][0]} {task} {row['index']}: {n:,} tokens", flush=True)
     if prefill_check:
         ids, _, _ = encode(tokenizer, row['input'], task, k)
         ablation.prefill_check(model, ids.to(next(model.parameters()).device), prefill_check, out)
