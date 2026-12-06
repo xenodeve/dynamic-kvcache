@@ -258,6 +258,19 @@ DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e3
                 '66f94f9ebb02136c067c4fde', '66ec3644821e116aacb1c312', '66eb873c5a08c7b9b35dd849', '66ec2df6821e116aacb1bb7b',
                 '66fcf36fbb02136c067c919e', '66efaf70821e116aacb234bd', '66f3d10b821e116aacb2f14f')   # run-t1131d's, census order
 DEV_ROWS_132 = DEV_ROWS_131
+# #132 (PR #139 review): the release's fp16 scale metadata, K 0.3125 and V 0.25 bits a value at head_dim 256, mean 0.28125;
+# reported beside VRAM (vram_meta_max), never gated: the registered accounting has none
+META_BITS_132 = (kvarn.meta_bits('k', HEAD_DIM) + kvarn.meta_bits('v', HEAD_DIM)) / 2
+DEVIATIONS_132 = (
+    'bf16 tail: SF22, SF33 and SF22-B keep a bf16 tail of 640 tokens, not StrataFlux\'s 128-token current block, because the '
+    'replay never quantises a decoded token and the tail must cover the 512 decoded window tokens; this favours the SF arms '
+    'on KL, so if one passes, the speed slice must first confirm it with a 128 tail',
+    'budget: SF22 and SF33 take 1/128 of the groups per KV head counted at the window end, so the early window steps get up '
+    'to about 512 / T more than 1/128 (under 0.7% at these rows)',
+    'implementation: a CPU / HF replay re-implementation of KVarN and StrataFlux (fp32 fake-quantised K and V), not their '
+    'kernels (promised in the #132 Step 0 comment)',
+    'metadata: the fp16 scale metadata (META_BITS_132, about 0.281 bits a value) is not counted in VRAM or mem_total, as '
+    'registered; the "VRAM incl. fp16 meta" column adds it')
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -1626,6 +1639,13 @@ def _arm_cols(rows, a, ring, io):
     return t
 
 
+def _meta_eligible(r, a):
+    """#132: a row's eligible tokens for arm a at its own layout, over 16·T (T the window end, as the accounting reads it)."""
+    lay = layout_of(a, dict(P=P, sink=SINK, w_recent=W_RECENT))
+    we = r['window_end']
+    return _eligible(we, lay['P'], lay['sink'], lay['w_recent']) / (16 * we)
+
+
 def verdict_132(rows, ring, io=None):
     """#132's reading rule (registered on the issue before any run, as amended), on #113's 15 dev rows (DEV_ROWS_132). Refuses
     another row, a row without one of ARMS_132, and A16 or SFA16 at a ring C other than 64.
@@ -1652,6 +1672,7 @@ def verdict_132(rows, ring, io=None):
     for a in NEW_132:
         e = dict(arm=a, n=n, ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
                  ratio_a16_median=_ratio_med(rows, a, 'A16'), vram_max=max(_vram_only(r, a) for r in rows),
+                 vram_meta_max=max(_vram_only(r, a) + META_BITS_132 * _meta_eligible(r, a) for r in rows),
                  mem_total_max=max(r['mem_total'][a] for r in rows))
         e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
         e['vram_met'] = e['vram_max'] < Q4_FRAC
@@ -1670,6 +1691,7 @@ def verdict_132(rows, ring, io=None):
                'none passed: record the KL gap against A16 and stop; A16 stays the design')
     return dict(n=n, partial=n < ROWS_131, note='' if n == ROWS_131 else f'n = {n}, not the registered {ROWS_131}; the bars '
                 'do not move', arms=sf, secondary=sec, any_pass=bool(passed), outcome=outcome, sf33_note=SF33_NOTE,
+                deviations=DEVIATIONS_132,
                 table={a: _arm_cols(rows, a, ring, io) for a in ARMS_132})
 
 
@@ -1740,8 +1762,12 @@ def _lines_132(v):
     lines.append(f"SFA16 secondary target (on E2S): KL / E2S {s['ratio_e2s_median']:.3f} <= {SEC_E2S_132}; KL / A16 "
                  f"{s['ratio_a16_median']:.3f} < 1; A16 beats it on {s['a16_wins']} of {v['n']} (losses {s['a16_losses']}, "
                  f"ties {s['ties']}, one-sided p {s['p_a16_beats']:.4f}) <= {SEC_LOSSES_132}: {met(s['met'])}")
-    lines += [f"outcome: {v['outcome']}", v['sf33_note']] + _table_lines(v['table'])
-    return lines
+    lines += [f"outcome: {v['outcome']}", v['sf33_note'], 'Deviations from StrataFlux:']
+    lines += [f'- {d}' for d in v['deviations']]
+    lines.append(f"{'arm':<7} {'VRAM max':>9} {'VRAM incl. fp16 meta':>21} {'mem max':>8}")
+    lines += [f"{a:<7} {e['vram_max']:>9.4f} {e['vram_meta_max']:>21.4f} {e['mem_total_max']:>8.4f}"
+              for a, e in v['arms'].items()]
+    return lines + _table_lines(v['table'])
 
 
 def _lines_121(v):
