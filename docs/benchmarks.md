@@ -12,6 +12,8 @@ Build: **4B bf16 · HF transformers · L4** for the replays through #105 (Colab 
 were generated on **4B bf16 · HF transformers · A100** at harness `ba7b5df` ([census-dev][c48-census]). Nothing here is
 the NVFP4 W4A8 build, and nothing here is pooled across builds.
 
+**How strict these numbers are:** several axes here are stricter than common KV-cache practice (a q4 comparator with a bf16 tail, full-vocabulary KL, RAM counted in total memory), and one is more lenient (teacher-forced replay). See [`measurement-strictness.md`](measurement-strictness.md) for each axis and the numbers in the common convention.
+
 ## Summary
 
 KL ratios are medians of per-question mean-KL ratios unless a range is given. **The comparator changes:** #48 and #99 read
