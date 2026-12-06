@@ -8,7 +8,15 @@
 
 Each number carries its register: **measured**, **derived** (arithmetic on measured numbers) or **hypothesis**.
 
-**Policy.** Registered gates stay as they were; a gate is never relaxed after the fact. From #131 on, each readout also reports the standard-convention numbers below, and the dense baselines E2 and E3 run on the same rows. That replaces the cross-row derivations in the table.
+**Policy (developer, 2026-12-06): compare in the common convention first.** From #131 on, the **primary** comparison of every readout uses the conventions papers use:
+- plain q4_0 (E3) and plain q8_0 (E2) run on the same rows;
+- KL against bf16 and the top-1 flip rate;
+- KV VRAM as a fraction of bf16;
+- later, task accuracy with free-running decode.
+
+The stricter comparisons (E3S, E2S, `mem_total` with RAM counted) become **secondary**. They are reported after the primary numbers, as the "harder bar".
+
+Rules for runs that have not started are amended before they run. A gate is never relaxed after its data has been seen, so past readings keep their registered verdicts.
 
 ## Where DKV is stricter
 
@@ -55,7 +63,15 @@ Measured unless marked; the hypotheses are replaced by same-row measurements fro
 
 ทุกตัวเลขระบุสถานะไว้ว่าเป็น **วัดจริง**, **คำนวณต่อ** (คำนวณจากตัวเลขที่วัดจริง) หรือ **สมมุติฐาน**
 
-**นโยบาย:** gate ที่ลงทะเบียนไว้แล้วคงไว้เหมือนเดิม ไม่ผ่อนเกณฑ์ย้อนหลัง ตั้งแต่ #131 เป็นต้นไป ทุก readout จะรายงานตัวเลขแบบที่ใช้กันทั่วไปด้วย และรัน baseline dense E2 กับ E3 บนแถวเดียวกัน เพื่อแทนตัวเลขที่ตอนนี้ต้องคำนวณข้ามชุดแถว
+**นโยบาย (ผู้พัฒนา, 2026-12-06): เทียบแบบที่ใช้กันทั่วไปก่อน** ตั้งแต่ #131 เป็นต้นไป การเปรียบเทียบ**หลัก**ของทุก readout ใช้แบบเดียวกับที่ paper ใช้:
+- q4_0 ล้วน (E3) และ q8_0 ล้วน (E2) รันบนแถวเดียวกัน
+- KL เทียบ bf16 และอัตราที่ top-1 เปลี่ยน
+- VRAM ของ KV เป็นสัดส่วนของ bf16
+- ภายหลังเพิ่มความแม่นของงานแบบ decode เอง
+
+การเปรียบเทียบที่เข้มกว่า (E3S, E2S และ `mem_total` ที่นับ RAM) เป็นตัว**รอง** รายงานต่อจากตัวหลักในฐานะ "เกณฑ์ที่ยากกว่า"
+
+กฎของรอบที่ยังไม่ได้รันจะแก้ก่อนรัน gate จะไม่ถูกผ่อนหลังจากเห็นข้อมูลแล้ว ดังนั้นผลในอดีตคง verdict ตามที่ลงทะเบียนไว้
 
 ## ด้านที่ DKV เข้มกว่า
 
