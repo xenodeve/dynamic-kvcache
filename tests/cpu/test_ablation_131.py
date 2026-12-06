@@ -458,3 +458,42 @@ def test_e3_and_the_flip_rate_are_reported_and_do_not_move_the_verdict():
     assert w['table']['A16']['ratio_e3_median'] == pytest.approx(1 / 3) and w['table']['A16']['flip_rate_median'] == 0.07
     text = ablation.table(ablation.build_report(more, {}, None, ring))
     assert 'KL / E2 ' in text and 'KL/E3' in text and 'flip' in text and 'VRAM' in text
+
+
+# --- the pre-run amendment, item 2: StrataFlux's KL over the reference's top 1,024 tokens plus one "other" bucket ------------
+
+def test_kl_topk_matches_hand_computed_values():
+    p = torch.tensor([[0.5, 0.3, 0.1, 0.06, 0.04], [0.7, 0.12, 0.08, 0.05, 0.05]], dtype=torch.float64)
+    q = torch.tensor([[0.4, 0.4, 0.1, 0.05, 0.05], [0.6, 0.2, 0.1, 0.05, 0.05]], dtype=torch.float64)
+    got = ablation.kl_topk(p.log(), q.log() + 3.0, k=2)          # the arm's logits need not be normalised
+    # step 0: the reference's top 2 are tokens 0 and 1, "other" holds 0.2 under both
+    want0 = 0.5 * math.log(0.5 / 0.4) + 0.3 * math.log(0.3 / 0.4) + 0.2 * math.log(0.2 / 0.2)
+    # step 1: tokens 0 and 1, "other" 0.18 under the reference and 0.2 under the arm
+    want1 = 0.7 * math.log(0.7 / 0.6) + 0.12 * math.log(0.12 / 0.2) + 0.18 * math.log(0.18 / 0.2)
+    assert got.tolist() == pytest.approx([want0, want1], rel=1e-6)
+    assert want0 == pytest.approx(0.025267154, rel=1e-6) and want1 == pytest.approx(0.02764152, rel=1e-5)
+    full = (p * (p.log() - q.log())).sum(-1)
+    torch.testing.assert_close(ablation.kl_topk(p.log(), q.log(), k=5), full.float(), rtol=1e-6, atol=1e-9)
+    assert (ablation.kl_topk(p.log(), q.log(), k=2) <= full.float() + 1e-7).all()      # bucketing never raises the KL
+    assert ablation.TOPK_SF == 1024
+
+
+def test_the_top1024_kl_is_recorded_per_arm_and_reported_not_gated(tiny):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, names=('E2', 'A16'), ring_c=dict(A16=3))
+    assert set(s['kl_top1024']) == {'E2', 'A16'}
+    assert all(0 <= s['kl_top1024'][a] <= s['kl_mean'][a] + 1e-7 for a in ('E2', 'A16'))
+    base = _rows({'A16L': _split(10, 1.10)})
+    ring = {a: [1.0] * 15 for a in schema.RING_ARMS if a in base[0]['kl_mean']}
+    more = _rows({'A16L': _split(10, 1.10)})
+    for i, r in enumerate(more):
+        r['kl_top1024'] = {a: 10.0 + i for a in r['kl_mean']}
+        schema.validate_ablation(r)
+    v, w = ablation.verdict_131(base, ring), ablation.verdict_131(more, ring)
+    assert {k: w[k] for k in ('l', 'r', 'lr')} == {k: v[k] for k in ('l', 'r', 'lr')}
+    assert w['table']['A16']['kl_top1024_median'] == 17.0 and v['table']['A16']['kl_top1024_median'] is None
+    rep = ablation.build_report(more, {}, None, ring)
+    assert rep['kl_top1024']['A16']['per_question'][more[2]['id']] == 12.0 and 'top-1024' in ablation.table(rep)
+    with pytest.raises(ValueError, match='kl_top1024'):
+        schema.validate_ablation({**more[0], 'kl_top1024': {'A16': 0.1}})
