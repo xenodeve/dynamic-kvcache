@@ -256,7 +256,7 @@ def test_sfa16s_secondary_target_stays_on_e2s():
     assert not v['met']                                                                          # KL / E2S 1.06
     v = ablation.verdict_132(_rows({'SFA16': lambda i: 1.0, 'A16': lambda i: 1.0}), {})['secondary']
     assert v['ratio_a16_median'] == 1.0 and not v['met']                                         # KL / A16 strictly < 1
-    v = ablation.verdict_132(_rows({'E2': lambda i: 0.1}), {})['secondary']
+    v = ablation.verdict_132(_rows({'E2': lambda i: 0.1, 'A16': lambda i: 1.1}), {})['secondary']
     assert v['met']                                                                              # E2 does not enter it
 
 

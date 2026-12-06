@@ -44,7 +44,7 @@ def test_the_131_arms_are_a16_plus_the_late_refine_the_residual_or_both():
     assert ablation.ABL['A16R'] == dataclasses.replace(a16, name='A16R', refine='res5')
     assert ablation.ABL['A16LR'] == dataclasses.replace(a16, name='A16LR', refine='res5', late=True)
     assert a16.late is False and a16.ring is None
-    assert schema.ABLATION_ARMS[-3:] == NEW and ablation.ORDER == schema.ABLATION_ARMS
+    assert schema.ABLATION_ARMS[-7:-4] == NEW and ablation.ORDER == schema.ABLATION_ARMS   # #132's four follow
     assert set(NEW) <= set(schema.RING_ARMS) and set(NEW) <= set(schema.CHURN_ARMS)
     assert schema.LATE_ARMS == ('A16L', 'A16LR') and not set(NEW) & set(schema.SEL_ARMS)
     assert ablation.ARMS_131 == ARMS and ablation.NEW_131 == NEW

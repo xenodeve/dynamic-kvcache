@@ -54,7 +54,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from phase1a import arms, cache_sim, foveated, longctx, pages, rope, schema
+from phase1a import arms, cache_sim, foveated, kvarn, longctx, pages, rope, schema
 from phase1a.constants import (
     BUILD_LABEL,
     HEAD_DIM,
@@ -115,6 +115,10 @@ class AblArm:
     per_head: bool = False       # #113 A16: the units selected per KV head (pages.oracle with n_kv), else for every head
     late: bool = False           # #131 A16L: a selected unit not in the ring is attended from the shadow on that step
     ring: int | None = None      # #131: the late arm's ring C in page-equivalents (run_question sets the run's C)
+    head_agg: str = 'sum'        # #132: a per-head unit's score over its query group, 'sum' (A16) or 'max' (StrataFlux Eq. 7)
+    frac: int | None = None      # #132 SF22 / SF33: the budget is 1/frac of the eligible units per KV head, at the window end
+    sink: int | None = None      # #132: the arm's own bf16 sink and W_recent at the plan's layout (layout_of), else the run's
+    w_recent: int | None = None
 
 
 ABL = {a.name: a for a in (
@@ -132,7 +136,14 @@ ABL = {a.name: a for a in (
                     ('A18', dict(shadow='k3v3c')), ('A19', {}), ('A20', dict(refine='res5')))),
     # #131: A16 with the late refine, with A20's 5-bit residual in place of the q8_0 refine, and both (registered)
     *(AblArm(n, 'shadow', select='mix', shadow='k3v3', refine=r, unit=16, per_head=True, late=lt)
-      for n, r, lt in (('A16L', 'q8_0', True), ('A16R', 'res5', False), ('A16LR', 'res5', True))))}
+      for n, r, lt in (('A16L', 'q8_0', True), ('A16R', 'res5', False), ('A16LR', 'res5', True))),
+    # #132: StrataFlux (registered on #132 before any run): a KVarN shadow and its nested +4/+4 refine ('nest4')
+    *(AblArm(n, 'shadow', select='mix', shadow=sh, refine='nest4', unit=2, per_head=True, head_agg='max', frac=fr, sink=128,
+             w_recent=640) for n, sh, fr in (('SF22', 'kvarn22', 128), ('SF33', 'kvarn33', 128), ('SF22-B', 'kvarn22', None))),
+    AblArm('SFA16', 'shadow', select='mix', shadow='kvarn33', refine='nest4', unit=16, per_head=True))}
+# #132: SF22 / SF33 / SF22-B keep StrataFlux's 128-token bf16 sink; the replay never quantises a decoded token, so their bf16
+# tail is the 512 decode steps plus one 128-token group (counted in their VRAM as every arm's tail is)
+SF_W_RECENT = 640
 A3_BUDGET = ('A3', 'A6b', 'A7b')                 # the arms at A3's scaled budget
 EXTRA_RATIOS = {'A6': ('A4',), 'A7': ('A6', 'A4')}   # #101's median KL ratios beyond E3 and E4
 Q4_FRAC = BITS['q4_0'] / 16                       # E3's resident fraction, 0.28125: the line DKV must be under
@@ -149,16 +160,22 @@ NOISE_FLOOR, NOISE_WITHIN = 0.3, 2.0
 CANDIDATES = ('A11', 'A12', 'A13', 'A14')
 ATTRIBUTION = {'K2V4 vs K3V3': ('A11', 'A12'), 'K3V4 vs K4V3': ('A13', 'A14')}
 PAGE_BYTES_RES5 = P * N_KV_HEADS * 2 * HEAD_DIM * RES_BITS // 8   # #113 A20: a page of r at 5 bits, 81,920 B (no scale)
-PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0, 'res5': PAGE_BYTES_RES5}   # a selected page's bytes
+NEST_BITS = 4                                     # #132: StrataFlux's +4/+4, the sub-interval index (kvarn.REFINE_BITS)
+PAGE_BYTES_NEST4 = P * N_KV_HEADS * 2 * HEAD_DIM * NEST_BITS // 8   # a page of the 4 refinement bits, 65,536 B
+PAGE_BYTES = {'bf16': PAGE_BYTES_BF16, 'q8_0': PAGE_BYTES_Q8_0, 'res5': PAGE_BYTES_RES5,   # a selected page's bytes
+              'nest4': PAGE_BYTES_NEST4}
 G1_AT = {PAGE_BYTES_Q8_0: G1_BUDGET, PAGE_BYTES_BF16: G1_BF16,      # G1 at that page: plan G's 5.05, Amendment 3's 2.685,
-         PAGE_BYTES_RES5: g1_miss_budget(PAGE_BYTES_RES5)}           # A20's 8.59
-PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16', PAGE_BYTES_RES5: 'res5'}
-REFINE_BITS = {'bf16': 16, 'q8_0': BITS['q8_0'], 'res5': RES_BITS}   # resident bits per value of a refined (cached) value
+         PAGE_BYTES_RES5: g1_miss_budget(PAGE_BYTES_RES5),          # A20's 8.59
+         PAGE_BYTES_NEST4: g1_miss_budget(PAGE_BYTES_NEST4)}        # #132's nested refine
+PAGE_NAME = {PAGE_BYTES_Q8_0: 'q8_0', PAGE_BYTES_BF16: 'bf16', PAGE_BYTES_RES5: 'res5', PAGE_BYTES_NEST4: 'nest4'}
+REFINE_BITS = {'bf16': 16, 'q8_0': BITS['q8_0'], 'res5': RES_BITS,   # resident bits per value of a refined (cached) value;
+               'nest4': NEST_BITS}                                   # #132: the base code is resident already
 DESIGN_C = (48, 64, 96, 128, 160, 192, 224, 256)   # #108 rule 4's capacities (registered on the issue before any run)
 # #113: every ring arm's Delta-Page Ring Buffer at #108's design C = 48 pages, in page-equivalent bytes: A16's 768 units of
 # (1 KV head x 16 tokens) are 48 pages' bytes; A19 (M = 96) scales its ring x3. A20's ring holds r (5 bits) for its pages.
 RING_C = dict(A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48,
-              A16L=64, A16R=64, A16LR=64)     # #131: A16's three variants at its #121 C = 64 (1,024 units)
+              A16L=64, A16R=64, A16LR=64,     # #131: A16's three variants at its #121 C = 64 (1,024 units)
+              SFA16=64)                       # #132 Amendment 1: SFA16 at A16's C = 64
 # #121: the ring C per arm of the held-out run (registered on #121): A16 at C = 64 (1,024 units, equal bytes), A12 and A20 at
 # 48. A run records each ring arm's C in its rows (`ring_c`); every ring byte, VRAM, miss and I/O column reads the row's C.
 RING_C_121 = dict(A12=48, A16=64, A20=48)
@@ -227,10 +244,20 @@ TOPK_SF = 1024                                 # StrataFlux App. A: KL over the 
 UNIT_ARMS_131 = ('A16', 'A16L', 'A16R', 'A16LR')
 LOSSES_131 = 10
 ROWS_131 = 15
+# #132's reading rules (registered on the issue before any run, as amended: the 1.5 bars on E2, SFA16's secondary target on
+# E2S), on the same 15 dev rows: each SF arm passes on median KL / E2 <= BAR_E2, VRAM max < Q4_FRAC and mem_total max <=
+# BAR_MEM (RAM counted); SFA16's secondary target: median KL / E2S <= SEC_E2S_132, KL / A16 < 1, A16 winning <= 5 rows.
+NEW_132 = ('SF22', 'SF33', 'SF22-B', 'SFA16')
+ARMS_132 = ('E2', 'E3', 'E2S', 'E3S', 'A16') + NEW_132
+PLAN_ARMS_132 = ARMS_132
+RING_C_132 = dict(A16=64, SFA16=64)
+SEC_E2S_132, SEC_LOSSES_132 = 1.05, 5
+SF33_NOTE = 'SF33: KVarN at 3/3 has no published KVarN result (the paper and the release validate k4v2 and 2/2)'
 DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e39821e116aacb1cee1', '66f2d224821e116aacb2bb8a',
                 '672494e5bb02136c067d7697', '66f2616e821e116aacb28e0c', '66f947abbb02136c067c4ea6', '6725d898bb02136c067d82d6',
                 '66f94f9ebb02136c067c4fde', '66ec3644821e116aacb1c312', '66eb873c5a08c7b9b35dd849', '66ec2df6821e116aacb1bb7b',
                 '66fcf36fbb02136c067c919e', '66efaf70821e116aacb234bd', '66f3d10b821e116aacb2f14f')   # run-t1131d's, census order
+DEV_ROWS_132 = DEV_ROWS_131
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -295,9 +322,23 @@ def a3_m(t_end, w_recent, P=P, sink=SINK):
     return max(1, math.ceil(Fraction(str(SPARSITY)) * t_end / P) - (sink + w_recent) // P)
 
 
-def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M):
+def layout_of(name, kw, small=False):
+    """#132: the arm's P / sink / w_recent: its own sink and W_recent (SF22, SF33, SF22-B) at the plan's layout, else kw's;
+    the CPU tests' small layout is every arm's."""
+    arm = ABL.get(name)
+    if small or arm is None or arm.sink is None:
+        return dict(kw)
+    return {**kw, 'sink': arm.sink, 'w_recent': arm.w_recent}
+
+
+def budget(name, t_end, w_recent, *, P=P, sink=SINK, M=M, small=False):
     """The arm's M: chunks of p_sel tokens for A1 / A2 (the same M·P tokens), A3's scaled pages for A3, A6b and A7b, none
-    for E3S (A4 at M 0), else M pages."""
+    for E3S (A4 at M 0), else M pages. #132 SF22 / SF33: N_KV_HEADS x ceil(eligible units / frac) at the window end, at the
+    arm's own layout (layout_of)."""
+    if name in ABL and ABL[name].frac:
+        lay = layout_of(name, dict(P=P, sink=sink, w_recent=w_recent), small)
+        units = _eligible(t_end, P, lay['sink'], lay['w_recent']) // ABL[name].unit
+        return N_KV_HEADS * max(1, math.ceil(units / ABL[name].frac))
     if name in ABL and ABL[name].cold == 'subset':
         return M * P // ABL[name].p_sel
     if name in ('E3S', 'E2S'):                  # #121: E2S is E3S's form at q8_0, nothing selected
@@ -354,14 +395,19 @@ def sv_mass(w, s_v, ids, P):
     return (w[:, tok] * s_q[:, tok]).sum(-1)
 
 
-def unit_select(w, tok, unit, m, n_kv=None, per_head=True):
+def unit_select(w, tok, unit, m, n_kv=None, per_head=True, agg='sum'):
     """#113 A16: the top units of `unit` consecutive eligible tokens (`tok`, ascending) by attention mass: per KV head over its
-    query group, m / n_kv each ([n_kv, m / n_kv] unit columns, ascending), or one set for every head ([1, m])."""
+    query group, m / n_kv each ([n_kv, m / n_kv] unit columns, ascending), or one set for every head ([1, m]). #132: agg
+    'max' scores a KV head's unit by the max over its query heads (StrataFlux Eq. 7) in place of the sum."""
+    if agg not in ('sum', 'max'):
+        raise ValueError(f'agg {agg!r} is not sum or max')
     mass = w[:, tok].reshape(w.shape[0], -1, unit).sum(-1)
     if not per_head:
         return pages.oracle(mass, m)[None]
     if m % n_kv:
         raise ValueError(f'a unit budget of {m} is not divisible by the {n_kv} KV heads')
+    if agg == 'max':
+        return pages.top_m(mass.reshape(n_kv, -1, mass.shape[-1]).amax(1), m // n_kv)
     return pages.oracle(mass, m // n_kv, n_kv)
 
 
@@ -429,7 +475,8 @@ def vram_frac(name, T, m, *, P=P, sink=SINK, w_recent, at=None, cache=None):
         return (16 if arm.kv == 'bf16' else BITS[arm.kv]) / 16
     if arm.select == 'oracle' and m > 0:
         return 1 + eligible * BITS[shadow_kind] / (16 * T)
-    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + refine_bits(name) * m * P) / (16 * T)
+    staged = 0 if cache is None and _refine(name) == 'nest4' else m * P   # #132: its registered VRAM has no staging term
+    return (16 * (T - eligible) + BITS[shadow_kind] * eligible + refine_bits(name) * staged) / (16 * T)
 
 
 def _eligible(T, P, sink, w_recent):
@@ -579,10 +626,16 @@ class AblationAttention(arms.ArmAttention):
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
-        if self.LOG_133 and getattr(arm, 'unit', None) and arm.per_head:
+        if self.LOG_133 and getattr(arm, 'unit', None) and arm.per_head and arm.unit >= 16:   # #132: not 2-token units
             self.res.s1, self.res.rank_mass, self.res.rank_ids = {}, {}, {}
         self.k_pre, self.v_pre, self.sums, self.sh, self.ref, self.sv = pre.k_pre, pre.v, {}, {}, {}, {}
-        if arm.refine == 'res5':                 # #113 A20: the shadow + its 5-bit residual, once, at the window start
+        if arm.refine == 'nest4':                # #132: the KVarN shadow and its nested refine, tiled from the arm's sink
+            bits = {'kvarn22': 2, 'kvarn33': 3}[arm.shadow]
+            for ly in pre.k_pre:
+                k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
+                (sk, rk), (sv, rv) = (kvarn.decode_span(x, bits, kind, start=self.sink) for x, kind in ((k, 'k'), (v, 'v')))
+                self.sh[ly], self.ref[ly] = (sk, sv), (rk, rv)
+        elif arm.refine == 'res5':               # #113 A20: the shadow + its 5-bit residual, once, at the window start
             b_k, b_v = KIVI[arm.shadow]
             for ly in pre.k_pre:
                 k, v = (x[0].float() for x in (pre.cache.layers[ly].keys, pre.cache.layers[ly].values))
@@ -599,7 +652,7 @@ class AblationAttention(arms.ArmAttention):
             if self.P % arm.p_sel:
                 raise ValueError(f'P_sel {arm.p_sel} does not divide P {self.P}')
             self.sums = {ly: page_sums(kp, pre.v[ly], self.ids_all, self.P) for ly, kp in pre.k_pre.items()}
-        elif arm.shadow:                         # eligible tokens are prefill tokens only: the prefix's shadow covers them
+        elif arm.shadow and arm.refine != 'nest4':   # eligible tokens are prefill tokens only: the prefix's shadow covers them
             for ly in pre.k_pre:
                 k, v = pre.cache.layers[ly].keys[0], pre.cache.layers[ly].values[0]
                 self.sh[ly] = shadow_kv(k.float(), v.float(), arm.shadow, self.P)
@@ -638,7 +691,8 @@ class AblationAttention(arms.ArmAttention):
         if self.P % U:
             raise ValueError(f'the unit {U} does not divide P {self.P}')
         tok = pages.page_tokens(ids, self.P).flatten()
-        start = tok[unit_select(w, tok, U, self.M, n_kv, per_head=self.arm.per_head) * U].expand(n_kv, -1)
+        start = tok[unit_select(w, tok, U, self.M, n_kv, per_head=self.arm.per_head, agg=self.arm.head_agg) * U]
+        start = start.expand(n_kv, -1)
         keys = ((start // U) * n_kv + torch.arange(n_kv, device=dev)[:, None]).flatten().sort().values
         prev = self.prev.get(layer)
         self.res.misses.setdefault(layer, []).append(None if prev is None else pages.misses_reuse(keys, prev)[0])
@@ -819,7 +873,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     if we - ws != steps:
         raise ValueError(f'window [{ws}, {we}) is not {steps} steps')
     kw = dict(P=s['P'], sink=s['sink'], w_recent=s.get('w_recent', w_recent))
-    m = {name: budget(name, we, kw['w_recent'], P=s['P'], sink=s['sink'], M=s['M']) for name in ORDER}
+    m = {name: budget(name, we, kw['w_recent'], P=s['P'], sink=s['sink'], M=s['M'], small=small is not None) for name in ORDER}
+    lay = {name: layout_of(name, kw, small is not None) for name in names}   # #132: SF22 / SF33 / SF22-B's own sink
     clock = _Clock()
     pre = arms.prefill(model, tokens, ws)
     clock.lap('prefill')
@@ -838,7 +893,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
         if getattr(arm, 'late', False):           # #131: the late arm's ring at the run's C
             arm = replace(arm, ring=rc[name])
         try:
-            r = arms.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **kw)
+            r = arms.decode(model, pre, tokens, steps, arm, M=m[name], attention=attention, **lay[name])
         except ValueError as e:
             if not str(e).startswith(PARTITION):
                 raise
@@ -872,17 +927,17 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,
-                   vram_frac={n: float(vram_frac(n, we, m[n], **kw)) for n in names},
-                   vram_frac_128k={n: float(vram_frac(n, we, m[n], **kw, at=T_128K)) for n in names},
-                   vram_frac_cache={n: {str(c): float(vram_frac(n, we, m[n], **kw, cache=c)) for c in schema.CACHE_C}
+                   vram_frac={n: float(vram_frac(n, we, m[n], **lay[n])) for n in names},
+                   vram_frac_128k={n: float(vram_frac(n, we, m[n], **lay[n], at=T_128K)) for n in names},
+                   vram_frac_cache={n: {str(c): float(vram_frac(n, we, m[n], **lay[n], cache=c)) for c in schema.CACHE_C}
                                     for n in names if n in schema.SEL_ARMS},
-                   vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **kw, at=T_128K, cache=c))
+                   vram_frac_cache_128k={n: {str(c): float(vram_frac(n, we, m[n], **lay[n], at=T_128K, cache=c))
                                              for c in schema.CACHE_C} for n in names if n in schema.SEL_ARMS},
-                   ram_frac={n: float(ram_frac(n, we, m[n], **kw)) for n in names},
-                   mem_total={n: float(mem_total(n, we, m[n], **kw, c=rc.get(n))) for n in names},
-                   ssd_frac={n: float(ssd_frac(n, we, m[n], **kw)) for n in names},
-                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw, c=rc.get(n))) for n in names},
-                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw, c=c)) for n, c in rc.items()},
+                   ram_frac={n: float(ram_frac(n, we, m[n], **lay[n])) for n in names},
+                   mem_total={n: float(mem_total(n, we, m[n], **lay[n], c=rc.get(n))) for n in names},
+                   ssd_frac={n: float(ssd_frac(n, we, m[n], **lay[n])) for n in names},
+                   mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **lay[n], c=rc.get(n))) for n in names},
+                   vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **lay[n], c=c)) for n, c in rc.items()},
                    ring_c=rc, **({'late': late} if late else {}),
                    flip_rate={n: flips.get(n, math.nan) for n in names},
                    kl_top1024={n: top1024.get(n, math.nan) for n in names},
@@ -1174,7 +1229,9 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         if tripped:
             e3s = rep['noise_floor']['e3s_median']
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
-    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_131):   # #131, before #121's E2S
+    if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_132):   # #132, before #131's
+        rep['verdict_132'] = verdict_132(rows, ring or {}, io or {})
+    elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_131):   # #131, before #121's E2S
         rep['verdict_131'] = verdict_131(rows, ring or {}, io or {})
         rep['standard_135'] = {a: {f'ratio_{c.lower()}_median': _ratio_med(rows, a, c) for c in ('E2', 'E3')}
                                for a in UNIT_ARMS_131}        # #135: reported, never gated (None: E2 / E3 not run)
@@ -1527,21 +1584,7 @@ def verdict_131(rows, ring, io=None):
     out['lr'] = rule('A16LR', True) if out['l']['met'] and out['r']['met'] else None
     table = {}
     for a in ARMS_131:
-        idx = list(range(n))
-        mis = _median([ring[a][i] for i in idx]) if a in ring else None
-        t = dict(n=n, kl_median=_median([r['kl_mean'][a] for r in rows]), ratio_e2_median=_ratio_med(rows, a, 'E2'),
-                 ratio_e3_median=_ratio_med(rows, a, 'E3'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
-                 ratio_a16_median=_ratio_med(rows, a, 'A16'),
-                 flip_rate_median=(_median([r['flip_rate'][a] for r in rows]) if all('flip_rate' in r for r in rows)
-                                   else None),
-                 kl_top1024_median=(_median([r['kl_top1024'][a] for r in rows]) if all('kl_top1024' in r for r in rows)
-                                    else None),
-                 vram_max=max(r['vram_frac_ring'][a] if a in r['vram_frac_ring'] else r['vram_frac'][a] for r in rows),
-                 mem_total_max=max(r['mem_total'][a] for r in rows),
-                 mem_total_nvme_max=max(r['mem_total_nvme'][a] for r in rows),
-                 ssd_frac_max=max(r['ssd_frac'][a] for r in rows), c=ring_c_of(rows, a) if a in RING_C else None,
-                 misses_median=mis)
-        t.update(_io_cols(rows, a, idx, idx, mis, io.get(a)))
+        t = _arm_cols(rows, a, ring, io)
         t['late'] = None
         if a in schema.LATE_ARMS:
             col = {k: [r['late'][a][k] for r in rows] for k in schema.LATE_KEYS}
@@ -1553,6 +1596,81 @@ def verdict_131(rows, ring, io=None):
         table[a] = t
     out['table'] = table
     return out
+
+
+def _vram_only(r, a):
+    """A row's VRAM for arm a: its ring's (a ring arm) else vram_frac."""
+    return r['vram_frac_ring'][a] if a in r['vram_frac_ring'] else r['vram_frac'][a]
+
+
+def _arm_cols(rows, a, ring, io):
+    """#131 / #132: an arm's reported columns: the median KL, its ratios to E2, E3, E2S and A16, the median top-1 flip rate
+    and top-1,024 KL (None for rows without them), VRAM only, mem_total on both tiers and ssd_frac (max over rows), its ring
+    C, its median ring misses and _io_cols."""
+    n = len(rows)
+    idx = list(range(n))
+    mis = _median([ring[a][i] for i in idx]) if a in ring else None
+    t = dict(n=n, kl_median=_median([r['kl_mean'][a] for r in rows]), ratio_e2_median=_ratio_med(rows, a, 'E2'),
+             ratio_e3_median=_ratio_med(rows, a, 'E3'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
+             ratio_a16_median=_ratio_med(rows, a, 'A16'),
+             flip_rate_median=(_median([r['flip_rate'][a] for r in rows]) if all('flip_rate' in r for r in rows)
+                               else None),
+             kl_top1024_median=(_median([r['kl_top1024'][a] for r in rows]) if all('kl_top1024' in r for r in rows)
+                                else None),
+             vram_max=max(_vram_only(r, a) for r in rows),
+             mem_total_max=max(r['mem_total'][a] for r in rows),
+             mem_total_nvme_max=max(r['mem_total_nvme'][a] for r in rows),
+             ssd_frac_max=max(r['ssd_frac'][a] for r in rows), c=ring_c_of(rows, a) if a in RING_C else None,
+             misses_median=mis)
+    t.update(_io_cols(rows, a, idx, idx, mis, io.get(a)))
+    return t
+
+
+def verdict_132(rows, ring, io=None):
+    """#132's reading rule (registered on the issue before any run, as amended), on #113's 15 dev rows (DEV_ROWS_132). Refuses
+    another row, a row without one of ARMS_132, and A16 or SFA16 at a ring C other than 64.
+    - each SF arm (NEW_132): median per-question KL(a) / KL(E2) <= BAR_E2, its VRAM max over rows < Q4_FRAC (the ring's for
+      SFA16) and its mem_total max <= BAR_MEM (RAM counted); KL / E2S and KL / A16 reported.
+    - SFA16's secondary target (on E2S, as first registered): median KL / E2S <= SEC_E2S_132, median KL / A16 < 1, and A16
+      beating it (a lower KL) on at most SEC_LOSSES_132 rows; the one-sided sign test reported.
+    - outcome: any arm passing sends #132 to a speed slice; none, the KL gap against A16 is recorded and A16 stays.
+    - reported per arm of ARMS_132: _arm_cols. Fewer than 15 rows is `partial`; the bars do not move."""
+    io = io or {}
+    other = [r['id'] for r in rows if r['id'] not in DEV_ROWS_132 or half_of(r['id']) != 'dev'
+             or r.get('half', 'dev') != 'dev']
+    if other:
+        raise ValueError(f"#132 readout: rows not among #113's 15 dev rows (DEV_ROWS_132): {other[:5]}")
+    lacking = {r['id']: [a for a in ARMS_132 if a not in r['kl_mean']] for r in rows}
+    lacking = {q: a for q, a in lacking.items() if a}
+    if lacking:
+        raise ValueError(f'#132 readout: rows without an arm #132 requires ({ARMS_132}): {dict(list(lacking.items())[:5])}')
+    for a, c in RING_C_132.items():
+        if ring_c_of(rows, a) != c:
+            raise ValueError(f'#132 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
+    n = len(rows)
+    sf = {}
+    for a in NEW_132:
+        e = dict(arm=a, n=n, ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
+                 ratio_a16_median=_ratio_med(rows, a, 'A16'), vram_max=max(_vram_only(r, a) for r in rows),
+                 mem_total_max=max(r['mem_total'][a] for r in rows))
+        e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
+        e['vram_met'] = e['vram_max'] < Q4_FRAC
+        e['mem_met'] = e['mem_total_max'] <= BAR_MEM
+        e['met'] = e['e2_met'] and e['vram_met'] and e['mem_met']
+        sf[a] = e
+    _, x, y = _pairs(rows, 'A16', 'SFA16')
+    st = sign_test(x, y)                           # A16's KL lower is A16's win
+    sec = dict(arm='SFA16', ratio_e2s_median=_ratio_med(rows, 'SFA16', 'E2S'), ratio_a16_median=_ratio_med(rows, 'SFA16', 'A16'),
+               a16_wins=st['wins'], a16_losses=st['losses'], ties=st['ties'], p_a16_beats=st['p'])
+    sec['met'] = (sec['ratio_e2s_median'] <= SEC_E2S_132 and sec['ratio_a16_median'] < 1
+                  and sec['a16_wins'] <= SEC_LOSSES_132)
+    passed = [a for a in NEW_132 if sf[a]['met']]
+    outcome = (f"passed: {', '.join(passed)}; next a speed slice (the PCIe fetch per step), and the NVMe arms are re-scoped "
+               'as a RAM saving' if passed else
+               'none passed: record the KL gap against A16 and stop; A16 stays the design')
+    return dict(n=n, partial=n < ROWS_131, note='' if n == ROWS_131 else f'n = {n}, not the registered {ROWS_131}; the bars '
+                'do not move', arms=sf, secondary=sec, any_pass=bool(passed), outcome=outcome, sf33_note=SF33_NOTE,
+                table={a: _arm_cols(rows, a, ring, io) for a in ARMS_132})
 
 
 def _fmt(x):
@@ -1579,14 +1697,7 @@ def _lines_131(v):
                      f"<= {A20_RATIO} {met(e['ratio_met'])}; A16 beats it on {e['a16_wins']} of {e['n']} (losses "
                      f"{e['a16_losses']}, ties {e['ties']}, one-sided p {e['p_a16_beats']:.4f}) <= {v['losses_bar']} "
                      f"{met(e['wins_met'])}: {met(e['met'])}; the secondary bar KL / E2S {e['ratio_e2s_median']:.3f} (reported)")
-    lines.append(f"{'arm':<6} {'KL med':>9} {'KL/E2':>7} {'KL/E3':>7} {'KL/E2S':>7} {'KL/A16':>7} {'flip':>7} {'VRAM max':>8} "
-                 f"{'mem max':>8} {'nvme max':>8} {'ssd max':>8} {'misses':>7} {'IO B/tok 4k':>12}")
-    for a, t in v['table'].items():
-        lines.append(f"{a:<6} {t['kl_median']:>9.4g} {f(t['ratio_e2_median'], '>7.3f')} {f(t['ratio_e3_median'], '>7.3f')} "
-                     f"{f(t['ratio_e2s_median'], '>7.3f')} {f(t['ratio_a16_median'], '>7.3f')} "
-                     f"{f(t['flip_rate_median'], '>7.4f')} {t['vram_max']:>8.4f} {t['mem_total_max']:>8.4f} "
-                     f"{t['mem_total_nvme_max']:>8.4f} {t['ssd_frac_max']:>8.4f} "
-                     f"{f(t['misses_median'], '>7.2f')} {f(t['io_bytes_per_token_4k'], '>12,.0f')}")
+    lines += _table_lines(v['table'])
     for a, t in v['table'].items():
         lt = t['late']
         if lt:
@@ -1596,6 +1707,40 @@ def _lines_131(v):
                          f"mass median {lt['mass_median']:.4f}, p99 {lt['mass_p99']:.4f} (row max {lt['mass_p99_max']:.4f})")
             lines.append(f"{a} from step 1 (the ring warm): late units per layer-step {lt['units_mean_1_median']:.2f}; late "
                          f"mass median {lt['mass_median_1']:.4f}, p99 {lt['mass_p99_1']:.4f} (per query head cells)")
+    return lines
+
+
+def _table_lines(table):
+    """#131 / #132: the per-arm column table (_arm_cols)."""
+    def f(x, spec):
+        return '-' if x is None else format(x, spec)
+    lines = [f"{'arm':<6} {'KL med':>9} {'KL/E2':>7} {'KL/E3':>7} {'KL/E2S':>7} {'KL/A16':>7} {'flip':>7} {'VRAM max':>8} "
+             f"{'mem max':>8} {'nvme max':>8} {'ssd max':>8} {'misses':>7} {'IO B/tok 4k':>12}"]
+    for a, t in table.items():
+        lines.append(f"{a:<6} {t['kl_median']:>9.4g} {f(t['ratio_e2_median'], '>7.3f')} {f(t['ratio_e3_median'], '>7.3f')} "
+                     f"{f(t['ratio_e2s_median'], '>7.3f')} {f(t['ratio_a16_median'], '>7.3f')} "
+                     f"{f(t['flip_rate_median'], '>7.4f')} {t['vram_max']:>8.4f} {t['mem_total_max']:>8.4f} "
+                     f"{t['mem_total_nvme_max']:>8.4f} {t['ssd_frac_max']:>8.4f} "
+                     f"{f(t['misses_median'], '>7.2f')} {f(t['io_bytes_per_token_4k'], '>12,.0f')}")
+    return lines
+
+
+def _lines_132(v):
+    def met(x):
+        return 'met' if x else 'not met'
+    lines = [('PARTIAL readout: fewer rows than the registered 15, not a verdict. ' if v['partial'] else '')
+             + f"#132 readout (registered before any run, as amended): #113's dev rows, n {v['n']}; A16 and SFA16 at ring C 64"
+             + (f"; {v['note']}" if v['note'] else '')]
+    for a, e in v['arms'].items():
+        lines.append(f"{a}: KL / E2 {e['ratio_e2_median']:.3f} <= {BAR_E2} {met(e['e2_met'])}; VRAM max {e['vram_max']:.4f} < "
+                     f"{Q4_FRAC} {met(e['vram_met'])}; mem_total max {e['mem_total_max']:.4f} <= {BAR_MEM} "
+                     f"{met(e['mem_met'])}: {met(e['met'])} (KL / E2S {e['ratio_e2s_median']:.3f}, KL / A16 "
+                     f"{e['ratio_a16_median']:.3f}, reported)")
+    s = v['secondary']
+    lines.append(f"SFA16 secondary target (on E2S): KL / E2S {s['ratio_e2s_median']:.3f} <= {SEC_E2S_132}; KL / A16 "
+                 f"{s['ratio_a16_median']:.3f} < 1; A16 beats it on {s['a16_wins']} of {v['n']} (losses {s['a16_losses']}, "
+                 f"ties {s['ties']}, one-sided p {s['p_a16_beats']:.4f}) <= {SEC_LOSSES_132}: {met(s['met'])}")
+    lines += [f"outcome: {v['outcome']}", v['sf33_note']] + _table_lines(v['table'])
     return lines
 
 
@@ -2049,6 +2194,12 @@ def table(rep):
                      f"{nf['e3s_median']:.3g}){'; measurement problem first' if nf['tripped'] else ''}; rule: at >= "
                      f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
                      f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
+    if 'verdict_132' in rep:
+        std = [f"#135 top-1 flip rate, median over rows: {a} {v['median']:.4f}" for a, v in rep.get('flip_rate', {}).items()]
+        std += [f"StrataFlux top-1024 + other KL (reported, not gated), median over rows: {a} {v['median']:.4g}"
+                for a, v in rep.get('kl_top1024', {}).items()]
+        return '\n'.join(_lines_132(rep['verdict_132']) + std + ['', 'the general per-arm tables (context, not #132 gates):']
+                         + lines)
     if 'verdict_131' in rep:
         std = [f"#135 (reported, not a #131 gate): {a} median KL / E2 {_fmt(v['ratio_e2_median'])}, KL / E3 "
                f"{_fmt(v['ratio_e3_median'])}" for a, v in rep['standard_135'].items()]

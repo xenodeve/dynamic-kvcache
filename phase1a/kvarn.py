@@ -139,3 +139,26 @@ def meta_bits(kind, head_dim, group=G_KVARN):
     [group] and one [D]. At head_dim 256: K 0.3125, V 0.25 (the paper's App. D states 0.25 for both, FP8 scales)."""
     rows, other = (head_dim, group) if kind == 'k' else (group, head_dim)
     return (2 * rows + other) * 16 / (head_dim * group)
+
+
+def decode_span(x, bits, kind, *, start=0, group=G_KVARN):
+    """#132: (base, refined) [n_kv, T, D] fp32 for a prefix x [n_kv, T, D]: tokens before `start` (the arm's bf16 sink) are
+    x's own; from `start` on, whole `group`-token tiles on a grid from `start`, and the last partial group's tokens from the
+    overlapping tile of the last `group` tokens (a span shorter than a group is one tile). Each Code is dropped once read, so
+    only the two fp32 results stay alive."""
+    x = x.float()
+    base, ref = x.clone(), x.clone()
+    span = x.shape[1] - start
+    if span <= 0:
+        return base, ref
+    g = min(group, span)
+    full = span // g * g
+
+    def put(a, b, keep):
+        c = encode(x[:, a:b], bits, kind, group=g)
+        base[:, keep:b] = decode(c)[:, keep - a:]
+        ref[:, keep:b] = decode(c, refined=True)[:, keep - a:]
+    put(start, start + full, start)
+    if full < span:
+        put(x.shape[1] - g, x.shape[1], start + full)
+    return base, ref

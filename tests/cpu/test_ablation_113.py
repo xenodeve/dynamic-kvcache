@@ -38,7 +38,7 @@ def _logits(tiny, name, M=3, arm=None):
 # --- the arm table ------------------------------------------------------------------------------------------------------------
 
 def test_the_113_arms_are_known_in_order_and_each_is_a12_plus_one_change():
-    assert schema.ABLATION_ARMS[-11:-4] == NEW and ablation.ORDER == schema.ABLATION_ARMS
+    assert schema.ABLATION_ARMS[-15:-8] == NEW and ablation.ORDER == schema.ABLATION_ARMS
     a12 = ablation.ABL['A12']
     assert (a12.select, a12.shadow, a12.refine, a12.cold) == ('mix', 'k3v3', 'q8_0', 'shadow')
     changed = {'A15': dict(rank='sv'), 'A16': dict(unit=16, per_head=True), 'A17': dict(shadow='k3v3h'),
@@ -56,7 +56,7 @@ def test_the_budgets_at_the_plan_constants():
     assert b['A16'] == 32 * 64 * 4 // 16 == 512 and N_KV_HEADS == 4            # M_sub: equal bytes to A12's 32 pages
     assert b['A19'] == 3 * M == 96
     assert all(b[n] == M == 32 for n in ('A12', 'A15', 'A17', 'A18', 'A20'))
-    assert {a: c for a, c in ablation.RING_C.items() if a not in ablation.NEW_131} == dict(
+    assert {a: c for a, c in ablation.RING_C.items() if a not in ablation.NEW_131 + ablation.NEW_132} == dict(
         A12=48, A15=48, A16=48, A17=48, A18=48, A19=144, A20=48)                       # A19's ring x3; #131's at 64
     assert ablation.ring_units('A16', P=P) == 16 * 48 == 768 and ablation.ring_units('A12', P=P) == 48
     assert ablation.ring_units('A19', P=P) == 144
