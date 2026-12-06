@@ -317,12 +317,23 @@ def test_the_readout_names_the_four_deviations_from_strataflux():
     assert 'Deviations from StrataFlux' in text and all(x in text for x in d)
 
 
-def test_the_readout_reports_vram_with_the_simulated_fp16_scales():
+def test_the_readout_reports_vram_and_mem_total_with_the_simulated_fp16_scales_at_each_rows_own_layout():
+    # the eligible tokens are the gate accounting's own: ram_frac = 4 x eligible / (16 T) for a nested-refine arm, so a
+    # row run at the fallback W_recent 512 is read at 512 (SFA16 takes the run's W_recent; SF22 keeps its own 640)
     assert ablation.META_BITS_132 == pytest.approx((kvarn.meta_bits('k', 256) + kvarn.meta_bits('v', 256)) / 2) == 0.28125
-    v = ablation.verdict_132(_rows(), {})
     we = 80_000                                            # _summary's window end
-    for a, vram, lay in (('SF22', 0.25, (128, 640)), ('SFA16', 0.244, (SINK, W_RECENT))):
-        elig = ablation._eligible(we, P, *lay)
-        assert v['arms'][a]['vram_meta_max'] == pytest.approx(vram + 0.28125 * elig / (16 * we)), a
-    assert v['arms']['SF22']['vram_meta_max'] > v['arms']['SF22']['vram_max']
-    assert 'VRAM incl. fp16 meta' in '\n'.join(ablation._lines_132(v))
+    lays = {'SF22': (128, 640), 'SF33': (128, 640), 'SF22-B': (128, 640), 'SFA16': (SINK, 512)}
+    rows = _rows()
+    for r in rows:
+        for a, lay in lays.items():
+            r['ram_frac'][a] = 4 * ablation._eligible(we, P, *lay) / (16 * we)
+    v = ablation.verdict_132(rows, {})
+    for a, vram in (('SF22', 0.25), ('SFA16', 0.244)):
+        extra = 0.28125 * ablation._eligible(we, P, *lays[a]) / (16 * we)
+        assert v['arms'][a]['vram_meta_max'] == pytest.approx(vram + extra), a
+        assert v['arms'][a]['mem_meta_max'] == pytest.approx(0.55 + extra), a
+    assert ablation._eligible(we, P, SINK, 512) != ablation._eligible(we, P, SINK, W_RECENT)   # the fallback is read
+    assert v['arms']['SF22']['mem_meta_max'] > v['arms']['SF22']['mem_total_max']
+    text = '\n'.join(ablation._lines_132(v))
+    assert 'VRAM incl. fp16 meta' in text and 'mem_total incl. fp16 meta' in text
+    assert 'mem_total incl. fp16 meta' in v['deviations'][3]
