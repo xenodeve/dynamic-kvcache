@@ -214,6 +214,7 @@ def test_eq8_equals_the_mixed_dense_softmax_on_the_tiny_models_own_rows(tiny):
     q = torch.randn(8, k.shape[-1], generator=torch.Generator().manual_seed(2)) * 4
     args = (q, ks, vs, rows, kq.gather(1, idx), vq.gather(1, idx), k.shape[-1] ** -0.5)
     torch.testing.assert_close(ablation.eq8(*args), _mixed(*args), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(ablation.eq8(*args, direct=True), _mixed(*args), atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize('q_scale', [1.0, 30.0, 80.0])
@@ -229,18 +230,34 @@ def test_eq8_equals_the_mixed_dense_softmax_at_large_logits(q_scale):
     torch.testing.assert_close(out, _mixed(*args), atol=1e-5, rtol=1e-4)
 
 
-def test_eq8_holds_where_the_refined_rows_held_nearly_all_the_shadow_mass():
-    # the shadow logits peak on the refined rows (Z_s - sum over them of e^l_s cancels); the refine moves those logits
+def _cancelling(refine):
+    """Each group's queries near one direction and its refined rows' shadow keys along it: the refined rows hold > 0.999 of
+    the shadow mass (Z_s - sum over them of e^l_s cancels); the refine scales those keys (their logits) by `refine`."""
     q, ks, vs, rows, kr, vr, sc = _case(5)
+    qg = q.view(2, 4, -1)
+    q = (qg.mean(1, keepdim=True) + 0.2 * qg).reshape(8, -1)
     for g in range(2):
-        ks[g, rows[g]] = q.view(2, 4, -1)[g].mean(0) * 4                 # every refined row aligned with its group's queries
-    kr = ks.gather(1, rows[..., None].expand(-1, -1, ks.shape[-1])) * 0.5
-    args = (q, ks, vs, rows, kr, vr, sc)
+        ks[g, rows[g]] = q.view(2, 4, -1)[g].mean(0) * 20
+    kr = ks.gather(1, rows[..., None].expand(-1, -1, ks.shape[-1])) * refine
     w = torch.softmax(torch.einsum('grd,gtd->grt', q.view(2, 4, -1), ks) * sc, -1)
-    share = w.gather(2, rows[:, None, :].expand(-1, 4, -1)).sum(-1)
-    assert share.min() > 0.999                                           # the case is the cancelling one
+    assert w.gather(2, rows[:, None, :].expand(-1, 4, -1)).sum(-1).min() > 0.999        # the case is the cancelling one
+    return q, ks, vs, rows, kr, vr, sc
+
+
+@pytest.mark.parametrize('refine', [0.9, 0.99, 1.0])
+def test_eq8_holds_where_the_refined_rows_held_nearly_all_the_shadow_mass(refine):
+    # a refine moving the logits by <= 10% (measured max abs error 2.6e-5 at x0.9, 1.6e-6 at x0.99): within 1e-4
+    args = _cancelling(refine)
     err = (ablation.eq8(*args) - _mixed(*args)).abs().max().item()
-    assert err < 1e-5, f'measured max abs error {err:.3g}'
+    assert err < 1e-4, f'measured max abs error {err:.3g}'
+
+
+def test_eq8_in_fp32_loses_the_output_where_the_refine_halves_the_logits_the_mass_sat_on():
+    # a finding, not a tolerance: the subtraction leaves only rounding where the true remainder underflowed (measured 3e5);
+    # the direct form (the non-refined rows summed, masked) is exact on the same case
+    args = _cancelling(0.5)
+    assert (ablation.eq8(*args) - _mixed(*args)).abs().max() > 1.0
+    torch.testing.assert_close(ablation.eq8(*args, direct=True), _mixed(*args), atol=1e-5, rtol=1e-5)
 
 
 def test_eq8s_two_swaps_are_both_needed():
@@ -274,8 +291,8 @@ def _summary(qid, kl, late=None, rc=None):
                 ssd_frac={a: 0.3 for a in kl}, mem_total_nvme={a: 0.25 for a in kl},
                 vram_frac_ring={a: 0.244 for a in schema.RING_ARMS if a in kl},
                 ring_c={a: (rc or ablation.RING_C_131).get(a, 64) for a in schema.RING_ARMS if a in kl},
-                late={a: dict(steps=512, units_mean=60.0, kl_late=kl[a], kl_all=kl[a], mass_median=0.02, mass_p99=0.2,
-                              **(late or {})) for a in schema.LATE_ARMS if a in kl},
+                late={a: {**dict(steps=512, units_mean=60.0, kl_late=kl[a], kl_all=kl[a], mass_median=0.02, mass_p99=0.2),
+                         **(late or {})} for a in schema.LATE_ARMS if a in kl},
                 **{k: 1.0 for a in schema.CHURN_ARMS if a in kl for k in schema.churn_keys(a)})
 
 

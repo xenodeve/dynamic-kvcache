@@ -330,7 +330,8 @@ def test_the_registered_ids_are_the_18_of_comment_7401180452_in_order():
                                                       'A7b', 'A8', 'A9', 'A10',   # #103 adds A9, A10
                                                       'E1b', 'A6q', 'A11', 'A12', 'A13', 'A14',   # #105
                                                       'E2', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113
-                                                      'E2S')                                            # #121
+                                                      'E2S',                                            # #121
+                                                      'A16L', 'A16R', 'A16LR')                          # #131
     assert ablation.parse_args(['--report', 'x', '--out', 'y']).arms == ablation.ORDER      # no --arms: every arm
 
 
@@ -807,7 +808,8 @@ def test_a7_selects_by_q2_mix_mass_where_it_differs_from_the_oracle():
 
 def test_a7_and_a8_record_churn_and_e3s_does_not():
     assert schema.CHURN_ARMS == ('A6', 'A6b', 'A7', 'A7b', 'A8', 'A9', 'A10',   # shadow-selected arms with M > 0
-                                 'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20')   # #113
+                                 'A6q', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113
+                                 'A16L', 'A16R', 'A16LR')                                                      # #131
 
 
 @pytest.mark.parametrize('name', ['A7', 'A7b', 'A8'])

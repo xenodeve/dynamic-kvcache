@@ -29,7 +29,7 @@ RESUMABLE = ('gen-dev', 'cont-dev', 'census-dev', 'gen-heldout', 'cont-heldout',
              'gen-long-pilot', 'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke',   # #108
              'ablation-long', 'ablation-113-smoke', 'ablation-113',   # #113, named apart from #108's
              'gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho', 'ablation-121-smoke',   # #121: held-out
-             'ablation-121')
+             'ablation-121', 'ablation-131-smoke', 'ablation-131')   # #131: dev rows, pinned as #121's
 MEM_FRACTION = 0.9                 # of the card's memory: allocator slack and activations (a stated margin, not measured)
 
 
@@ -130,8 +130,8 @@ def resume_plan(plan, pulled, local):
 
 def pin(plan, commit):
     """#121: a copy of a held-out plan with EXPECT_COMMIT = `commit` (40 hex, the harness commit `pack` will upload) in every
-    stage; vm.sh's expect_commit refuses any other upload before a held-out stage does anything. Refuses a plan that does
-    not carry EXPECT_COMMIT (no development plan is pinned)."""
+    stage; vm.sh's expect_commit refuses any other upload before a held-out stage does anything (#131's dev plan carries it
+    too). Refuses a plan that does not carry EXPECT_COMMIT."""
     if not re.fullmatch(r'[0-9a-f]{40}', commit):
         raise SystemExit(f'pin: {commit!r} is not a full 40-hex commit')
     if not plan['stages'] or not all('EXPECT_COMMIT' in s['env'] for s in plan['stages']):

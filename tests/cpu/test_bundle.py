@@ -1628,7 +1628,8 @@ def test_the_131_stages_replay_113s_15_dev_rows_at_c_64_into_their_own_folders()
 def test_the_131_plan_runs_the_registered_arms_from_113s_census_pack(tmp_path):
     from phase1a import ablation
     arms_ = _plan('plan-long-131.json')['stages'][0]['env']['ARMS'].split(',')
-    assert ablation._arms(','.join(arms_)) == ablation.ARMS_131
+    assert ablation._arms(','.join(arms_)) == tuple(a for a in ablation.ORDER if a in ablation.ARMS_131)
+    assert set(arms_) == set(ablation.ARMS_131)
     t113 = _pulled(tmp_path / 'run-t1131d', 'preflight.tar.gz', 'setup.tar.gz', 'census-long.tar.gz',
                    'ablation-113-smoke.tar.gz', 'ablation-113.tar.gz')
     plan = _plan('plan-long-131.json')
