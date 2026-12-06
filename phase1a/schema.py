@@ -119,7 +119,9 @@ RING_ARMS = ('A12', 'A15', 'A16', 'A17', 'A18', 'A19', 'A20',   # #113: each log
 LATE_ARMS = ('A16L', 'A16LR')   # #131: the late-refine arms, each with its per-question late summary (`late`)
 LATE_KEYS = ('steps', 'units_mean', 'kl_late', 'kl_all', 'mass_median', 'mass_p99',
              'units_mean_1', 'mass_median_1', 'mass_p99_1')   # _1: from step 1, the cold step 0 left out
-TRUNCATE_KEYS = ('truncate', 't_full')   # #146: a truncated replay's N (its window end) and the row's true T, together
+# #146: a truncated replay's N (its window end), the row's true T and the user-turn tokens kept before the assistant turn,
+# together
+TRUNCATE_KEYS = ('truncate', 't_full', 'prompt_kept')
 CHURN_STATS = ('mean', 'med', 'p90')   # over every (step >= 1, layer) cell of misses per layer-step, B = M
 
 
@@ -136,9 +138,10 @@ def validate_ablation(rec):
     fr = {k: (dict,) for k in ('flip_rate', 'kl_top1024') if isinstance(rec, dict) and k in rec}   # #135, #131; optional
     tr = dict.fromkeys(TRUNCATE_KEYS, _INT) if isinstance(rec, dict) and set(TRUNCATE_KEYS) & set(rec) else {}   # #146
     _check(rec, {**ABLATION, **churn, **rc, **hf, **lt, **fr, **tr}, 'ablation summary')
-    if tr and not rec['truncate'] == rec['window_end'] < rec['t_full']:
+    if tr and not (rec['truncate'] == rec['window_end'] < rec['t_full'] and rec['prompt_kept'] > 0):
         raise ValueError(f"ablation summary: truncate {rec['truncate']} is not the replayed window end "
-                         f"{rec['window_end']} below the row's true T {rec['t_full']}")
+                         f"{rec['window_end']} below the row's true T {rec['t_full']} with a prompt kept "
+                         f"({rec['prompt_kept']})")
     if hf and rec['half'] not in ('dev', 'heldout'):
         raise ValueError(f"ablation summary: half {rec['half']!r} is not 'dev' or 'heldout'")
     arms = set(rec['kl_mean'])

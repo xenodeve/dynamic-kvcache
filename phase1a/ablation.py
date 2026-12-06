@@ -265,6 +265,10 @@ DEV_ROWS_132 = DEV_ROWS_131
 # #146: the length diagnostics (offline, no gate) on the same 15 dev rows, never held-out: --log-146 logs these arms' wsh / cov /
 # bias; the diag-146 stage replays E1, E2 and A16 at 32K, 64K and full length (--truncate)
 DIAG_146 = ('A16', 'A16L', 'A16R', 'A16LR', 'SFA16')
+# #146 (PR #148 review): Qwen3.5's <|im_start|>; its last one before the window opens the assistant turn, so the user turn (the
+# question at its end) is the prompt before it. A long row's token file reads: <|im_start|> at 0, the user turn, <|im_end|>,
+# <|im_start|>assistant, <think> ... </think> at the window end (checked on run-g1181b's 66f2a414821e116aacb2a3af)
+TURN_ID = 248045
 # #132 (PR #139 review): the release's fp16 scale metadata, K 0.3125 and V 0.25 bits a value at head_dim 256, mean 0.28125;
 # reported beside VRAM and mem_total (vram_meta_max, mem_meta_max), never gated: the registered accounting has none
 META_BITS_132 = (kvarn.meta_bits('k', HEAD_DIM) + kvarn.meta_bits('v', HEAD_DIM)) / 2
@@ -924,15 +928,22 @@ def diag_logs(res):
 
 def truncate_input(tokens, row, n, *, sink, w_recent):
     """#146: the row's input cut to n tokens, the first `sink` and the last n - sink up to the window end, so the window and
-    its question are the same tokens, at positions [n - steps, n). Returns (tokens [n], a copy of the row with the window
-    moved there). Refuses an n not below the row's T (run the full row) and one whose prefill holds less than the sink and
-    W_recent."""
+    the whole trace are the same tokens, at positions [n - steps, n). Returns (tokens [n], a copy of the row with the window
+    moved there, prompt_kept: the user-turn tokens kept before the assistant turn, whose end holds the question). Refuses an n
+    not below the row's T (run the full row), one whose prefill holds less than the sink and W_recent, and a cut at or after
+    the assistant turn (the last TURN_ID before the window; none found counts as cut): the question would be lost."""
     ws, we = row['window_start'], row['window_end']
     if n >= we:
         raise ValueError(f"truncate {n}: not below the row's T {we}; run the full row without --truncate")
     if n - (we - ws) < sink + w_recent:
         raise ValueError(f'truncate {n}: a prefill of {n - (we - ws)} holds less than the sink {sink} and W_recent {w_recent}')
-    return torch.cat([tokens[:sink], tokens[we - (n - sink):we]]), {**row, 'window_start': n - (we - ws), 'window_end': n}
+    cut = we - (n - sink)
+    turns = (tokens[:ws] == TURN_ID).nonzero()
+    kept = int(turns[-1]) - cut if len(turns) else -1
+    if kept <= 0:
+        raise ValueError(f'truncate {n}: the cut at {cut} is not before the assistant turn '
+                         f"({int(turns[-1]) if len(turns) else 'none found'}): the question would not be kept")
+    return (torch.cat([tokens[:sink], tokens[cut:we]]), {**row, 'window_start': n - (we - ws), 'window_end': n}, kept)
 
 
 def rank_log_bytes(*, steps, layers, n_kv, k):
@@ -968,13 +979,14 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None). #121: `ring_c` {arm: C}
     sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it. #146:
     `log_146` adds the DIAG_146 arms' wsh / cov / bias arrays; `truncate` N replays truncate_input's N tokens (every arm, E1
-    included), the summary's window the replayed one, with `truncate` and the row's true T (`t_full`)."""
+    included), the summary's window the replayed one, with `truncate`, the row's true T (`t_full`) and the prompt tokens
+    kept before the assistant turn (`prompt_kept`)."""
     names = tuple(names)
     rc = {n: ring_c_(n, ring_c) for n in names if n in schema.RING_ARMS}
     s = {'P': P, 'sink': SINK, 'M': M, 'steps': WINDOW, **(small or {})}
-    t_full = row['window_end']
+    t_full, prompt_kept = row['window_end'], None
     if truncate is not None:
-        tokens, row = truncate_input(tokens, row, truncate, sink=s['sink'], w_recent=s.get('w_recent', w_recent))
+        tokens, row, prompt_kept = truncate_input(tokens, row, truncate, sink=s['sink'], w_recent=s.get('w_recent', w_recent))
     ws, we, steps = row['window_start'], row['window_end'], s['steps']
     if we - ws != steps:
         raise ValueError(f'window [{ws}, {we}) is not {steps} steps')
@@ -1034,7 +1046,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     late = {n: late_summary(*lates[n], kl[i].numpy()) if n in lates else dict.fromkeys(schema.LATE_KEYS, math.nan)
             for i, n in enumerate(names) if n in schema.LATE_ARMS}
     summary = dict(pool=row['pool'], id=row['id'], **({'half': row['half']} if 'half' in row else {}),
-                   window_start=ws, window_end=we, **({'truncate': truncate, 't_full': t_full} if truncate else {}),
+                   window_start=ws, window_end=we,
+                   **({'truncate': truncate, 't_full': t_full, 'prompt_kept': prompt_kept} if truncate else {}),
                    kl_mean={n: float(kl[i].mean()) for i, n in enumerate(names)},
                    kl_p99={n: float(torch.quantile(kl[i].double(), 0.99)) for i, n in enumerate(names)},
                    a3_M=m['A3'], a3_share=share, harness_commit=commit, card=card, build=build,

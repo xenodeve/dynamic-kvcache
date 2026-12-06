@@ -1042,7 +1042,18 @@ with its rule on #146 before any run.
 
 **The truncation** (`--truncate N`): each row keeps its first `sink` tokens and the last N − sink up to the window end, so
 the 512-token window and its question are unchanged. E1 and every arm replay the same N tokens. The row JSON's window is
-the replayed one, with `truncate` and the row's true T (`t_full`). A row is never resumed at another N.
+the replayed one, with `truncate`, the row's true T (`t_full`) and `prompt_kept`: the user-turn tokens kept before the
+assistant turn (the question is at their end). A cut at or past the assistant turn is refused. A row is never resumed at
+another N.
+
+**What a truncated replay is not** (PR #148 review):
+- At 32K and 64K the model sees a different context than the one the trace was generated with: most of the document is
+  gone, while the trace that was written from it is kept. KL is still against E1 at the same length, on the same tokens,
+  so the comparison is fair, but it is not the trace's own context.
+- 32K takes the one-shot prefill path (a prefill of 32,256 tokens, at most arms.PREFILL_CHUNK_ABOVE = 49,152); 64K and
+  full length take the chunked one. #108's prefill check holds the two to tolerance, but the lengths do not share a path.
+- The stage runs shortest first, so a cut stage loses the full-length runs, not the short ones. The stage resumes row by
+  row and length by length.
 
 **The stage** `diag-146` runs on #113's 15 dev rows only, never held-out. E1 (the reference), E2 and A16 at C = 64 run
 with `--log-146`, at 32K, 64K and full length. Each length goes in its own folder (`t32768`, `t65536`, `full`), shortest
