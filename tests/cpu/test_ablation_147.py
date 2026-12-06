@@ -1,7 +1,9 @@
-"""#147: A16R's held-out confirmation on #121's 18 held-out rows (registered on the issue before any run). E2, E3, E2S, A16
-and A16R at ring C = 64 in one run; confirmed when the median KL / E2 <= 1.5, the median KL / A16 <= 1.10 and A16 beats A16R
-on at most 12 rows (#131's 10 of 15 at n = 18); a fast cut stops the run when, after 6 rows, KL / A16 > 1.25. The replay
-reads the held-out half under #147's registration, on those 18 rows only."""
+"""#147: the held-out confirmation on #121's 18 held-out rows (registered on the issue before any run, as amended). E2, E3,
+E2S, A16, A16R and SFA16 (Amendment 1) at ring C = 64 in one run; each candidate (A16R, SFA16) is confirmed on its own when
+the median KL / E2 <= 1.5, the median KL / A16 <= 1.10 and A16 beats it on at most 12 rows (#131's 10 of 15 at n = 18). The
+design point is picked among the confirmed by mem_total (refine store in RAM, scale metadata counted), then raw refine bytes
+per token, then VRAM (metadata counted); none confirmed, A16 stays. The fast cut drops a candidate when, after 6 rows, its
+KL / A16 > 1.25; both dropped stops the run. The replay reads the held-out half under #147's registration, those rows only."""
 import json
 import math
 
@@ -12,7 +14,8 @@ from phase1a import ablation, schema
 from phase1a.data import half_of
 from phase1a.tiny import tiny_model
 
-ARMS = ('E2', 'E3', 'E2S', 'A16', 'A16R')
+ARMS = ('E2', 'E3', 'E2S', 'A16', 'A16R', 'SFA16')
+CANDS = ('A16R', 'SFA16')
 RUN_SMALL = dict(P=16, sink=16, w_recent=32, M=3, steps=24)
 # run-h1211c's held-out census (census-long-ho/census/longbench2-heldout.json), its gate_ids: written here, not read from code
 IDS_121 = ('66fa36c9bb02136c067c6517', '66f52d48821e116aacb32cf4', '66f535c5821e116aacb33168', '66f167c3821e116aacb274f4',
@@ -26,20 +29,21 @@ def test_the_registered_rows_are_121s_18_held_out_rows():
     assert ablation.HELDOUT_ROWS_121 == IDS_121 and len(set(IDS_121)) == 18
     assert all(half_of(q) == 'heldout' for q in IDS_121)
     assert not set(IDS_121) & set(ablation.DEV_ROWS_131)
-    assert ablation.ARMS_147 == ARMS and ablation.RING_C_147 == dict(A16=64, A16R=64)
+    assert ablation.ARMS_147 == ARMS and ablation.RING_C_147 == dict(A16=64, A16R=64, SFA16=64)
+    assert ablation.CANDIDATES_147 == CANDS and ablation.META_ARMS_147 == ('SFA16',)   # k3v3 counts its own scales
     assert (ablation.RATIO_147, ablation.LOSSES_147, ablation.ROWS_147) == (1.10, 12, 18)
     assert (ablation.FAST_CUT_147, ablation.FAST_CUT_ROWS_147) == (1.25, 6)
 
 
-def _summary(qid, kl, rc=None, half='heldout'):
+def _summary(qid, kl, rc=None, half='heldout', mem=None, vram=None):
     return dict(pool='longbench2', id=qid, half=half, window_start=120_000 - 512, window_end=120_000, kl_mean=dict(kl),
                 kl_p99={a: 2 * v for a, v in kl.items()}, a3_M=40, a3_share=None,
                 invariants=dict(finite=True, kl_nonneg=True, steps=True, partition=True),
                 harness_commit='abc', card='A100', build='4B bf16 · HF transformers · A100',
                 vram_frac={a: 0.25 for a in kl}, vram_frac_128k={a: 0.25 for a in kl}, vram_frac_cache={},
-                vram_frac_cache_128k={}, ram_frac={a: 0.3 for a in kl}, mem_total={a: 0.55 for a in kl},
+                vram_frac_cache_128k={}, ram_frac={a: 0.3 for a in kl}, mem_total={a: (mem or {}).get(a, 0.55) for a in kl},
                 ssd_frac={a: 0.3 for a in kl}, mem_total_nvme={a: 0.25 for a in kl},
-                vram_frac_ring={a: 0.244 for a in schema.RING_ARMS if a in kl},
+                vram_frac_ring={a: (vram or {}).get(a, 0.244) for a in schema.RING_ARMS if a in kl},
                 ring_c={a: (rc or {}).get(a, 64) for a in schema.RING_ARMS if a in kl},
                 flip_rate={a: 0.01 for a in kl}, kl_top1024={a: v for a, v in kl.items()},
                 **{k: 1.0 for a in schema.CHURN_ARMS if a in kl for k in schema.churn_keys(a)})
@@ -58,23 +62,59 @@ def _split(k, worse, better=0.9):
 
 # --- the verdict -----------------------------------------------------------------------------------------------------------
 
-def test_confirmed_at_its_three_bounds_and_not_one_past_any():
-    v = ablation.verdict_147(_rows({'A16R': _split(12, 1.10)}), {})
-    r = v['r']
-    assert r['ratio_a16_median'] == pytest.approx(1.10) and r['a16_wins'] == 12 and r['met'] and v['confirmed']
+@pytest.mark.parametrize('a, b', [('A16R', 'SFA16'), ('SFA16', 'A16R')])
+def test_each_candidate_is_confirmed_on_its_own_at_its_three_bounds_and_not_one_past_any(a, b):
+    v = ablation.verdict_147(_rows({a: _split(12, 1.10), b: _split(13, 1.05)}), {})     # b: 13 A16 wins
+    e = v['cands'][a]
+    assert e['ratio_a16_median'] == pytest.approx(1.10) and e['a16_wins'] == 12 and e['met'] and e['e2_gated']
+    assert not v['cands'][b]['met'] and v['confirmed'] == [a] and v['pick'] == a
     assert not v['partial'] and v['note'] == '' and v['losses_bar'] == 12
-    assert not ablation.verdict_147(_rows({'A16R': _split(13, 1.05)}), {})['confirmed']               # 13 A16 wins
-    assert not ablation.verdict_147(_rows({'A16R': _split(10, 1.11)}), {})['confirmed']               # median 1.11
-    v = ablation.verdict_147(_rows({'A16R': lambda i: 1.5, 'A16': lambda i: 1.5}), {})                  # KL / E2 exactly 1.5
-    assert v['r']['e2_met'] and v['confirmed']
-    v = ablation.verdict_147(_rows({'A16R': lambda i: 1.51, 'A16': lambda i: 1.51}), {})
-    assert not v['r']['e2_met'] and v['r']['ratio_met'] and not v['confirmed']
-    assert 'A16 stays the design point' in v['outcome']
+    assert ablation.verdict_147(_rows({a: _split(10, 1.11), b: _split(13, 1.05)}), {})['confirmed'] == []   # median 1.11
+    v = ablation.verdict_147(_rows({a: lambda i: 1.5, b: lambda i: 2.0, 'A16': lambda i: 1.5}), {})   # KL / E2 exactly 1.5
+    assert v['cands'][a]['e2_met'] and v['confirmed'] == [a]
+    v = ablation.verdict_147(_rows({a: lambda i: 1.51, b: lambda i: 2.0, 'A16': lambda i: 1.51}), {})
+    assert not v['cands'][a]['e2_met'] and v['cands'][a]['ratio_met'] and v['confirmed'] == []
+    assert v['pick'] == 'A16' and 'A16 stays the design point' in v['outcome']
+
+
+def test_the_pick_orders_by_mem_total_with_metadata_then_raw_refine_bytes_then_vram():
+    pick = ablation.pick_147
+    o = dict(A16R=dict(mem_meta_max=0.50, io_raw=9.0, vram_meta_max=0.20),
+             SFA16=dict(mem_meta_max=0.49, io_raw=10.0, vram_meta_max=0.30))
+    assert pick(['A16R', 'SFA16'], o) == 'SFA16'                                         # 1: mem_total
+    assert pick(['A16R'], o) == 'A16R' and pick([], o) == 'A16'                            # only the confirmed; none: A16
+    o['SFA16']['mem_meta_max'] = 0.50
+    assert pick(['A16R', 'SFA16'], o) == 'A16R'                                          # 2: raw refine bytes per token
+    o['SFA16']['io_raw'] = 9.0
+    assert pick(['A16R', 'SFA16'], o) == 'A16R'                                          # 3: VRAM
+    o['A16R']['vram_meta_max'] = 0.31
+    assert pick(['A16R', 'SFA16'], o) == 'SFA16'
+
+
+def test_the_pick_counts_sfa16s_scale_metadata_and_reads_raw_bytes_not_sectors():
+    meta = ablation.META_BITS_132 * 0.3 / ablation.refine_bits('SFA16')                 # ram_frac 0.3 over its 4 refine bits
+    mem = dict(A16R=0.50, SFA16=0.50 - meta / 2)                                         # lower without its metadata only
+    rows = _rows({'A16R': lambda i: 1.0, 'SFA16': lambda i: 1.0}, mem=mem)
+    ring = {a: [2.0] * 18 for a in ('A16', 'A16R', 'SFA16')}
+    v = ablation.verdict_147(rows, ring)
+    assert v['confirmed'] == ['A16R', 'SFA16'] and v['pick'] == 'A16R'
+    o = v['order']
+    assert o['SFA16']['mem_meta_max'] == pytest.approx(0.50 + meta / 2) and o['A16R']['mem_meta_max'] == pytest.approx(0.50)
+    assert o['SFA16']['vram_meta_max'] == pytest.approx(0.244 + meta) and o['A16R']['vram_meta_max'] == pytest.approx(0.244)
+    for a in ('A16R', 'SFA16'):                     # raw: unit bytes x reads (2 page-equivalents x 16 units), every IO layer
+        raw = 2.0 * ablation.units_per_page(a) * ablation.read_unit_bytes(a) * ablation.IO_LAYERS
+        assert o[a]['io_raw'] == pytest.approx(raw) == v['table'][a]['io_bytes_per_token']
+        assert raw <= v['table'][a]['io_bytes_per_token_4k']     # SFA16's 4,096-B unit is a sector
+    assert o['SFA16']['io_raw'] < o['A16R']['io_raw']                                    # nest4 4 bits vs res5 5 bits
+    v = ablation.verdict_147(_rows({'A16R': lambda i: 1.0, 'SFA16': lambda i: 1.0}, mem=dict(A16R=0.50, SFA16=0.50)), ring)
+    assert v['pick'] == 'A16R'                                                           # SFA16's metadata breaks the tie
+    text = '\n'.join(ablation._lines_147(v))
+    assert 'pick: A16R' in text and 'raw' in text and '4 KiB' in text and 'META_BITS_132' in text
 
 
 def test_the_readout_reports_e3_e2s_flip_p99_memory_and_io_and_the_dev_gap():
     rows = _rows({'A16R': _split(12, 1.10), 'E3': lambda i: 4.0, 'E2S': lambda i: 0.5})
-    ring = {a: [2.0] * 18 for a in ('A16', 'A16R')}
+    ring = {a: [2.0] * 18 for a in ('A16', 'A16R', 'SFA16')}
     v = ablation.verdict_147(rows, ring)
     t = v['table']['A16R']
     assert t['ratio_e3_median'] == pytest.approx(1.10 / 4) and t['ratio_e2s_median'] == pytest.approx(1.10 / 0.5)
@@ -92,7 +132,7 @@ def test_the_readout_reports_e3_e2s_flip_p99_memory_and_io_and_the_dev_gap():
 
 def test_the_readout_keeps_its_bars_below_18_rows_and_says_partial():
     v = ablation.verdict_147(_rows({'A16R': _split(10, 1.10)}, ids=IDS_121[:12]), {})
-    assert v['n'] == 12 and v['partial'] and '18' in v['note'] and v['losses_bar'] == 12
+    assert v['n'] == 12 and v['pick'] is None and v['partial'] and '18' in v['note'] and v['losses_bar'] == 12
     assert 'PARTIAL' in ablation._lines_147(v)[0]
 
 
@@ -100,7 +140,9 @@ def test_the_readout_keeps_its_bars_below_18_rows_and_says_partial():
     (lambda: _rows(ids=ablation.DEV_ROWS_131[:3], half='dev'), 'held-out'),
     (lambda: _rows(ids=('0' * 24,) + IDS_121[1:]), 'held-out'),
     (lambda: _rows(arms_=('E2', 'E3', 'A16', 'A16R')), 'E2S'),
-    (lambda: _rows(rc=dict(A16R=48)), 'ring C')])
+    (lambda: _rows(arms_=('E2', 'E3', 'E2S', 'A16', 'A16R')), 'SFA16'),
+    (lambda: _rows(rc=dict(A16R=48)), 'ring C'),
+    (lambda: _rows(rc=dict(SFA16=48)), 'ring C')])
 def test_the_readout_refuses_rows_that_are_not_147s(bad, match):
     with pytest.raises(ValueError, match=match):
         ablation.verdict_147(bad(), {})
@@ -108,12 +150,25 @@ def test_the_readout_refuses_rows_that_are_not_147s(bad, match):
 
 # --- the fast cut ------------------------------------------------------------------------------------------------------------
 
-def test_the_fast_cut_needs_6_rows_and_a_median_kl_over_a16_above_1_25():
-    worse = _rows({'A16R': lambda i: 2.0})
-    assert ablation.fast_cut_147(worse[:5]) is None                                     # 5 rows: never cut
-    assert 'fast cut' in ablation.fast_cut_147(worse[:6])
-    assert ablation.fast_cut_147(_rows({'A16R': lambda i: 1.25})[:6]) is None           # exactly 1.25: no cut
-    assert ablation.fast_cut_147(_rows({'A16R': lambda i: 1.26})[:6]) is not None
+@pytest.mark.parametrize('a, b', [('A16R', 'SFA16'), ('SFA16', 'A16R')])
+def test_the_fast_cut_drops_each_candidate_on_its_own_and_stops_when_both_are_dropped(a, b):
+    worse = _rows({a: lambda i: 2.0})
+    assert ablation.fast_drops_147(worse[:5]) == {a: None, b: None}                     # 5 rows: never cut
+    d = ablation.fast_drops_147(worse[:6])
+    assert 'fast cut' in d[a] and a in d[a] and d[b] is None
+    assert ablation.fast_cut_147(worse[:6]) is None                                      # one dropped: the run goes on
+    assert ablation.fast_drops_147(_rows({a: lambda i: 1.25})[:6])[a] is None            # exactly 1.25: no cut
+    assert ablation.fast_drops_147(_rows({a: lambda i: 1.26})[:6])[a] is not None
+    both = _rows({a: lambda i: 2.0, b: lambda i: 1.30})
+    assert 'fast cut' in ablation.fast_cut_147(both[:6]) and ablation.fast_cut_147(both[:5]) is None
+
+
+def test_a_dropped_candidate_stays_dropped_and_is_never_picked():
+    rows = _rows({'A16R': lambda i: 2.0 if i < 6 else 0.5, 'SFA16': _split(12, 1.05)})   # A16R recovers
+    v = ablation.verdict_147(rows, {})
+    assert v['cands']['A16R']['met'] and v['fast_cut']['A16R'] is not None              # its bars met, yet dropped
+    assert v['confirmed'] == ['SFA16'] and v['pick'] == 'SFA16'
+    assert 'dropped' in '\n'.join(ablation._lines_147(v))
 
 
 @pytest.fixture(scope='module')
@@ -147,7 +202,7 @@ def test_run_stops_fail_closed_when_its_stop_rule_fires(tiny, tmp_path):
 
 def test_run_and_the_report_on_the_tiny_model_read_147s_rows(tiny, tmp_path, monkeypatch):
     model, tokens = tiny
-    rc = dict(A16=3, A16R=3)
+    rc = dict(A16=3, A16R=3, SFA16=3)
     ablation.run(model, [_row(IDS_121[0])], lambda r: tokens, tmp_path / 'abl', w_recent=1024, card='cpu', commit='abc',
                  build='tiny', small=RUN_SMALL, names=ablation._arms(','.join(ARMS)), ring_c=rc)
     monkeypatch.setattr(ablation, 'RING_C_147', rc)                       # the tiny run's C, not the plan's 64
@@ -155,6 +210,7 @@ def test_run_and_the_report_on_the_tiny_model_read_147s_rows(tiny, tmp_path, mon
     v = rep['verdict_147']
     assert 'verdict_121' not in rep and 'verdict_131' not in rep
     assert v['n'] == 1 and v['partial'] and v['table']['A16R']['io_bytes_per_token'] is not None
+    assert v['table']['SFA16']['io_bytes_per_token'] is not None and set(v['order']) == set(CANDS)
     assert json.loads((tmp_path / 'rep' / 'report.json').read_text())['verdict_147']['n'] == 1
     assert '#147 readout' in ablation.table(rep)
 

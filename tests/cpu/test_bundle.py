@@ -182,7 +182,7 @@ ARMS_132 = 'E2,E3,E2S,E3S,A16,SF22,SF33,SF22-B,SFA16'
 # #137: RULER=1 makes setup fetch the 8 pinned RULER parquets (stages after setup are offline); N the main rows per task
 RULER_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='stage', RULER='1', N='12', EXPECT_COMMIT='')
 ARMS_146 = 'E2,A16'   # #146: E1 always runs (the reference)
-ARMS_147 = 'E2,E3,E2S,A16,A16R'
+ARMS_147 = 'E2,E3,E2S,A16,A16R,SFA16'
 
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
@@ -1838,7 +1838,7 @@ def test_the_147_stages_replay_121s_18_held_out_rows_under_147s_registration():
     for stage in ABL_147_STAGES[3:]:          # the census's gate_ids: check_registration holds them to HELDOUT_ROWS_121
         b = _joined(stage)
         assert ('--census $OUT/census-long-ho/census/longbench2-heldout.json --census-ids --heldout-issue 147') in b, stage
-        assert '--ring-c A16=64,A16R=64' in b and '--ids' not in b and 'expect_commit' in b
+        assert '--ring-c A16=64,A16R=64,SFA16=64' in b and '--ids' not in b and 'expect_commit' in b
         assert '${ARMS:+--arms "$ARMS"}' in b and 'commit_once' in b and 'kernels_rec' in b and 'restored' in b
         assert '--out $O/ablation' in b and f'rm -f $O/{stage}.ok' in b and 'same_commit_as' not in b
         assert not set(ablation.DEV_ROWS_131) & set(b.split()) and not set(ablation.HELDOUT_ROWS_121) & set(b.split())
@@ -1855,9 +1855,10 @@ def test_the_147_plan_runs_the_registered_arms_from_121s_held_out_packs(tmp_path
     assert ablation._arms(arms_) == tuple(a for a in ablation.ORDER if a in ablation.ARMS_147)
     assert set(arms_.split(',')) == set(ablation.ARMS_147)
     assert {s['name']: s['budget_min'] for s in plan['stages']} == {'preflight': 5, 'setup': 40, 'census-long-ho': 5,
-                                                                     'ablation-147-smoke': 15, 'ablation-147': 110}
-    assert plan['max_minutes'] == 5 + 40 + 5 + 15 + 110 + B.MARGIN_MIN <= 240 and plan['max_cu'] == 40.4
+                                                                     'ablation-147-smoke': 15, 'ablation-147': 140}
+    assert plan['max_minutes'] == 5 + 40 + 5 + 15 + 140 + B.MARGIN_MIN <= 240 and plan['max_cu'] == 46.9
     assert 'run-l1312d' in plan['_comment'] and 'estimate' in plan['_comment']
+    assert 'SFA16' in plan['_comment'] and '87 s' in plan['_comment']             # #147 Amendment 1: #132's smoke
     g118 = _pulled(tmp_path / 'run-h18r1b', 'gen-long-118-ho.tar.gz')
     g72 = _pulled(tmp_path / 'run-h721a', 'gen-long-72-ho.tar.gz')
     c121 = _pulled(tmp_path / 'run-h1211c', 'preflight.tar.gz', 'census-long-ho.tar.gz', 'ablation-121-smoke.tar.gz',
@@ -1878,3 +1879,5 @@ def test_the_readme_gives_the_147_run_commands():
     assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-ablation-147-pinned.json '
             '--pulled C:/Strata-exp/dkv-p1a/run-h18r1b C:/Strata-exp/dkv-p1a/run-h721a C:/Strata-exp/dkv-p1a/run-h1211c') in sec
     assert 'verdict_147' in sec and 'fast cut' in sec and '--heldout-issue 147' in sec
+    # #147 Amendment 1: SFA16 a second candidate, the pick's order, raw bytes beside sectors, the grown plan
+    assert 'SFA16' in sec and 'pick_147' in sec and 'META_BITS_132' in sec and 'raw' in sec and '215 min' in sec
