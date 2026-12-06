@@ -347,8 +347,8 @@ def test_the_smoke_picks_and_prints_the_longest_row_by_its_chat_encoded_length(t
     def item(model, tok, row, L_, task, names, out, **kw):
         seen.append(task)
         return dict(prefill_seconds=1.0, arms={})
-    ruler.run_smoke(None, ChatLongTok(), tmp_path, rows_of=lambda L_, t: rows[t], eos=(), think=None, k=KS, item=item)
-    n = ruler.encode(ChatLongTok(), text['niah_multikey_2'], 'niah_multikey_2', KS)[2]
+    ruler.run_smoke(None, ChatLongTok(), tmp_path, rows_of=lambda L_, t: rows[t], eos=(), think=None, k=ruler.K, item=item)
+    n = ruler.encode(ChatLongTok(), text['niah_multikey_2'], 'niah_multikey_2', ruler.K)[2]
     assert seen == ['niah_multikey_2'] and f'niah_multikey_2 {idx}: {n:,} tokens' in capsys.readouterr().out
 
 
