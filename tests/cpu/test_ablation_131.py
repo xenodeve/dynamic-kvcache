@@ -7,6 +7,7 @@ budget counts A16's units), so 12 units (one step's) at C = 3."""
 import dataclasses
 import math
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -497,3 +498,39 @@ def test_the_top1024_kl_is_recorded_per_arm_and_reported_not_gated(tiny):
     assert rep['kl_top1024']['A16']['per_question'][more[2]['id']] == 12.0 and 'top-1024' in ablation.table(rep)
     with pytest.raises(ValueError, match='kl_top1024'):
         schema.validate_ablation({**more[0], 'kl_top1024': {'A16': 0.1}})
+
+
+# --- review of PR #134 (pre-existing): the bf16 reference's log-probs are renormalised before the KL -------------------------
+
+def test_kl_flip_s2_renormalises_a_reference_whose_exp_does_not_sum_to_one():
+    from phase1a.replay import _kl_flip_s2
+    g = torch.Generator().manual_seed(11)
+    lp = torch.log_softmax(torch.randn(5, 300, generator=g, dtype=torch.float64), -1)
+    arm = torch.randn(5, 300, generator=g, dtype=torch.float64)
+    off = lp + 3.6e-5                                   # exp sums to about 1 + 3.6e-5, the offset the review measured on CPU
+    kl, flip, s2 = _kl_flip_s2(lp, arm)
+    kl_off, flip_off, s2_off = _kl_flip_s2(off, arm)
+    torch.testing.assert_close(kl_off, kl, rtol=1e-6, atol=1e-9)
+    assert torch.equal(flip_off, flip) and torch.equal(s2_off, s2)
+    assert (kl >= 0).all()
+
+
+def test_run_question_logs_the_references_normalisation_gap(tiny, capsys):
+    model, tokens, _ = tiny
+    s, _ = ablation.run_question(model, tokens, _row(240, 264), w_recent=1024, card='cpu', commit='abc', build='tiny',
+                                 small=RUN_SMALL, names=('E2',))
+    line = [x for x in capsys.readouterr().out.splitlines() if 'lp1 normalisation' in x]
+    assert len(line) == 1 and float(line[0].split('max |sum(exp(lp1)) - 1| ')[1].split()[0]) >= 0
+
+
+def test_a_readout_below_15_rows_is_marked_partial():
+    v = ablation.verdict_131(_rows({'A16L': _split(10, 1.10)}, ids=ablation.DEV_ROWS_131[:12]), {})
+    assert v['partial'] is True and 'PARTIAL' in '\n'.join(ablation._lines_131(v))
+    v = ablation.verdict_131(_rows({'A16L': _split(10, 1.10)}), {})
+    assert v['partial'] is False and 'PARTIAL' not in '\n'.join(ablation._lines_131(v))
+
+
+def test_the_readme_names_e2_and_e3_as_the_primary_comparators():
+    text = (Path(__file__).resolve().parents[2] / 'colab' / 'README.md').read_text(encoding='utf-8')
+    assert '- **Comparators:** A16, E2S and E3S.' not in text
+    assert '- **Comparators:** A16; E2 (plain q8_0) and E3 (plain q4_0) are primary' in text
