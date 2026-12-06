@@ -259,7 +259,7 @@ DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e3
                 '66fcf36fbb02136c067c919e', '66efaf70821e116aacb234bd', '66f3d10b821e116aacb2f14f')   # run-t1131d's, census order
 DEV_ROWS_132 = DEV_ROWS_131
 # #132 (PR #139 review): the release's fp16 scale metadata, K 0.3125 and V 0.25 bits a value at head_dim 256, mean 0.28125;
-# reported beside VRAM (vram_meta_max), never gated: the registered accounting has none
+# reported beside VRAM and mem_total (vram_meta_max, mem_meta_max), never gated: the registered accounting has none
 META_BITS_132 = (kvarn.meta_bits('k', HEAD_DIM) + kvarn.meta_bits('v', HEAD_DIM)) / 2
 DEVIATIONS_132 = (
     'bf16 tail: SF22, SF33 and SF22-B keep a bf16 tail of 640 tokens, not StrataFlux\'s 128-token current block, because the '
@@ -270,7 +270,7 @@ DEVIATIONS_132 = (
     'implementation: a CPU / HF replay re-implementation of KVarN and StrataFlux (fp32 fake-quantised K and V), not their '
     'kernels (promised in the #132 Step 0 comment)',
     'metadata: the fp16 scale metadata (META_BITS_132, about 0.281 bits a value) is not counted in VRAM or mem_total, as '
-    'registered; the "VRAM incl. fp16 meta" column adds it')
+    'registered; the "VRAM incl. fp16 meta" and "mem_total incl. fp16 meta" columns add it (reported, never gated)')
 PREFILL_CHECK_TOL = 0.15
 PREFILL_CHECK_STATE_TOL = 0.02
 PREFILL_CHECK_JSON = 'prefill_check.json'
@@ -1640,10 +1640,9 @@ def _arm_cols(rows, a, ring, io):
 
 
 def _meta_eligible(r, a):
-    """#132: a row's eligible tokens for arm a at its own layout, over 16·T (T the window end, as the accounting reads it)."""
-    lay = layout_of(a, dict(P=P, sink=SINK, w_recent=W_RECENT))
-    we = r['window_end']
-    return _eligible(we, lay['P'], lay['sink'], lay['w_recent']) / (16 * we)
+    """#132: a row's eligible tokens for arm a over 16·T, read from the gate accounting's own ram_frac (refine_bits ×
+    eligible / (16·T) for a shadow-selected arm), so a row run at the fallback W_recent 512 is read at 512."""
+    return r['ram_frac'][a] / refine_bits(a)
 
 
 def verdict_132(rows, ring, io=None):
@@ -1673,7 +1672,8 @@ def verdict_132(rows, ring, io=None):
         e = dict(arm=a, n=n, ratio_e2_median=_ratio_med(rows, a, 'E2'), ratio_e2s_median=_ratio_med(rows, a, 'E2S'),
                  ratio_a16_median=_ratio_med(rows, a, 'A16'), vram_max=max(_vram_only(r, a) for r in rows),
                  vram_meta_max=max(_vram_only(r, a) + META_BITS_132 * _meta_eligible(r, a) for r in rows),
-                 mem_total_max=max(r['mem_total'][a] for r in rows))
+                 mem_total_max=max(r['mem_total'][a] for r in rows),
+                 mem_meta_max=max(r['mem_total'][a] + META_BITS_132 * _meta_eligible(r, a) for r in rows))
         e['e2_met'] = e['ratio_e2_median'] <= BAR_E2
         e['vram_met'] = e['vram_max'] < Q4_FRAC
         e['mem_met'] = e['mem_total_max'] <= BAR_MEM
@@ -1764,8 +1764,8 @@ def _lines_132(v):
                  f"ties {s['ties']}, one-sided p {s['p_a16_beats']:.4f}) <= {SEC_LOSSES_132}: {met(s['met'])}")
     lines += [f"outcome: {v['outcome']}", v['sf33_note'], 'Deviations from StrataFlux:']
     lines += [f'- {d}' for d in v['deviations']]
-    lines.append(f"{'arm':<7} {'VRAM max':>9} {'VRAM incl. fp16 meta':>21} {'mem max':>8}")
-    lines += [f"{a:<7} {e['vram_max']:>9.4f} {e['vram_meta_max']:>21.4f} {e['mem_total_max']:>8.4f}"
+    lines.append(f"{'arm':<7} {'VRAM max':>9} {'VRAM incl. fp16 meta':>21} {'mem max':>8} {'mem_total incl. fp16 meta':>26}")
+    lines += [f"{a:<7} {e['vram_max']:>9.4f} {e['vram_meta_max']:>21.4f} {e['mem_total_max']:>8.4f} {e['mem_meta_max']:>26.4f}"
               for a, e in v['arms'].items()]
     return lines + _table_lines(v['table'])
 
