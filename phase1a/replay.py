@@ -41,7 +41,8 @@ def _kl_flip_s2(lp_ref, logits, chunk=64):
     a time so only a slice of [steps, vocab] is ever in fp64. Returns CPU tensors."""
     kl, flip, s2 = [], [], []
     for i in range(0, logits.shape[0], chunk):
-        lr = lp_ref[i:i + chunk].double()
+        lr = torch.log_softmax(lp_ref[i:i + chunk].double(), -1)   # renormalised: a reduced-precision lp_ref's exp sums
+        # to 1 only roughly, and the gap would add a constant to every arm's KL (PR #134's review: +3.6e-5 a row on CPU)
         lg = logits[i:i + chunk].double()
         lp = torch.log_softmax(lg, -1)
         kl.append((lr.exp() * (lr - lp)).sum(-1).float().cpu())

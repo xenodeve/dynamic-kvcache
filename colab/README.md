@@ -838,7 +838,7 @@ A16 and its three variants run at ring C = 64, which is 1,024 units. The held-ou
 - **A16R**: A16 with A20's 5-bit residual (`quant.residual_refine`) in place of the q8_0 refine.
   - A unit costs 5,120 B (8,192 B at 4 KiB).
 - **A16LR**: both.
-- **Comparators:** A16, E2S and E3S.
+- **Comparators:** A16; E2 (plain q8_0) and E3 (plain q4_0) are primary; E2S and E3S are the secondary, harder bar.
 - **Logs per late arm:**
   - `late_<arm>`: the late units, `[steps, layers]`.
   - `late_mass_<arm>`: the final pass's attention weight on the late rows, per query head, `[steps, layers, heads]`.

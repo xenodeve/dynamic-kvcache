@@ -826,6 +826,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     e1 = arms.decode(model, pre, tokens, steps, arms.ARMS['E1'], M=s['M'], **kw)
     clock.lap('E1')
     lp1 = torch.log_softmax(e1.logits, -1)
+    gap = max(float((lp1[i:i + 64].double().exp().sum(-1) - 1).abs().max()) for i in range(0, lp1.shape[0], 64))
+    print(f"{row['id']} lp1 normalisation: max |sum(exp(lp1)) - 1| {gap:.3e} (renormalised before every KL)", flush=True)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
     kl, partition, share, churn, sels, lates, s2s, units, flips, top1024 = {}, True, None, {}, {}, {}, {}, {}, {}, {}
@@ -1520,7 +1522,8 @@ def verdict_131(rows, ring, io=None):
 
     n = len(rows)
     out = dict(n=n, losses_bar=LOSSES_131, l=rule('A16L', True), r=rule('A16R', False),
-               note='' if n == ROWS_131 else f'n = {n}, not the registered {ROWS_131}; the bars do not move')
+               note='' if n == ROWS_131 else f'n = {n}, not the registered {ROWS_131}; the bars do not move',
+               partial=n < ROWS_131)
     out['lr'] = rule('A16LR', True) if out['l']['met'] and out['r']['met'] else None
     table = {}
     for a in ARMS_131:
@@ -1562,7 +1565,8 @@ def _lines_131(v):
 
     def met(x):
         return 'met' if x else 'not met'
-    lines = [f"#131 readout (registered before any run): #113's dev rows, n {v['n']}; A16 and its variants at ring C 64"
+    lines = [('PARTIAL readout: fewer rows than the registered 15, not a verdict. ' if v.get('partial') else '')
+             + f"#131 readout (registered before any run): #113's dev rows, n {v['n']}; A16 and its variants at ring C 64"
              + (f"; {v['note']}" if v['note'] else '')]
     for key, label in (('l', 'L (A16L, the late refine as the miss policy)'), ('r', 'R (A16R, non-inferior to A16)'),
                        ('lr', 'LR (A16LR, under L\'s rule)')):
