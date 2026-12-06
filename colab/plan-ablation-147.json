@@ -1,9 +1,9 @@
 {
- "_comment": "#147 budget, an estimate from #131's measured A100 seconds per arm (run-l1312d, 8 arms a row): at 121-129K prefill 27-30 s, E1 30, E2 36, E3 37, E2S 36, A16 83-86, A16R 83-86 s, about 334 s a row for E1 and the 5 arms; at 76-84K prefill 11-13 s, A16 and A16R 67-70 s, about 286 s. #121's 18 held-out rows are 9 at 75-80K and 9 at 120-130K: 9 x 334 + 9 x 286 = 5,580 s, 93 min, plus a model load and the report: stage budget 110. The smoke: the 130,344-token row with the prefill check, about 8 min: 15. Plan: 5 + 40 + 5 + 15 + 110 + the 10 min margin = 185 min at 13.1 CU/h = 40.4 CU. The issue's own estimate: about 6 min a row, 110 min.",
+ "_comment": "#147 budget, an estimate from #131's measured A100 seconds per arm (run-l1312d, 8 arms a row): at 121-129K prefill 27-30 s, E1 30, E2 36, E3 37, E2S 36, A16 83-86, A16R 83-86 s, about 334 s a row for E1 and the 5 arms; at 76-84K prefill 11-13 s, A16 and A16R 67-70 s, about 286 s. #121's 18 held-out rows are 9 at 75-80K and 9 at 120-130K: 9 x 334 + 9 x 286 = 5,580 s, 93 min. Amendment 1 adds SFA16 at about 87 s a row (#132's smoke): 18 x 87 = 1,566 s, 26 min, so 119 min, plus a model load and the report: stage budget 140. The smoke: the 130,344-token row with the prefill check, about 8 min, 9.5 with SFA16: 15. Plan: 5 + 40 + 5 + 15 + 140 + the 10 min margin = 215 min at 13.1 CU/h = 46.9 CU. The issue's own estimate: about 6 min a row, 110 min, plus about 26 min for SFA16.",
  "session": "dkv-p1a-ablation-147",
  "gpu": "A100",
- "max_minutes": 185,
- "max_cu": 40.4,
+ "max_minutes": 215,
+ "max_cu": 46.9,
  "poll_s": 120,
  "rate_guess": 13.1,
  "local": "C:/Strata-exp/dkv-p1a/run-ablation-147-1",
@@ -135,7 +135,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E3,E2S,A16,A16R",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
     "EXPECT_COMMIT": ""
    }
   },
@@ -151,7 +151,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E3,E2S,A16,A16R",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
     "EXPECT_COMMIT": ""
    },
    "setup": true
@@ -168,7 +168,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E3,E2S,A16,A16R",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
     "EXPECT_COMMIT": ""
    }
   },
@@ -184,7 +184,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E3,E2S,A16,A16R",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
     "EXPECT_COMMIT": ""
    }
   },
@@ -192,7 +192,7 @@
    "name": "ablation-147",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-147",
    "out": "/content/dkv-out/ablation-147",
-   "budget_min": 110,
+   "budget_min": 140,
    "env": {
     "CARD": "A100",
     "BATCH": "6",
@@ -200,7 +200,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2,E3,E2S,A16,A16R",
+    "ARMS": "E2,E3,E2S,A16,A16R,SFA16",
     "EXPECT_COMMIT": ""
    }
   }

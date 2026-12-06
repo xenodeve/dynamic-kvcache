@@ -259,12 +259,16 @@ DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e3
                 '66f94f9ebb02136c067c4fde', '66ec3644821e116aacb1c312', '66eb873c5a08c7b9b35dd849', '66ec2df6821e116aacb1bb7b',
                 '66fcf36fbb02136c067c919e', '66efaf70821e116aacb234bd', '66f3d10b821e116aacb2f14f')   # run-t1131d's, census order
 DEV_ROWS_132 = DEV_ROWS_131
-# #147's rule (registered on the issue before any run): A16R's held-out confirmation on #121's 18 held-out rows
-# (HELDOUT_ROWS_121), E2, E3, E2S, A16 and A16R at ring C = 64 in one run. Confirmed when the median KL / E2 <= BAR_E2, the
-# median KL / A16 <= RATIO_147 and A16 beats A16R on at most LOSSES_147 rows (#131's 10 of 15 at n = 18); the bars do not
-# move at another n. Fast cut: from FAST_CUT_ROWS_147 rows on, a median KL / A16 over FAST_CUT_147 stops the run.
-ARMS_147 = ('E2', 'E3', 'E2S', 'A16', 'A16R')
-RING_C_147 = dict(A16=64, A16R=64)
+# #147's rule (registered on the issue before any run, as amended): the held-out confirmation on #121's 18 held-out rows
+# (HELDOUT_ROWS_121), E2, E3, E2S, A16, A16R and SFA16 (Amendment 1) at ring C = 64 in one run. Each candidate
+# (CANDIDATES_147) is confirmed on its own when the median KL / E2 <= BAR_E2, the median KL / A16 <= RATIO_147 and A16 beats
+# it on at most LOSSES_147 rows (#131's 10 of 15 at n = 18); the bars do not move at another n. The design point is picked
+# among the confirmed by pick_147's order (not by held-out KL); none confirmed, A16 stays. Fast cut, per candidate: from
+# FAST_CUT_ROWS_147 rows on, a median KL / A16 over FAST_CUT_147 drops it; both dropped stops the run.
+ARMS_147 = ('E2', 'E3', 'E2S', 'A16', 'A16R', 'SFA16')
+RING_C_147 = dict(A16=64, A16R=64, SFA16=64)
+CANDIDATES_147 = ('A16R', 'SFA16')
+META_ARMS_147 = ('SFA16',)      # KVarN's fp16 scales (META_BITS_132) are outside its accounting; k3v3 counts its own
 RATIO_147, LOSSES_147, ROWS_147 = 1.10, 12, 18
 FAST_CUT_147, FAST_CUT_ROWS_147 = 1.25, 6
 HELDOUT_ISSUE_147 = 147
@@ -1662,12 +1666,14 @@ def _vs_a16(rows, a, e2_gated, ratio_bar, losses_bar):
 
 
 def verdict_147(rows, ring, io=None):
-    """#147's rule (registered on the issue before any run): A16R's held-out confirmation on #121's 18 held-out rows
-    (HELDOUT_ROWS_121). Refuses another row (a dev row above all), a row without one of ARMS_147, and A16 or A16R at a ring
-    C other than RING_C_147's 64. Confirmed when _vs_a16(A16R) holds with the E2 bar gated, RATIO_147 and LOSSES_147; at n
-    other than ROWS_147 the bars do not move and the readout is partial. Reported per arm (_arm_cols): the ratios to E2, E3,
-    E2S and A16, the top-1 flip, VRAM, mem_total with the refine store in RAM and on NVMe, ssd_frac, the ring misses and the
-    I/O per token; and the median p99 KL. Also the fast cut's state (fast_cut_147) and #131's dev readout (DEV_131_A16R)."""
+    """#147's rule (registered on the issue before any run, as amended): the held-out confirmation on #121's 18 held-out rows
+    (HELDOUT_ROWS_121). Refuses another row (a dev row above all), a row without one of ARMS_147, and a ring arm at a ring C
+    other than RING_C_147's 64. Each candidate (CANDIDATES_147) is confirmed when _vs_a16 holds with the E2 bar gated,
+    RATIO_147 and LOSSES_147, and the fast cut has not dropped it (fast_drops_147); the pick among the confirmed is pick_147's
+    on the order values (_order_147), A16 when none; a partial readout (n under ROWS_147, the bars unmoved) picks nothing.
+    Reported per arm (_arm_cols): the ratios to E2, E3, E2S and A16, the top-1 flip, VRAM, mem_total with the refine store
+    in RAM and on NVMe, ssd_frac, the ring misses and the I/O per token (raw and at 4 KiB sectors); and the median p99 KL.
+    Also #131's dev readout of A16R (DEV_131_A16R)."""
     io = io or {}
     other = [r['id'] for r in rows if r['id'] not in HELDOUT_ROWS_121 or half_of(r['id']) != 'heldout'
              or r.get('half') != 'heldout']
@@ -1680,25 +1686,61 @@ def verdict_147(rows, ring, io=None):
     for a, c in RING_C_147.items():
         if ring_c_of(rows, a) != c:
             raise ValueError(f'#147 readout: {a} ran at ring C {ring_c_of(rows, a)}, registered at {c}')
-    n, r = len(rows), _vs_a16(rows, 'A16R', True, RATIO_147, LOSSES_147)
+    n = len(rows)
+    cands = {a: _vs_a16(rows, a, True, RATIO_147, LOSSES_147) for a in CANDIDATES_147}
+    drops = fast_drops_147(rows)
     table = {a: dict(_arm_cols(rows, a, ring, io), kl_p99_median=_median([x['kl_p99'][a] for x in rows])) for a in ARMS_147}
-    return dict(n=n, losses_bar=LOSSES_147, r=r, confirmed=r['met'], partial=n < ROWS_147,
+    order = {a: _order_147(rows, a, table[a]) for a in CANDIDATES_147}
+    confirmed = [a for a in CANDIDATES_147 if cands[a]['met'] and drops[a] is None]
+    pick = None if n < ROWS_147 else pick_147(confirmed, order)
+    outcome = ('partial: no pick' if pick is None else 'none confirmed: A16 stays the design point' if pick == 'A16'
+               else f"confirmed: {', '.join(confirmed)}; the design point: {pick} (pick_147's order)")
+    return dict(n=n, losses_bar=LOSSES_147, cands=cands, confirmed=confirmed, pick=pick, order=order, outcome=outcome,
+                partial=n < ROWS_147,
                 note='' if n == ROWS_147 else f'n = {n}, not the registered {ROWS_147}; the bars do not move',
-                outcome=('A16R confirmed on the held-out rows' if r['met']
-                         else 'not confirmed: A16 stays the design point'),
-                fast_cut=fast_cut_147(rows), dev=DEV_131_A16R, table=table)
+                fast_cut=drops, dev=DEV_131_A16R, table=table)
+
+
+def _order_147(rows, a, t):
+    """#147 Amendment 1's order values for candidate a (max over rows, as #132's columns): mem_total with the refine store in
+    RAM and VRAM only, each with the fp16 scale metadata added for META_ARMS_147 (META_BITS_132 over the eligible tokens);
+    the raw refine bytes per token, the read units' own bytes x reads (io_bytes_per_token, not the 4 KiB sector figure)."""
+    def meta(r):
+        return META_BITS_132 * _meta_eligible(r, a) if a in META_ARMS_147 else 0.0
+    return dict(mem_meta_max=max(r['mem_total'][a] + meta(r) for r in rows), io_raw=t['io_bytes_per_token'],
+                vram_meta_max=max(_vram_only(r, a) + meta(r) for r in rows))
+
+
+ORDER_147 = ('mem_meta_max', 'io_raw', 'vram_meta_max')
+
+
+def pick_147(confirmed, order):
+    """#147 Amendment 1: the design point among the confirmed candidates, the lowest by ORDER_147 (mem_total, then raw refine
+    bytes per token, then VRAM; a missing value last); none confirmed, A16 stays."""
+    if not confirmed:
+        return 'A16'
+    return min(confirmed, key=lambda a: tuple(math.inf if order[a][k] is None else order[a][k] for k in ORDER_147))
+
+
+def fast_drops_147(rows):
+    """#147's fast cut, per candidate (as amended): a candidate whose median KL / A16 is over FAST_CUT_147 on the first k rows,
+    for any k from FAST_CUT_ROWS_147 on, is dropped (and stays dropped). {candidate: the reason, else None}."""
+    out = {a: None for a in CANDIDATES_147}
+    for k in range(FAST_CUT_ROWS_147, len(rows) + 1):
+        for a in CANDIDATES_147:
+            x = _ratio_med(rows[:k], a, 'A16')
+            if out[a] is None and x is not None and x > FAST_CUT_147:
+                out[a] = f'#147 fast cut: {a} dropped, median KL / A16 {x:.3f} > {FAST_CUT_147} after {k} rows'
+    return out
 
 
 def fast_cut_147(rows):
-    """#147's fast cut (registered): from FAST_CUT_ROWS_147 rows on, a median KL(A16R) / KL(A16) over FAST_CUT_147 stops the
-    run (run's `stop`, --fast-cut-147). Returns the reason, else None."""
-    if len(rows) < FAST_CUT_ROWS_147:
+    """#147's fast cut as the run's `stop` (--fast-cut-147): both candidates dropped (fast_drops_147) stops the run. Returns
+    the reason, else None."""
+    d = fast_drops_147(rows)
+    if any(v is None for v in d.values()):
         return None
-    x = _ratio_med(rows, 'A16R', 'A16')
-    if x is None or x <= FAST_CUT_147:
-        return None
-    return (f'#147 fast cut: median KL / A16 {x:.3f} > {FAST_CUT_147} after {len(rows)} rows: stop, pull and root-cause '
-            '(registered on #147)')
+    return '; '.join(d.values()) + ': both candidates dropped, stop, pull and root-cause (registered on #147)'
 
 
 def _vram_only(r, a):
@@ -1825,28 +1867,43 @@ def _lines_131(v):
 def _lines_147(v):
     def met(x):
         return 'met' if x else 'not met'
-    e, d, t = v['r'], v['dev'], v['table']['A16R']
+    d = v['dev']
     lines = [('PARTIAL readout: fewer rows than the registered 18, not a verdict. ' if v['partial'] else '')
-             + f"#147 readout (registered before any run): A16R's held-out confirmation on #121's held-out rows, n {v['n']}; "
-             + 'A16 and A16R at ring C 64' + (f"; {v['note']}" if v['note'] else ''),
-             f"A16R: KL / E2 {e['ratio_e2_median']:.3f} <= {BAR_E2} {met(e['e2_met'])}; KL / E3 {_fmt(t['ratio_e3_median'])} "
-             f"(reported); KL / A16 {e['ratio_a16_median']:.3f} <= {RATIO_147} {met(e['ratio_met'])}; A16 beats it on "
-             f"{e['a16_wins']} of {e['n']} (losses {e['a16_losses']}, ties {e['ties']}, one-sided p {e['p_a16_beats']:.4f}) "
-             f"<= {v['losses_bar']} {met(e['wins_met'])}: {'confirmed' if v['confirmed'] else 'not confirmed'}",
-             f"outcome: {v['outcome']}",
-             f"reported, not gated: KL / E2S {_fmt(e['ratio_e2s_median'])}; top-1 flip {_fmt(t['flip_rate_median'])}; "
-             f"p99 KL {t['kl_p99_median']:.4g} (median over rows)",
-             f"dev rows (#131, n {d['n']}): KL / E2 {d['ratio_e2_median']:.3f}, KL / A16 {d['ratio_a16_median']:.3f}, A16 wins "
-             f"{d['a16_wins']} of {d['n']}; held-out minus dev: KL / E2 {e['ratio_e2_median'] - d['ratio_e2_median']:+.3f}, "
-             f"KL / A16 {e['ratio_a16_median'] - d['ratio_a16_median']:+.3f}",
-             'fast cut: ' + (v['fast_cut'] or f'not tripped (median KL / A16 <= {FAST_CUT_147}, or under '
-                                              f'{FAST_CUT_ROWS_147} rows)'),
-             'memory: mem max holds the refine store in RAM, nvme max on NVMe (ssd max its share); I/O per token from the '
-             'ring misses']
+             + f"#147 readout (registered before any run, as amended): the held-out confirmation on #121's held-out rows, "
+             f"n {v['n']}; A16, A16R and SFA16 at ring C 64" + (f"; {v['note']}" if v['note'] else '')]
+    for a, e in v['cands'].items():
+        t, drop = v['table'][a], v['fast_cut'][a]
+        lines += [f"{a}: KL / E2 {e['ratio_e2_median']:.3f} <= {BAR_E2} {met(e['e2_met'])}; KL / E3 "
+                  f"{_fmt(t['ratio_e3_median'])} (reported); KL / A16 {e['ratio_a16_median']:.3f} <= {RATIO_147} "
+                  f"{met(e['ratio_met'])}; A16 beats it on {e['a16_wins']} of {e['n']} (losses {e['a16_losses']}, ties "
+                  f"{e['ties']}, one-sided p {e['p_a16_beats']:.4f}) <= {v['losses_bar']} {met(e['wins_met'])}"
+                  + (f'; dropped by the fast cut ({drop})' if drop else '')
+                  + f": {'confirmed' if a in v['confirmed'] else 'not confirmed'}",
+                  f"  reported, not gated: KL / E2S {_fmt(e['ratio_e2s_median'])}; top-1 flip {_fmt(t['flip_rate_median'])}; "
+                  f"p99 KL {t['kl_p99_median']:.4g} (median over rows)"]
+    lines.append("pick order (lower first; scale metadata counted, META_BITS_132 for SFA16, k3v3 counts its own): "
+                 'mem_total (refine store in RAM) max, raw refine B/token, VRAM max')
+    lines += [f"  {a}: mem {o['mem_meta_max']:.4f}, raw {_fmt0(o['io_raw'])} B/token, VRAM {o['vram_meta_max']:.4f}"
+              for a, o in v['order'].items()]
+    lines += [f"pick: {v['pick'] or '-'}", f"outcome: {v['outcome']}"]
+    r = v['cands']['A16R']
+    lines += [f"dev rows (#131, A16R, n {d['n']}): KL / E2 {d['ratio_e2_median']:.3f}, KL / A16 {d['ratio_a16_median']:.3f}, "
+              f"A16 wins {d['a16_wins']} of {d['n']}; held-out minus dev: KL / E2 "
+              f"{r['ratio_e2_median'] - d['ratio_e2_median']:+.3f}, KL / A16 "
+              f"{r['ratio_a16_median'] - d['ratio_a16_median']:+.3f}",
+              'fast cut: ' + ('; '.join(x for x in v['fast_cut'].values() if x)
+                              or f'none dropped (median KL / A16 <= {FAST_CUT_147}, or under {FAST_CUT_ROWS_147} rows)'),
+              'memory: mem max holds the refine store in RAM, nvme max on NVMe (ssd max its share); I/O per token from the '
+              'ring misses, raw (the read units\' own bytes) and at 4 KiB sectors']
     lines += _table_lines(v['table'])
-    lines.append(f"{'arm':<6} {'p99 KL med':>11}")
-    lines += [f"{a:<6} {x['kl_p99_median']:>11.4g}" for a, x in v['table'].items()]
+    lines.append(f"{'arm':<6} {'p99 KL med':>11} {'IO B/tok raw':>13} {'IO B/tok 4k':>12}")
+    lines += [f"{a:<6} {x['kl_p99_median']:>11.4g} {_fmt0(x['io_bytes_per_token']):>13} "
+              f"{_fmt0(x['io_bytes_per_token_4k']):>12}" for a, x in v['table'].items()]
     return lines
+
+
+def _fmt0(x):
+    return '-' if x is None else f'{x:,.0f}'
 
 
 def _table_lines(table):
@@ -2427,8 +2484,9 @@ def parse_args(argv=None):
     a.add_argument('--prefill-check', type=int, metavar='N', help='#108: before the replay, the chunked prefill against the '
                    f'one-shot over the first row\'s N tokens ({arms.PREFILL_CHUNK} < N <= {arms.PREFILL_CHUNK_ABOVE}); '
                    'a failure stops (exit 3)')
-    a.add_argument('--fast-cut-147', action='store_true', help=f'#147: stop (exit 3) once, from {FAST_CUT_ROWS_147} rows on, '
-                   f'the median KL(A16R) / KL(A16) is over {FAST_CUT_147} (fast_cut_147); with --heldout-issue 147 only')
+    a.add_argument('--fast-cut-147', action='store_true', help=f'#147: stop (exit 3) once both candidates are dropped: from '
+                   f'{FAST_CUT_ROWS_147} rows on, a median KL / A16 over {FAST_CUT_147} drops one (fast_cut_147); with '
+                   '--heldout-issue 147 only')
     args = a.parse_args(argv)
     if args.fast_cut_147 and args.heldout_issue != HELDOUT_ISSUE_147:
         a.error('--fast-cut-147 is #147\'s registered cut: give --heldout-issue 147')
