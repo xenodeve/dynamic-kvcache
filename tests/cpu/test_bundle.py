@@ -40,15 +40,19 @@ LONG_113_STAGES = HEAD[:2] + ('census-long', 'ablation-113-smoke', 'ablation-113
 # every stage named apart from #108's and #113's, so no .ok, COMMIT or pack is shared with a development stage
 HO_GEN_118, HO_GEN_72 = HEAD[:2] + ('gen-long-118-ho',), HEAD[:2] + ('gen-long-72-ho',)
 LONG_121_STAGES = HEAD[:2] + ('census-long-ho', 'ablation-121-smoke', 'ablation-121')
+# #131: the late refine and the residual on A16, #113's 15 dev rows (the census restored, as #113's); pinned as #121's
+LONG_131_STAGES = HEAD[:2] + ('census-long', 'ablation-131-smoke', 'ablation-131')
 HO_STAGES = ('gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho', 'ablation-121-smoke', 'ablation-121')
+PINNED_STAGES = HO_STAGES + LONG_131_STAGES[3:]
 STAGES = (A100_STAGES + L4_STAGES[len(HEAD):] + ABL_STAGES[2:] + LONG_PILOT_STAGES[2:] + LONG_GEN_118[2:] + LONG_GEN_72[2:]
-          + LONG_ABL_STAGES[2:] + LONG_113_STAGES[3:] + HO_STAGES)
+          + LONG_ABL_STAGES[2:] + LONG_113_STAGES[3:] + HO_STAGES + LONG_131_STAGES[3:])
 # #91 review: the L4 smoke runs alone first, so its long-trace replay peak is read before any A100 time is spent
 PLANS = {'plan-a100.json': A100_STAGES, 'plan-l4.json': L4_STAGES, 'plan-l4-smoke.json': HEAD[:3],
          'plan-ablation.json': ABL_STAGES, 'plan-long-pilot.json': LONG_PILOT_STAGES,
          'plan-long-gen-118.json': LONG_GEN_118, 'plan-long-gen-72.json': LONG_GEN_72, 'plan-long-abl.json': LONG_ABL_STAGES,
          'plan-long-113.json': LONG_113_STAGES, 'plan-long-gen-118-ho.json': HO_GEN_118,
-         'plan-long-gen-72-ho.json': HO_GEN_72, 'plan-long-121.json': LONG_121_STAGES}
+         'plan-long-gen-72-ho.json': HO_GEN_72, 'plan-long-121.json': LONG_121_STAGES,
+         'plan-long-131.json': LONG_131_STAGES}
 # #91: what each stage needs (its .ok, this session or restored). gen-heldout no longer waits for dev-read (part of #84
 # reversed); a dev-read STOP still blocks the held-out replay.
 NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-dev': {'budget'}, 'cont-dev': {'gen-dev'},
@@ -61,7 +65,8 @@ NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-d
          'ablation-long-smoke': {'setup', 'census-long'}, 'ablation-long': {'ablation-long-smoke'},
          'ablation-113-smoke': {'setup', 'census-long'}, 'ablation-113': {'ablation-113-smoke'},
          'gen-long-118-ho': {'setup'}, 'gen-long-72-ho': {'setup'}, 'census-long-ho': {'gen-long-118-ho', 'gen-long-72-ho'},
-         'ablation-121-smoke': {'setup', 'census-long-ho'}, 'ablation-121': {'ablation-121-smoke'}}
+         'ablation-121-smoke': {'setup', 'census-long-ho'}, 'ablation-121': {'ablation-121-smoke'},
+         'ablation-131-smoke': {'setup', 'census-long'}, 'ablation-131': {'ablation-131-smoke'}}
 
 
 def _git(cwd, *args):
@@ -152,6 +157,7 @@ def test_plan_stages_in_order_each_gated_and_budgeted(name, stages):
 # allocator slack room); LONGBENCH makes setup assert LongBench v2; ARMS is read by the two ablation-long stages only
 LONG_ENV = dict(CARD='A100', BATCH='6', CONT_BATCH='16', MIN_MIB='70000', FIT='stage', LONGBENCH='1', ARMS='E3S,E1b,A12')
 ARMS_121 = 'E2,E2S,E1b,E3S,A12,A16,A20'
+ARMS_131 = 'E2S,E3S,A16,A16L,A16R,A16LR'
 
 
 @pytest.mark.parametrize('name, gpu, env, rate', [
@@ -161,11 +167,12 @@ ARMS_121 = 'E2,E2S,E1b,E3S,A12,A16,A20'
     ('plan-ablation.json', 'L4', dict(CARD='L4', BATCH='8', CONT_BATCH='3', FIT='stage'), 2.73),
     *((name, 'A100', {**LONG_ENV, **({'CAP_LONG': '25000'} if name.startswith('plan-long-gen') else {})}, 13.1)
       for name in PLANS if name.startswith('plan-long') and name != 'plan-long-113.json' and 'ho' not in name
-      and '121' not in name),
+      and '121' not in name and '131' not in name),
     ('plan-long-113.json', 'A100', {**LONG_ENV, 'ARMS': 'E2,E1b,A12,A15,A16,A17,A18,A19,A20'}, 13.1),
     *((name, 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'CAP_LONG': '25000', 'EXPECT_COMMIT': ''}, 13.1)
       for name in ('plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json')),
-    ('plan-long-121.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'EXPECT_COMMIT': ''}, 13.1)])
+    ('plan-long-121.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_121, 'EXPECT_COMMIT': ''}, 13.1),
+    ('plan-long-131.json', 'A100', {**LONG_ENV, 'ARMS': ARMS_131, 'EXPECT_COMMIT': ''}, 13.1)])
 def test_the_plans_cards_and_batches(name, gpu, env, rate):
     # #91: batch 40 and CONT_BATCH 16 on the A100 80 GB (its memory floor 70,000 MiB); batch 8 and CONT_BATCH 3 on the L4
     # (4 sat at the derived limit, 21.01 of 22.49 GiB, with the DeltaNet state and allocator slack uncounted)
@@ -308,7 +315,7 @@ def test_resumable_stages_follow_the_stage_order():
                            'dev-read', 'replay-heldout', 'report', 'reread', 'ablation-smoke', 'ablation', 'gen-long-pilot',
                            'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke', 'ablation-long',
                            'ablation-113-smoke', 'ablation-113', 'gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho',
-                           'ablation-121-smoke', 'ablation-121')
+                           'ablation-121-smoke', 'ablation-121', 'ablation-131-smoke', 'ablation-131')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
@@ -1318,7 +1325,8 @@ def test_gen_long_refuses_an_unset_or_empty_cap_long_before_anything_runs(stage)
     for name in ('plan-long-gen-118.json', 'plan-long-gen-72.json',      # PR 2: 25,000 from the pilot (#108 readout)
                  'plan-long-gen-118-ho.json', 'plan-long-gen-72-ho.json'):   # #121: #108's cap
         assert all(s['env'].get('CAP_LONG') == '25000' for s in _plan(name)['stages'])
-    for name in ('plan-long-pilot.json', 'plan-long-abl.json', 'plan-long-113.json', 'plan-long-121.json'):
+    for name in ('plan-long-pilot.json', 'plan-long-abl.json', 'plan-long-113.json', 'plan-long-121.json',
+                 'plan-long-131.json'):
         assert all('CAP_LONG' not in s['env'] for s in _plan(name)['stages'])
 
 
@@ -1363,7 +1371,9 @@ def test_setup_asserts_longbench_only_when_the_plan_sets_it():
     ('plan-long-gen-118-ho.json', dict(preflight=5, setup=60, **{'gen-long-118-ho': 165}), 240, 52.4),
     ('plan-long-gen-72-ho.json', dict(preflight=5, setup=60, **{'gen-long-72-ho': 165}), 240, 52.4),
     ('plan-long-121.json', dict(preflight=5, setup=60, **{'census-long-ho': 5, 'ablation-121-smoke': 15,
-                                                          'ablation-121': 145}), 240, 52.4)])
+                                                          'ablation-121': 145}), 240, 52.4),
+    ('plan-long-131.json', dict(preflight=5, setup=60, **{'census-long': 5, 'ablation-131-smoke': 15,
+                                                          'ablation-131': 145}), 240, 52.4)])
 def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes, cu):
     plan = _plan(name)
     assert {s['name']: s['budget_min'] for s in plan['stages']} == budgets
@@ -1372,7 +1382,8 @@ def test_the_long_plans_budgets_are_the_readmes_estimate(name, budgets, minutes,
 
 def test_every_long_plan_fits_one_vm_session():
     names = sorted(p.name for p in COLAB.glob('plan-long*.json'))
-    assert names == ['plan-long-113.json', 'plan-long-121.json', 'plan-long-abl.json', 'plan-long-gen-118-ho.json',
+    assert names == ['plan-long-113.json', 'plan-long-121.json', 'plan-long-131.json', 'plan-long-abl.json',
+                     'plan-long-gen-118-ho.json',
                      'plan-long-gen-118.json', 'plan-long-gen-72-ho.json', 'plan-long-gen-72.json', 'plan-long-pilot.json']
     for name in names:                                    # a Colab VM's deadline is 240 min: one plan is one session
         plan = _plan(name)
@@ -1529,12 +1540,12 @@ def _commands(stage):
     return [ln.strip() for ln in _joined(stage).splitlines() if ln.strip() and not ln.strip().startswith('#')]
 
 
-@pytest.mark.parametrize('stage', HO_STAGES)
+@pytest.mark.parametrize('stage', PINNED_STAGES)
 def test_every_held_out_stage_checks_the_pinned_commit_before_anything_else(stage):
     cmds = [c for c in _commands(stage) if not c.startswith('CAP_LONG=')]
     assert cmds[0] == 'expect_commit', cmds[:2]
     for stage_ in STAGES:
-        if stage_ not in HO_STAGES:
+        if stage_ not in PINNED_STAGES:
             assert 'expect_commit' not in _branch(stage_), stage_
 
 
@@ -1575,7 +1586,7 @@ def test_same_commit_if_ran_passes_an_absent_stage_and_refuses_another_commit(tm
 
 def test_pin_writes_the_commit_into_every_held_out_stage_and_refuses_otherwise(tmp_path):
     sha = 'a' * 40
-    for name in HO_PLANS:
+    for name in HO_PLANS + ('plan-long-131.json',):
         out = tmp_path / f'pinned-{name}'
         assert B.main(['pin', '--plan', str(COLAB / name), '--commit', sha, '--write', str(out)]) in (0, None)
         plan = json.loads(out.read_text(encoding='utf-8'))
@@ -1595,3 +1606,43 @@ def test_the_readme_pins_the_commit_and_records_b_not_computed():
     for name in HO_PLANS:
         assert f'pin --plan colab/{name}' in sec, name
     assert 'EXPECT_COMMIT' in sec and 'b is not computed' in sec and 'A19' in sec
+
+
+# --- #131: the late refine and the residual on A16, #113's 15 dev rows, pinned -----------------------------------------------
+
+def test_the_131_stages_replay_113s_15_dev_rows_at_c_64_into_their_own_folders():
+    from phase1a import ablation
+    ids = ' '.join(ablation.DEV_ROWS_131)
+    for stage in ('ablation-131-smoke', 'ablation-131'):
+        b = _joined(stage)
+        assert f'--census $OUT/census-long/census/longbench2-dev.json --ids {ids}' in b, stage
+        assert '--ring-c A16=64,A16L=64,A16R=64,A16LR=64' in b and '--census-ids' not in b
+        assert '${ARMS:+--arms "$ARMS"}' in b and 'commit_once' in b and 'kernels_rec' in b and 'restored' in b
+        assert '--out $O/ablation' in b and f'rm -f $O/{stage}.ok' in b and '--heldout-issue' not in b
+    assert '--longest' in _joined('ablation-131-smoke') and '--prefill-check 16000' in _joined('ablation-131-smoke')
+    assert '--longest' not in _joined('ablation-131') and '--prefill-check' not in _joined('ablation-131')
+    assert '$ABLATION --report $O/ablation --out $O/report' in _joined('ablation-131')
+    assert not set(LONG_131_STAGES[3:]) & set(LONG_113_STAGES + LONG_ABL_STAGES + LONG_121_STAGES)
+
+
+def test_the_131_plan_runs_the_registered_arms_from_113s_census_pack(tmp_path):
+    from phase1a import ablation
+    arms_ = _plan('plan-long-131.json')['stages'][0]['env']['ARMS'].split(',')
+    assert ablation._arms(','.join(arms_)) == ablation.ARMS_131
+    t113 = _pulled(tmp_path / 'run-t1131d', 'preflight.tar.gz', 'setup.tar.gz', 'census-long.tar.gz',
+                   'ablation-113-smoke.tar.gz', 'ablation-113.tar.gz')
+    plan = _plan('plan-long-131.json')
+    new = B.resume_plan(plan, [t113], tmp_path / 'run-long-131-1')
+    remote = {r for _, r in new['uploads'] if 'resume-' in r}
+    assert '/content/resume-census-long.tar.gz' in remote and not [r for r in remote if '131' in r]
+    assert plan['session'] == 'dkv-p1a-long-131' and plan['local'].endswith('run-long-131-1')
+    assert plan['uploads'] == _plan('plan-long-abl.json')['uploads']
+
+
+def test_the_readme_gives_the_131_run_commands():
+    sec = (COLAB / 'README.md').read_text(encoding='utf-8')
+    sec = sec[sec.index('## #131'):].replace(' \\\n  ', ' ')
+    assert 'pin --plan colab/plan-long-131.json' in sec and 'EXPECT_COMMIT' in sec
+    assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json '
+            '--pulled C:/Strata-exp/dkv-p1a/run-t1131d') in sec
+    assert 'verdict_131' in sec and 'seconds=' in sec
