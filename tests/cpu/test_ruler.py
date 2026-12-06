@@ -112,7 +112,7 @@ def test_free_decode_refuses_a_window_longer_than_w_recent(model):
 def test_k_is_the_measured_longest_question_suffix():
     # measured with the Qwen3.5-4B tokenizer (rev 851bf6e) over all 500 rows of the 4 splits in both sets: niah_multikey_3's
     # uuid question, 98 tokens; the suffix starts at the last question marker (vt's first one is its one-shot example)
-    assert ruler.K == 98 and ruler.K + ruler.MAX_NEW_PILOT * ruler.RERUN <= constants.W_RECENT
+    assert ruler.K == 110 and ruler.K + ruler.MAX_NEW_PILOT * ruler.RERUN <= constants.W_RECENT
 
 
 def test_the_suffix_starts_at_the_last_question_marker():
@@ -126,12 +126,28 @@ def test_the_suffix_starts_at_the_last_question_marker():
         ruler.question_start(_niah() + '\nWhat is the special magic x', 'niah_single_2')   # two questions: refused
 
 
+def test_chat_strings_are_qwen35s_non_thinking_template():
+    # Qwen3.5-4B's apply_chat_template(add_generation_prompt=True, enable_thinking=False), checked against rev 851bf6e
+    assert ruler.CHAT_PRE == '<|im_start|>user\n'
+    assert ruler.CHAT_POST == '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+
+
+@pytest.mark.parametrize('task, make, answer', [('niah_single_2', _niah, 'The special magic number for alpha'),
+                                                ('vt', _vt, 'Answer: According to the chain')])
+def test_chat_puts_the_question_in_the_user_turn_and_the_answer_prefix_after_the_empty_think(task, make, answer):
+    t = make()
+    c = ruler.chat(t, task)
+    a = t.rfind(answer)
+    assert c == ruler.CHAT_PRE + t[:a].rstrip() + ruler.CHAT_POST + t[a:]
+
+
 def test_encode_counts_the_suffix_tokens_and_refuses_one_longer_than_k():
     tok = WordTok()
-    ids, k_row, n = ruler.encode(tok, _niah(), 'niah_single_2', k=KS)
     t = _niah()
-    assert n == len(ids) == len(tok(t)['input_ids'])
-    assert k_row == len(tok(t[ruler.question_start(t, 'niah_single_2'):])['input_ids'])
+    c = ruler.chat(t, 'niah_single_2')
+    ids, k_row, n = ruler.encode(tok, t, 'niah_single_2', k=KS)
+    assert n == len(ids) == len(tok(c)['input_ids'])
+    assert k_row == len(tok(c[ruler.question_start(c, 'niah_single_2'):])['input_ids'])
     with pytest.raises(ValueError, match='longer than K'):
         ruler.encode(tok, t, 'niah_single_2', k=k_row - 1)
 

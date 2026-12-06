@@ -3,7 +3,7 @@
 The rule is registered on #137 (c7452164668) with its Amendment 1 (c7452224931) and Amendment 2 (c7452547851), before
 any row ran:
 
-- data: lighteval's RULER sets tokenised for Qwen3 (`SETS`, pinned), the raw text with no chat template; four splits
+- data: lighteval's RULER sets tokenised for Qwen3 (`SETS`, pinned), in Qwen3.5's non-thinking chat format (`chat`); four splits
   (`TASKS`). Measured with the Qwen3.5 tokenizer they are 65-68K and about 136K tokens: the readout names them by
   `SET_LABEL`, never 64K / 128K. The long pool's T cap (constants) does not gate this path.
 - one item: prefill [0, L - K) once (bf16, exact), then per arm a free-running decode (arms.free_decode): the last K prompt
@@ -55,7 +55,13 @@ FILE_SHA = {   # the LFS sha256 of each parquet at the pinned revision (HfApi.da
 MARK = {'niah_single_2': 'What is the special magic', 'niah_multikey_2': 'What is the special magic',
         'niah_multikey_3': 'What is the special magic', 'vt': 'Question: Find all variables'}
 MARK_COUNT = {'vt': 2}
-K = 98
+# Amendment 3: RULER's own chat format. The question goes in the user turn; the answer prefix after an empty think block, as
+# Qwen3.5's apply_chat_template(add_generation_prompt=True, enable_thinking=False) writes it (rev 851bf6e)
+ANSWER = {'niah_single_2': 'The special magic', 'niah_multikey_2': 'The special magic', 'niah_multikey_3': 'The special magic',
+          'vt': 'Answer: According to the chain'}
+CHAT_PRE = '<|im_start|>user\n'
+CHAT_POST = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+K = 110                                        # Amendment 3: 98 measured raw + the 9-token CHAT_POST, +3 margin
 MAX_NEW_PILOT = 64
 RERUN = 4                                      # Amendment 1: a capped pilot answer is re-run once at 4x its cap
 MAIN_MIN_NEW, MAIN_MAX_NEW = 64, 256          # Amendment 2: the main run's max_new lies in [64, 256]
@@ -137,9 +143,21 @@ def question_start(text, task):
     return b
 
 
+def chat(text, task):
+    """Amendment 3: the row in Qwen3.5's non-thinking chat format, RULER's split. The user turn holds the text up to the
+    answer prefix (the last ANSWER marker, after the question); the assistant turn opens with an empty think block, then
+    the answer prefix the model completes."""
+    a = text.rfind(ANSWER[task])
+    if a <= question_start(text, task):
+        raise ValueError(f'{task}: no answer prefix {ANSWER[task]!r} after the question')
+    return CHAT_PRE + text[:a].rstrip() + CHAT_POST + text[a:]
+
+
 def encode(tokenizer, text, task, k=K):
-    """(token ids [n] int64, the suffix's token count, n): the raw text, no chat template, no special tokens. The suffix is
-    every token whose offset starts at or after question_start; one longer than k is refused."""
+    """(token ids [n] int64, the suffix's token count, n): the row in chat(), no other special tokens. The suffix is every
+    token whose offset starts at or after question_start, CHAT_POST and the answer prefix included; one longer than k is
+    refused."""
+    text = chat(text, task)
     enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     b = question_start(text, task)
     k_row = sum(1 for s, _ in enc['offset_mapping'] if s >= b)
@@ -238,8 +256,8 @@ def run_item(model, tokenizer, row, L, task, names, out, *, stage, max_new, eos,
                  seconds=round(sec, 3), n_steps=k + len(gen) - 1)
         if stage == 'smoke':
             if name == 'E1' and think is not None and int(think) in e['ids']:
-                raise Stop(f'E1 opened <think> (id {think}) on the smoke row: the raw prompt is answered in thinking mode')
-            if name == 'E1':                    # Amendment 2: the raw prompt may not end in EOS
+                raise Stop(f'E1 opened <think> (id {think}) on the smoke row: the prompt is answered in thinking mode')
+            if name == 'E1':                    # Amendment 2: the prompt may not end in EOS
                 print(f"smoke: E1 emitted EOS: {'yes' if stop == 'eos' else 'no'} ({e['n_gen']} tokens, first newline after "
                       f"{e['n_line']})", flush=True)
             del e['text']
