@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 import torch
 
-from phase1a import ablation, arms, kvarn, rope, schema
-from phase1a.quant import hadamard
+from phase1a import ablation, arms, kvarn, pages, rope, schema
+from phase1a.quant import hadamard, kivi_k_steps
 from phase1a.tiny import tiny_model
 
 T0, STEPS = 240, 24
@@ -47,6 +47,12 @@ def _run(tiny, names, **kw):
     return ablation.run_question(model, tokens, _row(), w_recent=1024, card='cpu', commit='abc', build='tiny',
                                  small=RUN_SMALL, names=ablation._arms(','.join(names)),
                                  ring_c={n: c for n, c in RC.items() if n in names}, **kw)
+
+
+@pytest.fixture(autouse=True)
+def turn(tiny, monkeypatch):
+    """The tiny row's assistant turn: the token at 230 stands for <|im_start|> (its last one before the window)."""
+    monkeypatch.setattr(ablation, 'TURN_ID', int(tiny[1][230]))
 
 
 @pytest.fixture(scope='module')
@@ -115,11 +121,11 @@ def _attention(tiny, name, m):
     key = torch.cat([k, torch.randn(1, n_kv, 1, d, generator=g)], 2)
     value = torch.cat([v, torch.randn(1, n_kv, 1, d, generator=g)], 2)
     q = torch.randn(1, 4 * n_kv, 1, d, generator=g)
-    return att, lambda: att(SimpleNamespace(layer_idx=LAYER), q, key, value, None, scaling=d ** -0.5)
+    return att, lambda: att(SimpleNamespace(layer_idx=LAYER), q, key, value, None, scaling=d ** -0.5), q, k
 
 
 def test_with_every_eligible_unit_refined_wsh_is_0_cov_is_1_and_bias_is_0(tiny):
-    att, call = _attention(tiny, 'A16', 2 * 16)               # 16 units a KV head; T0 + 1 holds (241 - 32) // 16 - 1 = 12
+    att, call, _, _ = _attention(tiny, 'A16', 2 * 16)               # 16 units a KV head; T0 + 1 holds (241 - 32) // 16 - 1 = 12
     call()
     assert att.res.wsh[LAYER][0].item() == 0.0
     assert att.res.cov[LAYER][0].item() == pytest.approx(1.0, abs=1e-6)
@@ -127,13 +133,72 @@ def test_with_every_eligible_unit_refined_wsh_is_0_cov_is_1_and_bias_is_0(tiny):
 
 
 def test_the_bias_is_0_for_a_lossless_shadow_and_positive_for_k3v3(tiny):
-    att, call = _attention(tiny, 'A16', 4)
+    att, call, _, _ = _attention(tiny, 'A16', 4)
     call()
     assert att.res.wsh[LAYER][0].item() > 0 and att.res.bias[LAYER][0].item() > 0
-    att, call = _attention(tiny, 'A16', 4)
+    att, call, _, _ = _attention(tiny, 'A16', 4)
     att.kstep[LAYER] = torch.zeros_like(att.kstep[LAYER])  # a bf16 shadow: no rounding step on any key
     call()
     assert att.res.wsh[LAYER][0].item() > 0 and att.res.bias[LAYER][0].item() == 0.0
+
+
+def _final_weights(monkeypatch):
+    """Every arms._dense call's weights, in order: _units' last one is the final pass (wf [n_kv, grp, T])."""
+    seen, dense = [], arms._dense
+
+    def spy(q, k, v, scaling):
+        out, w = dense(q, k, v, scaling)
+        seen.append(w)
+        return out, w
+    monkeypatch.setattr(arms, '_dense', spy)
+    return seen
+
+
+def _hand_bias(att, q, wf, step_of, exact, rotate):
+    """b by hand, in float64: a = scaling·q (post-RoPE, as the hook gets it), rotated by H for KVarN; per shadow token
+    (eligible, not in its KV head's selected units) b = Σ_c log(sinh x / x) with x = |a_c|·Δ_c / 2 (exact) or Σ_c x² / 6
+    (second order, a²Δ² / 24); weighted by the final mass over the shadow tokens, per query head, then the mean."""
+    n_kv, grp, T = wf.shape
+    d = q.shape[-1]
+    keys = att.res.selected[LAYER][0].tolist()                   # unit·n_kv + head
+    ids, _ = pages.layout(T, SMALL['w_recent'], SMALL['P'], SMALL['sink'])
+    tok = pages.page_tokens(ids, SMALL['P']).flatten().tolist()
+    a = q[0, :, 0].double().view(n_kv, grp, d) * d ** -0.5
+    if rotate:
+        a = a @ hadamard(d).double()
+    heads = []
+    for g in range(n_kv):
+        units = {k // n_kv for k in keys if k % n_kv == g}
+        shadow = [t for t in tok if t // 16 not in units]
+        for r in range(grp):
+            num = den = 0.0
+            for t in shadow:
+                x = (a[g, r].abs() * step_of(g, t) / 2).tolist()
+                b = sum(math.log(math.sinh(v) / v) for v in x if v > 0) if exact else sum(v * v / 6 for v in x)
+                w = float(wf[g, r, t])
+                num, den = num + w * b, den + w
+            heads.append(num / den)
+    return sum(heads) / len(heads)
+
+
+def test_the_k3v3_bias_is_the_exact_log_sinh_form_of_the_scaled_query_on_kivis_page_steps(tiny, monkeypatch):
+    seen = _final_weights(monkeypatch)
+    att, call, q, k = _attention(tiny, 'A16', 4)
+    call()
+    ks = kivi_k_steps(k[0].float(), 3, SMALL['P'])[1].double()      # k3v3: 3-bit K per (page, channel), the page grid
+    want = _hand_bias(att, q, seen[-1].double(), lambda g, t: ks[g, t], exact=True, rotate=False)
+    assert want > 0 and att.res.bias[LAYER][0].item() == pytest.approx(want, rel=1e-4)
+
+
+def test_the_kvarn_bias_rotates_the_query_onto_kvarns_steps(tiny, monkeypatch):
+    seen = _final_weights(monkeypatch)
+    att, call, q, k = _attention(tiny, 'SFA16', 4)
+    call()
+    step = kvarn.decode_span(k[0].float(), 3, 'k', start=SMALL['sink'], steps=True)[2].double()
+    want = _hand_bias(att, q, seen[-1].double(), lambda g, t: step[g, t], exact=False, rotate=True)
+    unrotated = _hand_bias(att, q, seen[-1].double(), lambda g, t: step[g, t], exact=False, rotate=False)
+    assert want > 0 and abs(unrotated / want - 1) > 0.01                      # the rotation is not vacuous here
+    assert att.res.bias[LAYER][0].item() == pytest.approx(want, rel=1e-4)
 
 
 def test_the_logs_are_refused_outside_the_unit_arms(tiny):
@@ -146,17 +211,27 @@ def test_the_logs_are_refused_outside_the_unit_arms(tiny):
 
 # --- truncation ----------------------------------------------------------------------------------------------------------
 
-def test_truncate_keeps_the_sink_and_the_window_and_shifts_the_row():
+def test_truncate_keeps_the_sink_and_the_window_and_shifts_the_row(monkeypatch):
     tokens = torch.arange(1000)
+    monkeypatch.setattr(ablation, 'TURN_ID', 850)             # the assistant turn at 850: the question ends before it
     row = _row(ws=900, we=924)
-    t, r = ablation.truncate_input(tokens, row, 200, sink=16, w_recent=32)
+    t, r, kept = ablation.truncate_input(tokens, row, 200, sink=16, w_recent=32)
     assert t.shape == (200,) and torch.equal(t[:16], tokens[:16]) and torch.equal(t[16:], tokens[924 - 184:924])
     assert (r['window_start'], r['window_end']) == (176, 200) and torch.equal(t[176:200], tokens[900:924])
+    assert kept == 850 - (924 - 184)                          # the prompt tokens kept before the assistant turn
     assert row['window_end'] == 924                           # the caller's row is not changed
     with pytest.raises(ValueError, match='truncate'):
         ablation.truncate_input(tokens, row, 924, sink=16, w_recent=32)   # not shorter than T: run the full row
     with pytest.raises(ValueError, match='truncate'):
         ablation.truncate_input(tokens, row, 16 + 24 + 31, sink=16, w_recent=32)   # no room for the sink and W_recent
+
+
+@pytest.mark.parametrize('turn_at', [700, 740, 5000])
+def test_truncate_refuses_a_cut_through_the_question(monkeypatch, turn_at):
+    # the cut starts at 924 - 184 = 740: an assistant turn at or before it (or none) means the question is not kept whole
+    monkeypatch.setattr(ablation, 'TURN_ID', turn_at)
+    with pytest.raises(ValueError, match='question'):
+        ablation.truncate_input(torch.arange(1000), _row(ws=900, we=924), 200, sink=16, w_recent=32)
 
 
 def test_a_truncated_replay_keeps_the_window_ids_and_records_the_true_t(tiny):
@@ -165,6 +240,9 @@ def test_a_truncated_replay_keeps_the_window_ids_and_records_the_true_t(tiny):
     s, a = _run(tiny, ('E2', 'A16'), truncate=208, log_133=False)
     assert np.array_equal(a['token_ids'], full_a['token_ids'])
     assert (s['window_start'], s['window_end'], s['truncate'], s['t_full']) == (184, 208, 208, T0 + STEPS)
+    tokens = tiny[1]
+    turn = max(i for i in range(T0) if tokens[i] == tokens[230])   # the last assistant turn before the window
+    assert s['prompt_kept'] == turn - (T0 + STEPS - 192)            # the cut at 264 - 192 = 72
     assert s['invariants'] == full_s['invariants'] and all(s['invariants'].values())
     assert s['kl_mean'] != full_s['kl_mean']                  # E1 replays the same shorter input: a new reference
     schema.validate_ablation(s)
@@ -182,10 +260,10 @@ def test_with_the_options_off_the_row_json_and_npz_are_unchanged(tiny):
         assert np.array_equal(off_a[k], on_a[k], equal_nan=off_a[k].dtype.kind == 'f'), k
 
 
-def test_the_schema_takes_truncate_and_t_full_together_only(tiny):
+def test_the_schema_takes_truncate_t_full_and_prompt_kept_together_only(tiny):
     s, _ = _run(tiny, ('E2',), truncate=208)
     schema.validate_ablation(s)
-    for k in ('truncate', 't_full'):
+    for k in ('truncate', 't_full', 'prompt_kept'):
         bad = {x: y for x, y in s.items() if x != k}
         with pytest.raises(ValueError):
             schema.validate_ablation(bad)

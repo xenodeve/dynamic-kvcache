@@ -1804,3 +1804,6 @@ def test_the_readme_gives_the_146_run_commands():
     assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-diag-146-pinned.json '
             '--pulled C:/Strata-exp/dkv-p1a/run-t1131d') in sec
     assert 'never held-out' in sec and 'seconds=' in sec
+    # PR #148 review: what a truncated replay is and is not
+    assert 'different context' in sec and 'one-shot' in sec and 'chunked' in sec and 'shortest first' in sec
+    assert 'prompt_kept' in sec
