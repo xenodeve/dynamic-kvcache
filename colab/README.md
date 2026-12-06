@@ -942,3 +942,79 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
   row; the KVarN encode (Sinkhorn per 128-token tile, once per arm and row) is not measured.
 - 15 rows take about 163 min. `ablation-132` has 165 min; setup has 40, since run-t1131d's took about 7.
 - The smoke prints each arm's `seconds=`; read it before the run. A cut is a resume by row.
+
+## #137: RULER task accuracy with free-running decode (E1, E2, E3, A16)
+
+**The rule** is registered on #137 (c7452164668) with Amendment 1 and its addendum, before any row ran. The harness is
+`phase1a/ruler.py`; the decode is `arms.free_decode`.
+
+**The data:**
+- `lighteval/RULER-65536-Qwen-3` and `lighteval/RULER-131072-Qwen-3` at pinned revisions. Each of the 8 parquets has its
+  sha256 checked by `setup` (`RULER=1`).
+- Splits: niah_single_2, niah_multikey_2, niah_multikey_3 and vt, all 500 rows each.
+- The raw text is read with no chat template.
+- With the Qwen3.5 tokenizer, rows 0-23 and 400-403 measure 64,734-68,023 tokens and 130,466-136,378 tokens. The readout
+  names the sets "RULER-65K set (65–68K)" and "RULER-131K set (≈ 136K)".
+- `LONG_T_MAX` does not gate this path.
+
+**One item:**
+- The prefill runs over [0, L − K), once, in exact bf16.
+- Each arm then decodes free-running. The last K = 98 prompt tokens are teacher-forced through the arm, then the arm
+  continues greedy to an EOS id or `max_new`.
+- K is the longest question suffix (from the last question marker) over all 4,000 rows of the four splits, measured with
+  the Qwen3.5 tokenizer. A longer suffix is refused.
+- An item is right when every reference is in the answer (string_match_all = 1). Accuracy is the mean string_match_all
+  x 100.
+- A16's ring misses at C 64 are counted from its selection log, not simulated.
+
+**The rows:**
+- The smoke uses rows 300-303, the pilot 400-403 and the main run 0..N−1. The three sets are disjoint.
+- A16 is refused on any pilot row and in the pilot stage.
+
+**The stages:**
+- `ruler-137-smoke`: the longest smoke row of the 131K set first.
+  - It runs the prefill check, then all four arms, and prints each arm's seconds and the peak.
+  - It writes no score.
+  - E1 opening `<think>` stops the run (exit 3).
+- `ruler-137-pilot`: E1 runs first on 2 rows per task per length.
+  - A task with 0 of those 4 right is dropped.
+  - The others run E1, E2 and E3 on all 8 pilot rows. A task with E1 right on fewer than 25% of them is dropped.
+  - `pilot.json` freezes the kept tasks, r, gap3 (surviving tasks only) and the main `max_new` = max(64, 2 x E1's longest
+    pilot answer).
+  - A capped pilot answer is re-run once at 4x. If it is still capped, it is scored wrong and logged.
+- `ruler-137`: the main run over the kept tasks, round-robin over row x length x task, resumable.
+  - It stops (exit 3) if the smoke's seconds project it past 190 min at the pilot's `max_new`.
+  - Then `verdict_137` runs:
+    - H1: `loss` <= max(2, ceil(N_main r / 2)).
+    - H2: net win over E3 > 0 when gap3 >= 2, else >= 0.
+    - A cut run reads `partial`.
+
+**The plans** (A100 80 GB only, `MIN_MIB` 70000, both pinned):
+- `plan-ruler-137-pilot.json`: smoke and pilot, 115 min.
+- `plan-ruler-137.json`: the main run and its report, 240 min.
+
+Between the two, record the pilot's drops, r, gap3 and `max_new` on #137.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+C=$(git rev-parse HEAD)
+uv run python colab/bundle.py pin --plan colab/plan-ruler-137-pilot.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-ruler-137-pilot-pinned.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-ruler-137-pilot-pinned.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+# after the pilot is recorded on #137: the main run, the pilot session's packs restored
+uv run python colab/bundle.py pin --plan colab/plan-ruler-137.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-ruler-137-pinned.json
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-ruler-137-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-ruler-137-pilot-1 \
+  --local C:/Strata-exp/dkv-p1a/run-ruler-137-1 --write C:/Strata-exp/dkv-p1a/plan-run-ruler-137-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-ruler-137-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+```
+
+**A100 estimate.** Per-step times are measured (run-t1131d: E1 60 ms, E2 72 ms, A16 130-165 ms; prefill 27-30 s at about
+125K). The per-item figures are computed from them:
+- About 80-100 s per item for all four arms at about 136K tokens, and 50-60 s at 65-68K. The peak is about 45 GB.
+- The pilot takes about 30 min.
+- The main run takes about 116 min at N = 12 and `max_new` 64.
+- A larger `max_new` from the pilot raises the main run's time. The projection then stops it before any row runs.

@@ -256,5 +256,55 @@ def decode(model, pre: Prefill, tokens, steps, arm, *, P=P_PLAN, sink=SINK, w_re
     return res
 
 
+def free_decode(model, pre: Prefill, tail, arm, *, max_new, eos, P=P_PLAN, sink=SINK, w_recent=W_RECENT, M=M_PLAN, check=True,
+                attention=ArmAttention):
+    """#137: free-running greedy decode on a copy of the prefill cache. The prompt's last len(tail) tokens are fed one at a
+    time through the arm (teacher-forced: positions t0 .. t0 + len(tail) - 1), so the arm makes the first answer token;
+    then each token is the argmax of the last logits and is fed back, until an id in `eos` (kept) or max_new tokens.
+    Every K / V the steps write, and the DeltaNet state, come from the arm's own hidden states, as in `decode`. Returns
+    (generated ids, 'eos' | 'max_new', Result with the logits of every step)."""
+    k = len(tail)
+    if k < 1 or max_new < 1:
+        raise ValueError('free_decode: a prompt tail and max_new of at least one token each')
+    if k + max_new > w_recent:
+        raise ValueError(f'free_decode: the tail {k} + max_new {max_new} is longer than W_recent {w_recent}: every token '
+                         'the run attends past the prefill must sit in the bf16 tail')
+    inv = rope.inv_freq(model.config)
+    att = attention(arm, pre, inv, t_end=pre.t0 + k + max_new, P=P, sink=sink, w_recent=w_recent, M=M, check=check)
+    name = register_attention(att)
+    old = model.config._attn_implementation
+    model.config._attn_implementation = name
+    cache = copy.deepcopy(pre.cache)
+    eos, out, gen, stop = {int(e) for e in eos}, [], [], None
+    try:
+        with torch.no_grad():
+            x = tail[0:1]
+            for i in range(k + max_new - 1):
+                o = model(x[None], past_key_values=cache, use_cache=True)
+                out.append(o.logits[0, -1].float())
+                if i + 1 < k:
+                    x = tail[i + 1:i + 2]
+                    continue
+                t = int(out[-1].argmax())
+                gen.append(t)
+                if t in eos:
+                    stop = 'eos'
+                    break
+                if len(gen) == max_new:
+                    stop = 'max_new'
+                    break
+                x = torch.tensor([t], dtype=tail.dtype, device=tail.device)
+    finally:
+        model.config._attn_implementation = old
+        unregister_attention(name)
+        del cache
+    res = att.res
+    res.logits = torch.stack(out)
+    res.selected = {ly: [s.tolist() for s in v] for ly, v in res.selected.items()}
+    res.misses = {ly: [None if m is None else int(m) for m in v] for ly, v in res.misses.items()}
+    res.rho = {ly: [float(r) for r in v] for ly, v in res.rho.items()}
+    return gen, stop, res
+
+
 def replay(model, tokens, t0, steps, arm, **kw) -> Result:
     return decode(model, prefill(model, tokens, t0), tokens, steps, arm, **kw)

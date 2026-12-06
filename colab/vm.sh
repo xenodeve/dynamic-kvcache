@@ -4,7 +4,11 @@
 #   bash vm.sh <stage>   stages: preflight | setup | smoke | budget | gen-dev | cont-dev | census-dev | gen-heldout |
 #                        cont-heldout | census-heldout | replay-dev | dev-read | replay-heldout | report | reread |
 #                        ablation-smoke | ablation | gen-long-pilot | gen-long-118 | gen-long-72 | census-long |
-#                        ablation-long-smoke | ablation-long | ablation-113-smoke | ablation-113
+#                        ablation-long-smoke | ablation-long | ablation-113-smoke | ablation-113 | ... |
+#                        ruler-137-smoke | ruler-137-pilot | ruler-137
+# #137: RULER with free-running decode on an A100 80 GB, two pinned sessions: plan-ruler-137-pilot.json (the smoke and
+# the pilot), then plan-ruler-137.json (the main run and verdict_137), so the pilot's drops are recorded on the issue
+# in between. RULER=1 makes setup fetch the 8 pinned RULER parquets (every later stage is offline).
 # #108: the long-context pool (LongBench v2, development rows only) on an A100 80 GB, each plan one VM session (<= 240 min):
 # plan-long-pilot.json the pilot; plan-long-gen-118.json and plan-long-gen-72.json one target each (CAP_LONG required);
 # plan-long-abl.json the long census and the ablation from both packs. LONGBENCH=1 makes setup assert LongBench v2 too.
@@ -47,6 +51,7 @@ SMOKE_CAP=${SMOKE_CAP:-4096}   # > SINK + W_RECENT + (M + 1) P + WINDOW = 3,712,
 BUNDLE="python3 -m colab.bundle"; PF="python3 -m colab.preflight"
 CENSUS="python3 -m phase1a.census"; REPLAY="python3 -m phase1a.replay"
 REPORT="python3 -m phase1a.report"; ABLATION="python3 -m phase1a.ablation"; LONGCTX="python3 -m phase1a.longctx"
+RULER_CLI="python3 -m phase1a.ruler"
 TIMING=$OUT/smoke/timing.txt                   # measured this session; budget and every gate read it
 MODEL_FILE=$W/model-path.txt                   # the pinned snapshot's folder, written by setup
 
@@ -150,6 +155,8 @@ open('$MODEL_FILE', 'w').write(p)
 print(p)
 PY
   [ -s $MODEL_FILE ] || { echo "MISSING: $MODEL_FILE"; exit 1; }
+  # #137: the pinned RULER parquets, each sha256 checked (MATCH / MISMATCH printed); only a RULER plan asks
+  if [ -n "${RULER:-}" ]; then run $O/ruler-fetch.log $RULER_CLI fetch; fi
   ( cd "$(model)" && sha256sum -- * ) | tee $O/model.sha
   # the assertions: split counts on the real datasets, a clean load, the </think> id, a generate through the kernels.
   # A kernel that installs but breaks is removed and the assertions run once more on the torch fallback.
@@ -513,6 +520,37 @@ ablation-132)   # #132: #113's 15 dev rows (DEV_ROWS_132), resumable row by row;
     --ring-c A16=64,SFA16=64 --card $CARD --commit $COMMIT --model "$(model)" --out $O/ablation \
     ${ARMS:+--arms "$ARMS"}
   run $O/report.log $ABLATION --report $O/ablation --out $O/report
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ruler-137-smoke)   # #137: the longest of the smoke rows (300-303, disjoint from the pilot's and the main run's) in the
+  # RULER-131K set first: the prefill check, then E1, E2, E3 and A16 free-running on it: its peak and each arm's seconds
+  # (the main run's projection reads them); no score is written, and E1 opening <think> stops the run (exit 3)
+  expect_commit
+  need setup; restored; rm -f $O/ruler-137-smoke.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ruler.log $RULER_CLI smoke --model "$(model)" --out $O/ruler --card $CARD --commit $COMMIT --prefill-check 16000
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ruler-137-pilot)   # #137: the pilot, rows 400-403, E1 / E2 / E3 only: E1 first on 2 rows per task per length (the fast
+  # cut), then the surviving tasks' full pilot; resumable item by item; writes pilot.json (kept tasks, r, gap3, max_new)
+  expect_commit
+  need ruler-137-smoke; restored; rm -f $O/ruler-137-pilot.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ruler.log $RULER_CLI pilot --model "$(model)" --out $O/ruler --card $CARD --commit $COMMIT
+  echo "peak VRAM: $(vram_peak) MiB"
+  ok ;;
+ruler-137)   # #137: the main run, rows 0..N-1 of the pilot's kept tasks, all four arms, round-robin, resumable; it stops
+  # (exit 3) when the smoke's seconds project it past its budget at the pilot's max_new; then verdict_137 (CPU)
+  expect_commit
+  N=${N:?the plan sets N}
+  need setup ruler-137-pilot; restored; rm -f $O/ruler-137.ok; vram_on
+  kernels_rec
+  commit_once
+  run $O/ruler.log $RULER_CLI main --model "$(model)" --out $O/ruler --pilot $OUT/ruler-137-pilot/ruler \
+    --smoke $OUT/ruler-137-smoke/ruler --n $N --budget-min 190 --card $CARD --commit $COMMIT
+  run $O/report.log $RULER_CLI report --pilot $OUT/ruler-137-pilot/ruler --main $O/ruler --out $O/report --n $N
   echo "peak VRAM: $(vram_peak) MiB"
   ok ;;
 *) echo "unknown stage $STAGE"; exit 2 ;;

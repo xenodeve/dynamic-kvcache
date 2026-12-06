@@ -162,6 +162,9 @@ def test_pilot_rows_are_400_to_403_or_the_last_four_logged():
     assert ruler.pilot_rows(500, log=logged.append) == (400, 401, 402, 403) and not logged
     assert ruler.pilot_rows(404, log=logged.append) == (400, 401, 402, 403) and not logged
     assert ruler.pilot_rows(403, log=logged.append) == (399, 400, 401, 402) and 'last 4' in logged[0]
+    with pytest.raises(ValueError, match='overlap'):
+        ruler.pilot_rows(ruler.SMOKE_ROWS[-1] + 4)             # a fallback must never reach the main or smoke rows
+    assert ruler.pilot_rows(ruler.SMOKE_ROWS[-1] + 5)[0] == ruler.SMOKE_ROWS[-1] + 1
 
 
 def test_the_smoke_pilot_and_main_rows_are_disjoint():
@@ -246,10 +249,13 @@ def test_a_capped_pilot_answer_is_rerun_at_four_times_the_cap(model, tmp_path):
     assert e['max_new'] == ruler.RERUN * NEW and e['n_gen'] == 3 and e['rerun'] and not e['capped']
 
 
-def test_an_answer_still_capped_at_four_times_is_scored_and_flagged_never_rerun_again(model, tmp_path):
+def test_an_answer_still_capped_at_four_times_is_scored_wrong_and_logged_never_rerun_again(model, tmp_path, capsys):
+    # Amendment 1's addendum: no further cap raise; the answer counts as wrong whatever it holds
     dec, calls = _fake_decode([99, 99, 99])
     rec = _item(model, tmp_path, ('E1',), stage='pilot', row={**ROW, 'index': 400}, decode=dec)
-    assert calls == [NEW, ruler.RERUN * NEW] and rec['arms']['E1']['capped'] and 'score' in rec['arms']['E1']
+    e = rec['arms']['E1']
+    assert calls == [NEW, ruler.RERUN * NEW] and e['capped'] and e['score'] == 0.0 and e['correct'] is False
+    assert 'still capped' in capsys.readouterr().out
 
 
 def test_the_smoke_writes_no_score_and_refuses_a_think_opening(model, tmp_path):

@@ -331,7 +331,7 @@ def test_resumable_stages_follow_the_stage_order():
                            'gen-long-118', 'gen-long-72', 'census-long', 'ablation-long-smoke', 'ablation-long',
                            'ablation-113-smoke', 'ablation-113', 'gen-long-118-ho', 'gen-long-72-ho', 'census-long-ho',
                            'ablation-121-smoke', 'ablation-121', 'ablation-131-smoke', 'ablation-131',
-                           'ablation-132-smoke', 'ablation-132')
+                           'ablation-132-smoke', 'ablation-132', 'ruler-137-smoke', 'ruler-137-pilot', 'ruler-137')
     assert list(B.RESUMABLE) == [s for s in STAGES if s in B.RESUMABLE]
 
 
