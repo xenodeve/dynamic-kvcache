@@ -715,8 +715,8 @@ per-arm split, so #113's 10 decodes a row (E1 + 9 arms) are bounded two ways:
 ## #121 the held-out run (LongBench v2's held-out half)
 
 Registered on #121 before any held-out row was read. The rules are #108's on the other half: CAP_LONG 25,000, the targets
-118K and 72K, the bins by T, the first 9 gated rows per bin in the census. It is the only registration that reads the long
-pool's held-out half.
+118K and 72K, the bins by T, the first 9 gated rows per bin in the census. It is the only registration that generates or censuses the long
+pool's held-out half (#147 later replays its census on the same 18 rows; see `## #147`).
 
 **The guard.**
 - `longctx gen` and `longctx census` read held-out only with `--half heldout --heldout-issue 121`. Without the issue they
@@ -1024,3 +1024,39 @@ python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-
 - The pilot takes about 30 min.
 - The main run takes about 116 min at N = 12 and `max_new` 64.
 - A larger `max_new` from the pilot raises the main run's time. The projection then stops it before any row runs.
+
+## #147: A16R's held-out confirmation (#121's 18 held-out rows)
+
+**The rule** is registered on #147 before any run. A16R (A16 with A20's 5-bit residual in place of the q8_0 refine) was
+adopted on #113's dev rows (#131's rule R), so it is confirmed on held-out rows as A16 was on #121.
+- Rows: #121's 18 held-out rows (`HELDOUT_ROWS_121`, the gate_ids of run-h1211c's held-out census), no other row.
+- Arms: E2, E3, E2S, A16 and A16R at ring C = 64, in one run, so A16 is re-measured under the same harness and build.
+- Confirmed when all three hold (`verdict_147`): median KL / E2 <= 1.5; median KL / A16 <= 1.10; A16 beats A16R on at
+  most 12 of 18 rows (#131's 10 of 15 at n = 18). Below 18 rows the readout is partial and the bars do not move.
+- Reported, not gated: KL / E3, KL / E2S, the top-1 flip, p99 KL, VRAM, mem_total with the refine store in RAM and on
+  NVMe, and I/O per token. The readout also states the dev-vs-held-out gap against #131's dev readout.
+- If it fails, A16 stays the design point.
+- **The fast cut** (`--fast-cut-147`): from 6 rows on, a median KL / A16 over 1.25 stops the run (exit 3, STOP written,
+  fail-closed). Pull, then root-cause.
+
+**The held-out guard.** `--heldout-issue 147` replays #121's held-out census under #121's half rule (held-out only, never
+dev rows), and `check_registration` holds the census's gate_ids to `HELDOUT_ROWS_121` and every id read to those 18, before
+any model loads. Generation and the census CLI still take #121's registration alone.
+
+**The stages** (pinned): `ablation-147-smoke` runs the prefill check, then E1 and the arms on the longest held-out row,
+printing each arm's `seconds=` and the peak. `ablation-147` runs the 18 rows, resumable, then the readout. The plan
+`plan-ablation-147.json` (A100 80 GB, `MIN_MIB` 70000, 185 min) restores #121's held-out packs: both generations (the
+token files) and the census. It is pinned: `pin` writes the commit into every stage's `EXPECT_COMMIT`. Its `_comment`
+holds the budget estimate from #131's per-arm seconds: about 93 min for the 18 rows.
+
+```sh
+uv run python colab/bundle.py pack --out C:/Strata-exp/dkv-p1a/bundle
+C=$(git rev-parse HEAD)
+uv run python colab/bundle.py pin --plan colab/plan-ablation-147.json --commit $C \
+  --write C:/Strata-exp/dkv-p1a/plan-ablation-147-pinned.json
+uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-ablation-147-pinned.json \
+  --pulled C:/Strata-exp/dkv-p1a/run-h18r1b C:/Strata-exp/dkv-p1a/run-h721a C:/Strata-exp/dkv-p1a/run-h1211c \
+  --local C:/Strata-exp/dkv-p1a/run-ablation-147-1 --write C:/Strata-exp/dkv-p1a/plan-run-ablation-147-1.json
+python D:/Github/mip-research/scripts/colab/session_driver.py C:/Strata-exp/dkv-p1a/plan-run-ablation-147-1.json \
+  --colab C:/Strata-exp/dkv-p1a/colab80/colab80.cmd
+```
