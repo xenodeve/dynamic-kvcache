@@ -1668,12 +1668,19 @@ def test_the_131_plan_runs_the_registered_arms_from_113s_census_pack(tmp_path):
     assert plan['uploads'] == _plan('plan-long-abl.json')['uploads']
 
 
+# The census rows' token files live in the generation packs (/content/dkv-out/gen-long-118/.../tok): a census-long restore
+# needs both, oldest first, as #113's command and the plan-l131r* / plan-l132r* runs (PR #148 review)
+GEN_PULLS = 'C:/Strata-exp/dkv-p1a/run-g1181b C:/Strata-exp/dkv-p1a/run-g721c'
+
+
 def test_the_readme_gives_the_131_run_commands():
     sec = (COLAB / 'README.md').read_text(encoding='utf-8')
     sec = sec[sec.index('## #131'):].replace(' \\\n  ', ' ')
     assert 'pin --plan colab/plan-long-131.json' in sec and 'EXPECT_COMMIT' in sec
     assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-131-pinned.json '
-            '--pulled C:/Strata-exp/dkv-p1a/run-t1131d') in sec
+            f'--pulled {GEN_PULLS} C:/Strata-exp/dkv-p1a/run-t1131d --local') in sec
+    assert (f'--pulled {GEN_PULLS} C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-131-1 '
+            '--local') in sec                                   # a cut session: the same packs, its own pull last
     assert 'verdict_131' in sec and 'seconds=' in sec
 
 
@@ -1714,7 +1721,9 @@ def test_the_readme_gives_the_132_run_commands():
     sec = sec[sec.index('## #132'):].replace(' \\\n  ', ' ')
     assert 'pin --plan colab/plan-long-132.json' in sec and 'EXPECT_COMMIT' in sec
     assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long-132-pinned.json '
-            '--pulled C:/Strata-exp/dkv-p1a/run-t1131d') in sec
+            f'--pulled {GEN_PULLS} C:/Strata-exp/dkv-p1a/run-t1131d --local') in sec
+    assert (f'--pulled {GEN_PULLS} C:/Strata-exp/dkv-p1a/run-t1131d C:/Strata-exp/dkv-p1a/run-long-132-1 '
+            '--local') in sec                                   # a cut session: the same packs, its own pull last
     assert 'verdict_132' in sec and 'seconds=' in sec and 'no published KVarN result' in sec
 
 
@@ -1784,9 +1793,12 @@ def test_the_146_plan_restores_113s_census_and_states_its_budget(tmp_path):
     assert 'run-t1131d' in plan['_comment'] and 'estimate' in plan['_comment']
     t113 = _pulled(tmp_path / 'run-t1131d', 'preflight.tar.gz', 'setup.tar.gz', 'census-long.tar.gz',
                    'ablation-113-smoke.tar.gz', 'ablation-113.tar.gz')
-    new = B.resume_plan(plan, [t113], tmp_path / 'run-diag-146-1')
+    g118 = _pulled(tmp_path / 'run-g1181b', 'gen-long-118.tar.gz')
+    g72 = _pulled(tmp_path / 'run-g721c', 'gen-long-72.tar.gz')
+    new = B.resume_plan(plan, [g118, g72, t113], tmp_path / 'run-diag-146-1')
     remote = {r for _, r in new['uploads'] if 'resume-' in r}
-    assert '/content/resume-census-long.tar.gz' in remote and not [r for r in remote if '146' in r]
+    assert {'/content/resume-gen-long-118.tar.gz', '/content/resume-gen-long-72.tar.gz',   # the token files
+            '/content/resume-census-long.tar.gz'} <= remote and not [r for r in remote if '146' in r]
     assert new['_comment'] == plan['_comment']
     assert plan['session'] == 'dkv-p1a-diag-146' and plan['local'].endswith('run-diag-146-1')
     assert plan['uploads'] == _plan('plan-long-abl.json')['uploads']
@@ -1802,7 +1814,7 @@ def test_the_readme_gives_the_146_run_commands():
     sec = sec[sec.index('## #146'):].replace(' \\\n  ', ' ')
     assert 'pin --plan colab/plan-diag-146.json' in sec and 'EXPECT_COMMIT' in sec
     assert ('resume-plan --plan C:/Strata-exp/dkv-p1a/plan-diag-146-pinned.json '
-            '--pulled C:/Strata-exp/dkv-p1a/run-t1131d') in sec
+            f'--pulled {GEN_PULLS} C:/Strata-exp/dkv-p1a/run-t1131d --local') in sec
     assert 'never held-out' in sec and 'seconds=' in sec
     # PR #148 review: what a truncated replay is and is not
     assert 'different context' in sec and 'one-shot' in sec and 'chunked' in sec and 'shortest first' in sec
