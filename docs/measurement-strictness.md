@@ -30,7 +30,7 @@ Each number carries its register: **measured**, **derived** (arithmetic on measu
 | L1 | Teacher forcing | each arm replays the **bf16 trace's own tokens**, so no error compounds through later steps | KL and perplexity in papers are teacher-forced too (StrataFlux scores PG-19 "with teacher forcing"), so this is lenient **only against task-accuracy results**, which decode freely | **Can understate the loss against task accuracy.** SparseRepairer (2611.38285) reports that most damage at hard steps comes from KV written during earlier approximate steps, which a teacher-forced replay does not see. It needs a free-running test (#133 and the engine). |
 | L2 | Speed | `T_STEP` 12.2 ms is **assumed** (ADR 0001); no DKV kernel is timed | measured tok/s | No speed claim can be made yet |
 | L3 | Weights | traces in **bf16** | the product target is NVFP4 W4A8 | Weight error is not in these numbers |
-| L5 | Numerics | the replay's attention runs in **fp32** on fake-quantised K/V (`phase1a/ablation.py` `mix`, `mv`) | real kernels accumulate in fp16/bf16 | Kernel rounding error is not in these numbers; L3 covers weights only |
+| L5 | Numerics | the replay's attention runs in **fp32** on fake-quantised K/V (`phase1a/ablation.py` `mix`, `mv`) | real kernels read fp16/bf16 inputs and round the softmax weights to half precision before P·V (accumulation is usually fp32) | Kernel rounding error is not in these numbers; L3 covers weights only |
 | L6 | Coverage | one model, one prompt source (LongBench v2 contexts), 15–18 rows per reading | several benchmarks and models | A coverage limit, not a level bias |
 | L4 | Design selection | A16 was chosen on dev rows that had already been seen; held-out was read once | – | One held-out reading only; the reserve rows stay unseen for confirmation |
 
@@ -38,7 +38,7 @@ Each number carries its register: **measured**, **derived** (arithmetic on measu
 
 Measured unless marked; the hypotheses are replaced by same-row measurements from #131 on:
 - **Quality:** median KL about 2.9× lower than the strong q4 (E3S, measured on the same held-out rows), likely more against plain q4_0 (hypothesis, until #131 runs E3), and **1.045–1.064× the KL of plain q8_0** (measured, dev and held-out).
-- **Memory:** KV in VRAM below plain q4_0, with total memory of about 0.25 of bf16 on the NVMe tier.
+- **Memory:** KV in VRAM below plain q4_0, with total memory of about 0.25 of bf16 on the NVMe tier (computed from bit widths, #121; no engine has measured it).
 - **Not yet known:** task accuracy, free-running drift, and speed.
 
 ---
@@ -77,7 +77,7 @@ Measured unless marked; the hypotheses are replaced by same-row measurements fro
 | L1 | Teacher forcing | ทุก arm replay **token ของ trace bf16** จึงไม่มี error สะสมไปยัง step ต่อๆ ไป | KL และ perplexity ใน paper ก็ teacher-forced เหมือนกัน (StrataFlux ให้คะแนน PG-19 "with teacher forcing") ข้อนี้จึงผ่อนกว่า**เฉพาะเมื่อเทียบกับผลแบบความแม่นของงาน** ซึ่ง decode เอง | **อาจทำให้ความเสียหายดูน้อยกว่าจริงเมื่อเทียบกับความแม่นของงาน** SparseRepairer (2611.38285) รายงานว่าความเสียหายส่วนใหญ่ที่ step ยากมาจาก KV ที่เขียนไว้ระหว่าง step ประมาณก่อนหน้า ซึ่ง replay แบบ teacher-forced มองไม่เห็น ต้องทดสอบแบบ decode เอง (#133 และ engine) |
 | L2 | ความเร็ว | `T_STEP` 12.2 ms เป็น **ค่าสมมุติ** (ADR 0001) ยังไม่ได้จับเวลา kernel ของ DKV | วัด tok/s จริง | ยังอ้างเรื่องความเร็วไม่ได้ |
 | L3 | Weight | trace เป็น **bf16** | เป้าของ product คือ NVFP4 W4A8 | ตัวเลขนี้ยังไม่รวม error ของ weight |
-| L5 | ความละเอียดตัวเลข | attention ใน replay คำนวณด้วย **fp32** บน K/V ที่จำลองการ quantize (`phase1a/ablation.py` `mix`, `mv`) | kernel จริงสะสมค่าใน fp16/bf16 | error จากการปัดเศษของ kernel ไม่อยู่ในตัวเลขนี้ ส่วน L3 ครอบแค่ weight |
+| L5 | ความละเอียดตัวเลข | attention ใน replay คำนวณด้วย **fp32** บน K/V ที่จำลองการ quantize (`phase1a/ablation.py` `mix`, `mv`) | kernel จริงรับ input เป็น fp16/bf16 และปัด softmax weight เป็น half ก่อนคูณ P·V (ส่วนการสะสมค่ามักเป็น fp32) | error จากการปัดเศษของ kernel ไม่อยู่ในตัวเลขนี้ ส่วน L3 ครอบแค่ weight |
 | L6 | ความกว้างของการทดสอบ | โมเดลเดียว prompt แหล่งเดียว (context จาก LongBench v2) 15–18 แถวต่อรอบ | หลาย benchmark และหลายโมเดล | เป็นข้อจำกัดด้าน coverage ไม่ได้ทำให้ระดับตัวเลขเอียง |
 | L4 | การเลือก design | A16 ถูกเลือกบน dev rows ที่เคยดูแล้ว และอ่าน held-out ครั้งเดียว | – | มีผล held-out เพียงรอบเดียว แถวสำรองยังไม่ถูกแตะ เก็บไว้ยืนยัน |
 
@@ -85,5 +85,5 @@ Measured unless marked; the hypotheses are replaced by same-row measurements fro
 
 ตัวเลขต่อไปนี้วัดจริง ยกเว้นที่ระบุไว้ ส่วนที่เป็นสมมุติฐานจะแทนด้วยผลวัดบนแถวเดียวกันตั้งแต่ #131:
 - **คุณภาพ:** median KL ต่ำกว่า q4 แบบแข็ง (E3S) ราว 2.9 เท่า (วัดจริงบน held-out แถวเดียวกัน) เทียบกับ q4_0 ล้วนน่าจะห่างกว่านี้ (สมมุติฐาน รอ #131 รัน E3) และ **KL เป็น 1.045–1.064 เท่าของ q8_0 ล้วน** (วัดจริง บน dev และ held-out)
-- **memory:** KV ใน VRAM ต่ำกว่า q4_0 ล้วน และ memory รวมราว 0.25 ของ bf16 บน NVMe tier
+- **memory:** KV ใน VRAM ต่ำกว่า q4_0 ล้วน และ memory รวมราว 0.25 ของ bf16 บน NVMe tier (คำนวณจาก bit width, #121 ยังไม่มี engine วัดจริง)
 - **ยังไม่รู้:** ความแม่นของงาน, drift เมื่อ decode เอง และความเร็ว
