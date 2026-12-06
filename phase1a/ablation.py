@@ -220,6 +220,10 @@ SECONDARY_NOTE = 'chosen on dev rows already seen'
 NEW_131 = ('A16L', 'A16R', 'A16LR')
 ARMS_131 = ('E2S', 'E3S', 'A16', 'A16L', 'A16R', 'A16LR')
 RING_C_131 = dict(A16=64, A16L=64, A16R=64, A16LR=64)
+# #135: the plain dense E2 (q8_0) and E3 (q4_0, the sink and the tail too) on the same rows, for the standard-convention
+# ratios A16 / E2 and A16 / E3; reported beside verdict_131, never in it
+PLAN_ARMS_131 = ('E2', 'E3') + ARMS_131
+UNIT_ARMS_131 = ('A16', 'A16L', 'A16R', 'A16LR')
 LOSSES_131 = 10
 ROWS_131 = 15
 DEV_ROWS_131 = ('66f2a414821e116aacb2a3af', '66fa190bbb02136c067c5d32', '66ec5e39821e116aacb1cee1', '66f2d224821e116aacb2bb8a',
@@ -823,7 +827,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share, churn, sels, lates, s2s, units = {}, True, None, {}, {}, {}, {}, {}
+    kl, partition, share, churn, sels, lates, s2s, units, flips = {}, True, None, {}, {}, {}, {}, {}, {}
     for name in names:
         arm, attention = _arm(name)
         if not log_133 and attention is AblationAttention:
@@ -839,7 +843,8 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             partition = False
             break
         finite[name], n_steps[name] = bool(torch.isfinite(r.logits).all()), r.logits.shape[0]
-        kl[name], _, s2 = _kl_flip_s2(lp1, r.logits)
+        kl[name], flip, s2 = _kl_flip_s2(lp1, r.logits)
+        flips[name] = float(flip.float().mean())          # #135: the top-1 flip rate, reported only
         if log_133:                               # #133 Step 1: S2 per step, every arm; S1 and the ranks, every unit arm
             s2s[name] = s2.numpy().astype(np.float32)
             if hasattr(r, 's1'):
@@ -875,6 +880,7 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                    mem_total_nvme={n: float(mem_total_nvme(n, we, m[n], **kw, c=rc.get(n))) for n in names},
                    vram_frac_ring={n: float(vram_frac_ring(n, we, m[n], **kw, c=c)) for n, c in rc.items()},
                    ring_c=rc, **({'late': late} if late else {}),
+                   flip_rate={n: flips.get(n, math.nan) for n in names},
                    invariants=dict(finite=all(finite.values()), kl_nonneg=bool((kl >= -1e-6).all()),
                                    steps=len(n_steps) == len(names) + 1 and all(n == steps for n in n_steps.values()),
                                    partition=partition))
@@ -1165,6 +1171,8 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
             untrusted = {a for a in ran if a != 'E3S' and _within(_median(kl(a)), e3s)}
     if rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_131):   # #131, before #121's E2S
         rep['verdict_131'] = verdict_131(rows, ring or {}, io or {})
+        rep['standard_135'] = {a: {f'ratio_{c.lower()}_median': _ratio_med(rows, a, c) for c in ('E2', 'E3')}
+                               for a in UNIT_ARMS_131}        # #135: reported, never gated (None: E2 / E3 not run)
     elif rep['pool'] == longctx.POOL and any(r.get('half') == 'heldout' or 'E2S' in r['kl_mean'] for r in rows):   # #121
         rep['verdict_121'] = verdict_121(rows, ring or {}, io or {})
     elif rep['pool'] == longctx.POOL and any(a in r['kl_mean'] for r in rows for a in NEW_113):   # #113's own reading
@@ -1175,6 +1183,9 @@ def build_report(rows, cache, warm=None, ring=None, io=None):
         rep['verdict_108'] = verdict_108(rows, cache, warm, untrusted)    # in place of #103's and #105's verdict
     else:
         rep['verdict'] = verdict(rows, ran, cache, untrusted)
+    if all('flip_rate' in r for r in rows):        # #135: every arm's top-1 flip rate per question, reported only
+        rep['flip_rate'] = {a: dict(per_question={r['id']: r['flip_rate'][a] for r in rows},
+                                    median=_median([r['flip_rate'][a] for r in rows])) for a in ran}
     cands = [a for a in CANDIDATES if a in ran and 'E3S' in ran]
     if cands:
         rep['early_cut_105'] = {a: dict(wins=out[a]['sign_e3s']['wins'], losses=out[a]['sign_e3s']['losses'],
@@ -1507,6 +1518,10 @@ def verdict_131(rows, ring, io=None):
         table[a] = t
     out['table'] = table
     return out
+
+
+def _fmt(x):
+    return '-' if x is None else f'{x:.3f}'
 
 
 def _lines_131(v):
@@ -1997,7 +2012,11 @@ def table(rep):
                      f'{NOISE_FLOOR}, the sign test vs E3S of an arm whose median KL is within {NOISE_WITHIN:g}x of E3S\'s '
                      f'(1/{NOISE_WITHIN:g} to {NOISE_WITHIN:g} times, inclusive) is not trusted and counts as not met')
     if 'verdict_131' in rep:
-        return '\n'.join(_lines_131(rep['verdict_131']) + ['', 'the general per-arm tables (context, not #131 gates):'] + lines)
+        std = [f"#135 (reported, not a #131 gate): {a} median KL / E2 {_fmt(v['ratio_e2_median'])}, KL / E3 "
+               f"{_fmt(v['ratio_e3_median'])}" for a, v in rep['standard_135'].items()]
+        std += [f"#135 top-1 flip rate, median over rows: {a} {v['median']:.4f}" for a, v in rep.get('flip_rate', {}).items()]
+        return '\n'.join(_lines_131(rep['verdict_131']) + std + ['', 'the general per-arm tables (context, not #131 gates):']
+                         + lines)
     if 'verdict_108' in rep:                            # #108's rows: its verdict in place of #103's and #105's
         return '\n'.join(lines + _lines_108(rep['verdict_108']))
     if 'verdict_113' in rep:

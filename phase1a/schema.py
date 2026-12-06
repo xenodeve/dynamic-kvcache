@@ -129,7 +129,8 @@ def validate_ablation(rec):
     rc = {'ring_c': (dict,)} if isinstance(rec, dict) and 'ring_c' in rec else {}   # #121; a #113 row has none (RING_C)
     hf = {'half': (str,)} if isinstance(rec, dict) and 'half' in rec else {}        # #121; a row before it has none (dev)
     lt = {'late': (dict,)} if isinstance(rec, dict) and 'late' in rec else {}       # #131; required with a late arm
-    _check(rec, {**ABLATION, **churn, **rc, **hf, **lt}, 'ablation summary')
+    fr = {'flip_rate': (dict,)} if isinstance(rec, dict) and 'flip_rate' in rec else {}   # #135; a row before has none
+    _check(rec, {**ABLATION, **churn, **rc, **hf, **lt, **fr}, 'ablation summary')
     if hf and rec['half'] not in ('dev', 'heldout'):
         raise ValueError(f"ablation summary: half {rec['half']!r} is not 'dev' or 'heldout'")
     arms = set(rec['kl_mean'])
@@ -163,6 +164,8 @@ def validate_ablation(rec):
                 for e in got.values()):
             raise ValueError(f'ablation summary: late is not {{arm: {{{", ".join(LATE_KEYS)}}}}} for the late arms '
                              f'{sorted(late)}')
+    if fr and (set(rec['flip_rate']) != arms or not all(isinstance(v, float) for v in rec['flip_rate'].values())):
+        raise ValueError(f'ablation summary: flip_rate is not {{arm: float}} for every arm that ran ({sorted(arms)})')
     inv = rec['invariants']
     if set(inv) != set(ABLATION_INVARIANTS) or not all(isinstance(v, bool) for v in inv.values()):
         raise ValueError(f'ablation summary: invariants {inv} are not booleans for {ABLATION_INVARIANTS}')

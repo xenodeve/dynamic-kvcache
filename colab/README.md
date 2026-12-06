@@ -859,7 +859,10 @@ and the refine lowers their logits; the test case halves them, and the error is 
 non-refined rows masked, is exact there.
 
 **The plan** (`plan-long-131.json`, one A100 session): preflight, setup, census-long (restored), `ablation-131-smoke`,
-`ablation-131`. `ARMS=E2S,E3S,A16,A16L,A16R,A16LR`.
+`ablation-131`. `ARMS=E2,E3,E2S,E3S,A16,A16L,A16R,A16LR`.
+- #135: E2 (q8_0) and E3 (q4_0, the sink and the tail too) are the plain dense arms, for the same-row ratios A16 / E2 and
+  A16 / E3 (`standard_135` in report.json). Each arm's top-1 flip rate per question is in `flip_rate`. Both are
+  reported only, and `verdict_131` does not read them.
 - Both #131 stages carry `EXPECT_COMMIT`, empty in the repo, and refuse an unpinned plan (`expect_commit`).
 - Pin the plan to the commit you pack. A squash merge changes the SHA, so pin the HEAD of the checkout that was packed.
 
@@ -879,8 +882,8 @@ uv run python colab/bundle.py resume-plan --plan C:/Strata-exp/dkv-p1a/plan-long
   --local C:/Strata-exp/dkv-p1a/run-long-131-2 --write C:/Strata-exp/dkv-p1a/plan-run-long-131-2.json
 ```
 
-**A100 estimate** (#113's run-t1131d, measured per row: prefill 27 s, E1 31 s, A16 81 s, A12 66 s):
-- 6 arms at about A16's 81 s, plus the prefill and E1, is about 545 s a row.
-- 15 rows take about 136 min, inside `ablation-131`'s 145-min budget.
+**A100 estimate** (#113's run-t1131d, measured per row: prefill 27 s, E1 31 s, E2 37 s, A16 81 s, A12 66 s):
+- 6 arms at about A16's 81 s, plus E2 and E3 at about 30-37 s each, the prefill and E1: about 610 s a row.
+- 15 rows take about 150 min. `ablation-131` has 155 min; setup has 50, since run-t1131d's took about 7.
 - The smoke prints each arm's `seconds=`; read it before the run.
 - A cut is a resume by row.

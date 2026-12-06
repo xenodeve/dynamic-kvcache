@@ -126,7 +126,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2S,E3S,A16,A16L,A16R,A16LR",
+    "ARMS": "E2,E3,E2S,E3S,A16,A16L,A16R,A16LR",
     "EXPECT_COMMIT": ""
    }
   },
@@ -134,7 +134,7 @@
    "name": "setup",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh setup",
    "out": "/content/dkv-out/setup",
-   "budget_min": 60,
+   "budget_min": 50,
    "env": {
     "CARD": "A100",
     "BATCH": "6",
@@ -142,7 +142,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2S,E3S,A16,A16L,A16R,A16LR",
+    "ARMS": "E2,E3,E2S,E3S,A16,A16L,A16R,A16LR",
     "EXPECT_COMMIT": ""
    },
    "setup": true
@@ -159,7 +159,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2S,E3S,A16,A16L,A16R,A16LR",
+    "ARMS": "E2,E3,E2S,E3S,A16,A16L,A16R,A16LR",
     "EXPECT_COMMIT": ""
    }
   },
@@ -175,7 +175,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2S,E3S,A16,A16L,A16R,A16LR",
+    "ARMS": "E2,E3,E2S,E3S,A16,A16L,A16R,A16LR",
     "EXPECT_COMMIT": ""
    }
   },
@@ -183,7 +183,7 @@
    "name": "ablation-131",
    "cmd": "tr -d '\\r' < /content/colab-vm.sh > /content/vm-lf.sh && bash /content/vm-lf.sh ablation-131",
    "out": "/content/dkv-out/ablation-131",
-   "budget_min": 145,
+   "budget_min": 155,
    "env": {
     "CARD": "A100",
     "BATCH": "6",
@@ -191,7 +191,7 @@
     "MIN_MIB": "70000",
     "FIT": "stage",
     "LONGBENCH": "1",
-    "ARMS": "E2S,E3S,A16,A16L,A16R,A16LR",
+    "ARMS": "E2,E3,E2S,E3S,A16,A16L,A16R,A16LR",
     "EXPECT_COMMIT": ""
    }
   }
