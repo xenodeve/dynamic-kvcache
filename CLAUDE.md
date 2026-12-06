@@ -9,9 +9,13 @@ tiers; the core chooses pages by Axis 1, and Axis 2 and the rest are candidates 
 yet.** **Phase -1A (offline trace replay) passed on held-out, 2026-12-06 (#121):**
 - The design is **A16**: a 3.5-bit shadow of every token in VRAM, per-head 16-token refine units from a q8_0 copy on
   NVMe, and a Delta-Page Ring Buffer at C = 64. It was chosen on dev rows already seen, then confirmed on held-out.
-- KL is 1.126× E2S (q8_0 with sink and tail bf16).
+- Median KL is **1.064× plain q8_0 (E2)**, the convention papers use, and 1.126× E2S (q8_0 with sink and tail bf16).
+  Lead with the common convention, then the stricter bar: `docs/measurement-strictness.md`.
 - `vram_frac` 0.244 and `mem_total` 0.25 are computed, not measured.
-- A20's residual format is proven only with A12's Page selection.
+- A20's residual format is proven only with A12's Page selection; A16 with it (A16R) runs in #131.
+- Phase 0 replay (#126, #127): A16's NVMe p95 is 9.54 ms per token with an 80-Page Hot RAM cache (`mem_total` 0.27),
+  against an assumed 12.2 ms step.
+- The closest prior art is StrataFlux (arXiv 2611.08363); #132 measures its configuration as the baseline to beat.
 
 The next stage is **Phase 0**: the engine, kernels, measured tokens/s and NVMe I/O. Every number before it is bf16 HF,
 not NVFP4.

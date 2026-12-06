@@ -24,7 +24,7 @@ by #48 (18 rows), #99 (6 rows), #105 (13 rows), #108 (18 rows) and #113 (15 rows
 |---|---|---|---|
 | E1 | Dense bf16, every token | Reference: every KL is against E1 | reference |
 | E1b | Dense bf16 again, its own decode in the same session | median KL 4.07e-08 vs E3S's 4.98e-04 (13 rows) [#105][c105] | noise floor, within-session only |
-| E2 | Dense q8_0, sink and tail quantised too | A12/E2 median 1.262 (15 rows, T 76–131K) [#113][c113] | comparator for the worth-it bar; **not a true floor** for the A-arms ([#113 addendum][c113-add]) |
+| E2 | Dense q8_0, sink and tail quantised too | A16/E2 **1.064**, A12/E2 1.338 (18 held-out rows) [#121][c121]; A16/E2 1.045, A12/E2 1.262 (15 dev rows, T 76–131K) [#113][c113] | comparator for the worth-it bar; **not a true floor** for the A-arms ([#113 addendum][c113-add]) |
 | E2S | E2 with sink and tail kept bf16 | E2S/E2 0.962; A12/E2S 1.384, A16/E2S 1.126 (18 held-out rows) [#121][c121] | the true q8 floor |
 | E3 | Dense q4_0, sink and tail quantised too | E3/E3S median 3.10, 0 / 13 wins (13 rows) [#105][c105] | comparator (the q4 line) |
 | E3S | E3 with sink and tail kept bf16 | The comparator from #101 on; E3/E3S 0.96–3.01 (2 rows) [#101][c101] | comparator |
@@ -50,7 +50,7 @@ by #48 (18 rows), #99 (6 rows), #105 (13 rows), #108 (18 rows) and #113 (15 rows
 | A13 | K3 / V4 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.51, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 | A14 | K4 / V3 shadow (4.0 bit), q8_0 refine | vs E3S ≈ 0.48, 13 / 0 (13 rows) [#105][c105] | kept as option: passed #105's rule, higher VRAM |
 | A15 | A12 ranking Pages by shadow attention weighted by the V3 per-token scale (Σ â·s_v) | vs A12 1.045, 5 / 10; vs E2 1.283 (15 rows) [#113][c113] | cut (#113) |
-| A16 | A12 selecting 1 KV head × 16 tokens (unit 8,704 B) instead of Pages | **vs A12 0.826, 15 / 0; vs E2 1.045** (15 rows) [#113][c113]; misses 5.60 > G1 at C = 48, 4.38 at C = 64 (computed after the fact) [#113 addendum][c113-add] | **the design** (#121 S1, held-out): 18 / 0 vs A12, KL/E2S **1.126**, misses 3.49 at C = 64, VRAM 0.2440, NVMe `mem_total` 0.2525; chosen on dev rows already seen |
+| A16 | A12 selecting 1 KV head × 16 tokens (unit 8,704 B) instead of Pages | **vs A12 0.826, 15 / 0; vs E2 1.045** (15 rows) [#113][c113]; misses 5.60 > G1 at C = 48, 4.38 at C = 64 (computed after the fact) [#113 addendum][c113-add] | **the design** (#121 S1, held-out): 18 / 0 vs A12, KL/E2 **1.064**, KL/E2S **1.126**, misses 3.49 at C = 64, VRAM 0.2440, NVMe `mem_total` 0.2525; chosen on dev rows already seen |
 | A17 | A12 with a V-only Hadamard rotation before the V3 quantiser | vs A12 0.989, 8 / 7; vs E2 1.224 (15 rows) [#113][c113] | cut (#113) |
 | A18 | A12 with the K3 per-channel scale clipped at 2.5σ | vs A12 1.083, 2 / 13; vs E2 1.363 (15 rows) [#113][c113] | cut (#113) |
 | A19 | A12 with M = 96 (3× the refine budget) | vs A12 0.801; vs E2 1.028; I/O 10.6 MB/token, 2.2× A12 (15 rows) [#113][c113] | diagnostic only |
@@ -264,20 +264,37 @@ once the outcome was clear; #105 stopped on its own registered rule (every candi
   - A20: 0.256 / 0.264.
 - **Not claimed:** latency, tokens/s, the NVMe stall, the prefetch hit rate, the SSD write cost, the NVFP4 W4A8 build. Every byte is computed. These are Phase 0 questions.
 
+### Phase 0 replay: NVMe reads and the RAM cache (#126, #127)
+
+These are **I/O measurements, not quality**. The replay reads A16's, A12's and A20's logged selections from a refine store on a WD_BLACK SN850X (drive C:), with MIP's llama-server running on the GPUs. The 12.2 ms step budget is ADR 0001's `T_STEP`, an assumption until the dense NVFP4 baseline measures the real step.
+
+- **#126, NVMe only** ([readout][c126], PR #128 `300e9d6`). Per-token NVMe time on held-out, p50 / p95 / p99 in ms, median of 3 repeats:
+
+| Arm | R = 0 | R = 80 | Cold step (R = 80), p50 |
+|---|---|---|---|
+| A16 | 13.71 / 45.2 / 61.1 | 4.69 / 28.2 / 44.6 | 40.3 |
+| A12 | 2.36 / 5.76 / 8.20 | 0.54 / 3.70 / 5.33 | 4.81 |
+| A20 | 2.08 / 5.20 / 7.16 | 0.48 / 2.97 / 4.57 | 4.01 |
+
+  The early warning did not trip: A16's p50 at R = 80 is 4.69 ms (dev 5.63) against 12.2 ms. Its p95 (28 ms) and cold step (40 ms) are above it, because A16 issues many small reads (12 KB units, 26–67 per layer-step).
+- **#127, Hot / Warm RAM cache** ([readout][c127], PR #130 `278f0e0`; rule from Amendment 2: unpaced, round-robin, 5 repeats). **The pick: 80 Hot Pages, coalesced reads, p95 9.54 ms per token (8.77–10.10), `mem_total` 0.2704.** The uncoalesced margin is thin (12.17 ms at 80). The predictive Warm tier (cross-layer prefetch) cut misses only about 13%, at precision 0.16 and recall 0.22; every cross run dropped 13–37% of its prefetches, so it was not measured, which is not a loss for it. The earlier 0.2704 pick made with post-hoc pacing, and a non-monotone rerun, are withdrawn.
+
 ## Not yet proven
 
 | Claim | State | Where |
 |---|---|---|
 | A12's KV VRAM is below q4 KV at 128K | Computed only: at C = 48, `vram_frac` ≤ 0.2394 at the decision-bin rows' own T (120–131K), below 0.28125 ([#108][c108]). No VRAM byte measured; at T 19–37K the computed value is 0.37, above q4, so the claim holds at long context only | #108 |
 | A12's Delta-Page Ring Buffer size C | C = 48, chosen by #108's rule 4 on long-context rows; a measured engine has no number | #108 |
-| A16 combined with A20's residual format | Not run: a new arm, needs its own registration | Phase 0 PRD |
-| A12's KL vs dense q8_0, and the worth-it bar | Dev rows only: 1.262 × E2, which is not a true floor; vs E2S (sink and tail bf16) not yet measured. Bar met on the NVMe tier only ([#113][c113]) | #113, #121 |
-| A12's NVMe read cost per token | Computed bytes only (4.85 MB/token at 4 KiB); no latency or throughput measured | Phase 0 |
+| A16 combined with A20's residual format | Not run yet: registered as A16R in #131, which is queued for Colab | #131 |
+| A16 against plain q4_0 (E3) on the same rows | Not measured: #121 read E3S, not E3. On dev E3/E3S is 3.10 ([#105][c105]), so the gap to plain q4_0 is likely larger than A16's 2.9× vs E3S (hypothesis) | #131 |
+| NVMe stall on a real engine | Replay-measured only (#126, #127, below). The 12.2 ms step budget is an assumption (ADR 0001 `T_STEP`) until the dense NVFP4 baseline measures it | Phase 0 |
 | Held-out beyond LongBench v2 | Only #121's 18 rows (T 64–131K); the OlympiadBench held-out half is unread | – |
-| Phase 0 (quality, needle and long reasoning on the engine, RFC §6) | Not started; no engine exists | `docs/master-plan.md` §6 |
+| Phase 0 (quality, needle and long reasoning on the engine, RFC §6) | No engine exists. Task accuracy with free-running decode is #137 | `docs/master-plan.md` §6, #137 |
 | Every RFC figure in `docs/master-plan.md` | A target or a premise, not a measurement | `docs/master-plan.md` |
 
 [c108]: https://github.com/xenodeve/dynamic-kvcache/issues/108#issuecomment-7427185959
+[c126]: https://github.com/xenodeve/dynamic-kvcache/issues/126#issuecomment-7444700837
+[c127]: https://github.com/xenodeve/dynamic-kvcache/issues/127#issuecomment-7447811473
 [c121]: https://github.com/xenodeve/dynamic-kvcache/issues/121#issuecomment-7442819134
 [c113]: https://github.com/xenodeve/dynamic-kvcache/issues/113#issuecomment-7435947542
 [c113-add]: https://github.com/xenodeve/dynamic-kvcache/issues/113#issuecomment-7435991112
