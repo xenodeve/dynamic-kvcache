@@ -474,6 +474,33 @@ def test_the_readout_leads_with_accuracy_against_e2_and_e3_and_states_the_deviat
     assert v['table']['65536/vt']['A16']['n'] == 12
 
 
+def test_the_verdict_reads_only_main_rows_below_n():
+    # PR #144 review: items left by an earlier run at a larger N are not read
+    base = _v(main=_main(12, lambda i: ALL))
+    stale = _main(14, lambda i: {**ALL, 'A16': False})
+    v = _v(main=[r for r in stale if r['index'] < 12] + [r for r in stale if r['index'] >= 12])
+    assert v['n_main'] == 96 == base['n_main'] and not v['partial']
+    assert v['h1']['loss'] == sum(1 for r in stale if r['index'] < 12) and v['outcome'] == 'fail'
+    assert _v(main=_main(12, lambda i: ALL) + [r for r in stale if r['index'] >= 12])['outcome'] == 'pass'
+
+
+def test_the_readout_says_e1s_longest_answer_counts_dropped_tasks_rows_too():
+    text = '\n'.join(ruler.lines_137(_v(main=_main(12, lambda i: ALL))))
+    assert "E1's longest pilot answer" in text and 'dropped tasks' in text
+
+
+def test_the_main_run_refuses_a_missing_smoke_or_pilot_with_a_clear_message(tmp_path):
+    (tmp_path / 'p').mkdir()
+    (tmp_path / 's').mkdir()
+    with pytest.raises(SystemExit, match='smoke.json'):
+        ruler.read_inputs(tmp_path / 's', tmp_path / 'p')
+    (tmp_path / 's' / 'smoke.json').write_text('{}')
+    with pytest.raises(SystemExit, match='pilot.json'):
+        ruler.read_inputs(tmp_path / 's', tmp_path / 'p')
+    (tmp_path / 'p' / 'pilot.json').write_text('{"kept": []}')
+    assert ruler.read_inputs(tmp_path / 's', tmp_path / 'p') == ({}, {'kept': []})
+
+
 def test_the_e1_e2_comparison_and_the_discordance_table_are_reported_not_gated():
     v = _v(main=_main(12, lambda i: {**ALL, 'E1': i != 3}))
     assert v['e1_vs_e2'] == dict(e1_only=0, e2_only=1) and len(v['discordant']) == 1

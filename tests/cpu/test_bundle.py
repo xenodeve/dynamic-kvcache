@@ -76,7 +76,8 @@ NEEDS = {'setup': {'preflight'}, 'smoke': {'setup'}, 'budget': {'smoke'}, 'gen-d
          'ablation-121-smoke': {'setup', 'census-long-ho'}, 'ablation-121': {'ablation-121-smoke'},
          'ablation-131-smoke': {'setup', 'census-long'}, 'ablation-131': {'ablation-131-smoke'},
          'ablation-132-smoke': {'setup', 'census-long'}, 'ablation-132': {'ablation-132-smoke'},
-         'ruler-137-smoke': {'setup'}, 'ruler-137-pilot': {'ruler-137-smoke'}, 'ruler-137': {'setup', 'ruler-137-pilot'}}
+         'ruler-137-smoke': {'setup'}, 'ruler-137-pilot': {'ruler-137-smoke'},
+         'ruler-137': {'setup', 'ruler-137-smoke', 'ruler-137-pilot'}}
 
 
 def _git(cwd, *args):
@@ -1715,8 +1716,14 @@ def test_the_readme_gives_the_132_run_commands():
 def test_the_ruler_plans_fit_one_session_on_an_a100_80(name):
     plan = _plan(name)
     assert plan['gpu'] == 'A100' and plan['max_minutes'] <= 240
-    assert sum(s['budget_min'] for s in plan['stages']) <= 240
+    assert sum(s['budget_min'] for s in plan['stages']) <= plan['max_minutes'] - 10   # PR #144 review: a 10 min margin
     assert all(s['env']['MIN_MIB'] == '70000' for s in plan['stages'])     # an A100 40 GB is refused at preflight
+
+
+def test_the_main_runs_projection_budget_sits_inside_its_stage():
+    stage = next(s for s in _plan('plan-ruler-137.json')['stages'] if s['name'] == 'ruler-137')
+    m = _joined('ruler-137')
+    assert '--budget-min 180' in m and stage['budget_min'] == 195          # the report and the pulls take the rest
 
 
 def test_setup_fetches_the_pinned_ruler_sets_only_when_the_plan_asks():
