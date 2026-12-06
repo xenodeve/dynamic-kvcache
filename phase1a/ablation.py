@@ -570,9 +570,12 @@ def attend(q, ke, ve, scale, kc=None, vc=None, bias=None):
 
 class AblationAttention(arms.ArmAttention):
     """A1, A2, A4, A5, E3S, A6, A6b behind the seam; the parent's precompute, `_kv` and dense path are reused unchanged."""
+    LOG_133 = True                               # #133 Step 1: a unit arm's S1 and top 2x-budget units (read only)
 
     def __init__(self, arm, pre, inv, **kw):
         super().__init__(arm, pre, inv, **kw)
+        if self.LOG_133 and getattr(arm, 'unit', None) and arm.per_head:
+            self.res.s1, self.res.rank_mass, self.res.rank_ids = {}, {}, {}
         self.k_pre, self.v_pre, self.sums, self.sh, self.ref, self.sv = pre.k_pre, pre.v, {}, {}, {}, {}
         if arm.refine == 'res5':                 # #113 A20: the shadow + its 5-bit residual, once, at the window start
             b_k, b_v = KIVI[arm.shadow]
@@ -652,10 +655,27 @@ class AblationAttention(arms.ArmAttention):
             lt = late.repeat_interleave(U, 1)[..., None]                     # [n_kv, units·U, 1], aligned with rows
             rk, rv = torch.where(lt, mix.gather(1, idx), rk), torch.where(lt, mv.gather(1, idx), rv)
         out, wf = arms._dense(q, mix.scatter(1, idx, rk), mv.scatter(1, idx, rv), scaling)
+        if hasattr(self.res, 's1'):              # #133: read from w and wf only; nothing above depends on it
+            self._log_133(layer, w, wf, tok, rows, U, n_kv, None if late is None else lt)
         if late is not None:                     # the attended (final) weights on the late rows, per query head
             on = wf.gather(2, rows[:, None, :].expand(-1, wf.shape[1], -1)) * lt[:, None, :, 0]
             self.res.late_mass.setdefault(layer, []).append(on.sum(-1).flatten().tolist())
         return out
+
+    def _log_133(self, layer, w, wf, tok, rows, U, n_kv, lt):
+        """#133 Step 1. S1 [n_q]: the final pass's mass on the eligible tokens not refined (a late unit's rows count as not
+        refined). The ranks: each KV head's top 2·(M / n_kv) units by the selection mass (unit_select's, w summed over the
+        head's query group), descending, ties to the lower unit (pages.top_m's order); masses and absolute unit ids
+        (token // U). Kept on the device, to the host once in unit_logs."""
+        grp = wf.shape[1]
+        refined = wf.gather(2, rows[:, None, :].expand(-1, grp, -1))
+        if lt is not None:
+            refined = refined * ~lt[:, None, :, 0]
+        self.res.s1.setdefault(layer, []).append((wf[..., tok].sum(-1) - refined.sum(-1)).flatten())
+        gm = w[:, tok].reshape(w.shape[0], -1, U).sum(-1).reshape(n_kv, -1, tok.numel() // U).sum(1)
+        order = torch.sort(gm, dim=-1, descending=True, stable=True).indices[:, :2 * (self.M // n_kv)]
+        self.res.rank_mass.setdefault(layer, []).append(gm.gather(1, order))
+        self.res.rank_ids.setdefault(layer, []).append(tok[order * U] // U)
 
     def _late(self, layer, kmat, keys, U):
         """#131: [n_kv, units] bool, each selected unit (kmat: its key unit·n_kv + head, per head in `start`'s order) not in the
@@ -740,6 +760,26 @@ def late_arrays(res):
             np.array([res.late_mass[ly] for ly in lys], dtype=np.float64).transpose(1, 0, 2))
 
 
+class _NoLog133(AblationAttention):
+    """#133: the same attention with Step 1's logging off (the test that it changes no KL)."""
+    LOG_133 = False
+
+
+def unit_logs(res):
+    """#133 Step 1: (S1 float32 [steps, layers, n_q], rank masses float16 and rank unit ids int16 [steps, layers, n_kv, 2k])
+    from a unit arm's decode Result, layers in order."""
+    lys = sorted(res.s1)
+
+    def st(d, dtype):
+        return torch.stack([torch.stack(d[ly]) for ly in lys], 1).cpu().numpy().astype(dtype)
+    return st(res.s1, np.float32), st(res.rank_mass, np.float16), st(res.rank_ids, np.int16)
+
+
+def rank_log_bytes(*, steps, layers, n_kv, k):
+    """#133: the rank log's bytes for one unit arm and row before compression: a float16 mass and an int16 id a unit."""
+    return steps * layers * n_kv * k * (2 + 2)
+
+
 def late_summary(late, mass, kl):
     """#131: one question's late columns: steps with a late unit in any layer, late units per layer-step, the mean KL on those
     steps (NaN with none) and on every step, the median and p99 of the late mass over every (step, layer, query head) cell;
@@ -762,7 +802,8 @@ def a3_share(selected, t0, P, sink, w_recent):
     return sum(shares) / len(shares)
 
 
-def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None):
+def run_question(model, tokens, row, *, w_recent, card, commit, build, small=None, names=ORDER, ring_c=None,
+                 log_133=True):
     """Returns (ablation summary, arrays) for the arms `names` (after E1, the reference). `small` overrides P / sink / M / steps /
     w_recent for the CPU tests only. a3_M is always recorded; a3_share only when A3 ran (else None). #121: `ring_c` {arm: C}
     sets a ring arm's C (default RING_C); each ring arm's C is recorded (`ring_c`) and its ring columns read it."""
@@ -782,9 +823,11 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
     lp1 = torch.log_softmax(e1.logits, -1)
     finite, n_steps = {'E1': bool(torch.isfinite(e1.logits).all())}, {'E1': e1.logits.shape[0]}
     del e1
-    kl, partition, share, churn, sels, lates = {}, True, None, {}, {}, {}
+    kl, partition, share, churn, sels, lates, s2s, units = {}, True, None, {}, {}, {}, {}, {}
     for name in names:
         arm, attention = _arm(name)
+        if not log_133 and attention is AblationAttention:
+            attention = _NoLog133
         if getattr(arm, 'late', False):           # #131: the late arm's ring at the run's C
             arm = replace(arm, ring=rc[name])
         try:
@@ -796,7 +839,11 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
             partition = False
             break
         finite[name], n_steps[name] = bool(torch.isfinite(r.logits).all()), r.logits.shape[0]
-        kl[name] = _kl_flip_s2(lp1, r.logits)[0]
+        kl[name], _, s2 = _kl_flip_s2(lp1, r.logits)
+        if log_133:                               # #133 Step 1: S2 per step, every arm; S1 and the ranks, every unit arm
+            s2s[name] = s2.numpy().astype(np.float32)
+            if hasattr(r, 's1'):
+                units[name] = unit_logs(r)
         if name == 'A3':
             share = a3_share(r.selected, ws, kw['P'], kw['sink'], kw['w_recent'])
         if name in schema.CHURN_ARMS:
@@ -836,7 +883,9 @@ def run_question(model, tokens, row, *, w_recent, card, commit, build, small=Non
                            strict=True))
     arr = dict(kl=kl.numpy(), arms=np.array(names), token_ids=tokens[ws:we].cpu().numpy(),
                **{f'misses_{n}': mis for n, mis in churn.items()}, **{f'sel_{n}': sel for n, sel in sels.items()},
-               **{f'late_{n}': u for n, (u, _) in lates.items()}, **{f'late_mass_{n}': w for n, (_, w) in lates.items()})
+               **{f'late_{n}': u for n, (u, _) in lates.items()}, **{f'late_mass_{n}': w for n, (_, w) in lates.items()},
+               **{f's2_{n}': s for n, s in s2s.items()}, **{f's1_{n}': u[0] for n, u in units.items()},
+               **{f'rank_mass_{n}': u[1] for n, u in units.items()}, **{f'rank_ids_{n}': u[2] for n, u in units.items()})
     return schema.validate_ablation(summary), arr
 
 
