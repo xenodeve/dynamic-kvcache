@@ -66,8 +66,8 @@ Nothing is dropped at any step, and **no SSD is required in Phase 1**: total VRA
 **RAM miss-fetch latency (local microbenchmark, `#132`):**
 - Measured on **RTX 5060 Ti** installed in a **chipset-routed PCIe 4.0 x4 slot (ASUS TUF GAMING B760M-PLUS WIFI, B760 PCH / DMI — not direct CPU x16; contiguous H2D ceiling `7.0 GB/s`)**, uniform random unit IDs at `T = 131,072`:
   - **`SFA16` zero-copy GPU gather (~486 unit misses, `1.99 MB/token`):** **`0.391 ms` (p50) / `0.473 ms` (p99)** (8 per-layer launches: `0.430 / 0.502 ms`) — ~3–4% of a 12.2 ms decode step even over a constrained PCH x4 link.
+- **Free-running task accuracy (`#137`, 96 RULER items at `65–68K` and `≈ 136K`, harness `f3aef4b`, A100):** **`SFA16` `100.0%` (`96/96`)** and **`A16` `100.0%` (`96/96`)** — `0` discordant items vs `E1`/`E2`/`E3` (`100.0%`, ceiling no-regression pass; `H1: loss = 0 <= 2`, `H2: net = 0 >= 0`).
 - **Not yet measured (next phases):**
-  - Free-running RULER task accuracy at 65–136K (`#137`, in progress);
   - Ultra-long context behavior at 256K+ (`#146`);
   - End-to-end `tok/s` in `Strata-xeno` (fused KVarN 3/3 + selection + zero-copy gather under live model compute);
   - Pure Transformer models (14B–32B+) and Phase 2 NVMe tiering for multi-slot / 512K+ overflow.
@@ -105,7 +105,7 @@ See the full ~80-method survey in [`docs/research/2026-12-06-prior-art-dynamic-p
    - เฉพาะ miss (~486 unit/token, `1.99 MB/token`) ถูกดึงจาก pinned RAM ด้วย zero-copy GPU gather kernel
 5. **Attend:** softmax เดียวบนทุก token (`bf16` sink/tail + 7-bit ที่เลือก + 3-bit ที่เหลือ)
 
-**ผลวัดจริง (`#147` held-out 18 แถว, `75–130K`):** `SFA16` ได้ **`KL/E2 = 1.016`** (ระดับ `q8_0`), **`KL/E3 = 0.126`** (แม่นกว่า `q4_0` ~8 เท่า, ชนะ 18/18 แถว), **`VRAM max = 24.56%`** (รวม metadata, ต่ำกว่า `q4_0` ทุกแถว), **`VRAM + RAM = 49.20%`** (ต่ำกว่า `q8_0`, ไม่ใช้ SSD)
+**ผลวัดจริง (`#147` held-out 18 แถว, `75–130K`):** `SFA16` ได้ **`KL/E2 = 1.016`** (ระดับ `q8_0`), **`KL/E3 = 0.126`** (แม่นกว่า `q4_0` ~8 เท่า, ชนะ 18/18 แถว), **`VRAM max = 24.56%`** (รวม metadata, ต่ำกว่า `q4_0` ทุกแถว), **`VRAM + RAM = 49.20%`** (ต่ำกว่า `q8_0`, ไม่ใช้ SSD) และ **`#137` RULER free-running (`65–136K`, 96 ข้อ):** `SFA16` และ `A16` ได้ **`100.0%` (`96/96`)** เท่า `E1`/`E2`/`E3` (`0` ข้อที่ตอบผิดเพิ่ม)
 
 **ผลวัดความเร็วการดึง miss (`#132`, เครื่องจริง):** วัดบน **RTX 5060 Ti ช่อง PCIe 4.0 x4 ผ่าน B760 Chipset (เมนบอร์ด ASUS TUF GAMING B760M-PLUS WIFI, เพดาน contiguous H2D `7.0 GB/s`)** แบบสุ่ม uniform random เต็ม 131K: **`SFA16` ใช้ `0.391 ms` (p50) / `0.473 ms` (p99)** หรือราว 3–4% ของ step 12.2 ms
 

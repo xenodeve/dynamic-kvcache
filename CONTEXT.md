@@ -6,75 +6,56 @@
 > **Canonical glossary = `UBIQUITOUS_LANGUAGE.md`** (root). The terms below are a local
 > quick-reference for this document; if they ever disagree, `UBIQUITOUS_LANGUAGE.md` wins.
 
-**Page**:
-A fixed block of 64 tokens of KV, stored and moved per layer across all KV heads (an
-**All-KV-Head Layer Page**). The unit DKV scores, moves between tiers, and recalls. Not authoritative for anything about MIP's own state.
-_Avoid_: block, chunk
+**Dynamic Precision Attention**:
+Every token is attended in one softmax (`softmax(QKᵀ/√d)·V`), but each token's K/V precision varies per query — a 3-bit KVarN shadow in VRAM for every token, nested `+4`-bit refined (7-bit effective) for the query's top units, and `bf16` for sink + recent tail. Neither full nor sparse attention (`docs/dynamic-precision-attention.md`).
+_Avoid_: sparse attention or selective attention (as a name for DKV), DPA
 
-**Demand Fetch**:
-The blocking transfer of a page that **Axis 1** selected only after the layer's query existed, capped
-at ≤ 8 pages / step / layer. Since RFC v2.4 it is one of two ways to serve such a miss: the other is **CPU Partial
-Attention**, and a measured cutoff decides between them. **Speculative Prefetch** is the part DKV can hide.
-_Avoid_: page fault, sync fetch
-
-### Example dialogue
-
-> **Dev A:** "We prefetch every page attention needs during the DeltaNet layers, right?"
-> **Dev B:** "Only the ones known before layer ℓ — Axis 2 pins and predictions. Pages Axis 1 finds from `Q_t^(ℓ)` itself are a Demand Fetch, blocking, under the cap."
+**Refine Unit (`SFA16`)**:
+16 consecutive tokens of one KV head (`4,096 B` for nested `+4`-bit K+V). Each decode step selects the top 128 units per KV head (`2,048` refined tokens/head); the **Delta-Page Ring Buffer** in VRAM holds `C = 64` page-equivalents (`1,024` units).
 
 ---
 
-## Architecture as proposed — 2026-12-03
+## Active Architecture (`SFA16`) — 2026-12-07
 
-**Status: proposal.** Source: `docs/master-plan.md`. No engine is built, and nothing below is measured on one. The offline trace replay of Phase -1A passed on held-out (#121, 2026-12-06): the A16 design, a 3.5-bit VRAM shadow with 16-token refine units read from a `q8_0` copy on NVMe, has median KL 1.064× plain `q8_0` at 0.244 of bf16 VRAM (computed). Results are in `docs/benchmarks.md`.
+**Status:** Phase -1A held-out confirmation (`#121`, `#132`, `#147`) and free-running RULER (`#137`, `96/96`) **passed** on `Qwen3.5-4B bf16` (`HF transformers`). No engine or CUDA kernel is built yet; local CUDA zero-copy gather microbenchmark (`#132`) is measured on RTX 5060 Ti (PCIe 4.0 x4 PCH). Next: **Phase 0 engine slice on `Strata-xeno`** (NVFP4 W4A8). Historical RFC v3.0 (pre-`SFA16` sparse/Foveated design) is preserved in `docs/master-plan.md`.
 
 ### Scope
 
-An inference-engine feature built around a **Model-Agnostic Adapter Contract** (Universal Core + 4 thin adapters auto-configured from GGUF/`config.json` + Zero-Setup uniform default; initial build target: `Strata-xeno` with Qwen3.5-4B NVFP4 on one GPU, ADR 0001), in the same layer as KV
-quantization, the attention kernel and the PCIe DMA ring. It does not read or write model hidden
-state and does not pass through MIP's token channel (on Hybrid models it invokes only the optional **Recurrent-State Checkpoint** hook at turn boundaries and rollback/fork points; No-op on Pure Transformers). MIP is a beneficiary: more concurrent slots and
-longer context per card.
+An inference-engine feature (initial build target: `Strata-xeno` with `Qwen3.5-4B` NVFP4 W4A8 on one consumer GPU, ADR 0001), in the same layer as KV quantization, the attention kernel, and the PCIe DMA / zero-copy gather path. It does not read or write model hidden state and does not pass through MIP's token channel (on Hybrid models it invokes only the optional **Recurrent-State Checkpoint** hook at rollback/fork points; No-op on Pure Transformers). Weight quantization is explicitly outside DKV's scope. MIP is a beneficiary: more concurrent slots and longer context per card.
 
-### Data flow
+### Active Data Flow (`SFA16`)
 
 ```
-prefill  ─► Chunked Dense Prefill ─► per finished Page (P = 64 default; Phase -1 sweeps P ∈ {16, 32, 64}):
-              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (Post-QK-Norm / Pre-RoPE, Per-Channel INT8 Scale) + scalar v_max → Tier 0 Key Summary
-              post-QK-Norm / pre-RoPE mean, rotated at mid-page (+ ln P outside softcap; Phase -1 Norm-Preserving / c_ℓ ablation) → Tier 0 Foveated Summary (K_mean, V_mean)
-              detect Mid-Context Massive-Key Sinks (||K_i|| > κ · median) → pin in Tier 0 alongside System Sink
-              Token-ID Direct N-gram Index (async CPU thread) → Tier 1 N-gram Inverted Index (+ Protected System Prompt Pin + Decaying Multi-Turn Goal Pin + Boundary Halo)
-              page beyond Protected System Prompt + Sink + Mid-Context Sinks + Recent → async flush to Tier 1 / Tier 2; Hybrid models save Recurrent-State Checkpoint S_{turn_gen_start}
-decode   ─► per step, per Full-Attention layer ℓ (MTP verify n_q > 1: Overlap-Aware Union Selection; CUDA-Graph-safe):
-              Speculative Prefetch (hidden in DeltaNet layers) from Signal B (Token-ID N-gram Pin) + Hit-Rate-Gated Promotion
-                (Signal A Proxy Query deferred to optional Phase 1.5; Signal C used for Phase 2 NVMe → RAM Pre-staging — see ERRATA DKV-03)
-              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 vs Key Summary + Floor-Clamped Value-Norm-Aware (+ γ ln max(v_max/v̄, v_floor)) ─► Fixed Top-M (Zero-Setup uniform default, or Auto-Profile Pyramid Per-Layer Budget + Dense-Layer Floor / Retrieval-Head Per-KV-Head Budget)
-              selected ∉ Delta-Page Ring Buffer (Tier 1 miss), by a measured cutoff:
-                CPU Partial Attention (matching GPU softcap / YaRN mscale) on missed Pages (batched across n_q for MTP), in parallel with GPU ─► (O, m, l)
-                  or Demand Fetch (≤ 8 pages); un-prestaged Tier 2 NVMe miss → Split Cold-Miss Policy
-              Online Softmax Merge of GPU and CPU parts (Strict Partition Invariant: Foveated Summary masked for ALL exact Pages)
-              KV-ECC Inline Check (v2.9, ~0 ns; v3.0 candidate): S1 ρ_coarse > τ_coarse OR S2 (Δ_logit < δ OR p_1 < τ_p1) ─► Fixed +M CPU Burst (≤ 2 hops) before emitting token (no correctness guarantee)
-                sustained ρ_coarse > τ_coarse (S_dense steps) ─► Auto I-Frame Async Background Sweep (v3.0 candidate) on CPU DDR5 → Dynamic Superblock Probes (K_sb, V_sb, b_sb) scored live with Q_t (Query-Drift Guard cos < τ_drift; disjoint untouched superblocks; GPU stall unmeasured; round-robin in Multi-Slot)
-              Hit-Rate-Gated Promotion: Page above θ_promote (or Signal B / MTP verify / KV-ECC hit) → async copy into its layer's slots
-              exact attention over Protected System Prompt + Sink + Mid-Context Sinks + Recent + selected Pages; coarse attention over Foveated Summary (+ ln P / c_ℓ outside softcap) or Dynamic Superblock (K_sb, V_sb, b_sb)
-turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh & Periodic Intra-Turn Scrubbing (every W_scrub tokens in long <think>, v2.8–v2.9; in v3.0 the intra-turn scrubbing is a candidate, the turn-boundary refresh is not): discard decode hidden states/KV for pos >= turn_gen_start (or last_scrub) → restore Hybrid Recurrent-State Checkpoint S (No-op on Pure Transformer) → Layer-0-to-L Chunked Dense Prefill from raw token_ids → overwrite Tier 1/2 with bit-exact Dense-Prefill KV
-rollback ─► Epoch-Stamped Rollback (O(1), v2.7/v2.9): set n_valid_pages, bump page_gen[p] on fork overwrite (lazy trim), trim Recent Window, restore Hybrid Recurrent-State Checkpoint S_{T'} (No-op on Pure Transformer)
-resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► reload Tier 0 summaries + Tier 1 index ─► pre-warm hot Pages into Delta-Page Ring Buffer
-              (optional opt-in: export Attention Hot-Page Map for external clients; never MIP's token channel)
+prefill  ─► Chunked Dense Prefill ─► per 128-token tile (post-QK-Norm / post-RoPE):
+              Hadamard rotation + dual-scaling variance normalization (KVarN)
+              3-bit base codes + fp16 scales  ─► Tier 0 (VRAM) resident shadow (all tokens)
+              4-bit nested refinement codes   ─► Tier 1 (Pinned Host RAM) refine store (4.0 bits/val, 0% SSD in Phase 1)
+              first 64 sink + recent tail     ─► Tier 0 (VRAM) in bf16 (tail 1,024 in replay; 128–256 in engine)
+decode   ─► per step, per Full-Attention layer ℓ:
+              1. Score:  Q_t^(ℓ) attends over all T tokens using Tier 0 bf16 sink/tail + 3-bit KVarN shadow
+              2. Select: top 128 units per KV head (16 tokens/unit) by attention mass
+              3. Refine: units in Tier 0 Delta-Page Ring Buffer (C = 64 = 1,024 units) served from VRAM;
+                         ring misses (~486 units/token, 1.99 MB/token) fetched in-step from Tier 1 pinned RAM
+                         via zero-copy GPU gather kernel (0.391 ms p50 / 0.473 ms p99 on PCIe 4.0 x4 PCH)
+              4. Attend: one dense softmax over all T tokens (bf16 sink/tail + 7-bit refined units + 3-bit rest)
+rollback ─► Epoch-Stamped Rollback (O(1)): trim valid token length, invalidate ring entries above T',
+              restore Hybrid Recurrent-State Checkpoint S_{T'} (No-op on Pure Transformer)
+phase 2  ─► Tier 2 NVMe (overflow / paused sessions / 512K+ / multi-slot): move 4-bit refine store to NVMe
+              behind RAM cache via high-QD Direct-I/O (io_uring / Windows IORING); CPU Partial Attention
+              available as PCIe fallback for 32B+ Pure Transformers if miss traffic saturates PCIe
 ```
 
-### Truth hierarchy
+### Truth Hierarchy (`SFA16`)
 
 ```
-Tier 2  NVMe        — durable full KV + Session Map Snapshot per session, under max_kv_ssd_gb
-Tier 1  Host RAM    — full KV of active sessions; the source Delta Pages are copied from
-Tier 0  VRAM        — Sink+Recent, Key Summaries, Delta-Page Ring Buffer copies of recalled Pages
+Tier 0  VRAM (24.56% of bf16)     — bf16 sink+tail, 3-bit KVarN shadow (+ fp16 scales), Delta-Page Ring Buffer (C=64)
+Tier 1  Host RAM (24.64% of bf16) — 4-bit nested refinement store (pinned, zero-copy readable by GPU); total 49.20%
+Tier 2  NVMe (0% in Phase 1)      — Phase 2 overflow / paused sessions / multi-slot capacity only
 ```
 
-### Constraints carried from mip-research (`README.md`)
+### Constraints Carried from `mip-research` (`README.md`)
 
-KV rollback to an earlier position is required by MIP (design added in RFC v2.7 as **Epoch-Stamped Rollback**, awaiting implementation); results on DKV need a
-parity gate or their own build label; gates use a paired sign test with a stop rule; every RFC
-constant needs a source fixed before data. Tracked in `docs/OPEN-WORK-LEDGER.md`.
+KV rollback to an earlier position is required by MIP (**Epoch-Stamped Rollback**, awaiting Phase 0 implementation); results on DKV need a parity gate or their own build label; gates use a paired sign test with a stop rule; every active constant has a pre-registered source. Tracked in `docs/OPEN-WORK-LEDGER.md`.
 <!-- lang:end -->
 
 <!-- lang:th -->
@@ -85,65 +66,54 @@ constant needs a source fixed before data. Tracked in `docs/OPEN-WORK-LEDGER.md`
 > **คลังคำศัพท์หลัก = `UBIQUITOUS_LANGUAGE.md`** (ที่ root) คำด้านล่างเป็นตัวอ้างอิงเร็วสำหรับเอกสารนี้
 > ถ้าขัดกันเมื่อไร ให้ยึด `UBIQUITOUS_LANGUAGE.md`
 
-**Page**:
-บล็อก KV ขนาดคงที่ 64 tokens เก็บและย้ายทีละชั้นครบทุก KV head (**All-KV-Head Layer Page**) เป็นหน่วยที่ DKV ให้คะแนน ย้ายระหว่างชั้นหน่วยความจำ และดึงกลับ ไม่ใช่แหล่งความจริงของสถานะใด ๆ ฝั่ง MIP
-_ไม่ควรใช้_: block, chunk
+**Dynamic Precision Attention**:
+ทุก token ถูก attend ใน softmax เดียว (`softmax(QKᵀ/√d)·V`) แต่ความแม่นของ K/V แต่ละ token เปลี่ยนตาม query ปัจจุบัน — shadow KVarN 3-bit ใน VRAM สำหรับทุก token, nested `+4` bit (รวม 7-bit) สำหรับ unit สำคัญที่ query เลือก และ `bf16` สำหรับ sink กับ tail ไม่ใช่ทั้ง full และ sparse attention (`docs/dynamic-precision-attention.md`)
+_ไม่ควรใช้_: sparse attention หรือ selective attention (เมื่อเรียก DKV), DPA
 
-**Demand Fetch**:
-การโอนแบบ block ของหน้าที่ **Axis 1** เพิ่งเลือกได้หลังจาก query ของชั้นนั้นเกิดขึ้นแล้ว จำกัดไม่เกิน 8 หน้า / step / ชั้น ตั้งแต่ RFC v2.4 เป็นหนึ่งในสองวิธีรับมือกับ miss แบบนี้ อีกวิธีคือ **CPU Partial Attention** และจุดตัดที่วัดได้เป็นตัวเลือก ส่วนที่ DKV ซ่อนได้คือ **Speculative Prefetch**
-_ไม่ควรใช้_: page fault, sync fetch
-
-### ตัวอย่างบทสนทนา
-
-> **Dev A:** "เรา prefetch ทุกหน้าที่ attention ต้องใช้ระหว่างชั้น DeltaNet ใช่ไหม"
-> **Dev B:** "เฉพาะหน้าที่รู้ก่อนถึงชั้น ℓ คือ pin จาก Axis 2 กับหน้าที่คาดไว้ ส่วนหน้าที่ Axis 1 เจอจาก `Q_t^(ℓ)` เองเป็น Demand Fetch แบบ block ภายใต้เพดาน"
+**Refine Unit (`SFA16`)**:
+16 token ติดกันของ KV head เดียว (`4,096 B` สำหรับ nested `+4` bit K+V) ทุก step เลือก 128 unit ต่อ KV head (`2,048` token/head) และ **Delta-Page Ring Buffer** ใน VRAM เก็บ `C = 64` page-equivalents (`1,024` unit)
 
 ---
 
-## สถาปัตยกรรมตามข้อเสนอ — 2026-12-03
+## สถาปัตยกรรมที่ใช้งานจริง (`SFA16`) — 2026-12-07
 
-**สถานะ: เป็นข้อเสนอ** ที่มา: `docs/master-plan.md` ยังไม่ได้สร้าง engine และยังไม่มีอะไรด้านล่างที่วัดบน engine การ replay trace แบบ offline ของ Phase -1A ผ่านบน held-out แล้ว (#121, 2026-12-06): ดีไซน์ A16 ซึ่งเก็บ shadow 3.5 bit ใน VRAM และอ่าน unit ละ 16 token จากสำเนา `q8_0` บน NVMe มี median KL เป็น 1.064 เท่าของ `q8_0` ล้วน ที่ VRAM 0.244 ของ bf16 (ค่าคำนวณ) ผลอยู่ใน `docs/benchmarks.md`
+**สถานะ:** การยืนยัน Phase -1A บนชุด held-out (`#121`, `#132`, `#147`) และ free-running RULER (`#137`, `96/96`) **ผ่านหมดแล้ว** บน `Qwen3.5-4B bf16` (`HF transformers`) ยังไม่ได้สร้าง engine หรือ CUDA kernel; วัด microbenchmark zero-copy gather (`#132`) บน RTX 5060 Ti (PCIe 4.0 x4 ผ่าน Chipset) แล้ว ขั้นต่อไปคือ **Phase 0 engine slice บน `Strata-xeno`** (NVFP4 W4A8) ส่วน RFC v3.0 เดิม (ยุค sparse/Foveated) เก็บไว้เป็นประวัติใน `docs/master-plan.md`
 
 ### ขอบเขต
 
-เป็นฟีเจอร์ของ inference engine ที่ออกแบบด้วย **Model-Agnostic Adapter Contract** (Universal Core + 4 Thin Adapters อ่านค่าอัตโนมัติจาก GGUF/`config.json` + Zero-Setup uniform default; เป้าหมายการสร้างแรกคือ `Strata-xeno` ด้วย Qwen3.5-4B NVFP4 บนการ์ดใบเดียวตาม ADR 0001) อยู่ชั้นเดียวกับ KV quantization, attention kernel และ PCIe DMA ring ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP (บนโมเดล Hybrid เรียกใช้เฉพาะ optional hook **Recurrent-State Checkpoint** ณ ขอบเทิร์นและจุด rollback/fork; No-op บน Pure Transformer) ฝั่ง MIP ได้ประโยชน์คือ slot พร้อมกันมากขึ้นและ context ยาวขึ้นต่อการ์ด
+ฟีเจอร์ระดับ inference engine (เป้าหมายแรก: `Strata-xeno` ด้วย `Qwen3.5-4B` NVFP4 W4A8 บนการ์ดจอเครื่องบ้านใบเดียว, ADR 0001) อยู่ชั้นเดียวกับ KV quantization, attention kernel และเส้นทาง PCIe DMA / zero-copy gather ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP (บนโมเดล Hybrid เรียกใช้เฉพาะ hook **Recurrent-State Checkpoint** ณ จุด rollback/fork; No-op บน Pure Transformer) การ quantize Weight อยู่นอกขอบเขตของ DKV โดย MIP เป็นผู้รับผลประโยชน์ด้าน slot และความยาว context
 
-### การไหลของข้อมูล
-
-```
-prefill  ─► Chunked Dense Prefill ─► ทุก Page ที่เสร็จ (P = 64 ค่าเริ่มต้น; Phase -1 sweep P ∈ {16, 32, 64}):
-              Hybrid RoPE-Invariant Bound + Exact Rotation Slack (หลัง QK-Norm / ก่อน RoPE, Per-Channel INT8 Scale) + สเกลาร์ v_max → Key Summary ใน Tier 0
-              ค่าเฉลี่ยหลัง QK-Norm / ก่อน RoPE หมุนที่กลางหน้า (+ ln P นอก softcap; แขน Phase -1 Norm-Preserving / c_ℓ) → Foveated Summary ใน Tier 0 (K_mean, V_mean)
-              ตรวจจับ Mid-Context Massive-Key Sinks (||K_i|| > κ · median) → pin ลง Tier 0 คู่กับ System Sink
-              Token-ID Direct N-gram Index (async CPU thread) → N-gram Inverted Index ใน Tier 1 (+ Protected System Prompt Pin + Decaying Multi-Turn Goal Pin + Boundary Halo)
-              หน้าที่พ้น Protected System Prompt + Sink + Mid-Context Sinks + Recent → flush แบบ async ลง Tier 1 / Tier 2; โมเดล Hybrid บันทึก Recurrent-State Checkpoint S_{turn_gen_start}
-decode   ─► ทุก step, ทุกชั้น Full Attention ℓ (MTP verify n_q > 1: Overlap-Aware Union Selection; รองรับ CUDA Graph):
-              Speculative Prefetch (ซ่อนในชั้น DeltaNet) จาก Signal B (Token-ID N-gram Pin) + Hit-Rate-Gated Promotion
-                (Signal A Proxy Query เลื่อนเป็น optional Phase 1.5; Signal C ใช้เฉพาะ Phase 2 NVMe → RAM Pre-staging — ดู ERRATA DKV-03)
-              Q_t^(ℓ) ─► atomic residency snapshot (Strict Partition Invariant) ─► Axis 1 เทียบ Key Summary + Floor-Clamped Value-Norm-Aware (+ γ ln max(v_max/v̄, v_floor)) ─► Fixed Top-M (Zero-Setup uniform default หรือ Auto-Profile Pyramid Per-Layer Budget + Dense-Layer Floor / Retrieval-Head Per-KV-Head Budget)
-              หน้าที่เลือกแต่ไม่อยู่ใน Delta-Page Ring Buffer (miss ใน Tier 1) ตามจุดตัดที่วัดได้:
-                CPU Partial Attention (สูตร softcap / YaRN mscale ตรง GPU) บนหน้าที่ miss (batched ข้าม n_q สำหรับ MTP) ขนานกับ GPU ─► (O, m, l)
-                  หรือ Demand Fetch (≤ 8 หน้า); miss ถึง Tier 2 NVMe ที่ไม่ได้ pre-stage → Split Cold-Miss Policy
-              Online Softmax Merge ส่วน GPU กับ CPU (Strict Partition Invariant: mask Foveated Summary ของทุกหน้าแบบ Exact)
-              KV-ECC Inline Check (v2.9, ~0 ns; ผู้สมัครใน v3.0): S1 ρ_coarse > τ_coarse หรือ S2 (Δ_logit < δ หรือ p_1 < τ_p1) ─► Fixed +M CPU Burst (≤ 2 hops) ก่อนปล่อย token (ไม่รับประกันว่าถูก)
-                หาก ρ_coarse > τ_coarse ต่อเนื่อง (S_dense steps) ─► Auto I-Frame Async Background Sweep (ผู้สมัครใน v3.0) บน CPU DDR5 → Dynamic Superblock Probes (K_sb, V_sb, b_sb) คำนวณ Softmax จริงด้วย live Q_t (Query-Drift Guard cos < τ_drift; partition ขาดบน untouched superblocks; GPU stall ยังไม่ได้วัด; round-robin ใน Multi-Slot)
-              Hit-Rate-Gated Promotion: หน้าที่เกิน θ_promote (หรือ Signal B / MTP verify / KV-ECC hit) → คัดลอกแบบ async เข้า slot ของชั้นนั้น
-              attention แบบ exact บน Protected System Prompt + Sink + Mid-Context Sinks + Recent + Pages ที่เลือก; attention แบบหยาบบน Foveated Summary (+ ln P / c_ℓ นอก softcap) หรือ Dynamic Superblock (K_sb, V_sb, b_sb)
-turn-end ─► KV-ECC Patrol Scrubbing / Turn-Boundary Clean KV Refresh & Periodic Intra-Turn Scrubbing (ทุก W_scrub tokens ใน <think> ยาว, v2.8–v2.9; ใน v3.0 การ scrub ภายในเทิร์นเป็นผู้สมัคร ส่วนการ refresh ตอนจบเทิร์นไม่ใช่): ทิ้ง decode hidden states/KV ของ pos >= turn_gen_start (หรือ last_scrub) → กู้คืน Hybrid Recurrent-State Checkpoint S (No-op บน Pure Transformer) → รัน Layer-0-to-L Chunked Dense Prefill ใหม่จาก raw token_ids → เขียนทับ Tier 1/2 ด้วย Exact Dense-Prefill KV
-rollback ─► Epoch-Stamped Rollback (O(1), v2.7/v2.9): ตั้ง n_valid_pages, เพิ่ม page_gen[p] เมื่อ fork เขียนทับ (lazy trim), ตัดความยาว Recent Window, กู้คืน Hybrid Recurrent-State Checkpoint S_{T'} (No-op บน Pure Transformer)
-resume   ─► Session Map Snapshot (Tier 2, v2.6) ─► โหลด summary กลับ Tier 0 + index กลับ Tier 1 ─► pre-warm หน้า hot เข้า Delta-Page Ring Buffer
-              (ตัวเลือก opt-in: export Attention Hot-Page Map ให้ client ภายนอก ไม่ผ่าน token channel ของ MIP)
-```
-
-### ลำดับความจริงของข้อมูล
+### การไหลของข้อมูล (`SFA16`)
 
 ```
-Tier 2  NVMe        — KV เต็มแบบถาวร + Session Map Snapshot ต่อ session ภายใต้ max_kv_ssd_gb
-Tier 1  Host RAM    — KV เต็มของ session ที่ใช้งานอยู่ เป็นต้นทางที่ Delta Pages ถูกคัดลอกไป
-Tier 0  VRAM        — Sink+Recent, Key Summary, สำเนาของ Pages ที่ดึงกลับมาใน Delta-Page Ring Buffer
+prefill  ─► Chunked Dense Prefill ─► ทุก tile 128 token (หลัง QK-Norm / หลัง RoPE):
+              Hadamard rotation + dual-scaling variance normalization (KVarN)
+              บิตฐาน 3-bit + fp16 scales      ─► Tier 0 (VRAM) shadow ของทุก token
+              บิตส่วนเติม nested 4-bit         ─► Tier 1 (Pinned Host RAM) refine store (4.0 bit/ค่า, SSD 0% ใน Phase 1)
+              64 sink แรก + tail ล่าสุด        ─► Tier 0 (VRAM) ใน bf16 (tail 1,024 ใน replay; 128–256 ใน engine)
+decode   ─► ทุก step, ทุกชั้น Full Attention ℓ:
+              1. Score:  Q_t^(ℓ) ให้คะแนนทั้ง T token จาก bf16 sink/tail + 3-bit KVarN shadow ใน Tier 0
+              2. Select: เลือก top 128 unit ต่อ KV head (16 token/unit) ตาม attention mass
+              3. Refine: unit ที่อยู่ใน Delta-Page Ring Buffer (C = 64 = 1,024 unit) ใช้จาก VRAM ทันที;
+                         miss (~486 unit/token, 1.99 MB/token) ดึงทันใน step เดียวจาก Tier 1 pinned RAM
+                         ด้วย zero-copy GPU gather kernel (0.391 ms p50 / 0.473 ms p99 บน PCIe 4.0 x4 PCH)
+              4. Attend: dense softmax เดียวบนทั้ง T token (bf16 sink/tail + 7-bit ที่เลือก + 3-bit ที่เหลือ)
+rollback ─► Epoch-Stamped Rollback (O(1)): ตัดความยาว token, ล้าง ring entry ที่เกิน T',
+              กู้คืน Hybrid Recurrent-State Checkpoint S_{T'} (No-op บน Pure Transformer)
+phase 2  ─► Tier 2 NVMe (overflow / paused session / 512K+ / multi-slot): ย้าย refine store 4-bit ลง NVMe
+              หลัง RAM cache ด้วย high-QD Direct-I/O (io_uring / Windows IORING); CPU Partial Attention
+              เป็นทางเลือกสำรองสำหรับ Pure Transformer 32B+ หาก miss traffic ล้น PCIe
 ```
 
-### ข้อจำกัดที่มาจาก mip-research (`README.md`)
+### ลำดับชั้นหน่วยความจำ (`SFA16`)
 
-MIP ต้องย้อน KV กลับไปตำแหน่งก่อนหน้าได้ (RFC v2.7 เพิ่มแบบ **Epoch-Stamped Rollback** แล้ว รอสร้างจริง) ผลที่รันบน DKV ต้องผ่าน gate parity หรือติด label build ของตัวเอง gate ต้องใช้ sign test แบบจับคู่พร้อมกฎหยุด และค่าคงที่ทุกตัวใน RFC ต้องมีที่มาที่ตั้งไว้ก่อนเห็นข้อมูล ติดตามอยู่ใน `docs/OPEN-WORK-LEDGER.md`
+```
+Tier 0  VRAM (24.56% ของ bf16)     — bf16 sink+tail, 3-bit KVarN shadow (+ fp16 scales), Delta-Page Ring Buffer (C=64)
+Tier 1  Host RAM (24.64% ของ bf16) — 4-bit nested refinement store (pinned, GPU อ่านแบบ zero-copy); รวม 49.20%
+Tier 2  NVMe (0% ใน Phase 1)       — Phase 2 overflow / paused session / multi-slot เท่านั้น
+```
+
+### ข้อจำกัดที่มาจาก `mip-research` (`README.md`)
+
+MIP ต้องย้อน KV กลับไปตำแหน่งก่อนหน้าได้ (**Epoch-Stamped Rollback**, รอสร้างใน Phase 0) ผลที่รันบน DKV ต้องผ่าน gate parity หรือติด label build ของตัวเอง gate ใช้ sign test แบบจับคู่พร้อมกฎหยุด และค่าคงที่ทุกตัวมีที่มาที่ลงทะเบียนล่วงหน้า ติดตามใน `docs/OPEN-WORK-LEDGER.md`
 <!-- lang:end -->
