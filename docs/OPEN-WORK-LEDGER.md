@@ -1,4 +1,4 @@
-# Open Work Ledger — consolidated single source (2026-12-03)
+# Open Work Ledger — consolidated single source (updated 2026-12-07)
 
 > **Why this file exists:** open work lives in GitHub issues, the RFC and the README. Agents read
 > issues but miss MD-only items. This ledger consolidates **everything still open** — GitHub-tracked
@@ -26,7 +26,7 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 |---|---|---|---|
 | "np 13 = 73 GB" assumes a window per slot; the mip-research PC layer runs `-kvu` (one shared KV pool) | ✅ | — | Restated in RFC §3 (#41 Step 0): 13 × 4.56 GB = 59.3 GB with a window per slot; under `-kvu`, total cached tokens × 17.4 KB. `docs/ERRATA.md` DKV-07 |
 | "21.5 KB/token measured" has no record | ✅ | — | Closed by derivation (#41 Step 0): 8 full-attention layers × 2 × 4 KV heads × `head_dim` 256 = 16,384 values/token → 17.4 KB/token at `q8_0`, 32.8 KB at FP16 (`Qwen/Qwen3.5-4B` `config.json`). `docs/ERRATA.md` DKV-07. Still open: RFC §3 Tier 0 totals (needs the Key Summary size), carried by the Track 1 constants row |
-| Prior art (Quest, ShadowKV, InfiniGen, ArkVale; plus v2.7–v2.9 candidates: StreamingLLM, Sun et al. Massive Activations, PyramidKV, DuoAttention, Ada-KV, RazorAttention, EliteKV, TidalDecode, R-KV, Vegas, SSV) to be read before detailed citation. **Found 2026-12-06 and closer than any of these:** StrataFlux (arXiv 2611.08363, almost DKV's architecture), SpeCache, MiKV, QAQ, ReadKV; survey in PR #129 (open) | 🟢 | — | #46; RFC v2.9 §7 → read primary papers; merge PR #129's `docs/research/2026-12-06-prior-art-dynamic-precision.md` after the 2605.20868, FFD and AutoEMatic reads |
+| Prior art (Quest, ShadowKV, InfiniGen, ArkVale; plus v2.7–v2.9 candidates) and the 2026-12-06 Dynamic Precision Attention sweep (~80 methods: StrataFlux, SpeCache, QAQ, ReadKV, etc.) | ✅ (map merged) / 🟢 (#46 deep reads) | — | Full 8-family map + `#132`/`#147` comparison & trade-offs merged on `main` in PRs `#154` & `#155` (`docs/research/2026-12-06-prior-art-dynamic-precision.md`; `#129` closed). `#46` remains open only for full primary-paper reads of remaining unread `[C]` candidates |
 
 ## Track 3 — Phase -1 (offline Q/K/V trace replay)
 
@@ -51,20 +51,25 @@ decision) · 🔴 **UNTRACKED** (MD-only, no GitHub issue — highest miss-risk)
 | Idea (#41 Turn 15, relayed through the author's turn from the developer's brainstorm): **N-gram micro-span cluster**, an Axis 2 sub-candidate. Short 8-token spans around repeated rare n-grams are unpacked exact, at their original positions, instead of counting through one page summary. Constraints: merge overlapping spans; 2-hit promotion with a frequency cap; the unpacked keys must leave the pre-RoPE `(K_mean, V_mean)` (**Strict Partition Invariant**). Its first motivation, softmax mass saturation at 34 vs 36 matches, is softmax's own and holds under exact attention too (#41 Turn 16); what could motivate it is scattered repeats spanning more pages than `M`. Nothing on #41 is in the developer's own words for it. Not in Phase -1A or v1; a v3.0 candidate (#60). | 🔴 | unanchored: the Phase -1B counting evaluation it names is not specified; the log that bears on it is whether Phase -1A's missed Oracle pages cluster around repeated rare n-grams | specify the evaluation before an issue |
 | Idea (#41 Turn 19, relayed through the author's turn from the developer's chat): an **active async NVMe tier** for capacity on PCs with little Host RAM. It adds three things to what the RFC already has, **NVMe Pre-staging & Split Cold-Miss Policy** and **Session Map Snapshot** (the RFC v2.6-v2.8 row above; RFC v3.0 classes the Split Cold-Miss Policy as (C)): (1) a high-queue-depth direct-I/O backend (`io_uring` + `O_DIRECT` on Linux; `IORING` or overlapped `ReadFile` + `FILE_FLAG_NO_BUFFERING` on Windows, with sector-aligned buffers; which platform the engine targets is open, since ADR 0001 does not say), a (B) engine mechanic; (2) a write-once sequential flush of finalised cold pages, for SSD endurance, also (B); (3) Axis 2 cold posting lists on NVMe behind a RAM cache, read at `t = 0` from token ids, conditional on Axis 2 (C). Per-step scans (**Key Summary**, **Foveated Summary**, a base layer) stay in VRAM for active slots. **What it buys:** paused sessions and few-slot capacity, not `-np` 13. At `-np` 13 × 262K the KV is about 59.3 GB (RFC §3), which does not fit in the 32 GB of RAM that motivates the idea, and 5 misses per layer per step there is 72.4 MB, about 12 ms at an assumed 6 GB/s. Pre-staging assumes a predictor: the page must be known at `t−1` or `t = 0`. Figures are derived from assumed 6 GB/s and 80 µs; sequential bandwidth is not the figure for scattered 139 KB reads. External NVMe-lookup benchmarks are unread and not on #46's list. Not in Phase -1A or v1. | 🔴 | **Temporal Page Reuse** and the miss logs in Phase -1A (how often the next step's pages are known a step ahead); NVMe queue-depth and latency on the target machine (RFC §6 Phase 2) | with the Phase 2 planning issue |
 
-## Track 3c — Phase -1A follow-ups and the Phase 0 replay (2026-12-06)
+## Track 3c — Phase -1A completion & Phase 0 engine queue (updated 2026-12-07)
 
-Rules for every new issue here: the primary comparator is plain q8_0 / q4_0 (E2 / E3), the convention papers use; E2S / E3S are the secondary, stricter bar; `mem_total` ≤ 0.60 stays a gate (`docs/measurement-strictness.md`, #135).
+Rules for every new issue here: the primary comparator is plain `q8_0` / `q4_0` (`E2` / `E3`), the convention papers use; `E2S` / `E3S` are the secondary, stricter bar; `mem_total` ≤ 0.60 stays a gate (`docs/measurement-strictness.md`, `#135`).
+
+> **Note on Track 3 above:** Legacy RFC v2.4–v3.0 sparse/Foveated Summary / Quest bounding-box / Phase 1 NVMe rows in Track 3 are **superseded** by the confirmed **`SFA16`** Dynamic Precision Attention design (`#147`: 3-bit KVarN in VRAM + nested `+4`-bit in RAM, `0%` SSD, in-step zero-copy GPU gather). Keep Track 3 only for Phase 2 NVMe overflow or optional `[C]` candidates if a measured gap appears.
 
 | Item | Status | Gate | Next action |
 |---|---|---|---|
 | #126 NVMe replay microbenchmark (PR #128): A16 p50 4.69 ms per token at R = 80, p95 28 ms | ✅ | done | — |
-| #127 Hot / Warm RAM cache (PR #130): pick 80 Hot Pages, coalesced, p95 9.54 ms, `mem_total` 0.2704; the 12.2 ms bar is ADR 0001's assumed `T_STEP` | ✅ | done | redo the pick when the dense NVFP4 baseline measures the real step |
+| #127 Hot / Warm RAM cache (PR #130): pick 80 Hot Pages, coalesced, p95 9.54 ms, `mem_total` 0.2704 | ✅ | done | Superseded for Phase 1 by `SFA16` RAM refine store (`0%` SSD); relevant only to Phase 2 NVMe overflow |
 | #135 measurement strictness (PRs #136, #138): `docs/measurement-strictness.md` | ✅ | done | — |
-| #131 late refine on a miss and A20's residual on A16 (A16L, A16R, A16LR; also E3 on the same rows). Harness merged in PR #134 (`d7c36d7`) | 🟡 | a Colab A100-80 | race accounts b, c, d; readout leads with KL/E2 |
-| #132 StrataFlux's own KV configuration (KVarN 2/2 + nested +4/+4 from RAM; SF22, SF33, SF22-B, SFA16) as the baseline DKV must beat | 🟡 | PR #139 review | merge, then a Colab run |
-| #137 RULER task accuracy with free-running decode at 64K / 128K (E1, E2, E3, A16): the common-convention number | 🟢 | after #132 | step 0: harness feasibility |
-| #133 KV-ECC re-scoped to A16 (per-step KL concentration, S1 / S2 ROC, a refine burst on flagged steps) | 🟢 | after #137 | — |
-| Tail compensation for unrefined units, and an MTP-based prefetch arm | 🔴 | after #133; a prior-art search first | file issues when #133 reads out |
+| #131 late refine on a miss (`A16L` +13% KL) and `A16R` 5-bit residual on dev 15 rows (PR #134) | ✅ | done | Confirmed on held-out in `#147`; superseded by `SFA16` |
+| #132 StrataFlux baseline (`SF22` failed KL/E2=2.33; `SFA16` passed dev) + local CUDA speed microbenchmark on RTX 5060 Ti (PCIe 4.0 x4 PCH, ASUS TUF GAMING B760M-PLUS WIFI, 7.0 GB/s): **`SFA16` zero-copy gather `0.391 / 0.473 ms`** | ✅ | done | Close `#132`; commit `fetchbench.cu` with Phase 0 engine slice |
+| **#147 held-out confirmation** (18 LongBench v2 rows, 75–130K, PR #152 `621fd40`): both `A16R` and `SFA16` confirmed; **picked `SFA16`** (`KL/E2=1.016`, `KL/E3=0.126` 18/18 wins, `VRAM=24.56%`, `VRAM+RAM=49.20%`, `0%` SSD) | ✅ | done | Closed `#147`; docs synced in PRs `#154`, `#155`, and this consolidation |
+| **#137 RULER free-running task accuracy** (96 items at 65–68K & ≈136K, PRs `#144/#150/#151/#153`): **`SFA16` `100.0%` (`96/96`)** and **`A16` `100.0%` (`96/96`)**, `0` discordant items (ceiling no-regression pass) | ✅ | done | Closed `#137` |
+| **Phase 0 engine slice (`Strata-xeno` NVFP4 W4A8, pin `7a6400b01`)**: measure dense `q4`/`q8` baseline `tok/s`, implement `SFA16` fused CUDA kernels (KVarN 3/3 + selection + nested `+4` zero-copy gather) + `O(1)` Epoch-Stamped Rollback, verify end-to-end `tok/s` & parity | 🟢 | **top priority** | Open Phase 0 engine issue & measure NVFP4 `q4`/`q8` baseline on RTX 5060 Ti |
+| #146 length diagnostics (`wsh`, `cov`, Jensen `bias` at 32K / 64K / full on dev 15 rows; harness merged in PR `#148`) | 🟢 | optional / parallel | Run `plan-diag-146.json` on Colab (`b`/`c`) when checking 256K+ extrapolation risk |
+| #133 KV-ECC re-scoped (optional `[C]` candidate) | 🟡 | only if `#146` or engine shows a gap | Hold unless a measured gap appears |
+| Phase 2: Pure Transformer (14B–32B+) evaluation, CPU Partial Attention fallback (if 64-layer miss traffic saturates PCIe), and NVMe Tier 2 overflow (`io_uring` / Windows `IORING`) | 🟡 | after Phase 0 `Strata-xeno` `tok/s` | Plan after Phase 0 engine slice passes |
 
 ## Track 3b — Engine preconditions (ADR 0001)
 
