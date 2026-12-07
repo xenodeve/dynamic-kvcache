@@ -1,0 +1,3 @@
+# Compiled engine binaries and logs produced by build.cmd (never commit)
+build/
+build_log.txt

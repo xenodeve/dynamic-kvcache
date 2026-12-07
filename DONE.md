@@ -6,6 +6,28 @@
 
 ---
 
+## Phase 0 finalized: full 24K/65K/131K E2E + scientific characterization (2026-12-08), branch `feat/phase0-dkv-core`
+
+**Goal:** fold Workers 11 (stress suite) and 14 (full E2E) into the final report and docs — Parts 3 and 4 of
+[`docs/reports/2026-12-08-phase0-dkv-core-strata-4070s.md`](docs/reports/2026-12-08-phase0-dkv-core-strata-4070s.md),
+synced to `docs/benchmarks.md`, `docs/OPEN-WORK-LEDGER.md`; `dkv_core/` packaged (build artifacts git-ignored,
+`WORKER11 FIX` tags cleaned to `Fix #159-a/b`).
+
+**Final numbers (RTX 4070 SUPER `sm_89` · Strata-xeno `7a6400b01` · Qwen3.5-4B NVFP4, GPU 0 only):**
+- Full sweep completed after batched prefill + parallel K4 tail: prefill 24K **1,782.7 tok/s** (1.59× int8),
+  65K **1,364.3 tok/s** (3.29×), 131K **935.9 tok/s** (4.92× int8, 4.68× q4_0); decode 58.43/46.78/34.66 tok/s;
+  VRAM 8,257/8,786/9,807 MiB (~880 MiB less than int8 at 131K). Smoke still bit-identical to int8.
+- 8-layer decode totals **2.16 ms @ 4K → 22.26 ms @ 262K** (14.07 @ 131K = 331× the naive 4,658 ms);
+  K4 exact-tail split-K 4.2–7.5 → **1.0–1.6 ms**. Bugs fixed: #159-a, #159-b + 2 batched-prefill launch bugs.
+- Characterization: 4K–262K all fit on 12 GB; endurance p50 **4.32 ms/tok**, 0 NaN/Inf, rollback max abs diff
+  **0.000e+00** at all 4 depths; breakdown knee between 4K and 16K (3-bit shadow error dominates); sparse-drop
+  collapses on diffuse attention (cos −0.024) where SFA16 holds **0.971**.
+
+**Next:** CUDA Graph capture (the 131K decode gap vs int8), K2 roofline (ncu/nsys).
+
+**Verified:** `sh scripts/check-docs.sh` → ok; `uv run ruff check phase0 phase1a tests` → 0 errors;
+`uv run pytest -q tests/cpu` → all pass. No commits in this packaging pass (per instruction).
+
 ## Phase 0: dkv_core kernels + Strata-xeno `--kv sfa16` E2E on RTX 4070 SUPER (2026-12-08), branch `docs/phase0-4070s-results`
 
 **Goal:** record the measured Phase 0 results on the live card. Full bilingual report:
