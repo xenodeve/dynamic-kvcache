@@ -283,18 +283,37 @@ These are **I/O measurements, not quality**. The replay reads A16's, A12's and A
 
 Full report: [`docs/reports/2026-12-08-phase0-dkv-core-strata-4070s.md`](reports/2026-12-08-phase0-dkv-core-strata-4070s.md).
 **Label: RTX 4070 SUPER (`sm_89`) · Strata-xeno `7a6400b01` · Qwen3.5-4B NVFP4 · GPU 0 only; CUDA Graph OFF in
-every run; 65K/131K sfa16 not measured to completion (300 s prefill cap, honest timeout).**
+every run; the first session's 65K/131K timeout (300 s cap) was superseded same-day by the completed full sweep
+(Part 3 of the report, below).**
 
-- **dkv_core (decode step):** naive 4,658 → **16.00 ms/tok at 131K (291×)**; K1 13.18 → 0.67 ms/tile (20×,
-  determinism 10/10); K4 183.6 → 1.19 ms (154×); K3 zero-copy PCIe 0.05–1.46 ms; 0 spills / 0 warnings; gates
-  SELFTEST PASS. The 12 ms target was not met — the K2a gap (~10× off models) is the open roofline item.
-- **E2E `--kv sfa16`:** 3 real bugs fixed (engine OOB read, exact-path semantics, `tail_start == 0`); short
-  prompt bit-identical to int8; 4K/16K/24K prefill 401.8/208.5/188.8 tok/s, decode ~49–54 tok/s; 24K endurance
-  49.7 tok/s PASS; 65K/131K VRAM 8,833/9,700 MiB (~1 GB less than int8) at the 300 s kill point.
+- **dkv_core (decode step):** naive 4,658 → **16.00 ms/tok at 131K (291×)** before the K4 split-K, then
+  **14.07 ms/tok at 131K (331×)** after; K1 13.18 → 0.67 ms/tile (20×, determinism 10/10); K4 183.6 → 1.19 ms
+  (154×) and K4's exact 1024-token tail 4.2–7.5 → **1.0–1.6 ms (3.5–7.0×)**; K3 zero-copy PCIe 0.05–0.16 ms/tok;
+  0 spills / 0 warnings; gates SELFTEST PASS. The 12 ms target was not met — the K2a gap (~10× off models) is
+  the open roofline item.
+- **E2E `--kv sfa16` (first session):** 3 real bugs fixed (engine OOB read, exact-path semantics,
+  `tail_start == 0`); short prompt bit-identical to int8; 4K/16K/24K prefill 401.8/208.5/188.8 tok/s; 24K
+  endurance 49.7 tok/s PASS; 65K/131K killed at a 300 s cap with VRAM 8,833/9,700 MiB recorded.
+- **Final sweep, batched prefill + parallel K4 tail (Part 3):** 24K prefill **1,782.7 tok/s** (13.5 s vs int8
+  21.4 s, **1.59× faster**), decode 58.43 tok/s, VRAM 8,257 MiB; 65K prefill **1,364.3 tok/s** (47.6 s vs
+  156.7 s, **3.29×**), decode 46.78 tok/s, VRAM 8,786 MiB; 131K prefill **935.9 tok/s** (138.9 s vs 683.4 s,
+  **4.92×** vs int8, **4.68×** vs q4_0), decode 34.66 tok/s (int8 38.71 tok/s with CUDA Graph ON — the gap is
+  launch overhead, Graph still OFF here), VRAM 9,807 MiB (~880 MiB less than int8). 8-layer decode totals
+  **2.16 ms @ 4K, 4.31 ms @ 24K, 7.91 ms @ 65K, 14.07 ms @ 131K, 17.55 ms @ 196K, 22.26 ms @ 262K**. 4 more
+  bugs fixed: **#159-a** (K2 top-sel ranked warp-cumulative masses — selected ids collapsed at T > 16K),
+  **#159-b** (dynamic-smem opt-in threshold), and 2 batched-prefill launch bugs (`dkv_k_exact_f16` missing the
+  KV-head grid dimension; `dkv_dequant_history_f16` block size 4 instead of 256 → all-zero generations).
+- **Characterization (Part 4):** all 7 context lengths 4K–262K fit on 12 GB (core VRAM 98–1,766 MiB, ring hit
+  88–95%); endurance 200 drifting steps @ 32K → p50 **4.32 ms/tok**, 0 NaN/Inf, multi-depth O(1) rollback
+  (2048/1024/512/128) = **0.000e+00** max abs diff, 0 stale ids; accuracy breakdown knee between 4K (rel L2
+  0.038) and 16K (0.246), plateau to 0.363 @ 131K — the 3-bit shadow's error dominates the floor (sel 16–128
+  flat within noise); on scattered/diffuse attention @ 65K, sparse top-128 **drop** collapses on diffuse
+  (cos **−0.024**, rel L2 7.50) where SFA16 holds cos **0.971** — the 3-bit shadow over 100% of tokens is the
+  differentiator.
 - **Memory, live-engine first:** sfa16 KV = 0.89 GiB VRAM + 1.00 GiB pinned RAM = **1.89 GiB total vs int8's
   2.06 GiB all-VRAM** — the computed Phase -1A memory claim confirmed on hardware.
-- **Next speed items:** batched prefill (one step per token at `pos0 > 0` today), CUDA Graph capture, K2
-  roofline (ncu/nsys).
+- **Next speed items:** batched prefill **done**; CUDA Graph capture (the 131K decode gap vs int8 is exactly
+  this overhead); K2 roofline (ncu/nsys).
 
 ## Not yet proven
 
