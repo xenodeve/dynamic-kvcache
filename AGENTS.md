@@ -1,0 +1,64 @@
+# AGENTS.md — Operating rules for every agent in this repo
+
+Permanent operating rule for ANY agent working in this repository via Antigravity:
+the orchestrator itself and every worker it spawns. `CLAUDE.md` stays the Claude Code
+operating manual; this file covers the Antigravity + OpenCode worker model and the
+hard rules that apply alongside it. Where `CLAUDE.md` and this file overlap, the
+stricter rule wins.
+
+## 1. Antigravity role — orchestrator and gatekeeper ONLY
+
+- Antigravity plans, splits tasks, coordinates parallel workers, and reviews every
+  PR diff with `/code-review` (Standards + Spec) and `/scrutinize` before merging.
+- Do NOT write bulk implementation code, run long builds, or run benchmarks directly
+  inside Antigravity when an OpenCode worker can do it.
+
+## 2. Primary subagent = OpenCode (mandatory)
+
+- Always delegate coding, exploration, builds, and benchmarks to OpenCode CLI workers.
+- **Model lock (HARD RULE).** ONLY `opencode-go/deepseek-v4.1-flash` or
+  `opencode-go/glm-5.3-flash`. NEVER any other model — they burn the OpenCode Go
+  quota too fast and are not cost-effective.
+- **Invocation flags (Windows PowerShell 5.1).** Always invoke through `cmd /c` with
+  `--pure --auto` and input redirected from NUL, with zero MCP enabled in
+  `opencode.json`, so a worker never hangs or wastes tokens on MCP schemas. Avoid
+  the redirect characters (the ones that stand for "in" and "out") inside prompt
+  strings passed to `cmd /c`.
+- **Focused prompts.** Keep each worker prompt scoped to one kernel or one subsystem
+  so Flash models execute fast without timing out.
+
+## 3. Branch, worktree and PR hygiene (HARD RULE)
+
+- Every editing OpenCode worker gets its own dedicated git branch and isolated git
+  worktree (e.g. `C:\Strata-exp\wt-<task-slug>`) so parallel workers never collide.
+- Workers open a PR (or prepare the branch for PR); Antigravity then runs
+  `/code-review` + `/scrutinize` and the full verify gates (`sh scripts/check-docs.sh`,
+  ruff, pytest — see `CLAUDE.md` "Commands") before merging.
+
+## 4. GPU safety (HARD RULE)
+
+- Always check `nvidia-smi` first before running any GPU command, alongside the
+  shared `engine.lock` and `tasklist` check (`docs/agents/research.md` §6).
+- Respect active workloads on other GPUs: check `CUDA_DEVICE_ORDER=PCI_BUS_ID` and
+  pin `CUDA_VISIBLE_DEVICES=0` when GPU 1 is reserved for MIP.
+
+## Thai summary (สรุปภาษาไทย)
+
+**กฎถาวรสำหรับเอเจนต์ทุกตัวที่ทำงานใน repo นี้ผ่าน Antigravity:**
+
+1. **บทบาท Antigravity = ผู้คุมและผู้ประสานงานเท่านั้น** — วางแผน, แบ่งงาน, คุม worker ขนาน,
+   และรีวิว diff ทุก PR ด้วย `/code-review` + `/scrutinize` ก่อน merge ห้ามเขียนโค้ด
+   implementation เป็นก้อนใหญ่, รัน build ยาว, หรือรัน benchmark ใน Antigravity เอง
+   ถ้า OpenCode worker ทำได้
+2. **Subagent หลัก = OpenCode (บังคับ)** — ส่งงานเขียนโค้ด/สำรวจ/build/benchmark ให้ OpenCode
+   CLI เสมอ **Model Lock (กฎแข็ง):** ใช้ได้แค่ `opencode-go/deepseek-v4.1-flash` หรือ
+   `opencode-go/glm-5.3-flash` ห้ามโมเดลอื่นเด็ดขาด (เปลืองโควตา Go เร็ว) เรียกผ่าน
+   `cmd /c` ด้วย `--pure --auto`, อินพุตจาก NUL, ปิด MCP ทั้งหมดใน `opencode.json`,
+   ห้ามมีอักขระ redirect ใน prompt string เขียน prompt ให้เฉพาะเจาะจง (หนึ่ง kernel หรือ
+   หนึ่ง subsystem ต่อ worker)
+3. **Branch / Worktree / PR (กฎแข็ง)** — worker ที่แก้ไขแต่ละตัวได้ branch + git worktree
+   ของตัวเอง (เช่น `C:\Strata-exp\wt-<task-slug>`) เพื่อไม่ให้ worker ขนานชนกัน worker
+   เปิด PR (หรือเตรียม branch ไว้), แล้ว Antigravity รีวิว + รัน verify ครบก่อน merge
+4. **ความปลอดภัย GPU (กฎแข็ง)** — เช็ค `nvidia-smi` ก่อนทุกคำสั่ง GPU, เคารพงานที่กำลังรัน
+   บน GPU อื่น: ตรวจ `CUDA_DEVICE_ORDER=PCI_BUS_ID` และ pin `CUDA_VISIBLE_DEVICES=0`
+   เมื่อ GPU 1 ถูกจองไว้ให้ MIP
