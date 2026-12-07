@@ -279,6 +279,23 @@ These are **I/O measurements, not quality**. The replay reads A16's, A12's and A
   The early warning did not trip: A16's p50 at R = 80 is 4.69 ms (dev 5.63) against 12.2 ms. Its p95 (28 ms) and cold step (40 ms) are above it, because A16 issues many small reads (12 KB units, 26–67 per layer-step).
 - **#127, Hot / Warm RAM cache** ([readout][c127], PR #130 `278f0e0`; rule from Amendment 2: unpaced, round-robin, 5 repeats). **The pick: 80 Hot Pages, coalesced reads, p95 9.54 ms per token (8.77–10.10), `mem_total` 0.2704.** The uncoalesced margin is thin (12.17 ms at 80). The predictive Warm tier (cross-layer prefetch) cut misses only about 13%, at precision 0.16 and recall 0.22; every cross run dropped 13–37% of its prefetches, so it was not measured, which is not a loss for it. The earlier 0.2704 pick made with post-hoc pacing, and a non-monotone rerun, are withdrawn.
 
+### Phase 0 live engine: dkv_core kernels + Strata-xeno `--kv sfa16` E2E (RTX 4070 SUPER, 2026-12-08)
+
+Full report: [`docs/reports/2026-12-08-phase0-dkv-core-strata-4070s.md`](reports/2026-12-08-phase0-dkv-core-strata-4070s.md).
+**Label: RTX 4070 SUPER (`sm_89`) · Strata-xeno `7a6400b01` · Qwen3.5-4B NVFP4 · GPU 0 only; CUDA Graph OFF in
+every run; 65K/131K sfa16 not measured to completion (300 s prefill cap, honest timeout).**
+
+- **dkv_core (decode step):** naive 4,658 → **16.00 ms/tok at 131K (291×)**; K1 13.18 → 0.67 ms/tile (20×,
+  determinism 10/10); K4 183.6 → 1.19 ms (154×); K3 zero-copy PCIe 0.05–1.46 ms; 0 spills / 0 warnings; gates
+  SELFTEST PASS. The 12 ms target was not met — the K2a gap (~10× off models) is the open roofline item.
+- **E2E `--kv sfa16`:** 3 real bugs fixed (engine OOB read, exact-path semantics, `tail_start == 0`); short
+  prompt bit-identical to int8; 4K/16K/24K prefill 401.8/208.5/188.8 tok/s, decode ~49–54 tok/s; 24K endurance
+  49.7 tok/s PASS; 65K/131K VRAM 8,833/9,700 MiB (~1 GB less than int8) at the 300 s kill point.
+- **Memory, live-engine first:** sfa16 KV = 0.89 GiB VRAM + 1.00 GiB pinned RAM = **1.89 GiB total vs int8's
+  2.06 GiB all-VRAM** — the computed Phase -1A memory claim confirmed on hardware.
+- **Next speed items:** batched prefill (one step per token at `pos0 > 0` today), CUDA Graph capture, K2
+  roofline (ncu/nsys).
+
 ## Not yet proven
 
 | Claim | State | Where |

@@ -6,6 +6,26 @@
 
 ---
 
+## Phase 0: dkv_core kernels + Strata-xeno `--kv sfa16` E2E on RTX 4070 SUPER (2026-12-08), branch `docs/phase0-4070s-results`
+
+**Goal:** record the measured Phase 0 results on the live card. Full bilingual report:
+[`docs/reports/2026-12-08-phase0-dkv-core-strata-4070s.md`](docs/reports/2026-12-08-phase0-dkv-core-strata-4070s.md);
+Phase 0 section added to `docs/benchmarks.md`; ledger Track 3c updated.
+
+**Measured (label: RTX 4070 SUPER `sm_89` · Strata-xeno `7a6400b01` · Qwen3.5-4B NVFP4):**
+- dkv_core: naive 4,658 → 16.00 ms/tok at 131K (291×); K1 13.18 → 0.67 ms/tile (20×, determinism 10/10); K4
+  183.6 → 1.19 ms (154×); K3 zero-copy PCIe 0.05–1.46 ms; 0 spills / 0 warnings; SELFTEST PASS. 12 ms target
+  NOT met at 131K — the K2a gap is the open roofline item.
+- E2E `--kv sfa16`: 3 real bugs fixed; short prompt bit-identical to int8; 4K/16K/24K sweep done; 24K endurance
+  49.7 tok/s PASS; 65K/131K VRAM 8,833/9,700 MiB (~1 GB less than int8) but honestly killed at a 300 s prefill
+  cap (one dkv_decode_step per token, CUDA Graph OFF — not measured to completion).
+- Memory confirmed on hardware for the first time: sfa16 KV 0.89 GiB VRAM + 1.00 GiB pinned RAM = 1.89 GiB vs
+  int8 2.06 GiB all-VRAM.
+
+**Next:** batched prefill, CUDA Graph capture, K2 roofline (ncu/nsys).
+
+**Verified:** `sh scripts/check-docs.sh` → ok. Docs only; no commits in the underlying work yet.
+
 ## Top-level docs synced with the latest results (2026-12-06), branch `docs/sync-latest`
 
 **Goal:** #140. README, CONTEXT, CLAUDE, PRODUCT, the RFC status line, the ledger and the vault no longer say "nothing measured". They lead with the common-convention number: A16's median KL is 1.064× plain `q8_0`. `docs/benchmarks.md` gains the Phase 0 replay section (#126, #127). The ledger gains Track 3c for #131, #132, #133 and #137.
