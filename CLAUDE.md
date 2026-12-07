@@ -36,6 +36,7 @@ DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is
 
 ```
 README.md                 bilingual summary + the notes carried from mip-research
+AGENTS.md                 operating rules for Antigravity + OpenCode subagent workers
 docs/master-plan.md       the architecture master plan / RFC (Thai, source of the design)
 CONTEXT.md                system context (bilingual)
 UBIQUITOUS_LANGUAGE.md    canonical glossary (bilingual)
@@ -112,6 +113,10 @@ work is delegated to Codex / Gemini through `clink-subagents` by default. Two ru
    decision, or bilingual issue/PR authoring.
 
 **`clink-masteragent`: not wired** — asked at bootstrap (2026-12-02) and declined by the developer.
+
+**Antigravity + OpenCode subagent workers** (model lock, worktree/branch hygiene, GPU
+safety): see `AGENTS.md` at the repo root — the permanent operating rule for the
+orchestrator and every worker it spawns.
 
 ## Tracker and language
 
