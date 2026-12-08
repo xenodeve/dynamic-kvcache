@@ -68,6 +68,25 @@ dkv_status dkv_prefill_encode_tile(dkv_core *c, int layer, int kv_head,
                                    int64_t tile_index, const void *k,
                                    const void *v, dkv_dt dt);
 
+/* Batched prefill encode: encode `n_tiles` consecutive group-token tiles for
+ * ALL n_kv KV heads in one launch (fills every SM instead of 2 blocks).
+ *
+ * k_batch / v_batch are the standard token-major prefill buffers:
+ *   element(token_in_batch, kv_head, d) lives at
+ *     ((token_in_batch) * n_kv + kv_head) * head_dim + d
+ * i.e. shape [n_tiles * group][n_kv][head_dim] in dkv_dt, NOT interleaved by
+ * KV. token_in_batch 0 is the first token of tile `tile_start`; only the
+ * [n_tiles*group][n_kv][head_dim] prefix is read.
+ *
+ * Tiles [tile_start, tile_start + n_tiles) are encoded, writing both the base
+ * (VRAM) and the nested refine (pinned host) exactly like the 1-tile call.
+ * Work is queued on the core's stream in internal chunks sized to the core's
+ * K1 scratch; the call does not synchronize. Returns DKV_EINVAL when a range
+ * is invalid or a tile lies outside the configured max_ctx. */ 
+dkv_status dkv_prefill_encode_batch(dkv_core *c, int layer, int64_t tile_start,
+                                    int n_tiles, const void *k_batch,
+                                    const void *v_batch, dkv_dt dt);
+
 /* Rebind the core to the caller's CUDA stream (passed as cudaStream_t).
  * Passing NULL selects the default stream. Call before any work is queued;
  * the stream created by dkv_init (if still owned) is destroyed. */
@@ -112,7 +131,7 @@ dkv_status dkv_decode_step(dkv_core *c, const dkv_step *s);
  *  - Cells [t_end, nkv) are zeroed (the GEMMs' padding); cells
  *    [sink_len, tail_start) are written only by the base dequant, so with
  *    t_begin == 0 the buffer covers the full history [0, t_end).
- * k_out: [n_kv][nkv][head_dim] FP16, v_out: [n_kv][head_dim][nkv] FP16 -
+ * k_out: [n_kv][nkv][head_dim] FP16, v_out: [n_kv][nkv][head_dim] FP16 -
  * the engine's dense::kv_local_f16 / gather_kv_f16 layout. The exact/padding
  * part runs only for t_begin == 0 (a tiled caller handles it per its own
  * ranges). Must be called on the core's stream (see dkv_set_stream). */
@@ -121,6 +140,14 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
                                    const float *tail_kv, int64_t sink_len,
                                    int64_t tail_start, int64_t t_end,
                                    void *k_out, void *v_out, int64_t nkv);
+
+/* Incremental base dequant: materialize only the base tiles in the range
+ * [t_begin, t_begin + n_base_tokens) into k_out/v_out. Both are multiples of
+ * the group size (128). No exact rows and no padding are touched, so a caller
+ * that appends history keeps the already-materialized prefix. */
+dkv_status dkv_dequant_base_f16(dkv_core *c, int layer, int64_t t_begin,
+                                int64_t n_base_tokens, void *k_out, void *v_out,
+                                int64_t nkv);
 
 /* O(1) rollback: bump the epoch watermark. No memory is cleared. */
 dkv_status dkv_rollback(dkv_core *c, int64_t new_len);
