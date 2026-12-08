@@ -796,6 +796,124 @@ static float calibrate_drift(int64_t T)
     return delta;
 }
 
+/* ---- Q0: batched prefill encode vs serial (16 tiles x 4 KV = 64 pairs) ----
+ * Parity: one noise fill laid out per-head-contiguous [4][T][KD] (the
+ * dkv_prefill_encode_tile contract), host-transposed to token-major
+ * [T][4][KD] (the dkv_prefill_encode_batch contract), encoded once per pair
+ * on core A (serial) and once with a single batch call on core B; base tiles
+ * and refine bytes must be identical. Timing: 50 reps of the 64-pair
+ * workload each way. */
+static int q0_batch_k1(void)
+{
+    const int NT = 16;
+    const int64_t T = (int64_t)NT * KG;
+    printf("\n== Q0: K1 batched prefill encode vs serial (%d tiles x 4 KV = 64 pairs) ==\n", NT);
+    dkv_core *ca = make_core(1, T, 128, NULL);
+    dkv_core *cb = make_core(1, T, 128, NULL);
+    const size_t nk = (size_t)4 * T * KD;
+    float *dKc = dalloc_f(nk), *dVc = dalloc_f(nk);
+    float *dKb = dalloc_f(nk), *dVb = dalloc_f(nk);
+    float *hK = (float *)malloc(nk * 4), *hV = (float *)malloc(nk * 4);
+    float *hKb = (float *)malloc(nk * 4), *hVb = (float *)malloc(nk * 4);
+    if (!ca || !cb || !dKc || !dVc || !dKb || !dVb || !hK || !hV || !hKb || !hVb) {
+        printf("  init/alloc failed\n");
+        if (ca) dkv_free(ca); if (cb) dkv_free(cb);
+        if (dKc) cudaFree(dKc); if (dVc) cudaFree(dVc);
+        if (dKb) cudaFree(dKb); if (dVb) cudaFree(dVb);
+        if (hK) free(hK); if (hV) free(hV);
+        if (hKb) free(hKb); if (hVb) free(hVb);
+        return -1;
+    }
+    k_noise_fill<<<2048, 256>>>(dKc, dVc, nk, 0x51u, 1.0f);
+    cudaMemcpy(hK, dKc, nk * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hV, dVc, nk * 4, cudaMemcpyDeviceToHost);
+    for (int64_t tok = 0; tok < T; ++tok)          /* [4][T][KD] -> [T][4][KD] */
+        for (int kv = 0; kv < 4; ++kv)
+            for (int d = 0; d < KD; ++d) {
+                hKb[(tok * 4 + kv) * KD + d] = hK[(kv * T + tok) * KD + d];
+                hVb[(tok * 4 + kv) * KD + d] = hV[(kv * T + tok) * KD + d];
+            }
+    cudaMemcpy(dKb, hKb, nk * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dVb, hVb, nk * 4, cudaMemcpyHostToDevice);
+    free(hK); free(hV); free(hKb); free(hVb);
+
+    int bad = 0;
+    for (int t = 0; t < NT && !bad; ++t)
+        for (int kv = 0; kv < 4 && !bad; ++kv)
+            if (dkv_prefill_encode_tile(ca, 0, kv, t,
+                                        dKc + ((size_t)kv * T + t * KG) * KD,
+                                        dVc + ((size_t)kv * T + t * KG) * KD,
+                                        DKV_F32) != DKV_OK) bad = 1;
+    if (!bad && dkv_prefill_encode_batch(cb, 0, 0, NT, dKb, dVb, DKV_F32) != DKV_OK) bad = 1;
+    if (!bad) bad = (dkv_sync(ca) != DKV_OK) || (dkv_sync(cb) != DKV_OK);
+
+    if (!bad) {
+        const size_t tile_b = (size_t)BASE_TILE_BYTES, tile_r = (size_t)REFINE_TILE_BYTES;
+        uint8_t *ab = (uint8_t *)malloc(tile_b), *bb = (uint8_t *)malloc(tile_b);
+        if (!ab || !bb) bad = 1;
+        for (int t = 0; t < NT && !bad; ++t)
+            for (int kv = 0; kv < 4 && !bad; ++kv) {
+                const size_t off = ((size_t)kv * NT + t) * tile_b;
+                if (cudaMemcpy(ab, ca->base + off, tile_b, cudaMemcpyDeviceToHost) != cudaSuccess
+                    || cudaMemcpy(bb, cb->base + off, tile_b, cudaMemcpyDeviceToHost) != cudaSuccess
+                    || memcmp(ab, bb, tile_b) != 0
+                    || memcmp(ca->refine_host + (size_t)((size_t)kv * NT + t) * tile_r,
+                              cb->refine_host + (size_t)((size_t)kv * NT + t) * tile_r,
+                              tile_r) != 0) {
+                    printf("  batch vs serial mismatch: tile %d head %d\n", t, kv);
+                    bad = 1;
+                }
+            }
+        free(ab); free(bb);
+    }
+    printf("  batch-vs-serial encode parity: %s\n", bad ? "FAIL" : "OK (64/64 pairs byte-identical)");
+
+    if (!bad) {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        const int reps = 50;
+        for (int r = 0; r < 5; ++r)
+            for (int t = 0; t < NT; ++t)
+                for (int kv = 0; kv < 4; ++kv)
+                    dkv_prefill_encode_tile(ca, 0, kv, t,
+                                            dKc + ((size_t)kv * T + t * KG) * KD,
+                                            dVc + ((size_t)kv * T + t * KG) * KD,
+                                            DKV_F32);
+        dkv_sync(ca);
+        cudaEventRecord(e0);
+        for (int r = 0; r < reps; ++r)
+            for (int t = 0; t < NT; ++t)
+                for (int kv = 0; kv < 4; ++kv)
+                    dkv_prefill_encode_tile(ca, 0, kv, t,
+                                            dKc + ((size_t)kv * T + t * KG) * KD,
+                                            dVc + ((size_t)kv * T + t * KG) * KD,
+                                            DKV_F32);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms_serial = 0;
+        cudaEventElapsedTime(&ms_serial, e0, e1);
+        dkv_prefill_encode_batch(cb, 0, 0, NT, dKb, dVb, DKV_F32);
+        dkv_sync(cb);
+        cudaEventRecord(e0);
+        for (int r = 0; r < reps; ++r)
+            dkv_prefill_encode_batch(cb, 0, 0, NT, dKb, dVb, DKV_F32);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms_batch = 0;
+        cudaEventElapsedTime(&ms_batch, e0, e1);
+        ms_serial /= reps; ms_batch /= reps;
+        printf("  serial  64 pairs: %8.3f ms/pass (%.1f pairs/ms)\n",
+               ms_serial, 64.0 / ms_serial);
+        printf("  batched 64 pairs: %8.3f ms/pass (%.1f pairs/ms)  -> %.2fx\n",
+               ms_batch, 64.0 / ms_batch, ms_serial / ms_batch);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+    dkv_free(ca); dkv_free(cb);
+    cudaFree(dKc); cudaFree(dVc);
+    cudaFree(dKb); cudaFree(dVb);
+    return bad ? -1 : 0;
+}
+
 static int q1_scale(float drift)
 {
     int64_t Ls[7] = { 4096, 16384, 24576, 65536, 131072, 196608, 262144 };
@@ -1340,6 +1458,7 @@ int main(void)
     fflush(stdout);
 
     int bad = 0;
+    if (q0_batch_k1() != 0) bad = 1;
     if (q1_scale(drift) != 0) bad = 1;
     if (q2_endurance(drift) != 0) bad = 1;
     if (q2_rollback() != 0) bad = 1;

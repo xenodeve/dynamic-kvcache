@@ -37,6 +37,13 @@
 #define DKV_SPLIT_MAX  128
 #define DKV_WS_STRIDE  (2 + KD)
 
+/* K1 batched prefill: how many (tile, kv-head) pairs one batch launch may
+ * cover. Each pair needs two KD*KG float slices (K and V kinds), so the
+ * scratch is 2 * DKV_K1_PAIRS * KD * KG * 4 bytes = 32 MiB at 128 pairs
+ * (32 tiles x 4 KV heads). A caller may pass more tiles; dkv_prefill_encode_batch
+ * chunks them to this capacity. */
+#define DKV_K1_PAIRS   128
+
 /* fp16 round-trip helpers shared by device code and the host parity checks. */
 static __host__ __device__ __forceinline__ uint16_t dkv_f2h(float v)
 {
@@ -111,6 +118,11 @@ struct dkv_core {
     float *umax;         /* K2 split-K: per-unit freeze-time max, umass-shaped */
     float *split_ws;     /* K2 split-K: per-split partial (m, l, num) workspace */
     int32_t *selected;
+
+    /* K1 per-block coefficient scratch: 2 (K,V kinds) * DKV_K1_PAIRS slices
+     * of KD*KG floats. Owned by the core so parallel cores never collide
+     * (the old module-global g_k1_val was single-worker only). */
+    float *k1_scratch;
 
     cudaStream_t stream;
     int owns_stream;         /* stream was created by dkv_init */

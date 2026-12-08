@@ -84,12 +84,34 @@ static __device__ __forceinline__ float warp_sum(float v){
     v += __shfl_xor_sync(0xffffffffu, v, 16);
     return v;
 }
-/* Coalesced scratch for the per-token FWHT coefficients. The former * per-thread `float val[KG]` spilled ~2.5 KB/thread to uncoalesced local * memory and dominated K1. Layout [tt][tid] makes a per-token read across * the block coalesced. Reused by the single encode stream (grid=2). */
-__device__ float g_k1_val[2][KD * KG];
+/* Coalesced scratch for the per-token FWHT coefficients. The former
+ * per-thread `float val[KG]` spilled ~2.5 KB/thread to uncoalesced local
+ * memory and dominated K1. Layout [tt][tid] makes a per-token read across
+ * the block coalesced. Each (kind, pair) block now owns one KD*KG slice of
+ * the core's k1_scratch (the old module-global g_k1_val[2][...] allowed only
+ * one worker and one tile at a time). */
 /* ------------------------------------------------------------------------- */
 /* K1: encode one tile. grid=2 (block 0 K, block 1 V), block=KD.              */
 /* ------------------------------------------------------------------------- */
-__global__ void dkv_k_encode_tile(const void *kx, const void *vx, int dt,                                  uint8_t *kbase, uint8_t *vbase, uint8_t *refine){
+__global__ void dkv_k_encode_tile(const void *kx, const void *vx, int dt,
+                                  const uint8_t *base_lyr,
+                                  const uint8_t *refine_lyr,
+                                  int64_t max_tiles, int tile_start,
+                                  int kv_base, int hk_batch,
+                                  float *scratch){
+    /* grid = (2, n_pairs): x is the K/V kind, y is a (tile, kv-head) pair.
+     * Pair p covers tile (tile_start + p/hk_batch), head (kv_base + p%hk_batch). */
+    uint8_t *kbase, *vbase, *refine;
+    {
+        const int pair = blockIdx.y;
+        const int tile = tile_start + pair / hk_batch;
+        const int kv   = kv_base + (pair % hk_batch);
+        const int64_t bidx = (int64_t)kv * max_tiles + tile;
+        uint8_t *bt = (uint8_t *)(base_lyr + (size_t)bidx * BASE_TILE_BYTES);
+        kbase  = bt;
+        vbase  = bt + K_CODES_BYTES + K_META_BYTES;
+        refine = (uint8_t *)(refine_lyr + (size_t)bidx * REFINE_TILE_BYTES);
+    }
     extern __shared__ uint8_t smem[];
     float *sw  = (float *)smem;
                  /* KD: FWHT + reduction scratch   */
@@ -114,11 +136,20 @@ __global__ void dkv_k_encode_tile(const void *kx, const void *vx, int dt,       
     const float invKGf = 1.0f / (float)KG;
     const float qmax = 7.0f, nsub = 16.0f;
     const void *x = kind == 0 ? kx : vx;
-    float *V = g_k1_val[kind];
+    /* Token-major prefill layout [tokens][hk_batch][KD]; a 1-tile call uses
+     * hk_batch == 1 and hk_base-relative buffers, so the stride is KD. */
+    const int pair = blockIdx.y;
+    const int t_local = pair / hk_batch;
+    const int kv_local = pair % hk_batch;
+    const size_t esz = (dt == DKV_F32) ? sizeof(float) : sizeof(uint16_t);
+    const void *xp = (const char *)x
+        + ((size_t)t_local * KG * (size_t)hk_batch + (size_t)kv_local) * KD * esz;
+    const long long tstride = (long long)hk_batch * KD;
+    float *V = scratch + (size_t)(kind * gridDim.y + pair) * (KD * KG);
    /* [tt][tid], coalesced per token */    for (int tt = 0;
  tt < KG;
  ++tt) {
-        sw[tid] = load_dt(x, dt, (long long)(tt) * KD + tid);
+        sw[tid] = load_dt(xp, dt, (long long)(tt) * tstride + tid);
         fwht_block(sw, tid);
         V[(size_t)tt * KD + tid] = sw[tid] * inv;
         __syncthreads();
@@ -732,18 +763,28 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
             const uint8_t *vp = svp + (size_t)tt * V_ROW_BYTES;
             const uint64_t vv = (uint64_t)*(const uint32_t *)(vp + vab)
                               | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
-            /* dequantize once per token: the K and V shadow values do not
-             * depend on the query head, so the old per-head recompute
-             * (4x the dequant ALU) collapses into 16 values here. */
-            float ksv[8], vsv[8];
+            /* Fuse the K dequant into the four per-head dot partials; keep
+             * only the shared V dequant in registers. Dropping the old
+             * ksv[8] live array frees ~8 registers/thread, so at the
+             * __launch_bounds__(256, 2) budget ptxas fits everything in
+             * exactly 128 regs with 0 spills (measured on sm_89, and
+             * 13% faster at T=131072 than the 80-reg 3-blocks/SM
+             * variant, whose state arrays spilled 208 B/thread).
+             * (ka/kb/vs3 stay per-unit constants; vsv is reused by all
+             * four Nw updates so it is not recomputed per head.) */
+            float part[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (int k = 0; k < 8; ++k) {
-                ksv[k] = ((float)((kbits[k] >> (3 * tt)) & 7u) * ka[k] + kb[k]) * ksc;
-                vsv[k] = ((float)((vv >> (vsh + 3 * k)) & 7u) * v1 + v2) * vs3[k];
+                const float kvv = ((float)((kbits[k] >> (3 * tt)) & 7u) * ka[k] + kb[k]) * ksc;
+                part[0] += srot[0][k][lane] * kvv;
+                part[1] += srot[1][k][lane] * kvv;
+                part[2] += srot[2][k][lane] * kvv;
+                part[3] += srot[3][k][lane] * kvv;
             }
+            float vsv[8];
+            for (int k = 0; k < 8; ++k)
+                vsv[k] = ((float)((vv >> (vsh + 3 * k)) & 7u) * v1 + v2) * vs3[k];
             for (int h = 0; h < 4; ++h) {
-                float part = 0.0f;
-                for (int k = 0; k < 8; ++k) part += srot[h][k][lane] * ksv[k];
-                float s = warp_sum(part) * scaling;
+                float s = warp_sum(part[h]) * scaling;
                 /* branch-free online softmax, one expf per token per head
                  * on the no-update path: with m2 = max(mw, s), the rescale
                  * factor expf(mw - m2) is exactly 1 when s <= mw and the
@@ -1246,7 +1287,7 @@ __global__ void dkv_k_refined_merge(
 /*    in-register warp butterfly (the scorer's own q rotation, H^T = H)       */
 /*    un-rotates the tile's FWHT coefficients back to post-RoPE space and the */
 /*    lanes write FP16 straight into the engine's gather layout              */
-/*    (K [HK][nkv][D], V^T [HK][D][nkv]).                                    */
+/*    (K and V both [HK][nkv][D], D contiguous per cell).                     */
 /* 2 dkv_k_exact_f16: grid=(nkv, HK), block=KD. The exact rows: cells        */
 /*    [0, sink_len) from the sink, [tail_start, t_end) from the tail (f32    */
 /*    [tok][2][HK][D], K then V), [t_end, nkv) zeroed (the GEMMs' padding);  */
@@ -1332,10 +1373,10 @@ __global__ void dkv_k_dequant_history_f16(
             }
         }
         uint16_t *kdst = k_out + ((size_t)kv * (size_t)nkv + (size_t)(cell0 + tt)) * KD;
-        uint16_t *vdst = v_out + (size_t)kv * (size_t)KD * nkv + (size_t)(cell0 + tt);
+        uint16_t *vdst = v_out + ((size_t)kv * (size_t)nkv + (size_t)(cell0 + tt)) * KD;
         for (int k = 0; k < 8; ++k) {
             kdst[lane * 8 + k] = dkv_f2h(kvv[k] * inv);
-            vdst[(size_t)(lane * 8 + k) * nkv] = dkv_f2h(vvv[k] * inv);
+            vdst[lane * 8 + k] = dkv_f2h(vvv[k] * inv);
         }
     }
 }
@@ -1357,7 +1398,7 @@ __global__ void dkv_k_exact_f16(
     if (!write) return;   /* [sink_len, tail_start): the dequant kernel owns it */
     const int64_t row = 2 * (int64_t)hk * KD;
     k_out[((size_t)kv * (size_t)nkv + (size_t)cell) * KD + d] = dkv_f2h(src[off * row + (int64_t)kv * KD + d]);
-    v_out[((size_t)kv * (size_t)KD + d) * nkv + cell] = dkv_f2h(src[off * row + (int64_t)(hk + kv) * KD + d]);
+    v_out[((size_t)kv * (size_t)nkv + (size_t)cell) * KD + d] = dkv_f2h(src[off * row + (int64_t)(hk + kv) * KD + d]);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1422,6 +1463,9 @@ dkv_status dkv_init(const dkv_config *cfg, dkv_core **out){
     if (st == DKV_OK && cudaMalloc((void **)&c->umax, (size_t)c->L * c->HK * 4 * c->n_units_max * 4) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->selected, (size_t)c->L * c->HK * c->SEL * 4) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->tile_epoch, (size_t)c->L * c->HK * c->max_tiles * 4) != cudaSuccess) st = DKV_ENOMEM;
+    /* K1 batched-prefill scratch: 2 kinds * DKV_K1_PAIRS slices of KD*KG float. */
+    if (st == DKV_OK && cudaMalloc((void **)&c->k1_scratch,
+            (size_t)2 * DKV_K1_PAIRS * KD * KG * sizeof(float)) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK) {
         size_t bytes = cfg->pinned_refine_bytes ? cfg->pinned_refine_bytes : refine;
         if (cudaHostAlloc((void **)&c->refine_host, bytes, cudaHostAllocMapped) != cudaSuccess) st = DKV_ENOMEM;
@@ -1431,6 +1475,32 @@ dkv_status dkv_init(const dkv_config *cfg, dkv_core **out){
  dkv_free(c);
  return st;
  }
+    /* Opt in to every dynamic shared-memory size the decode/prefill path can
+     * ever ask for, ONCE, here. Doing it per call (the old code) makes the
+     * very first dkv_decode_step / dkv_prefill_encode_tile fail inside a
+     * CUDA Graph capture, because cudaFuncSetAttribute is a host call.
+     * dkv_decode_step now issues only async memsets + kernel launches so a
+     * caller can capture it directly. */
+    {
+        size_t k1_shared = (size_t)KD * sizeof(float) +
+                           4 * (size_t)KG * sizeof(float) +
+                           (size_t)KD * KG + (size_t)KD +
+                           (size_t)(KD / 32) * KD * sizeof(float) +
+                           (size_t)(KD / 32) * sizeof(float);
+        if (cudaFuncSetAttribute((const void *)&dkv_k_encode_tile,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)k1_shared) != cudaSuccess) {
+  dkv_free(c);
+  return DKV_ECUDA;
+  }
+        size_t sel_dyn = (size_t)c->n_units_max * sizeof(float);
+        if (cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)sel_dyn) != cudaSuccess) {
+  dkv_free(c);
+  return DKV_ECUDA;
+  }
+    }
     cudaMemsetAsync(c->ring_tag, 0xff, (size_t)c->L * c->HK * c->RING * 4, c->stream);
     cudaMemsetAsync(c->ring_epoch, 0, (size_t)c->L * c->HK * c->RING * 4, c->stream);
     cudaMemsetAsync(c->ring_clock, 0, (size_t)c->L * 4, c->stream);
@@ -1463,6 +1533,7 @@ void dkv_free(dkv_core *c){
  cudaFree(c->split_ws);
     cudaFree(c->selected);
  cudaFree(c->tile_epoch);
+    cudaFree(c->k1_scratch);
     if (c->refine_host) cudaFreeHost(c->refine_host);
     free(c);
 }
@@ -1477,22 +1548,64 @@ void dkv_set_stream(dkv_core *c, void *cuda_stream){
     c->stream = (cudaStream_t)cuda_stream;
    /* NULL = legacy default stream */    c->owns_stream = 0;
 }
-dkv_status dkv_prefill_encode_tile(dkv_core *c, int layer, int kv, int64_t tile,                                   const void *k, const void *v, dkv_dt dt){
+static size_t k1_shared_bytes(void)
+{
+    /* sw[KD] f32, tok0/tok1/rtk/rr1[KG] f32, rc[KD*KG] u8, srow[KD] u8,
+     * fbuf[(KD/32)*KD] f32, fres[KD/32] f32 = 44320 B (< 48 KB). */
+    return (size_t)KD * sizeof(float) +
+           4 * (size_t)KG * sizeof(float) +
+           (size_t)KD * KG + (size_t)KD +
+           (size_t)(KD / 32) * KD * sizeof(float) +
+           (size_t)(KD / 32) * sizeof(float);
+}
+
+dkv_status dkv_prefill_encode_tile(dkv_core *c, int layer, int kv, int64_t tile,
+                                   const void *k, const void *v, dkv_dt dt){
     if (!c || !k || !v) return DKV_EINVAL;
     if (layer < 0 || layer >= c->L || kv < 0 || kv >= c->HK) return DKV_EINVAL;
     if (tile < 0 || tile >= c->max_tiles) return DKV_EINVAL;
-    size_t bidx = ((size_t)layer * c->HK + kv) * (size_t)c->max_tiles + (size_t)tile;
-    uint8_t *bt = c->base + bidx * BASE_TILE_BYTES;
-    uint8_t *ref = c->refine_host + bidx * REFINE_TILE_BYTES;
-    /* Layout: sw[KD] f32, tok0/tok1/rtk/rr1[KG] f32, rc[KD*KG] u8,     * srow[KD] u8, fbuf[(KD/32)*KD] f32, fres[KD/32] f32 = 44320 B (< 48 KB). */    size_t shared = (size_t)KD * sizeof(float) +                    4 * (size_t)KG * sizeof(float) +                    (size_t)KD * KG + (size_t)KD +                    (size_t)(KD / 32) * KD * sizeof(float) +                    (size_t)(KD / 32) * sizeof(float);
-    static bool attr_done = false;
-    if (!attr_done) {
-        cudaFuncSetAttribute((const void *)&dkv_k_encode_tile,                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared);
-        attr_done = true;
-    }
-    dkv_k_encode_tile<<<2, KD, shared, c->stream>>>(k, v, (int)dt, bt,        bt + K_CODES_BYTES + K_META_BYTES, ref);
+    /* One (tile, kv) pair: hk_batch == 1 keeps the caller's per-head
+     * [KG][KD] buffers meaningful; scratch slice = kind*1 + 0. */
+    size_t shared = k1_shared_bytes();
+    dkv_k_encode_tile<<<dim3(2, 1), KD, shared, c->stream>>>(
+        k, v, (int)dt,
+        c->base + (size_t)layer * c->HK * c->max_tiles * BASE_TILE_BYTES,
+        c->refine_dev + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES,
+        c->max_tiles, (int)tile, kv, 1, c->k1_scratch);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     int64_t end = (tile + 1) * KG;
+    if (end > c->valid_len) c->valid_len = end;
+    return DKV_OK;
+}
+
+dkv_status dkv_prefill_encode_batch(dkv_core *c, int layer, int64_t tile_start,
+                                    int n_tiles, const void *k_batch,
+                                    const void *v_batch, dkv_dt dt){
+    if (!c || !k_batch || !v_batch) return DKV_EINVAL;
+    if (layer < 0 || layer >= c->L) return DKV_EINVAL;
+    if (n_tiles <= 0 || tile_start < 0) return DKV_EINVAL;
+    if (tile_start + n_tiles > c->max_tiles) return DKV_EINVAL;
+    const int hk = c->HK;
+    int chunk_tiles = DKV_K1_PAIRS / hk;      /* pairs = tiles * HK */
+    if (chunk_tiles < 1) chunk_tiles = 1;
+    const size_t esz = (dt == DKV_F32) ? sizeof(float) : sizeof(uint16_t);
+    const size_t per_tile = (size_t)KG * hk * KD * esz;   /* tokens*HK*D */
+    uint8_t *base_lyr = c->base
+        + (size_t)layer * c->HK * c->max_tiles * BASE_TILE_BYTES;
+    uint8_t *ref_lyr = c->refine_dev
+        + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES;
+    const size_t shared = k1_shared_bytes();
+    for (int done = 0; done < n_tiles; done += chunk_tiles) {
+        int nt = n_tiles - done;
+        if (nt > chunk_tiles) nt = chunk_tiles;
+        const void *kb = (const char *)k_batch + (size_t)done * per_tile;
+        const void *vb = (const char *)v_batch + (size_t)done * per_tile;
+        dkv_k_encode_tile<<<dim3(2, nt * hk), KD, shared, c->stream>>>(
+            kb, vb, (int)dt, base_lyr, ref_lyr, c->max_tiles,
+            (int)(tile_start + done), 0, hk, c->k1_scratch);
+        if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+    }
+    int64_t end = (tile_start + n_tiles) * KG;
     if (end > c->valid_len) c->valid_len = end;
     return DKV_OK;
 }
@@ -1517,17 +1630,9 @@ dkv_status dkv_decode_step_impl(dkv_core *c, const dkv_step *s, cudaEvent_t ev[4
     const uint8_t *base_lyr = c->base + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
     float scaling = 1.0f / sqrtf((float)KD);
     size_t dyn = (size_t)n_units * sizeof(float);
-    /* Fix #159-b: opt-in well below the 48 KB default dynamic-smem limit.
-     * merge_select carries ~3 KB of static smem, so the real no-opt-in
-     * dynamic ceiling is ~45 KB: at L = 196608 dyn = 48896 (< 48 KB) and the
-     * launch failed. Raising the limit is always safe, so opt-in from 40 KB. */
-    if (dyn > 40u * 1024u) {
-        static size_t sel_smem_max = 0;
-        if (dyn > sel_smem_max) {
-            if (cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select,                                     cudaFuncAttributeMaxDynamicSharedMemorySize,                                     (int)dyn) != cudaSuccess) return DKV_ECUDA;
-            sel_smem_max = dyn;
-        }
-    }
+    /* merge_select's dynamic-smem opt-in was raised to n_units_max in
+     * dkv_init, so this path is a pure async launch sequence: no host sync,
+     * no cudaFuncSetAttribute, and safe to capture in a CUDA Graph. */
     /* unfilled ranks must be a sentinel, not stale ids from an earlier (longer)     * decode: after rollback n_units can be < sel. */    cudaMemsetAsync(c->selected + (size_t)layer * c->HK * c->SEL, 0xff,                    (size_t)c->HK * c->SEL * 4, c->stream);
     if (ev) cudaEventRecord(ev[0], c->stream);
     cudaMemsetAsync(c->umass + (size_t)layer * c->HK * 4 * c->n_units_max, 0,                    (size_t)c->HK * 4 * c->n_units_max * 4, c->stream);
@@ -1570,7 +1675,7 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
                 + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
             /* block=256 (8 warps, warp w dequantizes unit w of the tile); a
              * launch with block=c->HK left all but unit 0 stale in k_out. */
-            dkv_k_dequant_history_f16<<<(unsigned)(n_base_tokens / KG), 256, 0, c->stream>>>(
+            dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
                 base_lyr, c->max_tiles, t_begin, n_base_tokens,
                 (uint16_t *)k_out, (uint16_t *)v_out, nkv);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
@@ -1586,6 +1691,23 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
     }
+    return DKV_OK;
+}
+dkv_status dkv_dequant_base_f16(dkv_core *c, int layer, int64_t t_begin,
+                                int64_t n_base_tokens, void *k_out, void *v_out,
+                                int64_t nkv){
+    if (!c || !k_out || !v_out) return DKV_EINVAL;
+    if (layer < 0 || layer >= c->L) return DKV_EINVAL;
+    if (t_begin < 0 || n_base_tokens < 0) return DKV_EINVAL;
+    if (t_begin % KG || n_base_tokens % KG) return DKV_EINVAL;
+    if (t_begin + n_base_tokens > c->max_tiles * KG) return DKV_EINVAL;
+    if (nkv <= 0 || n_base_tokens == 0) return DKV_OK;
+    const uint8_t *base_lyr = c->base
+        + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
+    dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+        base_lyr, c->max_tiles, t_begin, n_base_tokens,
+        (uint16_t *)k_out, (uint16_t *)v_out, nkv);
+    if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     return DKV_OK;
 }
 dkv_status dkv_rollback(dkv_core *c, int64_t new_len){

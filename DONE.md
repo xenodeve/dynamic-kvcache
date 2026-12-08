@@ -6,6 +6,36 @@
 
 ---
 
+## Phase 2: dkv_core kernel wins + llama.cpp dual-GPU showdown (2026-12-08), branch `feat/phase2-k1-batch-k2-roofline`
+
+**Goal:** record the Phase 2 kernel results and the full dual-GPU llama.cpp comparison. Full bilingual report:
+[`docs/reports/2026-12-08-phase2-llamacpp-dual-gpu-showdown.md`](docs/reports/2026-12-08-phase2-llamacpp-dual-gpu-showdown.md);
+Phase 2 section added to `docs/benchmarks.md`; ledger Track 3c updated.
+
+**Measured (GPU 0 = RTX 4070 SUPER `sm_89` 12 GB, GPU 1 = RTX 5060 Ti `sm_120` 16 GB; `agentionai/llama.cpp`
+`dc255f2`, Qwen3.5-4B Q4_K_M, `-ngl 99 -fa 1`, multi-arch `89;120`, CUDA Graph OFF in SFA16 mode):**
+- **dkv_core 8-layer decode: 11.71 ms/token @ 131K — under 12 ms, 398× vs naive 4,658 ms.** Batched K1 prefill
+  (`dkv_prefill_encode_batch` + `c->k1_scratch`): 64 pairs **35.55 → 1.196 ms (29.7×, byte-identical 64/64)**.
+  K2 fused dequant at `__launch_bounds__(256,2)`: **12.27 → 10.52 ms @ 131K, 0 spills**. All
+  `cudaFuncSetAttribute` in `dkv_init`; SELFTEST PASS, STRESS PASS.
+- **RTX 4070 SUPER SFA16 (tok/s):** pp4096 **5,673** (99.8 % of q8_0), pp24000 **4,683** (+68 % vs Phase 1,
+  93 % of q8_0), pp512@131K **1,904** (+144 %, 85 % of q8_0), tg64@131K **42.6**; peak VRAM @131K **8,168 MiB**
+  (−1.6 GiB vs f16).
+- **RTX 5060 Ti SFA16 (tok/s):** pp4096 **4,410**, pp24000 **3,749**, pp512@131K **1,355**, pp512@262K **792**
+  (85.7 % of q8_0), tg64 **31.4 / 21.9**. Peak VRAM **5,224 MiB @131K** (−2.4 GiB vs f16) and **6,584 MiB
+  @262K** — lower than q4_0, −2.1 GiB vs q8_0, **−5.1 GiB vs f16** (shared per-layer history removed the P2-B
+  13,734 MiB regression).
+- **Correctness:** smoke byte-identical to dense f32-KV; needle ZX-4471 at 24,019 tokens (50 % depth) recalled;
+  4 prefill bugs fixed in P2-B (2-D KV-head launch, F16 strides, cell-major V, gather row stride).
+- **Blocker (honest):** CUDA Graph default-OFF — per-step `t_end` and the 1-in-128 encode boundary's
+  `tail_start`/`n_units` are by-value with host-side grid dims, so a replay across an encode uses a stale
+  history length. Device-side pointers are the next item to close the remaining decode gap.
+
+**Next:** CUDA Graph exact-capture (device-side step args), then the remaining decode gap.
+
+**Verified:** `sh scripts/check-docs.sh` → ok; `uv run ruff check phase0 phase1a tests` → clean. Docs only;
+nothing committed (per instruction).
+
 ## Phase 1: byte-identical dkv_core (SFA16) into llama.cpp, E2E on RTX 4070 SUPER (2026-12-08), branch `docs/phase1-llamacpp-sfa16-4070s`
 
 **Goal:** record the engine-agnostic portability result — the same `dkv_core/{dkv_core.h,dkv_internal.h,
