@@ -6,6 +6,33 @@
 
 ---
 
+## Phase 1: byte-identical dkv_core (SFA16) into llama.cpp, E2E on RTX 4070 SUPER (2026-12-08), branch `docs/phase1-llamacpp-sfa16-4070s`
+
+**Goal:** record the engine-agnostic portability result — the same `dkv_core/{dkv_core.h,dkv_internal.h,
+dkv_kernels.cu}` (SHA-256 identical) plugged into `agentionai/llama.cpp` @ `dc255f2` (`feat/dkv-sfa16`,
+env-gated `LLAMA_DKV_SFA16=1`, dense modes untouched). Full bilingual report:
+[`docs/reports/2026-12-08-phase1-llamacpp-sfa16-4070s.md`](docs/reports/2026-12-08-phase1-llamacpp-sfa16-4070s.md);
+Phase 1 section added to `docs/benchmarks.md`; ledger Track 3c updated.
+
+**Measured (label: RTX 4070 SUPER `sm_89` · `agentionai/llama.cpp` `dc255f2` · Qwen3.5-4B Q4_K_M, GPU 0 only,
+CUDA Graph OFF in SFA16 mode, `-ngl 99 -fa 1`):**
+- `llama-bench` SFA16 vs dense f16/q8_0/q4_0 (same session, tok/s): pp4096 @ d0 **3,665** (f16 5,871);
+  tg64 @ d0 **75.7** (94.1); pp24000 @ d0 **2,782**; pp512 @ d24576 **2,011** / tg **65.4**; d65536
+  **1,216 / 52.3**; d131072 **781 / 45.5** (f16 2,418 / 53.1). SFA16 is the slowest prefill arm (K1 encode +
+  fp16 history materialisation) and ~86 % of dense f16 decode at 131K.
+- Peak GPU 0 VRAM @ d131072: SFA16 **7,638 MiB** vs dense f16 **9,768 MiB (−2.1 GiB)** vs q8_0 8,024 vs q4_0
+  6,996 — despite the ~538 MiB Phase-1 shared FP16 prefill-history buffer. dkv core adds ~871 MiB base VRAM +
+  1 GiB pinned host refine store (zero-copy).
+- Accuracy: exact decode probe **~2e-6 max abs err** vs host exact attention, deterministic; smoke matches
+  dense f32-KV bit-for-bit behaviour; 2 bring-up bugs fixed (private-stream vs compute-stream ordering;
+  `rope -> set_rows` fusion disabled while adapter is active).
+- Remaining gap vs dense FA at 131K (~3.2 ms/token): CUDA Graph OFF **~2.6 ms/token** + K2 shadow scan
+  **~12.3 ms/token** (O(L) ground term) + K1 encode during deep prefill (~21 s per full 131K pass).
+
+**Next:** CUDA Graph capture (the clearest removable decode cost), state restore, K2 roofline (ncu/nsys).
+
+**Verified:** `sh scripts/check-docs.sh` → ok. Docs only; integration not committed (per instruction).
+
 ## Phase 0 finalized: full 24K/65K/131K E2E + scientific characterization (2026-12-08), branch `feat/phase0-dkv-core`
 
 **Goal:** fold Workers 11 (stress suite) and 14 (full E2E) into the final report and docs — Parts 3 and 4 of
