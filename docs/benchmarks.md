@@ -315,6 +315,36 @@ every run; the first session's 65K/131K timeout (300 s cap) was superseded same-
 - **Next speed items:** batched prefill **done**; CUDA Graph capture (the 131K decode gap vs int8 is exactly
   this overhead); K2 roofline (ncu/nsys).
 
+### Phase 1 live engine: dkv_core (SFA16) plugged into llama.cpp (RTX 4070 SUPER, 2026-12-08)
+
+Full report: [`docs/reports/2026-12-08-phase1-llamacpp-sfa16-4070s.md`](reports/2026-12-08-phase1-llamacpp-sfa16-4070s.md).
+**Label: RTX 4070 SUPER (`sm_89`) · `agentionai/llama.cpp` @ `dc255f2` (`feat/dkv-sfa16`) · Qwen3.5-4B
+Q4_K_M · GPU 0 only; CUDA Graph OFF in SFA16 mode; ~538 MiB shared FP16 prefill-history buffer still
+materialised in Phase 1.**
+
+- **Portability proven:** the same three `dkv_core/{dkv_core.h,dkv_internal.h,dkv_kernels.cu}` files were
+  copied **byte-identical** (SHA-256) into `ggml/src/ggml-cuda/dkv_core/`; the integration is env-gated by
+  `LLAMA_DKV_SFA16=1` and leaves the dense llama.cpp path untouched when unset.
+- **`llama-bench -ngl 99 -fa 1`** (same-session, tok/s) — SFA16 is the slowest prefill arm at every depth
+  (the Phase-1 `K1` encode + `dkv_dequant_history_f16` cost) and reaches **~86 % of dense f16 decode at
+  131K** (45.5 vs 53.1 tok/s):
+  - pp4096 @ d0 **3,665** / tg64 @ d0 **75.7** (dense f16 5,871 / 94.1);
+  - pp24000 @ d0 **2,782**; pp512 @ d24576 **2,011**, tg **65.4**;
+  - pp512 @ d65536 **1,216**, tg **52.3**; pp512 @ d131072 **781**, tg **45.5** (dense f16 2,418 / 53.1).
+- **VRAM (peak GPU 0 @ d131072, sfa16 250 ms polling):** SFA16 **7,638 MiB** vs dense f16 **9,768 MiB
+  (−2.1 GiB)** vs q8_0 8,024 MiB vs q4_0 6,996 MiB — despite the ~538 MiB prefill history buffer. dkv core
+  adds ~871 MiB base VRAM + 1 GiB pinned host refine store (zero-copy).
+- **Accuracy / bring-up:** exact decode probe **~2e-6 max abs err** vs host exact attention, deterministic;
+  smoke matches dense f32-KV bit-for-bit behaviour (greedy tie-flip direction), exact region (<1152 tokens)
+  identical to dense f32 at 236 tokens × 32; approximate region (30K prompt) coherent at ~2,700 pp tok/s.
+  Two bring-up bugs fixed: private-stream vs compute-stream ordering, and `rope -> set_rows` fusion disabled
+  while the adapter is active.
+- **Remaining gap vs dense FA:** ~3.2 ms/token at 131K = CUDA Graph OFF **~2.6 ms/token** + K2 shadow scan
+  **~12.3 ms/token @ 131K** (the O(L) ground term, replaces dense FA's own scan) + K1 encode during deep
+  prefill (~21 s per full 131K pass); dkv exact path ~1.6 ms/token.
+- **Honest limits:** CUDA Graph OFF everywhere; single sequence / contiguous appends only; no state restore
+  (depth cache falls back to reprocess); no ncu/nsys; nothing committed.
+
 ## Not yet proven
 
 | Claim | State | Where |
