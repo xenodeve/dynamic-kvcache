@@ -148,6 +148,20 @@ the Stage D2 geometry: it exercises the worst-case packed pass (`G=8`) at `D=256
 - This is a **0-CU local metadata/loader check**; it does not require a GPU, only `llama.cpp`'s `--model` load path
   (or the GGUF architecture string) on the PC.
 
+### A8. KV-ECC Error-Protection Runtime Hooks (`S1`, `S2`, `Guard/Halo`, Burst `sel=128..512`) — ZERO format change, ZERO extra VRAM
+- **No new allocation.** `ring_units = 512` is already allocated in VRAM, so a dynamic refine burst up to `sel = 512`
+  reuses the existing ring buffer and the `K3` / `K4` kernels unchanged; the store keeps the same write-once nested
+  `+4-bit` refine format, so the hooks add **zero format change and zero extra VRAM**.
+- **`dkv_core` hooks.** `K2b` outputs a per-head shadow-mass leak **`wsh = 1 - sum(top_sel) / total_mass`**, and
+  supports a per-step **`sel_active ∈ [128, 512]`** plus an optional top-peak **Boundary Halo `u ± 1`** for the guard arm.
+- **`llama.cpp` adapter env flags.** `LLAMA_DKV_ECC_S1=tau` (shadow-mass leak trigger), `LLAMA_DKV_ECC_S2=delta`
+  (output-confidence trigger), `LLAMA_DKV_ECC_HALO=1` (proactive boundary halo), `LLAMA_DKV_ECC_BURST=256|512`
+  (burst ceiling). All flags default OFF; unset means the exact Phase 1-3 path.
+- **One binary, all arms.** A single compiled binary runs **all 5 ablation arms without rebuilding**, selected at run
+  time by the flags.
+- **Local verification (0 CU).** On the RTX 4070 SUPER, verify the `S1`, `S2`, `Halo`, and `Full` hooks locally with the
+  flags unset **bit-identical** to the Phase 1-3 path, then each flag isolated and combined, before any VM opens.
+
 ---
 
 ## 3. Stage B — 3-model cross-architecture matrix (ONE Colab L4 24 GB session, ~4-6 CU)
@@ -228,8 +242,8 @@ On a real model, run **append → rollback → fork** across turn boundaries and
 **North-Star research goal.** Find the **true upper limit / breaking point `L_break`** of `SFA16` (fixed `sel=128` =
 2,048 refined tokens = 0.20% at 1M) versus Dense (`f16` / `q8_0` / `q4_0`) and Sparse Drop (eviction without the 3-bit
 shadow), and export plottable CSV/JSON curves across **`L ∈ {16K, 32K, 65K, 131K, 262K, 512K, 768K, 1M (1,048,576)}`**.
-Stage D runs only after Stage A A6 (and the A7 `qwen4_moe` engine check) passes locally and is a **separate VM session**
-from Stage B/C.
+Stage D runs only after Stage A A6 (the A7 `qwen4_moe` engine check, and the A8 KV-ECC hooks) passes locally and is a
+**separate VM session** from Stage B/C.
 
 **Three 1M test models** — all fit inside the L4's ~22.49 GiB usable VRAM + ~53 GiB system RAM; together they compare
 all three 1M regimes (native full-attention, native sparse-attention + MoE, and YaRN-extended hybrid).
@@ -259,6 +273,26 @@ all three 1M regimes (native full-attention, native sparse-attention + MoE, and 
   L4.
 - Directly isolates **YaRN positional extrapolation decay** (past the native 262K) from **KV-cache compression decay**
   (`SFA16` vs `q4_0` vs `q8_0` vs Sparse Drop).
+
+### KV-ECC Error-Protection Ablation Ladder (`#133`) — 5 DKV arms per 1M model, over `16K..1M`
+Alongside the four external baselines (`dense f16`, `dense q8_0`, `dense q4_0`, `Sparse Drop`), **every 1M model
+(`D1`, `D2`, `D3`) runs 5 DKV arms across `16K..1M`** — isolating each mechanism first, then combining all of them:
+
+1. **`SFA16` (Base):** fixed `sel=128`, no ECC triggers.
+2. **`SFA16 + S1` (shadow-mass-leak trigger only):** inline burst (`sel: 128 → 256/512`) when the per-head shadow-mass
+   leak `wsh` exceeds the threshold `tau`.
+3. **`SFA16 + S2` (output-confidence trigger only):** next-step (`t+1`) burst when the logit margin `p1 - p2` falls
+   below `delta` — no DeltaNet state rollback needed, per `#133`.
+4. **`SFA16 + Guard` (proactive Boundary Halo `u ± 1` / length-aware floor only):** prevents split-boundary needle
+   misses across 16-token unit edges.
+5. **`SFA16 + Full KV-ECC` (`S1 + S2 + Guard` all combined):** every mechanism active simultaneously.
+
+Record per-arm columns in `curves-1m.csv` + `curves-1m.json`: `L_break`, single-/multi-needle recall, fixed-window PPL,
+`wsh`, `trigger_rate_%`, extra `K3` PCIe I/O `%`, and average decode `tok/s` delta versus Base `SFA16`.
+
+**Out of scope for this ladder (`#133`).** **Patrol Scrubbing** and **Auto I-Frame** stay out of scope: the write-once
+nested `+4-bit` refine store has zero drift and all tokens stay in the 3-bit shadow, so neither is needed to isolate
+`S1` / `S2` / `Guard`. Gate **G11** (§6) scores attribution and efficiency.
 
 ### Five plottable curves recorded vs `L` (16K through 1M) → `curves-1m.csv` + `curves-1m.json`
 1. **Quality / decay vs `L`:** single-needle + multi-needle (4-8 needles) + fixed-window PPL (**4,096 eval tokens**) for
@@ -298,6 +332,7 @@ These are fixed before the run. The report states pass/fail per gate, per model,
 | G8 | Rollback / fork | max abs diff `0.000e+00`; **0 stale IDs** |
 | G9 | SWA isolation | 0 SWA-layer interceptions on Gemma-3; dense modes untouched when `LLAMA_DKV_SFA16` is unset |
 | G10 | 1M curve completeness | `curves-1m.csv` + `curves-1m.json` exported for **all eight context lengths 16K..1M** on all three — D1, D2, and D3 — the exact `L_break` (or "no degradation up to 1M") reported honestly, and the `K2b` global-fallback verified |
+| G11 | KV-ECC attribution & efficiency (`#133`) | Each mechanism's isolated delta vs Base `SFA16` (and the combined `Full KV-ECC` delta) reported on `L_break` / PPL / multi-needle, with extra refine I/O **≤ 15%** on normal steps and **zero regression when the ECC flags are OFF** |
 
 A gate that fails is reported as failed, with the model and context. No gate is moved after seeing data. If any of G1, G8,
 or G9 fails, the run stops and the result goes back to Stage A — the later models are not measured on a broken adapter.
@@ -372,13 +407,13 @@ or G9 fails, the run stops and the result goes back to Stage A — the later mod
 ## 10. Definition of done
 
 - Stage A: all six geometries pass `SELFTEST` + `STRESS` locally at 0 CU, plus the byte-identical regression, the
-  0-SWA-interception check, the A6 `K2b` 512K/1M global-fallback, and the A7 `qwen4_moe` engine support, all verified
-  locally.
+  0-SWA-interception check, the A6 `K2b` 512K/1M global-fallback, the A7 `qwen4_moe` engine support, and the A8 KV-ECC
+  hooks (one binary, all arms, bit-identical when the flags are unset), all verified locally.
 - Stage B: the three-model matrix runs in **one** L4 session, results pulled, VM stopped, gates G1-G9 reported per model.
 - Stage C: C1-C4 measured or explicitly deferred with a reason; C5 named as Phase 4b.
 - Stage D: `K2b` above-262K fallback verified locally; a dedicated L4 session exports `curves-1m.csv` + `curves-1m.json`
-  for all eight context lengths on D1, D2, and D3, with the exact `L_break` or an honest "no degradation up to 1M", and G10
-  reported.
+  for all eight context lengths on D1, D2, and D3, with the exact `L_break` or an honest "no degradation up to 1M", and
+  G10/G11 reported.
 - Report, ledger, and synced docs merged with labels and CU actuals.
 - The final balance on `colab-b` is recorded, and no VM is left running.
 
@@ -531,6 +566,20 @@ MMA แบบ 2-pass (A2) ต้องคงความแม่นของค
 - นี่คือ **การตรวจ metadata/loader ในเครื่องที่ 0 CU** ไม่ต้องใช้ GPU ใช้เพียงเส้นทางโหลด `--model` ของ `llama.cpp`
   (หรือ architecture string ใน GGUF) บน PC
 
+### A8. Runtime hook สำหรับการป้องกันข้อผิดพลาด KV-ECC (`S1`, `S2`, `Guard/Halo`, Burst `sel=128..512`) — ไม่เปลี่ยน format, ไม่เพิ่ม VRAM
+- **ไม่มีการจองเพิ่ม.** `ring_units = 512` ถูกจองใน VRAM อยู่แล้ว ดังนั้น dynamic refine burst ที่สูงถึง `sel = 512`
+  จึงใช้ ring buffer เดิมและ kernel `K3` / `K4` เดิมได้ทันที; store ยังคง format nested `+4-bit` refine แบบ write-once
+  เดิม hook เหล่านี้จึง **ไม่เปลี่ยน format และไม่เพิ่ม VRAM**
+- **hook ใน `dkv_core`.** `K2b` ส่งออก shadow-mass leak ต่อ head **`wsh = 1 - sum(top_sel) / total_mass`** และรองรับ
+  **`sel_active ∈ [128, 512]`** ต่อ step พร้อม **Boundary Halo `u ± 1`** แบบ top-peak ที่เลือกเปิดได้สำหรับแขน guard
+- **env flag ของ adapter `llama.cpp`.** `LLAMA_DKV_ECC_S1=tau` (trigger จาก shadow-mass leak), `LLAMA_DKV_ECC_S2=delta`
+  (trigger จาก output-confidence), `LLAMA_DKV_ECC_HALO=1` (proactive boundary halo), `LLAMA_DKV_ECC_BURST=256|512`
+  (เพดาน burst) flag ทั้งหมดปิดโดยค่าเริ่มต้น; เมื่อไม่ตั้งคือเส้นทาง exact ของ Phase 1-3
+- **binary เดียว รันได้ทุกแขน.** binary ที่ compile ครั้งเดียวรัน **ทั้งห้าแขนของ ablation โดยไม่ต้อง rebuild** เลือกได้
+  ตอนรันผ่าน flag
+- **Verify ในเครื่อง (0 CU).** บน RTX 4070 SUPER verify hook `S1`, `S2`, `Halo` และ `Full` ในเครื่อง โดยเมื่อไม่ตั้ง
+  flag ต้อง **bit-identical** กับเส้นทาง Phase 1-3 แล้วจึงทดสอบทีละ flag และแบบรวม ก่อนเปิด VM ใด ๆ
+
 ---
 
 ## 3. Stage B — ชุดทดสอบ 3 โมเดลข้ามสถาปัตยกรรม (Colab L4 24 GB หนึ่ง session, ~4-6 CU)
@@ -612,7 +661,8 @@ CPU Partial Attention fallback บนโมเดล 32-40 ชั้นหรื
 shadow) พร้อม export เส้นโค้ง CSV/JSON ที่ plot ได้ตลอด **`L ∈ {16K, 32K, 65K, 131K, 262K, 512K, 768K, 1M
 (1,048,576)}`**
 
-Stage D รันหลัง A6 (และด่าน A7 `qwen4_moe`) ของ Stage A ผ่านในเครื่องเท่านั้น และเป็น **VM session แยก** จาก Stage B/C
+Stage D รันหลัง A6 (ด่าน A7 `qwen4_moe` และ hook A8 KV-ECC) ของ Stage A ผ่านในเครื่องเท่านั้น และเป็น **VM session แยก**
+จาก Stage B/C
 
 **สามโมเดลทดสอบ 1M** — ทั้งหมดใส่ใน VRAM ที่ใช้ได้ ~22.49 GiB ของ L4 + system RAM ~53 GiB ได้ และเมื่อรวมกันจะเทียบ
 ทั้งสามระบอบ 1M (native full-attention, native sparse-attention + MoE และ hybrid ที่ขยายด้วย YaRN)
@@ -641,6 +691,26 @@ Stage D รันหลัง A6 (และด่าน A7 `qwen4_moe`) ขอ�
 - ที่ `L=1,048,576`: `q8_0` (~19.8 GiB), `q4_0` (~11.8 GiB) และ **`SFA16` (~9.6 GiB VRAM + RAM ~8 GiB)** ใส่บน L4 ได้ทั้งหมด
 - แยก **การเสื่อมจาก YaRN positional extrapolation** (เกิน native 262K) ออกจาก **การเสื่อมจากการบีบ KV cache** (`SFA16`
   vs `q4_0` vs `q8_0` vs Sparse Drop) ได้ตรง ๆ
+
+### บันได-ablation การป้องกันข้อผิดพลาด KV-ECC (`#133`) — 5 แขน DKV ต่อโมเดล 1M ตลอด `16K..1M`
+นอกจาก baseline ภายนอกสี่ตัว (`dense f16`, `dense q8_0`, `dense q4_0`, `Sparse Drop`) แล้ว **ทุกโมเดล 1M
+(`D1`, `D2`, `D3`) รัน 5 แขน DKV** ตลอด `16K..1M` — แยกแต่ละกลไกก่อน แล้วจึงรวมทั้งหมด:
+
+1. **`SFA16` (Base):** fix `sel=128`, ไม่มี ECC trigger
+2. **`SFA16 + S1` (เฉพาะ trigger จาก shadow-mass leak):** inline burst (`sel: 128 → 256/512`) เมื่อ shadow-mass leak
+   ต่อ head `wsh` เกิน threshold `tau`
+3. **`SFA16 + S2` (เฉพาะ trigger จาก output-confidence):** burst ที่ step ถัดไป (`t+1`) เมื่อ logit margin `p1 - p2`
+   ต่ำกว่า `delta` — ไม่ต้อง rollback state ของ DeltaNet ตาม `#133`
+4. **`SFA16 + Guard` (เฉพาะ proactive Boundary Halo `u ± 1` / length-aware floor):** กัน needle ที่ตกขอบหน่วย
+   16 token ไม่ให้พลาดตรงรอยต่อ
+5. **`SFA16 + Full KV-ECC` (`S1 + S2 + Guard` รวมกันทั้งหมด):** ทุกกลไกทำงานพร้อมกัน
+
+บันทึกคอลัมน์ต่อแขนใน `curves-1m.csv` + `curves-1m.json`: `L_break`, single-/multi-needle recall, fixed-window PPL,
+`wsh`, `trigger_rate_%`, PCIe I/O ของ `K3` ที่เพิ่ม `%` และเดลต้า decode `tok/s` เฉลี่ยเทียบ Base `SFA16`
+
+**นอกขอบเขตของบันไดนี้ (`#133`).** **Patrol Scrubbing** และ **Auto I-Frame** ยังอยู่นอกขอบเขต: refine store แบบ
+nested `+4-bit` write-once ไม่มี drift และทุก token อยู่ใน 3-bit shadow ตลอด จึงไม่จำเป็นต่อการแยก `S1` / `S2` / `Guard`
+Gate **G11** (§6) เป็นตัวให้คะแนน attribution และ efficiency
 
 ### ห้าเส้นโค้งที่ plot ได้ บันทึกเทียบ `L` (16K ถึง 1M) → `curves-1m.csv` + `curves-1m.json`
 1. **Quality / decay vs `L`:** single-needle + multi-needle (4-8 เข็ม) + fixed-window PPL (**4,096 eval token**) ของ
@@ -679,6 +749,7 @@ Stage B แตก มันรันบน `colab-b` หลัง A6 และ A
 | G8 | Rollback / fork | max abs diff `0.000e+00`; **0 stale IDs** |
 | G9 | SWA isolation | 0 การดักชั้น SWA บน Gemma-3; โหมด dense ไม่ถูกแตะเมื่อไม่ตั้ง `LLAMA_DKV_SFA16` |
 | G10 | ความครบของเส้นโค้ง 1M | export `curves-1m.csv` + `curves-1m.json` ครบ **ทั้งแปดความยาว context 16K..1M** บนทั้งสาม — D1, D2 และ D3 — รายงาน `L_break` ที่แน่นอน (หรือ "ไม่เสื่อมถึง 1M") ตามจริง และยืนยัน `K2b` global-fallback |
+| G11 | KV-ECC attribution & efficiency (`#133`) | รายงานเดลต้าแบบแยกของแต่ละกลไกเทียบ Base `SFA16` (และเดลต้าแบบรวม `Full KV-ECC`) บน `L_break` / PPL / multi-needle โดย refine I/O ที่เพิ่ม **≤ 15%** บน step ปกติ และ **ไม่ถอยหลังเลยเมื่อ flag ECC ปิด** |
 
 gate ใดล้มเหลวให้รายงานว่าล้มเหลว พร้อมโมเดลและ context ห้ามเลื่อน gate หลังเห็นข้อมูล ถ้า G1, G8 หรือ G9 ตัวใดตัวหนึ่ง
 ล้มเหลว ให้หยุดการรันและส่งผลกลับไป Stage A — ห้ามวัดโมเดลถัดไปบน adapter ที่พัง
@@ -750,10 +821,11 @@ gate ใดล้มเหลวให้รายงานว่าล้มเ
 ## 10. นิยามของ "เสร็จ"
 
 - Stage A: ทั้งหก geometry ผ่าน `SELFTEST` + `STRESS` ในเครื่องที่ 0 CU พร้อม regression byte-identical, การตรวจ
-  0 การดัก SWA, fallback `K2b` 512K/1M ของ A6 และการรองรับ engine `qwen4_moe` ของ A7 ที่ verify ในเครื่อง
+  0 การดัก SWA, fallback `K2b` 512K/1M ของ A6, การรองรับ engine `qwen4_moe` ของ A7 และ hook A8 KV-ECC (binary เดียว
+  รันทุกแขน, bit-identical เมื่อไม่ตั้ง flag) ที่ verify ในเครื่อง
 - Stage B: ชุด 3 โมเดลรันใน L4 **session เดียว**, ดึงผลแล้ว, หยุด VM แล้ว, รายงาน gate G1-G9 ต่อโมเดล
 - Stage C: C1-C4 วัดครบหรือเลื่อนออกอย่างชัดเจนพร้อมเหตุผล; C5 ระบุเป็น Phase 4b
 - Stage D: verify fallback `K2b` เกิน 262K ในเครื่อง; L4 session แยก export `curves-1m.csv` + `curves-1m.json` ครบทั้ง
-  แปดความยาว context บน D1, D2 และ D3 พร้อม `L_break` ที่แน่นอนหรือ "ไม่เสื่อมถึง 1M" ตามจริง และรายงาน G10
+  แปดความยาว context บน D1, D2 และ D3 พร้อม `L_break` ที่แน่นอนหรือ "ไม่เสื่อมถึง 1M" ตามจริง และรายงาน G10/G11
 - รายงาน, ledger และ docs ที่ sync ถูก merge พร้อม label และ CU จริง
 - บันทึกยอดคงเหลือสุดท้ายบน `colab-b` และไม่มี VM ถูกทิ้งไว้ให้ทำงาน
