@@ -51,7 +51,7 @@ The steps below describe **`SFA16`** on `Qwen3.5-4B` (8 full-attention layers, 4
 Nothing is dropped at any step, and **no SSD is required in Phase 1**: total VRAM + RAM is **`49.20%`** of `bf16` KV
 (smaller than dense `q8_0`'s `53.12%`).
 
-## What is measured, and what is not (2026-12-07)
+## What is measured, and what is not (2026-12-08)
 
 **Quality & memory** — measured on 18 held-out rows at `T = 75–130K` (`#147`, harness `621fd40`, `Qwen3.5-4B bf16 · HF transformers · A100`):
 
@@ -67,15 +67,19 @@ Nothing is dropped at any step, and **no SSD is required in Phase 1**: total VRA
 - Measured on **RTX 5060 Ti** installed in a **chipset-routed PCIe 4.0 x4 slot (ASUS TUF GAMING B760M-PLUS WIFI, B760 PCH / DMI — not direct CPU x16; contiguous H2D ceiling `7.0 GB/s`)**, uniform random unit IDs at `T = 131,072`:
   - **`SFA16` zero-copy GPU gather (~486 unit misses, `1.99 MB/token`):** **`0.391 ms` (p50) / `0.473 ms` (p99)** (8 per-layer launches: `0.430 / 0.502 ms`) — ~3–4% of a 12.2 ms decode step even over a constrained PCH x4 link.
 - **Free-running task accuracy (`#137`, 96 RULER items at `65–68K` and `≈ 136K`, harness `f3aef4b`, A100):** **`SFA16` `100.0%` (`96/96`)** and **`A16` `100.0%` (`96/96`)** — `0` discordant items vs `E1`/`E2`/`E3` (`100.0%`, ceiling no-regression pass; `H1: loss = 0 <= 2`, `H2: net = 0 >= 0`).
-- **Not yet measured (next phases):**
+- **End-to-end dual-GPU engine results (Phase 3 Roofline, PR `#165`, 2026-12-08, `llama.cpp -ngl 99 -fa 1`, `Qwen3.5-4B` Q4_K_M):**
+  - `dkv_core` @ 131K: Tensor-Core MMA K2 **`5.50–5.88 ms`**, 8-layer decode **`6.58–7.02 ms`** (`707×` vs naive), `0` spills (`sm_89` + `sm_120`), `O(1)` rollback **`0.000e+00`**.
+  - **RTX 5060 Ti 16GB (0 MiB idle):** `@131K` **`51.28 tok/s`** / Peak VRAM **`4,790 MiB`** (beats both `f16` `49.4` and `q4_0` `50.8` / `4,922 MiB`); `@262K` **`38.64 tok/s`** (`+22%` vs `f16`, `+14%` vs `q4_0`, `+9.5%` vs `q8_0`) / `pp512 = 942.5` / Peak VRAM **`5,640 MiB`** (`1.05 GiB` below `q4_0`, `6.0 GiB` below `f16`).
+  - **RTX 4070 SUPER 12GB:** `@131K` **`54.75 tok/s`** (beats `f16` `53.1`) / Peak VRAM **`6,755 MiB`** (`4,895 MiB` attributable, below `q4_0` `6,996`).
+  - **Correctness:** smoke & 220-tok cross-encode byte-identical (Graph ON == OFF == dense `f32`-KV); 24K/65K/131K needles **3/3 PASS**. Full report: [`docs/reports/2026-12-08-phase3-roofline-dual-gpu-showdown.md`](reports/2026-12-08-phase3-roofline-dual-gpu-showdown.md).
+- **Not yet measured (Phase 4):**
   - Ultra-long context behavior at 256K+ (`#146`);
-  - End-to-end `tok/s` in `Strata-xeno` (fused KVarN 3/3 + selection + zero-copy gather under live model compute);
-  - Pure Transformer models (14B–32B+) and Phase 2 NVMe tiering for multi-slot / 512K+ overflow.
+  - Multi-slot concurrency (`-np 8..13`), Pure Transformer models (14B–32B+), state restore, and Phase 4 NVMe tiering for 512K–1M+ overflow.
 
 ## Trade-offs & scope boundaries vs prior art
 
 1. **VRAM vs StrataFlux `SF22`/`SF33` (deliberate, high-value trade-off):** `SF22` (`~15.0%` VRAM) and `SF33` (`~21.2%` before metadata) sit below `SFA16` (`24.56%` incl. metadata, `W_recent = 1,024`, ring `C = 64`). Spending that ~3–9% extra VRAM is a worthwhile trade-off: it holds `q8_0`-grade KL (`1.016` vs `SF22`'s `2.33`, which failed our gate in `#132`) and keeps miss traffic low enough for in-step RAM fetch (`0.39 ms`), while staying strictly below `q4_0` (`28.125%`) on every row.
-2. **Two-pass vs one-pass (`q4_0` / `KIVI`) (deliberate, high-value trade-off):** `SFA16` scores with the 3-bit shadow and then refines the selected ~2% of tokens, whereas dense `q4_0`/`KIVI` runs one pass. This trade-off buys ~8× lower KL than `q4_0` at lower VRAM, while total VRAM bytes read across both passes stay under half of dense `q8_0` (end-to-end `tok/s` remains to be measured in the engine).
+2. **Two-pass vs one-pass (`q4_0` / `KIVI`) (deliberate, high-value trade-off):** `SFA16` scores with the 3-bit shadow and then refines the selected ~2% of tokens, whereas dense `q4_0`/`KIVI` runs one pass. This trade-off buys ~8× lower KL than `q4_0` at lower VRAM, while total VRAM bytes read across both passes stay under half of dense `q8_0` — and in Phase 3 (`llama.cpp`, Tensor-Core MMA K2 + Exact CUDA Graph ON) it already beats `q4_0` end-to-end at 131K–262K (`51.28` / `38.64 tok/s` on RTX 5060 Ti).
 3. **KV-only scope vs StrataFlux's joint Weight+KV quantization (outside DKV's R&D scope):** Weight quantization is explicitly outside DKV's scope. DKV is a KV-cache layer designed to compose with whatever weight format the host engine uses (e.g., NVFP4 W4A8 in `Strata-xeno`).
 
 ## Related work
@@ -109,8 +113,10 @@ See the full ~80-method survey in [`docs/research/2026-12-06-prior-art-dynamic-p
 
 **ผลวัดความเร็วการดึง miss (`#132`, เครื่องจริง):** วัดบน **RTX 5060 Ti ช่อง PCIe 4.0 x4 ผ่าน B760 Chipset (เมนบอร์ด ASUS TUF GAMING B760M-PLUS WIFI, เพดาน contiguous H2D `7.0 GB/s`)** แบบสุ่ม uniform random เต็ม 131K: **`SFA16` ใช้ `0.391 ms` (p50) / `0.473 ms` (p99)** หรือราว 3–4% ของ step 12.2 ms
 
+**ผลวัด Engine จริง (Phase 3 Roofline, PR `#165`, 2026-12-08, `llama.cpp -ngl 99 -fa 1`, `Qwen3.5-4B` Q4_K_M):** `dkv_core` @ 131K ใช้ Tensor-Core MMA K2 **`5.50–5.88 ms`** (รวม 8 ชั้น **`6.58–7.02 ms`**, เร็วกว่า naive `707×`, `0` spills); บน **RTX 5060 Ti 16GB** ทำ **`51.28 tok/s`** / VRAM **`4,790 MiB`** @ 131K และ **`38.64 tok/s`** (+22% vs `f16`, +14% vs `q4_0`) / VRAM **`5,640 MiB`** (`1.05 GiB` ต่ำกว่า `q4_0`) @ 262K; บน **RTX 4070 SUPER 12GB** ทำ **`54.75 tok/s`** / VRAM **`6,755 MiB`** @ 131K; ผ่าน smoke byte-identical + Needle 24K/65K/131K ครบ 3/3
+
 ## Trade-off และขอบเขตเทียบกับงานก่อนหน้า
 
 1. **VRAM เทียบ `StrataFlux SF22/SF33` (Trade-off ที่คุ้มมาก):** `SFA16` (`24.56%`) กิน VRAM มากกว่า `SF22` (`~15%`) / `SF33` (`~21.2%`) ราว 3–9% เพื่อแลกกับความแม่นยำระดับ `q8_0` (`1.016` เทียบ `2.33` ของ `SF22`) และดึง miss จาก RAM ทันใน step เดียว โดยที่ VRAM ยังต่ำกว่า `q4_0` (`28.125%`) ทุกแถว
-2. **Two-pass เทียบ One-pass (`q4_0`/`KIVI`) (Trade-off ที่คุ้มมาก):** ทำ 2 ขั้นเพื่อแลกความแม่นยำเหนือ `q4_0` ~8 เท่าบน VRAM ที่เล็กกว่า โดย byte รวมที่อ่านจาก VRAM ทั้งสองรอบยังน้อยกว่า `q8_0` เกินครึ่ง *(ความเร็ว `tok/s` จริงรอวัดใน engine)*
+2. **Two-pass เทียบ One-pass (`q4_0`/`KIVI`) (Trade-off ที่คุ้มมาก):** ทำ 2 ขั้นเพื่อแลกความแม่นยำเหนือ `q4_0` ~8 เท่าบน VRAM ที่เล็กกว่า โดย byte รวมที่อ่านจาก VRAM ทั้งสองรอบยังน้อยกว่า `q8_0` เกินครึ่ง — และใน Phase 3 (`llama.cpp`, Tensor-Core MMA K2 + Exact CUDA Graph ON) ทำความเร็วจริงแซง `q4_0` ที่ 131K–262K แล้ว (`51.28` / `38.64 tok/s` บน RTX 5060 Ti)
 3. **ทำเฉพาะ KV ไม่ทำ Weight Quantization (นอกขอบเขต R&D ของ DKV):** ออกแบบให้ทำงานร่วมกับ weight format ใดก็ได้ของ engine เจ้าของ (เช่น NVFP4 W4A8 ใน `Strata-xeno`)

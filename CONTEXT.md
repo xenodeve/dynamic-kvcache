@@ -15,9 +15,9 @@ _Avoid_: sparse attention or selective attention (as a name for DKV), DPA
 
 ---
 
-## Active Architecture (`SFA16`) — 2026-12-07
+## Active Architecture (`SFA16`) — 2026-12-08
 
-**Status:** Phase -1A held-out confirmation (`#121`, `#132`, `#147`) and free-running RULER (`#137`, `96/96`) **passed** on `Qwen3.5-4B bf16` (`HF transformers`). Phase 0/1 engine E2E now runs on **`llama.cpp`** (primary) and `Strata-xeno` (secondary); local CUDA zero-copy gather microbenchmark (`#132`) is measured on RTX 5060 Ti (PCIe 4.0 x4 PCH). **Engine (2026-12-08, ADR 0003):** primary prototype & benchmark engine is **`llama.cpp`** (`agentionai/llama.cpp` @ `dc255f2`, `Qwen3.5-4B` Q4_K_M, `-fa 1`); `dkv_core/` stays engine-agnostic and **`Strata-xeno`** (NVFP4 W4A8) is the secondary verification target. Historical RFC v3.0 (pre-`SFA16` sparse/Foveated design) is preserved in `docs/master-plan.md`.
+**Status:** Phase -1A held-out confirmation (`#121`, `#132`, `#147`) and free-running RULER (`#137`, `96/96`) **passed** on `Qwen3.5-4B bf16` (`HF transformers`). **Phase 3 Roofline verified (PR `#165`, 2026-12-08):** Tensor-Core MMA K2 **5.50–5.88 ms**, 32K-chunked FP16 prefill + Exact CUDA Graph **ON by default**, dual-GPU (RTX 4070 SUPER `sm_89` + RTX 5060 Ti `sm_120`) **beats q4_0 on speed & VRAM at 131K/262K** (5060 Ti: 51.28 tok/s @131K, 38.64 @262K, Peak VRAM 4,790–5,640 MiB; 4070 SUPER: 54.75 tok/s @131K), **O(1) Epoch-Stamped Rollback implemented & verified `0.000e+00`**, and 24K/65K/131K needles **3/3 PASS**. Phase 0/1 engine E2E now runs on **`llama.cpp`** (primary) and `Strata-xeno` (secondary); local CUDA zero-copy gather microbenchmark (`#132`) is measured on RTX 5060 Ti (PCIe 4.0 x4 PCH). **Engine (2026-12-08, ADR 0003):** primary prototype & benchmark engine is **`llama.cpp`** (`agentionai/llama.cpp` @ `dc255f2`, `Qwen3.5-4B` Q4_K_M, `-fa 1`); `dkv_core/` stays engine-agnostic and **`Strata-xeno`** (NVFP4 W4A8) is the secondary verification target. Historical RFC v3.0 (pre-`SFA16` sparse/Foveated design) is preserved in `docs/master-plan.md`.
 
 ### Scope
 
@@ -75,9 +75,9 @@ _ไม่ควรใช้_: sparse attention หรือ selective attention
 
 ---
 
-## สถาปัตยกรรมที่ใช้งานจริง (`SFA16`) — 2026-12-07
+## สถาปัตยกรรมที่ใช้งานจริง (`SFA16`) — 2026-12-08
 
-**สถานะ:** การยืนยัน Phase -1A บนชุด held-out (`#121`, `#132`, `#147`) และ free-running RULER (`#137`, `96/96`) **ผ่านหมดแล้ว** บน `Qwen3.5-4B bf16` (`HF transformers`) E2E engine Phase 0/1 รันบน **`llama.cpp`** (primary) และ `Strata-xeno` (secondary) แล้ว; วัด microbenchmark zero-copy gather (`#132`) บน RTX 5060 Ti (PCIe 4.0 x4 ผ่าน Chipset) แล้ว **Engine (2026-12-08, ADR 0003):** engine หลักสำหรับ prototype & benchmark คือ **`llama.cpp`** (`agentionai/llama.cpp` @ `dc255f2`, `Qwen3.5-4B` Q4_K_M, `-fa 1`); `dkv_core/` ยัง engine-agnostic และ **`Strata-xeno`** (NVFP4 W4A8) เป็นเป้าหมายตรวจสอบรอง ส่วน RFC v3.0 เดิม (ยุค sparse/Foveated) เก็บไว้เป็นประวัติใน `docs/master-plan.md`
+**สถานะ:** การยืนยัน Phase -1A บนชุด held-out (`#121`, `#132`, `#147`) และ free-running RULER (`#137`, `96/96`) **ผ่านหมดแล้ว** บน `Qwen3.5-4B bf16` (`HF transformers`) **Phase 3 Roofline ยืนยันแล้ว (PR `#165`, 2026-12-08):** K2 แบบ Tensor-Core MMA **5.50–5.88 ms**, prefill FP16 แบบ 32K-chunk + CUDA Graph exact **เปิด default-ON**, dual-GPU (RTX 4070 SUPER `sm_89` + RTX 5060 Ti `sm_120`) **ชนะ q4_0 ทั้งความเร็วและ VRAM ที่ 131K/262K** (5060 Ti: 51.28 tok/s @131K, 38.64 @262K, Peak VRAM 4,790–5,640 MiB; 4070 SUPER: 54.75 tok/s @131K), **O(1) Epoch-Stamped Rollback สร้างเสร็จและยืนยันแล้ว `0.000e+00`** และ Needle 24K/65K/131K **ผ่าน 3/3** E2E engine Phase 0/1 รันบน **`llama.cpp`** (primary) และ `Strata-xeno` (secondary) แล้ว; วัด microbenchmark zero-copy gather (`#132`) บน RTX 5060 Ti (PCIe 4.0 x4 ผ่าน Chipset) แล้ว **Engine (2026-12-08, ADR 0003):** engine หลักสำหรับ prototype & benchmark คือ **`llama.cpp`** (`agentionai/llama.cpp` @ `dc255f2`, `Qwen3.5-4B` Q4_K_M, `-fa 1`); `dkv_core/` ยัง engine-agnostic และ **`Strata-xeno`** (NVFP4 W4A8) เป็นเป้าหมายตรวจสอบรอง ส่วน RFC v3.0 เดิม (ยุค sparse/Foveated) เก็บไว้เป็นประวัติใน `docs/master-plan.md`
 
 ### ขอบเขต
 
