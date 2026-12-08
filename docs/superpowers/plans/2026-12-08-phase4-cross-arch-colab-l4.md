@@ -119,11 +119,14 @@ Stage A is a hard prerequisite. No VM opens until every item below passes locall
 | synthetic softcap | 256 | 2 | 50.0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | Gemma-style | 256 | 4 | 0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | Qwen4 Sparse-Attn (MoE) | 256 | 8 | 0 | `SELFTEST: PASS`, `STRESS: PASS` (`n_kv=2`, `n_q=16`, 2-pass residual MMA at `D=256`) |
+| Qwen2.5-7B-1M (D1) | 128 | 7 | 0 | `SELFTEST: PASS`, `STRESS: PASS` (`n_kv=4`, `n_q=28`, 2-pass residual MMA) |
 
 Also required: the Qwen3.5-4B regression smoke is byte-identical to Phase 3, and the SWA-counter check is 0. If any row
 fails, fix locally and re-run; **no Colab VM opens on a failed local gate.** The `(D=256, n_kv=2, n_q=16, G=8)` row is
 the Stage D2 geometry: it exercises the worst-case packed pass (`G=8`) at `D=256` with only **2 KV heads**, so the
-2-pass residual MMA (A2) must keep columns 4..7 precise when `n_kv=2` rather than the usual 4.
+2-pass residual MMA (A2) must keep columns 4..7 precise when `n_kv=2` rather than the usual 4. The `(D=128, n_kv=4,
+n_q=28, G=7)` row is the Stage D1 geometry (`Qwen2.5-7B-1M`): the 2-pass residual MMA must carry `G=7` at `D=128`
+(32 MMAs in 2 sub-passes) to the same ~fp22 precision as the `G≤4` single pass.
 
 ### A6. Unlock above-262K / 1M context in `K2b` (`dkv_k_score_merge_select`)
 - **The limit.** `sagg[]` (the per-unit shadow-mass accumulator) lives in **dynamic shared memory** as `n_units * 4`
@@ -154,13 +157,29 @@ the Stage D2 geometry: it exercises the worst-case packed pass (`G=8`) at `D=256
   `+4-bit` refine format, so the hooks add **zero format change and zero extra VRAM**.
 - **`dkv_core` hooks.** `K2b` outputs a per-head shadow-mass leak **`wsh = 1 - sum(top_sel) / total_mass`**, and
   supports a per-step **`sel_active ∈ [128, 512]`** plus an optional top-peak **Boundary Halo `u ± 1`** for the guard arm.
+- **Boundary Halo dedup + edge bounds (in `K2b`).** `K2b` deduplicates the halo neighbours (`u - 1`, `u + 1`) against the
+  already-selected Top-128 units via a **shared-memory bitmask**, and guards the sink/tail bounds
+  (`sink_units <= u < n_units`) so no `unit_id` is entered twice into `K4a` — a duplicate would double-weight its softmax
+  mass.
+- **CUDA Graph-safe device-side burst plumbing.** `K2b` writes per-head `sel_active` **directly into `dkv_dev_meta` on the
+  GPU** (**0 D2H sync**), so CUDA Graph stays **default-ON**. `selected_ids` and `ring_slots` buffers are sized for
+  **`512`** (not `128`). `K3` and `K4a` launch with **fixed grid dims** (`K4_SPLITS = 32` fixed) and read `sel_active`
+  from `dkv_dev_meta`, so each split loops `ranks_per_split = sel_active / K4_SPLITS` (**4, 8, or 16**) and early-exits
+  when `idx >= sel_active`.
 - **`llama.cpp` adapter env flags.** `LLAMA_DKV_ECC_S1=tau` (shadow-mass leak trigger), `LLAMA_DKV_ECC_S2=delta`
   (output-confidence trigger), `LLAMA_DKV_ECC_HALO=1` (proactive boundary halo), `LLAMA_DKV_ECC_BURST=256|512`
   (burst ceiling). All flags default OFF; unset means the exact Phase 1-3 path.
+- **In-process config API.** `dkv_set_ecc_config(...)` switches the same hooks in-process alongside the
+  `LLAMA_DKV_ECC_*` env flags, so a caller can flip arms with no rebuild and no new process (the Stage D single-prefill
+  ladder relies on this).
 - **One binary, all arms.** A single compiled binary runs **all 5 ablation arms without rebuilding**, selected at run
-  time by the flags.
+  time by the flags or `dkv_set_ecc_config(...)`.
+- **Zero-alias ring at full burst (mandatory local test).** Force `LLAMA_DKV_ECC_BURST=512` at a **100% trigger rate** and
+  assert **0 intra-head ring-slot aliases** in `K3`, proving the ring-slot allocator never collides when
+  `sel_active == ring_units (512)`.
 - **Local verification (0 CU).** On the RTX 4070 SUPER, verify the `S1`, `S2`, `Halo`, and `Full` hooks locally with the
-  flags unset **bit-identical** to the Phase 1-3 path, then each flag isolated and combined, before any VM opens.
+  flags unset **bit-identical** to the Phase 1-3 path, then each flag isolated and combined, plus the zero-alias-at-512
+  test above, before any VM opens.
 
 ---
 
@@ -277,6 +296,12 @@ all three 1M regimes (native full-attention, native sparse-attention + MoE, and 
 ### KV-ECC Error-Protection Ablation Ladder (`#133`) — 5 DKV arms per 1M model, over `16K..1M`
 Alongside the four external baselines (`dense f16`, `dense q8_0`, `dense q4_0`, `Sparse Drop`), **every 1M model
 (`D1`, `D2`, `D3`) runs 5 DKV arms across `16K..1M`** — isolating each mechanism first, then combining all of them:
+
+**Execution protocol — single prefill, in-process switching.** All 5 DKV arms (plus the `Sparse Drop` baseline) share the
+**same KV store**: prefill `0 → 16K → … → 1M` **ONCE per model**, keeping every length station live. At each station,
+evaluate every arm in-process via `dkv_set_ecc_config(...)` followed by an **`O(1)` `dkv_rollback`** to the station's
+prompt boundary. This cuts the 5-arm overhead from **5× full 1M prefills (~3-5 h, which would blow the 7 CU cap)** to
+**~2-3 minutes per model**.
 
 1. **`SFA16` (Base):** fixed `sel=128`, no ECC triggers.
 2. **`SFA16 + S1` (shadow-mass-leak trigger only):** inline burst (`sel: 128 → 256/512`) when the per-head shadow-mass
@@ -406,14 +431,15 @@ or G9 fails, the run stops and the result goes back to Stage A — the later mod
 
 ## 10. Definition of done
 
-- Stage A: all six geometries pass `SELFTEST` + `STRESS` locally at 0 CU, plus the byte-identical regression, the
+- Stage A: all seven geometries pass `SELFTEST` + `STRESS` locally at 0 CU, plus the byte-identical regression, the
   0-SWA-interception check, the A6 `K2b` 512K/1M global-fallback, the A7 `qwen4_moe` engine support, and the A8 KV-ECC
-  hooks (one binary, all arms, bit-identical when the flags are unset), all verified locally.
+  hooks (one binary, all arms, bit-identical when the flags are unset, CUDA Graph-safe burst, zero-alias at `sel=512`,
+  halo dedup, `dkv_set_ecc_config(...)`), all verified locally.
 - Stage B: the three-model matrix runs in **one** L4 session, results pulled, VM stopped, gates G1-G9 reported per model.
 - Stage C: C1-C4 measured or explicitly deferred with a reason; C5 named as Phase 4b.
 - Stage D: `K2b` above-262K fallback verified locally; a dedicated L4 session exports `curves-1m.csv` + `curves-1m.json`
   for all eight context lengths on D1, D2, and D3, with the exact `L_break` or an honest "no degradation up to 1M", and
-  G10/G11 reported.
+  G10/G11 reported; the 5 DKV arms are measured by single-prefill + in-process switching (§5), not 5× full prefills.
 - Report, ledger, and synced docs merged with labels and CU actuals.
 - The final balance on `colab-b` is recorded, and no VM is left running.
 
@@ -537,11 +563,14 @@ Stage A เป็นข้อกำหนดแข็ง ห้ามเปิ�
 | softcap สังเคราะห์ | 256 | 2 | 50.0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | สไตล์ Gemma | 256 | 4 | 0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | Qwen4 Sparse-Attn (MoE) | 256 | 8 | 0 | `SELFTEST: PASS`, `STRESS: PASS` (`n_kv=2`, `n_q=16`, 2-pass residual MMA ที่ `D=256`) |
+| Qwen2.5-7B-1M (D1) | 128 | 7 | 0 | `SELFTEST: PASS`, `STRESS: PASS` (`n_kv=4`, `n_q=28`, 2-pass residual MMA) |
 
 ต้องเพิ่มอีก: smoke regression ของ Qwen3.5-4B ต้อง byte-identical กับ Phase 3 และตัวนับ SWA ต้องเป็น 0 ถ้าแถวไหนไม่ผ่าน
 ให้แก้ในเครื่องแล้วรันใหม่; **ห้ามเปิด VM Colab เมื่อด่านในเครื่องยังไม่ผ่าน** แถว `(D=256, n_kv=2, n_q=16, G=8)` คือ
 geometry ของ Stage D2: ทดสอบ packed pass กรณีแย่สุด (`G=8`) ที่ `D=256` โดยมี KV head เพียง **2** ตัว ดังนั้น residual
-MMA แบบ 2-pass (A2) ต้องคงความแม่นของคอลัมน์ 4..7 ไว้เมื่อ `n_kv=2` ไม่ใช่ 4 ตามปกติ
+MMA แบบ 2-pass (A2) ต้องคงความแม่นของคอลัมน์ 4..7 ไว้เมื่อ `n_kv=2` ไม่ใช่ 4 ตามปกติ แถว `(D=128, n_kv=4, n_q=28, G=7)`
+คือ geometry ของ Stage D1 (`Qwen2.5-7B-1M`): residual MMA แบบ 2-pass ต้องพา `G=7` ที่ `D=128` (32 MMA ใน 2 sub-pass)
+ไปถึงความแม่น ~fp22 เดียวกับ single pass ที่ `G≤4`
 
 ### A6. ปลดล็อก context เกิน 262K / 1M ใน `K2b` (`dkv_k_score_merge_select`)
 - **ข้อจำกัด.** `sagg[]` (accumulator ของ shadow mass ต่อ unit) อยู่ใน **dynamic shared memory** ขนาด `n_units * 4`
@@ -572,13 +601,28 @@ MMA แบบ 2-pass (A2) ต้องคงความแม่นของค
   เดิม hook เหล่านี้จึง **ไม่เปลี่ยน format และไม่เพิ่ม VRAM**
 - **hook ใน `dkv_core`.** `K2b` ส่งออก shadow-mass leak ต่อ head **`wsh = 1 - sum(top_sel) / total_mass`** และรองรับ
   **`sel_active ∈ [128, 512]`** ต่อ step พร้อม **Boundary Halo `u ± 1`** แบบ top-peak ที่เลือกเปิดได้สำหรับแขน guard
+- **dedup Boundary Halo + ขอบเขตปลายทาง (ใน `K2b`).** `K2b` กำจัด halo ข้างเคียง (`u - 1`, `u + 1`) ที่ซ้ำกับ unit
+  Top-128 ที่เลือกไว้แล้ว ผ่าน **bitmask ใน shared memory** และกันขอบ sink/tail (`sink_units <= u < n_units`) เพื่อไม่ให้
+  `unit_id` ถูกใส่เข้า `K4a` สองครั้ง — ตัวซ้ำจะถ่วง softmax mass ของ unit นั้นเป็นสองเท่า
+- **plumbing burst ฝั่ง device ที่ปลอดภัยกับ CUDA Graph.** `K2b` เขียน `sel_active` ต่อ head **ลงใน `dkv_dev_meta` บน GPU
+  โดยตรง** (**0 D2H sync**) ดังนั้น CUDA Graph ยัง **default-ON** โดย buffer `selected_ids` และ `ring_slots` ตั้งขนาดไว้ที่
+  **`512`** (ไม่ใช่ `128`) `K3` และ `K4a` launch ด้วย **grid dim ตายตัว** (`K4_SPLITS = 32` คงที่) และอ่าน `sel_active`
+  จาก `dkv_dev_meta` ดังนั้นแต่ละ split วน `ranks_per_split = sel_active / K4_SPLITS` (**4, 8 หรือ 16**) และ early-exit
+  เมื่อ `idx >= sel_active`
 - **env flag ของ adapter `llama.cpp`.** `LLAMA_DKV_ECC_S1=tau` (trigger จาก shadow-mass leak), `LLAMA_DKV_ECC_S2=delta`
   (trigger จาก output-confidence), `LLAMA_DKV_ECC_HALO=1` (proactive boundary halo), `LLAMA_DKV_ECC_BURST=256|512`
   (เพดาน burst) flag ทั้งหมดปิดโดยค่าเริ่มต้น; เมื่อไม่ตั้งคือเส้นทาง exact ของ Phase 1-3
+- **API ตั้งค่า in-process.** `dkv_set_ecc_config(...)` สลับ hook ชุดเดียวกันได้ใน process เคียงคู่กับ env flag
+  `LLAMA_DKV_ECC_*` ผู้เรียกจึงเปลี่ยนแขนได้โดยไม่ต้อง rebuild และไม่ต้องเปิด process ใหม่ (บันได single-prefill ของ
+  Stage D พึ่งกลไกนี้)
 - **binary เดียว รันได้ทุกแขน.** binary ที่ compile ครั้งเดียวรัน **ทั้งห้าแขนของ ablation โดยไม่ต้อง rebuild** เลือกได้
-  ตอนรันผ่าน flag
+  ตอนรันผ่าน flag หรือ `dkv_set_ecc_config(...)`
+- **ring ไม่มี alias ที่ burst เต็ม (test ในเครื่องแบบบังคับ).** บังคับ `LLAMA_DKV_ECC_BURST=512` ที่ **trigger rate 100%**
+  แล้ว assert **0 intra-head ring-slot alias** ใน `K3` พิสูจน์ว่า ring-slot allocator ไม่ชนกันเลยเมื่อ
+  `sel_active == ring_units (512)`
 - **Verify ในเครื่อง (0 CU).** บน RTX 4070 SUPER verify hook `S1`, `S2`, `Halo` และ `Full` ในเครื่อง โดยเมื่อไม่ตั้ง
-  flag ต้อง **bit-identical** กับเส้นทาง Phase 1-3 แล้วจึงทดสอบทีละ flag และแบบรวม ก่อนเปิด VM ใด ๆ
+  flag ต้อง **bit-identical** กับเส้นทาง Phase 1-3 แล้วจึงทดสอบทีละ flag และแบบรวม พร้อม test zero-alias-at-512 ข้างต้น
+  ก่อนเปิด VM ใด ๆ
 
 ---
 
@@ -695,6 +739,11 @@ Stage D รันหลัง A6 (ด่าน A7 `qwen4_moe` และ hook A8 
 ### บันได-ablation การป้องกันข้อผิดพลาด KV-ECC (`#133`) — 5 แขน DKV ต่อโมเดล 1M ตลอด `16K..1M`
 นอกจาก baseline ภายนอกสี่ตัว (`dense f16`, `dense q8_0`, `dense q4_0`, `Sparse Drop`) แล้ว **ทุกโมเดล 1M
 (`D1`, `D2`, `D3`) รัน 5 แขน DKV** ตลอด `16K..1M` — แยกแต่ละกลไกก่อน แล้วจึงรวมทั้งหมด:
+
+**โปรโตคอลการรัน — prefill ครั้งเดียว สลับ in-process.** ทั้ง 5 แขน DKV (บวก baseline `Sparse Drop`) ใช้ **KV store
+เดียวกัน**: prefill `0 → 16K → … → 1M` **ครั้งเดียวต่อโมเดล** โดยคงทุกจุดความยาวให้ยัง live อยู่ ที่แต่ละจุดความยาว
+ประเมินทุกแขน in-process ผ่าน `dkv_set_ecc_config(...)` แล้วตามด้วย **`O(1)` `dkv_rollback`** กลับไปยังขอบ prompt ของจุดนั้น
+วิธีนี้ลด overhead ของ 5 แขน จาก **5× prefill 1M เต็ม (~3-5 ชม. ซึ่งจะทำให้เพดาน 7 CU แตก)** เหลือ **~2-3 นาทีต่อโมเดล**
 
 1. **`SFA16` (Base):** fix `sel=128`, ไม่มี ECC trigger
 2. **`SFA16 + S1` (เฉพาะ trigger จาก shadow-mass leak):** inline burst (`sel: 128 → 256/512`) เมื่อ shadow-mass leak
@@ -820,12 +869,14 @@ gate ใดล้มเหลวให้รายงานว่าล้มเ
 
 ## 10. นิยามของ "เสร็จ"
 
-- Stage A: ทั้งหก geometry ผ่าน `SELFTEST` + `STRESS` ในเครื่องที่ 0 CU พร้อม regression byte-identical, การตรวจ
+- Stage A: ทั้งเจ็ด geometry ผ่าน `SELFTEST` + `STRESS` ในเครื่องที่ 0 CU พร้อม regression byte-identical, การตรวจ
   0 การดัก SWA, fallback `K2b` 512K/1M ของ A6, การรองรับ engine `qwen4_moe` ของ A7 และ hook A8 KV-ECC (binary เดียว
-  รันทุกแขน, bit-identical เมื่อไม่ตั้ง flag) ที่ verify ในเครื่อง
+  รันทุกแขน, bit-identical เมื่อไม่ตั้ง flag, burst ที่ปลอดภัยกับ CUDA Graph, zero-alias ที่ `sel=512`, halo dedup,
+  `dkv_set_ecc_config(...)`) ที่ verify ในเครื่อง
 - Stage B: ชุด 3 โมเดลรันใน L4 **session เดียว**, ดึงผลแล้ว, หยุด VM แล้ว, รายงาน gate G1-G9 ต่อโมเดล
 - Stage C: C1-C4 วัดครบหรือเลื่อนออกอย่างชัดเจนพร้อมเหตุผล; C5 ระบุเป็น Phase 4b
 - Stage D: verify fallback `K2b` เกิน 262K ในเครื่อง; L4 session แยก export `curves-1m.csv` + `curves-1m.json` ครบทั้ง
   แปดความยาว context บน D1, D2 และ D3 พร้อม `L_break` ที่แน่นอนหรือ "ไม่เสื่อมถึง 1M" ตามจริง และรายงาน G10/G11
+  โดยวัด 5 แขน DKV ด้วย single-prefill + in-process switching (§5) ไม่ใช่ prefill เต็ม 5×
 - รายงาน, ledger และ docs ที่ sync ถูก merge พร้อม label และ CU จริง
 - บันทึกยอดคงเหลือสุดท้ายบน `colab-b` และไม่มี VM ถูกทิ้งไว้ให้ทำงาน
