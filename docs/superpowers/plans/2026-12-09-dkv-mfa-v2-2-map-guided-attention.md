@@ -171,6 +171,9 @@ Before writing any CUDA code, instrument `Qwen3.5-4B`, `Llama-3.1-8B` (no QK-Nor
 | Pre-LSE vs. Post-LSE error decomposition | Is final output error caused by stale Background, or by Active / quantization / merge? |
 | Active / Background contribution ratio | Which partition dominates error on each workload class? |
 | Refresh interval survival (`steps`) & Jaccard Top-128 overlap | How many consecutive decode steps can each workload safely stay on Fast Path? |
+| Activation crossover (`L_mfa_on` / `K2_ms_threshold`) | At what `L` does net amortized MFA speedup exceed `≥ 15–20%` per architecture, and where must MFA stay strictly OFF? |
+
+**Activation crossover deliverable (`L_mfa_on` / `K2_ms_threshold`):** Derive the auto-enable threshold directly from Phase 4 Stage B (`8L` Gemma-3 Global, `32L` Llama-3.1-8B, `40L` Qwen3-14B) and Stage D (`16K..1M` `curves-1m.csv`) measured `K2_ms(L)` versus `K3+K4_ms` slopes. Because `K2` cost scales with `n_full_attn_layers × L` and GPU DRAM bandwidth — not a single hardcoded token length like `131K` — calibrate so MFA turns ON only when net amortized speedup exceeds `≥ 15–20%` (e.g. ~`131K–262K` on 8-layer hybrids vs ~`32K–65K` on 32–40 layer pure transformers on L4), and stays strictly **OFF** (`0` overhead, exact `SFA16`) below the crossover so short contexts never regress.
 
 **Strict Go / No-Go Stop Rule for MFA-0:** If Background Accumulator output error already breaks tolerance at `Δstep = 1..2` on core reasoning workloads, **do NOT attempt to patch around it by loosening thresholds**. Conclude that accumulator reuse has a natural ceiling on those workloads, halt Fast-Path `K2` skipping, and restrict DKV-MFA strictly to **MFA-3 (Tier 2 NVMe Async Pre-staging)**.
 
@@ -212,11 +215,11 @@ Add host-side co-access / cross-layer Map to pre-stage `+4-bit` refine blocks fr
 | Frozen Active Set misses needle relocation | Attention shifts to a cold block mid-interval while `S1` is paused on Fast Path | Primary `ε_max` gate + conservative `K_max` + `S2` fallback; explicit needle-relocation & topic-shift test suite in MFA-0/MFA-1 |
 | Softmax double-counting | Overlapping Active & Background units corrupt attention weights | Strict partition `All \ Active` at Refresh; force Refresh if Active Set changes mid-interval |
 | Per-head divergence in CUDA Graph | Different heads wanting Refresh vs Fast Path breaks uniform graph | Start with layer/step-level gate (`refresh all heads if any head exceeds tau_epsilon`), or CUDA 12.4 conditional graph nodes |
-| Overhead exceeds savings at short `L` | At `L ≤ 65K`, `K2` is already `< 6 ms` | Auto-enable MFA only when `L ≥ 131K` (or `K2_ms > threshold`); default OFF below threshold |
+| Overhead exceeds savings at short `L` | At `L ≤ 65K`, `K2` is already `< 6 ms` | Data-driven crossover calibrated from Phase 4 Stage B+D (`K2_ms(L)` / `n_full_attn_layers × L`); auto-enable MFA only above the measured `≥ 15–20%` net-speedup crossover and keep MFA strictly OFF below it (zero short-context slowdown) |
 
 ## 9. Sequencing relative to Phase 4
 
-Do **not** interrupt Phase 4 Stage A–D to implement DKV-MFA. Run **MFA-0** as a zero-risk offline analysis pass **using the real traces and `curves-1m` outputs collected in Phase 4**, then gate MFA-1/MFA-2 strictly on the measured `Δstep = 1, 2, 4, 8` Background Error curves and gate MFA-3 on Stage C3 (`K3` @ 32–40 layers) + Tier 2 NVMe.
+Do **not** interrupt Phase 4 Stage A–D to implement DKV-MFA. Run **MFA-0** as a zero-risk offline analysis pass **using the real traces and `curves-1m` outputs collected in Phase 4**, then gate MFA-1/MFA-2 strictly on the measured `Δstep = 1, 2, 4, 8` Background Error curves and gate MFA-3 on Stage C3 (`K3` @ 32–40 layers) + Tier 2 NVMe. Phase 4 Stage B + D latency curves also lock the exact per-architecture MFA activation crossover (`L_mfa_on` / `K2_ms_threshold`) before any `MFA-2` kernel work begins.
 
 ---
 
@@ -393,6 +396,9 @@ struct DkvMapHeadState {
 | การแยกย่อย error Pre-LSE vs Post-LSE | error ของ output สุดท้ายเกิดจาก Background ที่ค้าง หรือจาก Active / quantization / merge? |
 | อัตราส่วนการมีส่วนร่วม Active / Background | พาร์ทิชันใดครอง error บนแต่ละ workload class? |
 | การรอดของช่วง Refresh (`steps`) & Jaccard overlap ของ Top-128 | แต่ละ workload อยู่บน Fast Path ได้อย่างปลอดภัยกี่ decode step ติดกัน? |
+| crossover ที่เปิดใช้งาน (`L_mfa_on` / `K2_ms_threshold`) | ที่ `L` ใดที่ net amortized speedup ของ MFA เกิน `≥ 15–20%` ต่อสถาปัตยกรรม และต้องคง MFA ไว้ OFF อย่างเข้มงวดที่ใด? |
+
+**Deliverable การ crossover ที่เปิดใช้งาน (`L_mfa_on` / `K2_ms_threshold`):** หา threshold เปิดอัตโนมัติโดยตรงจาก Phase 4 Stage B (`8L` Gemma-3 Global, `32L` Llama-3.1-8B, `40L` Qwen3-14B) และ Stage D (`16K..1M` `curves-1m.csv`) ที่วัด slope ของ `K2_ms(L)` เทียบกับ `K3+K4_ms` เพราะต้นทุน `K2` scale ตาม `n_full_attn_layers × L` และ GPU DRAM bandwidth ไม่ใช่ token length ตายตัวค่าเดียวอย่าง `131K` ให้ calibrate เพื่อเปิด MFA เฉพาะเมื่อ net amortized speedup เกิน `≥ 15–20%` (เช่น ~`131K–262K` บน hybrid 8 ชั้น เทียบกับ ~`32K–65K` บน pure transformer 32–40 ชั้นบน L4) และคงสถานะ **OFF** อย่างเข้มงวด (`0` overhead, `SFA16` แบบ exact) ต่ำกว่า crossover เพื่อให้ context สั้นไม่ถดถอย
 
 **Stop Rule แบบ Go / No-Go ที่เข้มงวดสำหรับ MFA-0:** หากความคลาดเคลื่อน output ของ Background Accumulator หลุด tolerance แล้วที่ `Δstep = 1..2` บน core reasoning workload **ห้ามพยายาม patch ด้วยการผ่อน threshold** ให้สรุปว่า accumulator reuse มีเพดานตามธรรมชาติบน workload เหล่านั้น หยุดการข้าม `K2` ของ Fast Path และจำกัด DKV-MFA ไว้ที่ **MFA-3 (Tier 2 NVMe Async Pre-staging)** เท่านั้น
 
@@ -434,8 +440,8 @@ Implement `DkvMapHeadState`, output แบบแบ่งพาร์ทิช�
 | Active Set ที่ freeze ไว้พลาด needle relocation | attention ย้ายไปยังบล็อกเย็นกลางช่วง ขณะที่ `S1` ถูกหยุดบน Fast Path | gate หลัก `ε_max` + `K_max` แบบอนุรักษ์นิยม + fallback `S2`; ชุดทดสอบ needle-relocation & topic-shift ชัดเจนใน MFA-0/MFA-1 |
 | การนับซ้ำใน softmax | unit ของ Active & Background ที่ทับซ้อนทำให้ weight attention เสีย | แบ่งพาร์ทิชัน `All \ Active` อย่างเข้มงวดตอน Refresh; บังคับ Refresh หาก Active Set เปลี่ยนกลางช่วง |
 | ความแตกต่างราย head ใน CUDA Graph | head ต่าง ๆ ที่อยากได้ Refresh กับ Fast Path ต่างกันทำให้ graph ที่ uniform แตก | เริ่มด้วย gate ระดับ layer/step (`refresh ทุก head หาก head ใดเกิน tau_epsilon`) หรือ CUDA 12.4 conditional graph node |
-| Overhead เกินผลประหยัดที่ `L` สั้น | ที่ `L ≤ 65K`, `K2` อยู่ที่ `< 6 ms` แล้ว | เปิด MFA อัตโนมัติเฉพาะเมื่อ `L ≥ 131K` (หรือ `K2_ms > threshold`); ค่าเริ่มต้นปิดเมื่อต่ำกว่า threshold |
+| Overhead เกินผลประหยัดที่ `L` สั้น | ที่ `L ≤ 65K`, `K2` อยู่ที่ `< 6 ms` แล้ว | crossover ที่ขับด้วยข้อมูล calibrate จาก Phase 4 Stage B+D (`K2_ms(L)` / `n_full_attn_layers × L`); เปิด MFA อัตโนมัติเฉพาะเหนือ crossover ของ net-speedup `≥ 15–20%` ที่วัดได้ และคง MFA ไว้ OFF อย่างเข้มงวดต่ำกว่านั้น (ไม่มีการช้าลงที่ short context) |
 
 ## 9. ลำดับเทียบกับ Phase 4
 
-**ห้าม** ขัดจังหวะ Phase 4 Stage A–D เพื่อทำ DKV-MFA ให้รัน **MFA-0** เป็น pass การวิเคราะห์ offline ที่เสี่ยงศูนย์ **โดยใช้ traces จริงและ output `curves-1m` ที่เก็บใน Phase 4** แล้ว gate MFA-1/MFA-2 อย่างเข้มงวดบนเส้นโค้ง Background Error ที่วัดได้จาก `Δstep = 1, 2, 4, 8` และ gate MFA-3 บน Stage C3 (`K3` @ 32–40 ชั้น) + Tier 2 NVMe
+**ห้าม** ขัดจังหวะ Phase 4 Stage A–D เพื่อทำ DKV-MFA ให้รัน **MFA-0** เป็น pass การวิเคราะห์ offline ที่เสี่ยงศูนย์ **โดยใช้ traces จริงและ output `curves-1m` ที่เก็บใน Phase 4** แล้ว gate MFA-1/MFA-2 อย่างเข้มงวดบนเส้นโค้ง Background Error ที่วัดได้จาก `Δstep = 1, 2, 4, 8` และ gate MFA-3 บน Stage C3 (`K3` @ 32–40 ชั้น) + Tier 2 NVMe เส้นโค้ง latency ของ Phase 4 Stage B + D ยังล็อก crossover การเปิดใช้งาน MFA (`L_mfa_on` / `K2_ms_threshold`) ต่อสถาปัตยกรรมอย่างแม่นตรงก่อนที่งาน kernel ของ `MFA-2` จะเริ่มขึ้น
