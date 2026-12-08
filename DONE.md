@@ -6,6 +6,50 @@
 
 ---
 
+## Phase 3: Tensor-Core K2 roofline + llama.cpp runtime + dual-GPU showdown (2026-12-08), branch `feat/phase3-k2-roofline`
+
+**Goal:** break the K2 compute wall with tensor cores, make the llama.cpp SFA16 runtime practical at long
+context (32K-chunked prefill + exact CUDA Graph default-ON), and re-run the full dual-GPU showdown. Full
+bilingual report:
+[`docs/reports/2026-12-08-phase3-roofline-dual-gpu-showdown.md`](docs/reports/2026-12-08-phase3-roofline-dual-gpu-showdown.md);
+Phase 3 section added to `docs/benchmarks.md`; ledger Track 3c updated.
+
+**Measured (GPU 0 = RTX 4070 SUPER `sm_89` 12 GB, GPU 1 = RTX 5060 Ti `sm_120` 16 GB; Qwen3.5-4B Q4_K_M,
+`-ngl 99 -fa 1`, multi-arch `89;120`, CUDA Graph ON in SFA16 mode):**
+- **Roofline, then breakthrough:** coalesced streaming of the true **881 MB @ 131K = 1.63 ms = 540 GB/s (DRAM
+  roofline)**; the wall was scalar fp32 arithmetic (10.18 ms), broken by **32 `mma.m16n8k16` calls per unit**
+  (with a B-columns-4..7 residual, ~fp22), a **1-cycle `0x6400`/`__hsub2` 3-bit→FP16 register unpack**, an
+  **8-warp prologue split (60 % → 13 %)**, and **MMA D-fragment layout + on-chip unit-major K repack +
+  `K4_SPLITS=32`**.
+- **Unified dkv_core @ 131K:** K2 **12.27 → 10.52 → 5.50–5.88 ms (−52 % vs Phase 1, −44 % vs Phase 2)**; 8-layer
+  decode **6.58–7.02 ms (up to 707× the naive 4,658 ms)**, **0 spills on `sm_89` and `sm_120`**. SELFTEST PASS
+  (K2 512/512 exact, K4 rel 7.53e-6), STRESS PASS (Q4 flat-diffuse cos 0.9717–0.9721, rollback 0.000e+00).
+- **llama.cpp runtime:** **32K-chunked FP16 `k_hist`/`v_hist` with a fixed 128 MiB cap regardless of `max_ctx`**
+  (FP16 tail/sink/staging/shift_tmp, `DKV_K1_PAIRS=32`, online-softmax LSE combine); **exact CUDA Graph
+  default-ON** via device-side `dkv_dev_meta` (`cudaMemcpyAsync` before replay).
+- **RTX 4070 SUPER (tok/s):** pp4096 **5,633**, tg64@d0 **87.1 (+37 %)**, pp24000 **4,785**, @24K
+  **3,709 / 70.8**, @65K **2,810 / 64.8**, @131K **1,837 / 54.75 (+28.5 % vs Phase 2; beats dense f16 53.1)**;
+  peak VRAM @131K **6,755 MiB = 4,895 MiB attributable**, lower than q4_0's 6,996 MiB.
+- **RTX 5060 Ti (tok/s):** pp4096 **4,461**, tg64@d0 **97.2**, pp24000 **3,785**, @24K **3,144 / 73.5**, @65K
+  **2,303 / 61.8**, @131K **1,553 / 51.28 (+63 % vs Phase 2; beats both f16 49.4 and q4_0 50.8)**, @262K
+  **942.5 / 38.64 (+76 % vs Phase 2; f16 31.6 +22 %, q4_0 33.9 +14 %, q8_0 35.3 +9.5 %)**. Peak VRAM
+  (0 MiB idle) @131K **4,790 MiB** (−132 MiB vs q4_0, −2.89 GiB vs f16); @262K **5,640 MiB** (−1,074 MiB vs
+  q4_0, −3.05 GiB vs q8_0, −6.0 GiB vs f16).
+- **Correctness / needles:** smoke `-n 64` Graph ON == Graph OFF == dense f32-KV byte-identical (SHA
+  `68264f56…`); 220-token cross-encode ON == OFF byte-identical across the 1152-token boundary
+  (`5375c3b1…` / `D1CAD9FE…`); needles **3/3 PASS** — 24K ZX-4471, 65K QK-8829 (multi-chunk), 131K MV-3194 (4+ chunks).
+- **Honest headroom:** the remaining **~3.6 ms above the 1.9 ms streaming floor** in K2 is 3-bit unpacking +
+  Pass 2 A-operand construction at 2 blocks/SM (47.4 KB smem); further gains need a **4-bit aligned format** or a
+  **multi-slot / 14B–32B Phase 4** scale-up.
+
+**Scope:** `dkv_core/` and this report land on `feat/phase3-k2-roofline`; the external llama.cpp fork changes stay
+in the local `wt-llamacpp-dkv` (`feat/dkv-sfa16`).
+
+**Next:** 4-bit aligned format or Phase 4 multi-slot scale-up to attack the K2 arithmetic residual; state restore.
+
+**Verified:** `sh scripts/check-docs.sh` → ok; `uv run ruff check phase0 phase1a tests` → clean. Docs only;
+nothing committed (per instruction).
+
 ## Phase 2: dkv_core kernel wins + llama.cpp dual-GPU showdown (2026-12-08), branch `feat/phase2-k1-batch-k2-roofline`
 
 **Goal:** record the Phase 2 kernel results and the full dual-GPU llama.cpp comparison. Full bilingual report:

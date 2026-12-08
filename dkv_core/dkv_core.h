@@ -36,7 +36,7 @@ typedef enum {
     DKV_ESTATE = 4
 } dkv_status;
 
-typedef enum { DKV_F32 = 0, DKV_BF16 = 1 } dkv_dt;
+typedef enum { DKV_F32 = 0, DKV_BF16 = 1, DKV_F16 = 2 } dkv_dt;
 
 typedef struct {
     int n_layers;            /* L  = 8   */
@@ -148,6 +148,48 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
 dkv_status dkv_dequant_base_f16(dkv_core *c, int layer, int64_t t_begin,
                                 int64_t n_base_tokens, void *k_out, void *v_out,
                                 int64_t nkv);
+
+/* Chunked FP16 history materialization into a capped buffer.
+ *
+ * dkv_dequant_chunk_f16: base tiles for [t_begin, t_begin + n_base_tokens)
+ * (both multiples of 128) are dequantized into the chunk buffer at LOCAL cell
+ * (global cell - t_begin). nkv_stride is the chunk buffer's cell count (the
+ * head-plane stride). No exact rows or padding are touched.
+ *
+ * dkv_exact_chunk_f16: overwrite the exact rows of the global window
+ * [cell_base, cell_base + cell_count) into the chunk buffer at local cell.
+ * Cells [0, sink_len) come from the sink and [tail_start, t_end) from the
+ * exact tail (both [token][2][n_kv][head_dim] in kv_dt); other cells are left
+ * untouched (the base dequant owns them). */
+dkv_status dkv_dequant_chunk_f16(dkv_core *c, int layer, int64_t t_begin,
+                                 int64_t n_base_tokens, void *k_out, void *v_out,
+                                 int64_t nkv_stride);
+dkv_status dkv_exact_chunk_f16(dkv_core *c, const void *sink_kv,
+                               const void *tail_kv, dkv_dt kv_dt,
+                               int64_t sink_len, int64_t tail_start,
+                               int64_t t_end, int64_t cell_base,
+                               int64_t cell_count, void *k_out, void *v_out,
+                               int64_t nkv_stride);
+
+/* Q8_0 variant of the history materialization. Same layout contract as
+ * dkv_dequant_history_f16, but k_out/v_out hold ggml block_q8_0 rows: one
+ * 32-token-wide block (2-byte fp16 scale + 32 int8) per 32 channels, i.e.
+ * nkv * head_dim / 32 blocks per KV head, head planes (nkv*head_dim/32)
+ * blocks apart. kw_dt gives the dtype of sink_kv/tail_kv (the exact rows). */
+dkv_status dkv_dequant_history_q8(dkv_core *c, int layer, int64_t t_begin,
+                                  int64_t n_base_tokens, const void *sink_kv,
+                                  const void *tail_kv, dkv_dt kv_dt,
+                                  int64_t sink_len, int64_t tail_start,
+                                  int64_t t_end, void *k_out, void *v_out,
+                                  int64_t nkv);
+
+/* Publish the per-step decode scalars to GPU memory. Every decode kernel reads
+ * them from the device struct, so a captured CUDA graph replays with the fresh
+ * t_end/tail_start/valid_len. Enqueue this BEFORE the graph replays (the
+ * adapter calls it from set_input); it is a no-op while the stream is being
+ * captured. */
+void dkv_set_dev_meta(dkv_core *c, int64_t t_end, int64_t tail_start,
+                      int32_t sink_len, int64_t valid_len);
 
 /* O(1) rollback: bump the epoch watermark. No memory is cleared. */
 dkv_status dkv_rollback(dkv_core *c, int64_t new_len);

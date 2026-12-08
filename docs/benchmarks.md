@@ -369,6 +369,44 @@ Full report: [`docs/reports/2026-12-08-phase2-llamacpp-dual-gpu-showdown.md`](re
   `tail_start`/`n_units` are by-value and grid dims are host-side, so a replay across an encode uses a stale
   history length. Moving them to device-side pointers is the next item to close the remaining decode gap.
 
+### Phase 3: Tensor-Core K2 roofline + llama.cpp runtime + dual-GPU showdown (RTX 4070 SUPER + RTX 5060 Ti, 2026-12-08)
+
+Full report: [`docs/reports/2026-12-08-phase3-roofline-dual-gpu-showdown.md`](reports/2026-12-08-phase3-roofline-dual-gpu-showdown.md).
+**Label: GPU 0 = RTX 4070 SUPER (`sm_89`, 12 GB, ~1,860 MiB idle), GPU 1 = RTX 5060 Ti (`sm_120`, 16 GB, 0 MiB
+idle) × `agentionai/llama.cpp` @ `dc255f2` × Qwen3.5-4B Q4_K_M × `-ngl 99 -fa 1` × multi-arch `89;120` ×
+CUDA Graph default-ON in SFA16 mode.** `dkv_core/` and the report land on `feat/phase3-k2-roofline`; the
+llama.cpp fork changes stay in the local `wt-llamacpp-dkv` (`feat/dkv-sfa16`).
+
+- **K2 roofline, then breakthrough (dkv_core, GPU 0):** pure coalesced streaming of the true **881 MB @ 131K
+  is 1.63 ms = 540 GB/s (the DRAM roofline)**; the old K2 was already at ~94 % of peak, just of a ~5.7× bloated
+  traffic figure. The wall was **scalar fp32 arithmetic (10.18 ms, IPC ≈ 0.9, 16 warps/SM)**, broken by
+  (a) **32 `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` calls per unit** (Pass 1 K-dot + Pass 2
+  transposed V-accumulate) with a B-columns-4..7 residual (~fp22), (b) a **1-cycle register-only `0x6400`
+  `__hsub2` 3-bit→FP16 unpack** (no constant-cache LUT stalls), (c) an **8-warp prologue split (60 % → 13 %)**,
+  and (d) **MMA D-fragment layout + on-chip unit-major K repack + `K4_SPLITS=32`**.
+- **Unified dkv_core @ 131K:** K2 **12.27 → 10.52 → 5.50–5.88 ms (−52 % vs Phase 1, −44 % vs Phase 2)**; 8-layer
+  decode **6.58–7.02 ms (up to 707× the naive 4,658 ms)**, **0 spills on `sm_89` and `sm_120`**. Quality
+  unchanged: SELFTEST PASS (K2 512/512 exact, K4 rel 7.53e-6), STRESS PASS (Q4 flat-diffuse cos 0.9717–0.9721,
+  rollback 0.000e+00).
+- **llama.cpp runtime:** **32K-chunked FP16 `k_hist`/`v_hist` with a fixed 128 MiB cap regardless of `max_ctx`**
+  (+ FP16 tail/sink/staging/shift_tmp, `DKV_K1_PAIRS=32`, online-softmax LSE combine across chunks); **exact
+  CUDA Graph default-ON** via a device-side `dkv_dev_meta` updated by `cudaMemcpyAsync` before each replay.
+- **RTX 4070 SUPER SFA16 (tok/s):** pp4096 **5,633**, tg64@d0 **87.1** (**+37 %**), pp24000 **4,785**,
+  pp512/tg64 @24K **3,709 / 70.8**, @65K **2,810 / 64.8**, @131K **1,837 / 54.75 (28.5 % above Phase 2; beats
+  dense f16 53.1)**. Peak VRAM @131K **6,755 MiB** = **4,895 MiB attributable**, lower than q4_0's 6,996 MiB.
+- **RTX 5060 Ti SFA16 (tok/s):** pp4096 **4,461**, tg64@d0 **97.2**, pp24000 **3,785**, pp512/tg64 @24K
+  **3,144 / 73.5**, @65K **2,303 / 61.8**, @131K **1,553 / 51.28 (+63 % vs Phase 2; beats both f16 49.4 and
+  q4_0 50.8)**, @262K **942.5 / 38.64 (+76 % vs Phase 2; f16 31.6 +22 %, q4_0 33.9 +14 %, q8_0 35.3 +9.5 %**).
+  Peak VRAM (0 MiB idle): @131K **4,790 MiB** (−132 MiB vs q4_0 4,922, −2.89 GiB vs f16 7,678); @262K
+  **5,640 MiB** (−1,074 MiB/1.05 GiB vs q4_0 6,714, −3.05 GiB vs q8_0 8,766, −6.0 GiB vs f16 11,774).
+- **Correctness / needles:** smoke `-n 64` Graph ON == Graph OFF == dense f32-KV byte-identical (SHA
+  `68264f56…`); 220-token cross-encode Graph ON == Graph OFF byte-identical across the 1152-token boundary
+  (SHA `5375c3b1…` / `D1CAD9FE…`); needles **3/3 PASS** — 24K ZX-4471 (24,049 tok), 65K QK-8829 (65,056 tok,
+  multi-chunk), 131K MV-3194 (131,073 tok, 4+ chunks).
+- **Honest headroom:** the remaining **~3.6 ms above the 1.9 ms streaming floor** in K2 is 3-bit bit-unpacking
+  + Pass 2 A-operand construction at 2 blocks/SM (47.4 KB smem); further gains need a **4-bit aligned format**
+  or a **multi-slot / 14B–32B Phase 4** scale-up, not a tuning pass.
+
 ## Not yet proven
 
 | Claim | State | Where |
