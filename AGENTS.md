@@ -16,9 +16,12 @@ stricter rule wins.
 ## 2. Primary subagent = OpenCode (mandatory)
 
 - Always delegate coding, exploration, builds, and benchmarks to OpenCode CLI workers.
-- **Model lock (HARD RULE).** ONLY `opencode-go/deepseek-v4.1-flash` or
-  `opencode-go/glm-5.3-flash`. NEVER any other model — they burn the OpenCode Go
-  quota too fast and are not cost-effective.
+- **Model priority (HARD RULE).**
+  - Primary (ALWAYS use first): `opencode-go/deepseek-v4.1-flash` — it uses less
+    OpenCode Go quota and scores higher quality on AA.
+  - Fallback (ONLY when `opencode-go/deepseek-v4.1-flash` errors or times out):
+    `opencode-go/glm-5.3-flash`.
+  - NEVER use any other model.
 - **Invocation flags (Windows PowerShell 5.1).** Always invoke through `cmd /c` with
   `--pure --auto` and input redirected from NUL, with zero MCP enabled in
   `opencode.json`, so a worker never hangs or wastes tokens on MCP schemas. Avoid
@@ -51,8 +54,10 @@ stricter rule wins.
    implementation เป็นก้อนใหญ่, รัน build ยาว, หรือรัน benchmark ใน Antigravity เอง
    ถ้า OpenCode worker ทำได้
 2. **Subagent หลัก = OpenCode (บังคับ)** — ส่งงานเขียนโค้ด/สำรวจ/build/benchmark ให้ OpenCode
-   CLI เสมอ **Model Lock (กฎแข็ง):** ใช้ได้แค่ `opencode-go/deepseek-v4.1-flash` หรือ
-   `opencode-go/glm-5.3-flash` ห้ามโมเดลอื่นเด็ดขาด (เปลืองโควตา Go เร็ว) เรียกผ่าน
+   CLI เสมอ **Model Priority (กฎแข็ง):** ตัวหลัก (ใช้ก่อนเสมอ) =
+   `opencode-go/deepseek-v4.1-flash` (ใช้โควตา OpenCode Go น้อยกว่า และคุณภาพสูงกว่าตาม AA);
+   ตัวสำรอง (ใช้เฉพาะเมื่อ `opencode-go/deepseek-v4.1-flash` error หรือ timeout) =
+   `opencode-go/glm-5.3-flash`; ห้ามใช้โมเดลอื่นเด็ดขาด เรียกผ่าน
    `cmd /c` ด้วย `--pure --auto`, อินพุตจาก NUL, ปิด MCP ทั้งหมดใน `opencode.json`,
    ห้ามมีอักขระ redirect ใน prompt string เขียน prompt ให้เฉพาะเจาะจง (หนึ่ง kernel หรือ
    หนึ่ง subsystem ต่อ worker)
