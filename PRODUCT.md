@@ -19,10 +19,14 @@ Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weigh
 - total KV memory (VRAM + Host RAM) ≤ 0.60 of `bf16` (dense `q8_0` is `0.531`);
 - decode speed near native `q4`/`q8` on the NVFP4 W4A8 engine build.
 
-**Status (2026-12-07):**
+**Status (2026-12-08):**
 - **Phase -1A quality & memory gates PASSED on held-out (`#121`, `#132`, `#147`, `#137`):** confirmed design **`SFA16`** achieved median KL **`1.016×` plain `q8_0`** (`0.126×` plain `q4_0`, `18/18` wins vs `q4_0`), **`100.0%` (`96/96`)** on RULER free-running decode at `65–136K`, KV VRAM max **`0.2456`** (incl. metadata, strictly below `q4_0`), and **VRAM + RAM max `0.4920`** (below `q8_0`, `0%` SSD).
-- **RAM miss-fetch microbenchmark (`#132`):** **`0.391 ms` (p50) / `0.473 ms` (p99)** on RTX 5060 Ti over chipset-routed PCIe 4.0 x4 (ASUS TUF GAMING B760M-PLUS WIFI, `7.0 GB/s` contiguous H2D).
-- **Phase 0 next:** prove end-to-end `tok/s` and NVFP4 parity in `Strata-xeno`.
+- **Phase 0–3 engine & Roofline kernels BUILT and VERIFIED (PR `#165`, 2026-12-08; ADR 0003 primary engine = `llama.cpp`, `Qwen3.5-4B` Q4_K_M, `-ngl 99 -fa 1`):**
+  - `dkv_core` @ 131K: Tensor-Core MMA K2 **`5.50–5.88 ms`**, 8-layer decode **`6.58–7.02 ms`** (up to **`707×`** vs naive `4,658 ms`), `0` spills (`sm_89` + `sm_120`), `O(1)` Epoch-Stamped Rollback **`0.000e+00`**, `SELFTEST/STRESS: PASS`.
+  - **RTX 5060 Ti 16GB (0 MiB idle):** `@131K` **`51.28 tok/s`** (beats `f16` `49.4` & `q4_0` `50.8`), Peak VRAM **`4,790 MiB`** (below `q4_0` `4,922`); `@262K` **`38.64 tok/s`** (beats `f16` +22%, `q4_0` +14%, `q8_0` +9.5%), `pp512 = 942.5` (beats `q8_0` & `q4_0`), Peak VRAM **`5,640 MiB`** (**`1.05 GiB` below `q4_0`, `6.0 GiB` below `f16`**).
+  - **RTX 4070 SUPER 12GB:** `@131K` **`54.75 tok/s`** (beats `f16` `53.1`), Peak VRAM **`6,755 MiB`** (`4,895 MiB` attributable, below `q4_0` `6,996`).
+  - **Correctness:** smoke & 220-tok cross-encode byte-identical (Graph ON == OFF == dense `f32`-KV); **24K (`ZX-4471`) + 65K (`QK-8829`) + 131K (`MV-3194`) Needles: 3/3 PASS**.
+- **Phase 4 next:** multi-slot concurrency (`-np 8..13`), Pure Transformers (14B–32B+), NVMe Tier 2 / 512K–1M+, state restore, and optional `#146` length diagnostics.
 
 ## Non-goals
 
@@ -57,10 +61,14 @@ Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weigh
 - หน่วยความจำ KV รวม (VRAM + Host RAM) ≤ 0.60 ของ `bf16` (`q8_0` ล้วนคือ `0.531`)
 - ความเร็ว decode ใกล้เคียง `q4`/`q8` บน build NVFP4 W4A8
 
-**สถานะ (2026-12-07):**
+**สถานะ (2026-12-08):**
 - **ผ่านเกณฑ์คุณภาพและหน่วยความจำ Phase -1A บนชุด held-out ครบแล้ว (`#121`, `#132`, `#147`, `#137`):** จุดออกแบบ **`SFA16`** ทำ median KL **`1.016×` ของ `q8_0` ล้วน** (`0.126×` ของ `q4_0`, ชนะ 18/18 แถว), ได้ **`100.0%` (`96/96`)** บน RULER free-running ที่ `65–136K`, KV VRAM max **`0.2456`** (รวม metadata, ต่ำกว่า `q4_0`) และ **VRAM + RAM max `0.4920`** (ต่ำกว่า `q8_0`, ไม่ใช้ SSD)
-- **Microbenchmark การดึง miss จาก RAM (`#132`):** **`0.391 ms` (p50) / `0.473 ms` (p99)** บน RTX 5060 Ti ช่อง PCIe 4.0 x4 ผ่าน B760 Chipset (ASUS TUF GAMING B760M-PLUS WIFI, เพดาน `7.0 GB/s`)
-- **Phase 0 ถัดไป:** พิสูจน์ `tok/s` จริงและ parity บน NVFP4 ใน `Strata-xeno`
+- **สร้างและยืนยัน Engine + Roofline Kernel Phase 0–3 ครบแล้ว (PR `#165`, 2026-12-08; ADR 0003 engine หลัก = `llama.cpp`, `Qwen3.5-4B` Q4_K_M, `-ngl 99 -fa 1`):**
+  - `dkv_core` @ 131K: Tensor-Core MMA K2 **`5.50–5.88 ms`**, decode 8 ชั้น **`6.58–7.02 ms`** (เร็วกว่า naive `4,658 ms` สูงสุด **`707×`**), `0` spills (`sm_89` + `sm_120`), `O(1)` Epoch-Stamped Rollback **`0.000e+00`**, `SELFTEST/STRESS: PASS`
+  - **RTX 5060 Ti 16GB (0 MiB idle):** `@131K` **`51.28 tok/s`** (แซง `f16` `49.4` และ `q4_0` `50.8`), Peak VRAM **`4,790 MiB`** (ต่ำกว่า `q4_0` `4,922`); `@262K` **`38.64 tok/s`** (แซง `f16` +22%, `q4_0` +14%, `q8_0` +9.5%), `pp512 = 942.5` (แซง `q8_0` และ `q4_0`), Peak VRAM **`5,640 MiB`** (**ต่ำกว่า `q4_0` `1.05 GiB`, ต่ำกว่า `f16` `6.0 GiB`**)
+  - **RTX 4070 SUPER 12GB:** `@131K` **`54.75 tok/s`** (แซง `f16` `53.1`), Peak VRAM **`6,755 MiB`** (`4,895 MiB` ล้วน ต่ำกว่า `q4_0` `6,996`)
+  - **ความถูกต้อง:** smoke และ 220-tok ข้ามขอบเขต encode byte-identical (Graph ON == OFF == dense `f32`-KV); **Needle 24K (`ZX-4471`) + 65K (`QK-8829`) + 131K (`MV-3194`): ผ่าน 3/3**
+- **Phase 4 ถัดไป:** multi-slot concurrency (`-np 8..13`), Pure Transformer (14B–32B+), NVMe Tier 2 / 512K–1M+, state restore และ `#146` length diagnostics (ทางเลือก)
 
 ## สิ่งที่ไม่ทำ
 
