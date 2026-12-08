@@ -10,8 +10,9 @@ confirms it and code encodes it, or when the developer decides it ahead of code 
 
 | # | Title | Area | Status |
 |---|-------|------|--------|
-| [0001](0001-engine-strata-xeno-qwen35-4b.md) | Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU | Engine | Accepted — **impl pending** (P1-P3 hold at the pin since 2026-12-03; P1 on positions 8,192-16,383; P3 dense-4B re-run at the pin pending) |
+| [0001](0001-engine-strata-xeno-qwen35-4b.md) | Develop DKV on Strata-xeno with Qwen3.5-4B NVFP4, single GPU | Engine | Superseded for the primary engine/build by [0003](0003-primary-prototype-engine-llamacpp.md) (2026-12-08); still the secondary verification target (P1-P3 hold at the pin since 2026-12-03; P1 on positions 8,192-16,383; P3 dense-4B re-run at the pin pending) |
 | [0002](0002-phase-1a-bf16-traces-and-evidence-order.md) | Phase -1A runs on HF bf16 traces; other Phase -1 items wait for a measured gap | Research plan | Accepted — **impl pending** (Phase -1A PRD) |
+| [0003](0003-primary-prototype-engine-llamacpp.md) | Primary prototype engine moves to llama.cpp; dkv_core stays engine-agnostic | Engine | Accepted (2026-12-08) — Phase 0/1 measured; integration in working trees |
 
 ## Conventions
 
