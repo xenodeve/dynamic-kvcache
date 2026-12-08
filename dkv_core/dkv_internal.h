@@ -39,10 +39,11 @@
 
 /* K1 batched prefill: how many (tile, kv-head) pairs one batch launch may
  * cover. Each pair needs two KD*KG float slices (K and V kinds), so the
- * scratch is 2 * DKV_K1_PAIRS * KD * KG * 4 bytes = 32 MiB at 128 pairs
- * (32 tiles x 4 KV heads). A caller may pass more tiles; dkv_prefill_encode_batch
- * chunks them to this capacity. */
-#define DKV_K1_PAIRS   128
+ * scratch is 2 * DKV_K1_PAIRS * KD * KG * 4 bytes = 8 MiB at 32 pairs
+ * (8 tiles x 4 KV heads). A caller may pass more tiles; dkv_prefill_encode_batch
+ * chunks them to this capacity. 32 pairs is still 8 tiles in flight per launch;
+ * the chunk loop is throughput-neutral at these sizes. */
+#define DKV_K1_PAIRS   32
 
 /* fp16 round-trip helpers shared by device code and the host parity checks. */
 static __host__ __device__ __forceinline__ uint16_t dkv_f2h(float v)
@@ -90,6 +91,17 @@ static __host__ __device__ __forceinline__ float dkv_h2f(uint16_t h)
     float out; memcpy(&out, &f, 4); return out;
 }
 
+/* Per-decode-step scalars published to GPU memory so the K2/K4 kernels read
+ * them from a device pointer. A CUDA graph captures the kernels once and a
+ * replay picks up the fresh values instead of the values at capture time. */
+struct dkv_dev_meta {
+    int64_t t_end;
+    int64_t tail_start;
+    int64_t valid_len;
+    int32_t sink_len;
+    int32_t pad;
+};
+
 /* Private core layout. dkv_kernels.cu owns the implementation; the selftest
  * reads the raw base/refine/ring buffers directly. */
 struct dkv_core {
@@ -123,6 +135,8 @@ struct dkv_core {
      * of KD*KG floats. Owned by the core so parallel cores never collide
      * (the old module-global g_k1_val was single-worker only). */
     float *k1_scratch;
+
+    dkv_dev_meta *dev_meta;  /* read by the K2/K4 decode kernels */
 
     cudaStream_t stream;
     int owns_stream;         /* stream was created by dkv_init */

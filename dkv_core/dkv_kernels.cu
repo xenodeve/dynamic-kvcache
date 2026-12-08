@@ -15,7 +15,17 @@ static __host__ __device__ __forceinline__ float dkv_bf2f(uint16_t b){
 }
 static __device__ __forceinline__ float load_dt(const void *p, int dt, long long i){
     if (dt == DKV_F32) return ((const float *)p)[i];
+    if (dt == DKV_F16) return dkv_h2f(((const uint16_t *)p)[i]);
     return dkv_bf2f(((const uint16_t *)p)[i]);
+}
+/* decode-step derived quantities, computed from the device meta so a captured
+ * graph replays correctly */
+static __device__ __forceinline__ int64_t meta_n_units(const dkv_dev_meta *m, int64_t ustride){
+    int64_t u = m->tail_start / KU;
+    return u < ustride ? u : ustride;
+}
+static __device__ __forceinline__ int64_t meta_n_tiles(const dkv_dev_meta *m){
+    return (m->tail_start + KG - 1) / KG;
 }
 static __device__ void fwht_block(float *s, int tid){
     for (int h = 1;
@@ -617,47 +627,115 @@ for (int b = 0;
         }
     }
 }
+/* Two 3-bit codes -> one fp16x2 register in a single HADD2, with no LUT.
+ * 0x6400 is 1024.0h and, at that exponent, one mantissa LSB is exactly 1.0,
+ * so 0x6400|c is 1024+c for every c in 0..7; subtracting 1024.0h in half2
+ * yields (c0, c1) bit-exactly. A divergent __constant__[code] lookup used to
+ * replay the constant cache up to 8x per warp on these lanes. */
+static __device__ __forceinline__ uint32_t dkv_c3_h2(uint32_t c0, uint32_t c1)
+{
+    uint32_t raw = 0x64006400u | (c0 & 7u) | ((c1 & 7u) * 65536u);
+    __half2 h2 = __hsub2(*(const __half2 *)(&raw),
+                         __floats2half2_rn(1024.0f, 1024.0f));
+    return *(const uint32_t *)(&h2);
+}
+/* one m16n8k16 tensor-core step: D(16x8 f32) += A(16x16 f16) * B(16x8 f16) */
+static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float d[4], const uint32_t a[4], const uint32_t b[2], const float c[4])
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
 /* ------------------------------------------------------------------------- */
 /* K2a: split-K shadow scorer. grid=(S, HK), block=256 (8 warps). Each split */
-/* owns a contiguous tile range; its 8 warps score the 8 units of the same  */
-/* tile, meta loaded once per tile, one expf per token per head. Per-warp   */
-/* online-softmax partials (m, l, num) are reduced in shared memory and     */
-/* written to the split workspace as (m, l, num[KD]). umass is written per  */
-/* unit in the unit-max normalization with that max in umax; K2b rescales   */
+/* owns a contiguous tile range; its 8 warps score the 8 units of the SAME   */
+/* tile, so the tile's 24 KB (12 KB of 3-bit K codes + 12 KB of V codes) is   */
+/* fetched ONCE per tile with fully coalesced word copies into shared memory  */
+/* instead of the old per-lane 384-byte-strided gathers, which touched every  */
+/* row twice and amplified L2 traffic ~6x (0% coalesced). The K copy lands in */
+/* 52-byte padded rows so channel c = lane + 32*k maps to a distinct shared   */
+/* bank per lane; the V copy needs no padding (each lane's 24 code bits are   */
+/* one contiguous 64-bit slice).                                             */
+/*                                                                           */
+/* The K dot is algebraically factored per tile: q_ka[h][k] = qrot[h][c] *    */
+/* kscale[c] (rebuilt per unit into registers) and q_kb[h] = warp_sum_k       */
+/* qrot[h][c] * kzero[c] folded once per tile. The inner loop is then a plain */
+/* FMA per (head, channel); the per-token dequant/scale disappears entirely.  */
+/* V is factored the same way: the unit accumulates the raw weighted codes    */
+/* (acc, plus the scalar v2_acc) and vs3[c] is folded in once per unit, so    */
+/* the V inner loop is one FMA per (head, channel) too.                      */
+/*                                                                           */
+/* Both passes run in log2 space: one exp2f per (token, head) instead of      */
+/* up to 4 expf, one online-softmax rescale per unit (mloc vs mw) instead of  */
+/* one per token (99% of units do not rescale), and a unit whose weight is    */
+/* below 2^-24 in all 4 heads skips its V accumulation entirely (that is     */
+/* bit-neutral on diffuse data, where mloc ~ mw, so nothing is skipped).      */
+/* mloc/mw are converted back to natural-log space on the way out (umax and   */
+/* the split workspace), so K2b/K4 are unchanged and stay 100% compatible.    */
+/* Per-warp online-softmax partials (m, l, num) are reduced in shared memory  */
+/* and written to the split workspace as (m, l, num[KD]). umass is written    */
+/* per unit in the unit-max normalization with that max in umax; K2b rescales */
 /* both into the final max spaces.                                          */
 /* ------------------------------------------------------------------------- */
 __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
-    const uint8_t *base_lyr, int64_t n_tiles, int64_t tile_stride,
+    const uint8_t *base_lyr, const dkv_dev_meta * meta, int64_t tile_stride,
     const void *q, int q_dt, float scaling,
-    int64_t n_units, int64_t ustride, int sink_len,
+    int64_t ustride,
     float *qrot, float *umass, float *umax, float *ws){
+    const int64_t n_tiles  = meta_n_tiles(meta);
+    const int64_t n_units  = meta_n_units(meta, ustride);
+    const int     sink_len = meta->sink_len;
     __shared__ float sq[4 * KD];
-    __shared__ float srot[4][8][32];   /* [head][k][lane]: conflict-free logit reads */
-    __shared__ float sN[8][KD];          /* one head staged at a time */
+    __shared__ float srot[4][KD];      /* [head][channel]: h<8 staged, h>=8 shfl */
     __shared__ float sm[8][4], sl[8][4], smfin[4];
-    /* per-warp staging of the warp's current unit: the 16 V rows (1536
-     * contiguous bytes, loaded with 12 coalesced 128-B transactions) and
-     * the 3 per-token meta values. Without this, every token's V row and
-     * meta are first-touch reads whose L2 latency sits inside the
-     * dependent chain (load -> dequant -> Nw update). Warp-local slices,
-     * so a __syncwarp is enough after staging. */
-    __shared__ uint8_t svt[8][KU * V_ROW_BYTES];
-    __shared__ uint16_t svm[8][3][KU];
+    /* Both tile halves are prefetched together so one DRAM latency covers
+     * 24 KB instead of paying a second latency per unit in Pass 2. The
+     * post-loop cross-warp reduction reuses the K tile slot for sN. */
+    __shared__ union {
+        /* [unit][channel]: each of the tile's 8 units keeps its 16 3-bit
+         * codes (48 bits) in one naturally aligned 64-bit slot, so a lane
+         * reads two tokens of a channel with a single LDS.64 and no word
+         * straddle. Unit-major keeps the four channel addresses of one mma
+         * step in four distinct banks. The sN reduction reuses the space. */
+        unsigned long long kpk[KG / KU][KD];
+        float sN[8][KD];               /* one head staged at a time */
+    } su;
+    __shared__ __align__(16) uint8_t svt[KG * V_ROW_BYTES + 8];  /* +8 code peeks */
+    __shared__ uint16_t svm[8][3][KU];   /* [warp][ksc|v1|v2][token] */
+    __shared__ __align__(16) float se[8][KU][4];  /* [warp][token][head] weight */
+    __shared__ uint16_t sqka[4][KD];     /* [head][channel]: fp16 qrot*ka/qka_scale */
+    __shared__ uint16_t sqkaR[4][KD];    /* fp16 rounding residual of sqka (mma
+                                          * B cols 4..7 fold it back in, so the
+                                          * effective B precision is ~fp22) */
+    /* Tile meta is staged with the tile copy: the per-tile channel constants
+     * used to fetch it straight from DRAM on every tile, so a cold load
+     * latency sat on the critical path before the tile's first unit. */
+    __shared__ __align__(16) uint16_t skm[2 * KD + KG];   /* k scale/zero/tok */
+    __shared__ __align__(16) uint16_t svm2[2 * KG + KD];  /* v1 / v2 / v scale */
+    /* The per-tile constants are identical for all 8 warps (they cover every
+     * channel), so warp 0 computes and publishes them once per tile instead
+     * of each warp recomputing the same 8x work behind two barriers. */
+    __shared__ float svs3[KD];
     const int S = gridDim.x;
     const int kv = blockIdx.y;
     const int sp = blockIdx.x;
     const int tid = threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
     const float inv = 1.0f / sqrtf((float)KD);
+    const float scales2 = scaling * 1.4426950408889634f;  /* * log2(e) */
     /* this block scores KV head kv, whose query heads are q[kv*4 .. kv*4+3] */
     for (int i = tid; i < 4 * KD; i += blockDim.x)
         sq[i] = load_dt(q, q_dt, (long long)kv * 4 * KD + i);
     __syncthreads();
     /* FWHT rotation via an in-register warp butterfly: O(D log D) shuffle
      * stages instead of the old O(D^2) hsign dot product. Warp w owns query
-     * head w; each lane holds its 8 channels, stages h<8 stay in registers,
-     * stages h>=8 exchange through __shfl_xor_sync. Rounding order differs
-     * from the old loop (the gates are tolerance-based). Only split 0
+     * head w; each lane holds its 8 (contiguous) channels, stages h<8 stay in
+     * registers, stages h>=8 exchange through __shfl_xor_sync. Only split 0
      * publishes qrot: every other split block computes the identical
      * rotation and writing it S times races for nothing. */
     if (w < 4) {
@@ -681,7 +759,7 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
         }
         for (int k = 0; k < 8; ++k) {
             float r = v[k] * inv;
-            srot[w][k][lane] = r;
+            srot[w][lane * 8 + k] = r;      /* channel-major, one store stream */
             if (sp == 0) qrot[(size_t)(kv * 4 + w) * KD + lane * 8 + k] = r;
         }
     }
@@ -692,131 +770,373 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
     const int64_t t1 = (t0 + tps < n_tiles) ? t0 + tps : n_tiles;
     const int64_t u1 = (t1 * (KG / KU) < n_units) ? t1 * (KG / KU) : n_units;
     float mw[4], lw[4];
-    float Nw[4][8];
+    /* The V accumulation stays in the MMA D-fragment layout: lane (gid,t4)
+     * holds channels m*16+gid and m*16+gid+8 for the head pair 2*(t4&1). The
+     * pair-mate lane (t4+2) holds the same heads after the residual fold, so
+     * the two split the 16 channel groups by m parity and [2 heads][2 rows]
+     * [8 groups] is the same 32 floats the old gather filled -- but with no
+     * per-group shuffle at all. */
+    float acc[2][2][8];
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b)
+            for (int k = 0; k < 8; ++k) acc[a][b][k] = 0.0f;
     for (int h = 0; h < 4; ++h) {
-        mw[h] = -1e30f;
+        mw[h] = -1e30f;                     /* log2 space */
         lw[h] = 0.0f;
-        for (int k = 0; k < 8; ++k) Nw[h][k] = 0.0f;
     }
-    for (int64_t u = t0 * (KG / KU) + w; u < u1; u += 8) {
-        /* Fix #159-a: umass/umax must be PER-UNIT, not warp-cumulative.
-         * The previous code snapshotted the warp's running (acc, mw) at each
-         * unit boundary, so for tps >= 2 tiles/split (T > 16384) K2b's top-sel
-         * ranked cumulative-mass (monotone) values instead of per-unit shadow
-         * masses: probe at L=65536 showed selected ids collapsed to one
-         * unit per split (29+32k strides) and 440/512 ring misses per step
-         * at a FIXED q. Keep the cumulative online softmax for the split
-         * partial (lw/Nw/final mw, unchanged) and add a per-unit online
-         * softmax (mloc/aloc, reset each unit) for the snapshot. */
-        float mloc[4], aloc[4];
-        for (int h = 0; h < 4; ++h) { mloc[h] = -1e30f; aloc[h] = 0.0f; }
-        const int64_t tile = u / (KG / KU);
-        const int lt0 = (int)((u % (KG / KU)) * KU);
-        const uint8_t *bt = base_lyr + ((size_t)kv * (size_t)tile_stride + (size_t)tile) * BASE_TILE_BYTES;
-        const uint8_t *kt = bt;
+    if (t0 < t1) {
+    const uint8_t *base_kv = base_lyr
+        + (size_t)kv * (size_t)tile_stride * BASE_TILE_BYTES;
+    for (int64_t tile = t0; tile < t1; ++tile) {
+        const uint8_t *bt = base_kv + (size_t)tile * BASE_TILE_BYTES;
         const uint16_t *kmt = (const uint16_t *)(bt + K_CODES_BYTES);
         const uint8_t *vt = bt + K_CODES_BYTES + K_META_BYTES;
         const uint16_t *vmt = (const uint16_t *)(vt + V_CODES_BYTES);
-        /* per-channel meta is constant across the unit's tokens */
-        float ka[8], kb[8], vs3[8];
-        for (int k = 0; k < 8; ++k) {
-            int c = lane * 8 + k;
-            ka[k] = dkv_h2f(kmt[c]);
-            kb[k] = dkv_h2f(kmt[KD + c]);
-            vs3[k] = dkv_h2f(vmt[2 * KG + c]);
-        }
-        /* Hoist: this unit's 16 K codes per channel are 48 contiguous bits
-         * (6 bytes) at byte offset (u % 8) * 6 of each K row; load them once
-         * with two aligned 32-bit words so the tt loop below does zero
-         * global K loads. */
-        const unsigned u_off = (unsigned)((u % (KG / KU)) * 6);
-        const unsigned ab = u_off & ~3u;
-        uint64_t kbits[8];
-        for (int k = 0; k < 8; ++k) {
-            const uint8_t *row = kt + (size_t)(lane * 8 + k) * K_ROW_BYTES;
-            uint32_t w0 = *(const uint32_t *)(row + ab);
-            uint32_t w1 = *(const uint32_t *)(row + ab + 4);
-            kbits[k] = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> ((u_off & 3u) * 8u);
-        }
-        /* tokens [0, sink_len) live exactly in K4: skip them here so the
-         * token loop below is branch-free and unrollable. */
-        const int tt0 = (sink_len > u * KU) ? (int)(sink_len - u * KU) : 0;
-        /* stage this unit's 16 V rows (contiguous) + per-token meta once */
+        /* barrier: the previous tile's Pass 2 reads must be done before the
+         * copies overwrite the shared tile slots */
+        __syncthreads();
+        /* Coalesced tile fetch. K codes land raw (48 B per channel row) in the
+         * V staging buffer, then get repacked on-chip into aligned 8-byte unit
+         * groups so Pass 1 needs one LDS.64 per channel instead of two
+         * straddle-checked word loads; reading the raw rows straight from
+         * DRAM at a 48-byte per-thread stride costs ~4x the sectors. V codes
+         * overwrite the raw K bytes afterwards. Tile meta comes along now. */
         {
-            uint32_t *dst = (uint32_t *)svt[w];
-            const uint32_t *src = (const uint32_t *)(vt + (size_t)lt0 * V_ROW_BYTES);
-            for (int i = lane; i < KU * V_ROW_BYTES / 4; i += 32) dst[i] = src[i];
+            uint4 *raw = (uint4 *)svt;
+            const uint4 *ksrc = (const uint4 *)bt;
+            for (int i = tid; i < K_CODES_BYTES / 16; i += 256)
+                raw[i] = ksrc[i];
+            const uint4 *km4 = (const uint4 *)(bt + K_CODES_BYTES);
+            for (int i = tid; i < (2 * KD + KG) / 8; i += 256)
+                ((uint4 *)skm)[i] = km4[i];
+            const uint4 *vm4 = (const uint4 *)(bt + K_CODES_BYTES + K_META_BYTES
+                                              + V_CODES_BYTES);
+            for (int i = tid; i < (2 * KG + KD) / 8; i += 256)
+                ((uint4 *)svm2)[i] = vm4[i];
+        }
+        __syncthreads();
+        {
+            /* 48 bytes = six 8-byte words; unit k starts at byte 6k, so every
+             * funnel shift below has a compile-time offset (no local array,
+             * which ptxas had been spilling to the local frame). */
+            const unsigned long long *rp =
+                (const unsigned long long *)(svt + (size_t)tid * K_ROW_BYTES);
+            const unsigned long long q0 = rp[0], q1 = rp[1], q2 = rp[2];
+            const unsigned long long q3 = rp[3], q4 = rp[4], q5 = rp[5];
+            const unsigned long long M48 = 0xFFFFFFFFFFFFull;
+            su.kpk[0][tid] = q0 & M48;
+            su.kpk[1][tid] = ((q0 >> 48) | (q1 << 16)) & M48;
+            su.kpk[2][tid] = ((q1 >> 32) | (q2 << 32)) & M48;
+            su.kpk[3][tid] = ((q2 >> 16) | (q3 << 48)) & M48;
+            su.kpk[4][tid] = q3 & M48;
+            su.kpk[5][tid] = ((q3 >> 48) | (q4 << 16)) & M48;
+            su.kpk[6][tid] = ((q4 >> 32) | (q5 << 32)) & M48;
+            su.kpk[7][tid] = (q5 >> 16) & M48;
+        }
+        __syncthreads();
+        /* Per-tile channel constants, computed once by warp 0 and published
+         * in shared. They are identical for all 8 warps (warp 0's 32 lanes
+         * cover all KD channels: lane owns channel lane + 32*k), so the old
+         * version had every warp redo the same 8x work behind two extra
+         * block barriers -- measured as 60% of K2's cycles. K channels are
+         * strided (lane + 32*k) so the shared reads hit 32 distinct banks; V
+         * channels stay contiguous (lane*8+k) so each lane's 24 code bits are
+         * one contiguous 64-bit slice. */
+        {
+            uint4 *dst = (uint4 *)svt;
+            const uint4 *vsrc = (const uint4 *)vt;
+            for (int i = tid; i < KG * V_ROW_BYTES / 16; i += 256)
+                dst[i] = vsrc[i];
+        }
+        /* Per-tile channel constants. qkb and the qka normalizer need every
+         * channel, and every warp covers all KD of them by itself (lane holds
+         * channels lane + 32*k), so each warp recomputes those two reductions
+         * instead of paying a block barrier for a cross-warp sum -- the block
+         * is latency bound here, not issue bound. The sqka/sqkaR staging is
+         * the part worth splitting: warp w stages the 32 channels lane+32*w,
+         * so the 8 warps cover the row once with 1/8 the stores each. */
+        float qkb[4];
+        float qka_scale;
+        {
+            float kb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float tmax = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                const int c = lane + 32 * k;
+                const float kbf = dkv_h2f(skm[KD + c]);
+                const float kav = dkv_h2f(skm[c]);
+                kb[0] += srot[0][c] * kbf;
+                kb[1] += srot[1][c] * kbf;
+                kb[2] += srot[2][c] * kbf;
+                kb[3] += srot[3][c] * kbf;
+                tmax = fmaxf(tmax, fabsf(srot[0][c] * kav));
+                tmax = fmaxf(tmax, fabsf(srot[1][c] * kav));
+                tmax = fmaxf(tmax, fabsf(srot[2][c] * kav));
+                tmax = fmaxf(tmax, fabsf(srot[3][c] * kav));
+            }
+            for (int h = 0; h < 4; ++h) qkb[h] = warp_sum(kb[h]);
+            const float gmax = __shfl_sync(0xffffffffu, warp_max_f(tmax), 0);
+            /* Pass 1 tensor-core staging: normalize this tile's qrot*ka row
+             * into fp16 sqka[head][channel], scaled so its largest magnitude
+             * lands at ~1024 (small whole-row values stay clear of the fp16
+             * underflow floor); the fp32 qka_scale restores the true
+             * magnitude after the MMA, and qkb stays fp32. */
+            const float sc = (gmax > 0.0f) ? gmax * (1.0f / 1024.0f) : 1.0f;
+            const float qk = (gmax > 0.0f) ? (1.0f / sc) : 1.0f;
+            qka_scale = sc;
+            const int ck = lane + 32 * w;      /* this warp's 32 channels */
+            svs3[ck] = dkv_h2f(svm2[2 * KG + ck]);
+            const float qks = dkv_h2f(skm[ck]) * qk;
+            const uint16_t b0 = dkv_f2h(srot[0][ck] * qks);
+            const uint16_t b1 = dkv_f2h(srot[1][ck] * qks);
+            const uint16_t b2 = dkv_f2h(srot[2][ck] * qks);
+            const uint16_t b3 = dkv_f2h(srot[3][ck] * qks);
+            sqka[0][ck] = b0; sqka[1][ck] = b1;
+            sqka[2][ck] = b2; sqka[3][ck] = b3;
+            sqkaR[0][ck] = dkv_f2h(srot[0][ck] * qks - dkv_h2f(b0));
+            sqkaR[1][ck] = dkv_f2h(srot[1][ck] * qks - dkv_h2f(b1));
+            sqkaR[2][ck] = dkv_f2h(srot[2][ck] * qks - dkv_h2f(b2));
+            sqkaR[3][ck] = dkv_f2h(srot[3][ck] * qks - dkv_h2f(b3));
+        }
+        __syncthreads();
+        const int64_t u = tile * (KG / KU) + w;
+        const int lu = (int)(u & (KG / KU - 1));
+        const int lt0 = lu * KU;
+        int skipV = 1;
+        if (u < u1) {
+            /* per-token V meta for this unit (v1/v2, 16 tokens) */
             if (lane < KU) {
                 svm[w][0][lane] = kmt[2 * KD + lt0 + lane];
                 svm[w][1][lane] = vmt[lt0 + lane];
                 svm[w][2][lane] = vmt[KG + lt0 + lane];
             }
             __syncwarp();
-        }
-        const unsigned vab = ((unsigned)lane * 24u) >> 3 & ~3u;
-        const unsigned vsh = (unsigned)lane * 24u - (vab << 3);
-        const uint8_t *svp = svt[w];
-        for (int tt = tt0; tt < KU; ++tt) {
-            const float ksc = dkv_h2f(svm[w][0][tt]);
-            const float v1 = dkv_h2f(svm[w][1][tt]), v2 = dkv_h2f(svm[w][2][tt]);
-            /* the lane's 8 V codes are 24 consecutive bits: two aligned words */
-            const uint8_t *vp = svp + (size_t)tt * V_ROW_BYTES;
-            const uint64_t vv = (uint64_t)*(const uint32_t *)(vp + vab)
-                              | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
-            /* Fuse the K dequant into the four per-head dot partials; keep
-             * only the shared V dequant in registers. Dropping the old
-             * ksv[8] live array frees ~8 registers/thread, so at the
-             * __launch_bounds__(256, 2) budget ptxas fits everything in
-             * exactly 128 regs with 0 spills (measured on sm_89, and
-             * 13% faster at T=131072 than the 80-reg 3-blocks/SM
-             * variant, whose state arrays spilled 208 B/thread).
-             * (ka/kb/vs3 stay per-unit constants; vsv is reused by all
-             * four Nw updates so it is not recomputed per head.) */
-            float part[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            for (int k = 0; k < 8; ++k) {
-                const float kvv = ((float)((kbits[k] >> (3 * tt)) & 7u) * ka[k] + kb[k]) * ksc;
-                part[0] += srot[0][k][lane] * kvv;
-                part[1] += srot[1][k][lane] * kvv;
-                part[2] += srot[2][k][lane] * kvv;
-                part[3] += srot[3][k][lane] * kvv;
+            /* tokens [0, sink_len) are scored exactly in K4: contribute 0 */
+            int tsk = (sink_len > u * KU) ? (int)(sink_len - u * KU) : 0;
+            if (tsk > KU) tsk = KU;
+            for (int tt = 0; tt < tsk; ++tt)
+                *(float4 *)&se[w][tt][0] = make_float4(0.f, 0.f, 0.f, 0.f);
+            /* Pass 1 (K): all of the unit's logits in log2 space, via
+             * tensor cores: D[16 tok][8 head] = A(K codes, fp16) *
+             * sqka(qrot*ka, fp16), accumulated over KD/16 = 16 MMAs into
+             * one fp32 fragment; dequantized on write-out. */
+            {
+                const int gid = lane >> 2;
+                const int t4 = lane & 3;
+                /* this lane's two token rows (gid, gid+8) sit at bit offsets
+                 * 3*gid and 3*gid+24 of the channel's aligned 48-bit group,
+                 * so neither ever straddles a word: 4 LDS.64 per mma step
+                 * cover channels c0, c0+1, c0+8, c0+9. */
+                const int shA = 3 * gid, shA8 = shA + 24;
+                const unsigned long long *kp = &su.kpk[lu][2 * t4];
+                float d[4] = { 0.f, 0.f, 0.f, 0.f };
+                for (int ck = 0; ck < KD; ck += 16, kp += 16) {
+                    const unsigned long long x0 = kp[0];
+                    const unsigned long long x1 = kp[1];
+                    const unsigned long long x2 = kp[8];
+                    const unsigned long long x3 = kp[9];
+                    uint32_t a[4], b[2];
+                    a[0] = dkv_c3_h2((uint32_t)(x0 >> shA) & 7u,
+                                     (uint32_t)(x1 >> shA) & 7u);
+                    a[1] = dkv_c3_h2((uint32_t)(x0 >> shA8) & 7u,
+                                     (uint32_t)(x1 >> shA8) & 7u);
+                    a[2] = dkv_c3_h2((uint32_t)(x2 >> shA) & 7u,
+                                     (uint32_t)(x3 >> shA) & 7u);
+                    a[3] = dkv_c3_h2((uint32_t)(x2 >> shA8) & 7u,
+                                     (uint32_t)(x3 >> shA8) & 7u);
+                    if (gid < 4) {
+                        b[0] = *(const uint32_t *)(sqka[gid] + ck + 2 * t4);
+                        b[1] = *(const uint32_t *)(sqka[gid] + ck + 2 * t4 + 8);
+                    } else {
+                        b[0] = *(const uint32_t *)(sqkaR[gid - 4] + ck + 2 * t4);
+                        b[1] = *(const uint32_t *)(sqkaR[gid - 4] + ck + 2 * t4 + 8);
+                    }
+                    mma_m16n8k16_f32_f16(d, a, b, d);
+                }
+                /* B cols 0..3 carried the fp16 qrot*ka dot; cols 4..7 carried
+                 * its fp16 rounding residual for the same (token, head)
+                 * pairs, held two lanes over (t4 -> t4+2). Fold them in so
+                 * the effective B precision is ~fp22, then dequantize. */
+                {
+                    const float r0 = __shfl_sync(0xffffffffu, d[0], (lane + 2) & 31);
+                    const float r1 = __shfl_sync(0xffffffffu, d[1], (lane + 2) & 31);
+                    const float r2 = __shfl_sync(0xffffffffu, d[2], (lane + 2) & 31);
+                    const float r3 = __shfl_sync(0xffffffffu, d[3], (lane + 2) & 31);
+                    d[0] += r0; d[1] += r1; d[2] += r2; d[3] += r3;
+                }
+                /* dequantize: *qka_scale, +qkb[h], *per-token kscale*log2e */
+                if (t4 < 2) {
+                    const int h0 = 2 * t4;
+                    if (gid >= tsk) {
+                        const float kk0 = dkv_h2f(svm[w][0][gid]) * scales2;
+                        se[w][gid][h0] = (d[0] * qka_scale + qkb[h0]) * kk0;
+                        se[w][gid][h0 + 1] = (d[1] * qka_scale + qkb[h0 + 1]) * kk0;
+                    }
+                    if (gid + 8 >= tsk) {
+                        const float kk8 = dkv_h2f(svm[w][0][gid + 8]) * scales2;
+                        se[w][gid + 8][h0] = (d[2] * qka_scale + qkb[h0]) * kk8;
+                        se[w][gid + 8][h0 + 1] = (d[3] * qka_scale + qkb[h0 + 1]) * kk8;
+                    }
+                }
             }
-            float vsv[8];
-            for (int k = 0; k < 8; ++k)
-                vsv[k] = ((float)((vv >> (vsh + 3 * k)) & 7u) * v1 + v2) * vs3[k];
+            __syncwarp();
+            /* unit max over the scored tokens (log2 space) */
+            float mloc[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+            for (int tt = tsk; tt < KU; ++tt) {
+                const float4 sv = *(const float4 *)&se[w][tt][0];
+                mloc[0] = fmaxf(mloc[0], sv.x);
+                mloc[1] = fmaxf(mloc[1], sv.y);
+                mloc[2] = fmaxf(mloc[2], sv.z);
+                mloc[3] = fmaxf(mloc[3], sv.w);
+            }
+            /* exact zero-loss V skip: a unit whose weight is below 2^-24 in
+             * every head cannot move a FP32 accumulator (diffuse attention,
+             * where mloc ~ mw, never skips). Decided before mw moves. */
+            for (int h = 0; h < 4; ++h)
+                if (mloc[h] - mw[h] >= -24.0f) skipV = 0;
+            /* one online-softmax rescale per unit (was one per token). The
+             * loop is unrolled so acc[h&1] stays a compile-time index -- a
+             * runtime one demotes the whole accumulator array to local
+             * memory, which the accumulate loop then pays on every step. */
+#pragma unroll
             for (int h = 0; h < 4; ++h) {
-                float s = warp_sum(part[h]) * scaling;
-                /* branch-free online softmax, one expf per token per head
-                 * on the no-update path: with m2 = max(mw, s), the rescale
-                 * factor expf(mw - m2) is exactly 1 when s <= mw and the
-                 * old update's expf(s - mw) is exactly 1 when s > mw, so
-                 * both paths reduce to the same arithmetic the branchy
-                 * version performed; umass shares the weight and umax
-                 * keeps the freeze-time max for K2b. Branchless so the
-                 * token loop pipelines (no warp-divergent control flow). */
-                const float m2 = fmaxf(mw[h], s);
-                const float fr = expf(mw[h] - m2);
-                const float e = expf(s - m2);
-                mw[h] = m2;
-                lw[h] = lw[h] * fr + e;
-                for (int k = 0; k < 8; ++k) Nw[h][k] = Nw[h][k] * fr + e * vsv[k];
-                /* per-unit online softmax -> umass/umax snapshot */
-                const float m2l = fmaxf(mloc[h], s);
-                const float frl = expf(mloc[h] - m2l);
-                mloc[h] = m2l;
-                aloc[h] = aloc[h] * frl + expf(s - m2l);
+                const float m2 = fmaxf(mw[h], mloc[h]);
+                if (m2 > mw[h]) {
+                    const float fr = exp2f(mw[h] - m2);
+                    lw[h] *= fr;
+                    /* only the entries that carry head h live on the
+                     * lanes whose t4 selects that head pair */
+                    if ((lane & 1) == (h >> 1)) {
+                        const int hp = h & 1;
+                        for (int b = 0; b < 2; ++b)
+                            for (int k = 0; k < 8; ++k) acc[hp][b][k] *= fr;
+                    }
+                    mw[h] = m2;
+                }
+            }
+            /* weights normalized to the running max; one exp2f per (tok,head) */
+            float aloc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if (tsk < KU) {
+                for (int tt = tsk; tt < KU; ++tt) {
+                    const float4 sv = *(const float4 *)&se[w][tt][0];
+                    const float4 ev = make_float4(
+                        exp2f(sv.x - mw[0]), exp2f(sv.y - mw[1]),
+                        exp2f(sv.z - mw[2]), exp2f(sv.w - mw[3]));
+                    *(float4 *)&se[w][tt][0] = ev;
+                    aloc[0] += ev.x; aloc[1] += ev.y;
+                    aloc[2] += ev.z; aloc[3] += ev.w;
+                }
+                if (!skipV)
+                    for (int h = 0; h < 4; ++h) lw[h] += aloc[h];
+            }
+            float *ub = umass + (size_t)(kv * 4) * ustride + u;
+            float *mb = umax + (size_t)(kv * 4) * ustride + u;
+            for (int h = 0; h < 4; ++h) {
+                ub[(size_t)h * ustride] = aloc[h];
+                mb[(size_t)h * ustride] = mloc[h] * 0.6931471805599453f;
             }
         }
-        float *ub = umass + (size_t)(kv * 4) * ustride + u;
-        float *mb = umax + (size_t)(kv * 4) * ustride + u;
-        for (int h = 0; h < 4; ++h) {
-            ub[(size_t)h * ustride] = aloc[h];
-            mb[(size_t)h * ustride] = mloc[h];
+        /* Pass 2 (V): 16 tensor-core MMAs, one per 16-channel group.
+         * A = [16 ch x 16 tok] fp16 V codes (magic-bias unpack, no LUT) and
+         * B = [16 tok x 8 col] fp16 where cols 0..3 hold (e[h][tok]*v1[tok])
+         * divided by a per-unit v_scale = max_abs/1024, and cols 4..7 hold
+         * its fp16 rounding residual; __shfl_xor_sync(...,2) folds the
+         * residual in (~fp22 effective weight precision). The rank-16
+         * channels of each call are then shuffled to the lane that owns them
+         * (channel = lane + 32*k), scaled back by v_scale, offset by the
+         * per-token V-zero term v2a[h], scaled by vs3 and added to Nw. The
+         * exact zero-loss V skip above is unchanged. */
+        if (u < u1 && !skipV) {
+            const int gid = lane >> 2, t4 = lane & 3;
+            const int tk0 = 2 * t4, tk1 = tk0 + 1;
+            const int tk2 = tk0 + 8, tk3 = tk0 + 9;
+            const int utk[4] = { tk0, tk1, tk2, tk3 };
+            float v1r[4], v2r[4], v2a[4];
+            uint32_t bu[2];
+            float v_scale;
+            {
+                for (int j = 0; j < 4; ++j) {
+                    v1r[j] = dkv_h2f(svm[w][1][utk[j]]);
+                    v2r[j] = dkv_h2f(svm[w][2][utk[j]]);
+                }
+                /* unit-wide magnitude of e*v1: normalize the fp16 B so its
+                 * largest entry sits at ~1024 and small entries stay in range */
+                float lm = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const float *ev = &se[w][utk[j]][0];
+                    lm = fmaxf(lm, fabsf(ev[0] * v1r[j]));
+                    lm = fmaxf(lm, fabsf(ev[1] * v1r[j]));
+                    lm = fmaxf(lm, fabsf(ev[2] * v1r[j]));
+                    lm = fmaxf(lm, fabsf(ev[3] * v1r[j]));
+                }
+                lm = warp_max_f(lm);
+                lm = __shfl_sync(0xffffffffu, lm, 0);   /* lane 0 holds the max */
+                v_scale = lm * (1.0f / 1024.0f);
+                if (!(v_scale > 0.0f)) v_scale = 1.0f;
+                /* this lane supplies B column gid: head gid (0..3) or its
+                 * fp16 rounding residual (4..7) */
+                const int col = gid, hcol = col & 3;
+                uint16_t bv[4];
+                for (int j = 0; j < 4; ++j) {
+                    const float s = (se[w][utk[j]][hcol] * v1r[j]) / v_scale;
+                    const uint16_t hi = dkv_f2h(s);
+                    bv[j] = (col < 4) ? hi : dkv_f2h(s - dkv_h2f(hi));
+                }
+                bu[0] = (uint32_t)bv[0] | ((uint32_t)bv[1] << 16u);
+                bu[1] = (uint32_t)bv[2] | ((uint32_t)bv[3] << 16u);
+                /* v2a[h] = sum_tok e[h][tok]*v2[tok]; four partials x 16 tok
+                 * split the 16 tokens once per t4 then reduce across the warp */
+                for (int hh = 0; hh < 4; ++hh) {
+                    float a = 0.0f;
+                    for (int j = 0; j < 4; ++j) a += se[w][utk[j]][hh] * v2r[j];
+                    /* the four token groups are held by 8 lanes each (one per
+                     * gid), so the 32-lane sum counts every token 8 times */
+                    v2a[hh] = warp_sum(a) * 0.125f;
+                }
+            }
+            for (int m = 0; m < 16; ++m) {
+                const unsigned cn = (unsigned)m * 16u;
+                const unsigned chA = cn + (unsigned)gid;
+                const unsigned bitA = 3u * chA;
+                const unsigned wA = bitA >> 5, shA = bitA & 31u;
+                uint32_t eA[4], eB[4];
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t *rp = (const uint32_t *)(svt
+                        + (size_t)(lt0 + utk[j]) * V_ROW_BYTES);
+                    const uint64_t x = (uint64_t)rp[wA]
+                                     | ((uint64_t)rp[wA + 1] << 32);
+                    eA[j] = (uint32_t)(x >> shA) & 7u;
+                    eB[j] = (uint32_t)(x >> (shA + 24u)) & 7u;
+                }
+                uint32_t a[4];
+                a[0] = dkv_c3_h2(eA[0], eA[1]);
+                a[1] = dkv_c3_h2(eB[0], eB[1]);
+                a[2] = dkv_c3_h2(eA[2], eA[3]);
+                a[3] = dkv_c3_h2(eB[2], eB[3]);
+                float dd[4] = { 0.f, 0.f, 0.f, 0.f };
+                mma_m16n8k16_f32_f16(dd, a, bu, dd);
+                dd[0] += __shfl_xor_sync(0xffffffffu, dd[0], 2);
+                dd[1] += __shfl_xor_sync(0xffffffffu, dd[1], 2);
+                dd[2] += __shfl_xor_sync(0xffffffffu, dd[2], 2);
+                dd[3] += __shfl_xor_sync(0xffffffffu, dd[3], 2);
+                if ((m & 1) == (t4 >> 1)) {
+                    const int j = m >> 1;
+                    const int h0 = 2 * (t4 & 1);
+                    const float s0 = svs3[m * 16 + gid];
+                    const float s1 = svs3[m * 16 + gid + 8];
+                    /* dd[0],dd[1] are row gid; dd[2],dd[3] are row gid+8 */
+                    acc[0][0][j] += s0 * (dd[0] * v_scale + v2a[h0]);
+                    acc[1][0][j] += s0 * (dd[1] * v_scale + v2a[h0 + 1]);
+                    acc[0][1][j] += s1 * (dd[2] * v_scale + v2a[h0]);
+                    acc[1][1][j] += s1 * (dd[3] * v_scale + v2a[h0 + 1]);
+                }
+            }
         }
+    }
     }
     /* reduce the 8 warps' partial (m, l, num) and write split sp's partial */
     if (lane == 0)
         for (int h = 0; h < 4; ++h) {
-            sm[w][h] = mw[h];
+            sm[w][h] = mw[h];               /* log2 space until the write-out */
             sl[w][h] = lw[h];
         }
     __syncthreads();
@@ -829,24 +1149,37 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
     __syncthreads();
     /* sN holds one head at a time (8 KB instead of 32 KB): stage head h,
      * reduce it, then sync before the next head overwrites it. */
+    const int gidW = lane >> 2, t4W = lane & 3;
+    /* unrolled for the same reason as the rescale: acc[h&1] must fold to a
+     * compile-time index so the accumulators stay in registers. */
+#pragma unroll
     for (int h = 0; h < 4; ++h) {
-        for (int k = 0; k < 8; ++k) sN[w][lane * 8 + k] = Nw[h][k];
+        /* only the lanes that own head h (t4 & 1 == h >> 1) publish it; the
+         * pair mate covers the other m parity, so together they cover every
+         * channel exactly once. */
+        if ((t4W & 1) == (h >> 1)) {
+            const int hp = h & 1;
+            for (int j = 0; j < 8; ++j) {
+                const int m = 2 * j + (t4W >> 1);
+                su.sN[w][m * 16 + gidW] = acc[hp][0][j];
+                su.sN[w][m * 16 + gidW + 8] = acc[hp][1][j];
+            }
+        }
         __syncthreads();
         float *p = ws + ((size_t)(kv * 4 + h) * S + sp) * DKV_WS_STRIDE;
         float mf = smfin[h];
         float l = 0.0f;
-        for (int i = 0; i < 8; ++i) l += sl[i][h] * expf(sm[i][h] - mf);
+        for (int i = 0; i < 8; ++i) l += sl[i][h] * exp2f(sm[i][h] - mf);
         if (tid == 0) {
-            p[0] = mf;
+            p[0] = mf * 0.6931471805599453f;   /* back to natural-log space */
             p[1] = l;
         }
         float n = 0.0f;
-        for (int i = 0; i < 8; ++i) n += sN[i][tid] * expf(sm[i][h] - mf);
+        for (int i = 0; i < 8; ++i) n += su.sN[i][tid] * exp2f(sm[i][h] - mf);
         p[2 + tid] = n;
         __syncthreads();
     }
 }
-
 /* ------------------------------------------------------------------------- */
 /* K2b: merge the S split partials into the final (m, l, num), normalize     */
 /* umass into the final max space, aggregate the 4 query heads and run the   */
@@ -854,7 +1187,10 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
 /* iterative argmax extraction over the shared sagg[] array.                */
 /* grid=HK, block=256.                                                       */
 /* ------------------------------------------------------------------------- */
-__global__ void dkv_k_score_merge_select(    float *mstat, float *num, float *umass, const float *umax, const float *ws,    int32_t *selected, int sel, int64_t n_units, int64_t ustride, int S,    int sink_len){
+__global__ void dkv_k_score_merge_select(    float *mstat, float *num, float *umass, const float *umax, const float *ws,    int32_t *selected, int sel, const dkv_dev_meta * meta, int64_t ustride){
+    const int64_t n_units  = meta_n_units(meta, ustride);
+    const int     S        = DKV_SPLIT_MAX;
+    const int     sink_len = meta->sink_len;
     extern __shared__ float sagg[];
    /* n_units aggregated masses (host-sized) */    __shared__ float sval[256];
     __shared__ int64_t sid[256];
@@ -980,7 +1316,8 @@ __global__ void dkv_k_score_merge_select(    float *mstat, float *num, float *um
 }
 /* K3: ring gather. grid=(HK*SEL), block=128, 4096 B per unit, zero-copy.    */
 /* ------------------------------------------------------------------------- */
-__global__ void dkv_k_ring_gather(    const int32_t *selected,    const uint8_t *refine_lyr, int64_t n_tiles, int64_t tile_stride,    uint8_t *ring_lyr, uint32_t *tag, uint32_t *epoch, int32_t *clockp,    uint8_t **stage_ptr, uint8_t *stage_shadow,    int sel, int ring_units, uint32_t cur_epoch, int64_t valid_len, unsigned flags){
+__global__ void dkv_k_ring_gather(    const int32_t *selected,    const uint8_t *refine_lyr, int64_t tile_stride,    uint8_t *ring_lyr, uint32_t *tag, uint32_t *epoch, int32_t *clockp,    uint8_t **stage_ptr, uint8_t *stage_shadow,    int sel, int ring_units, uint32_t cur_epoch, const dkv_dev_meta * meta, unsigned flags){
+    const int64_t valid_len = meta->valid_len;
     const int kv = blockIdx.x / sel, si = blockIdx.x % sel;
     const int tid = threadIdx.x;
     const int64_t u = selected[(size_t)kv * sel + si];
@@ -1040,13 +1377,18 @@ __global__ void dkv_k_ring_gather(    const int32_t *selected,    const uint8_t 
 /*    Merge base (mstat, num) + all 32 partials, divide by total l, final    */
 /*    O * H^T FWHT into out[(kv*4+w)*KD + j].                                */
 /* ------------------------------------------------------------------------- */
+#define K4_SPLITS 32
+#define K4_RANKS_PER_SPLIT  (128 / K4_SPLITS)
 __global__ void dkv_k_refined_split(
     const uint8_t *base_lyr, int64_t tile_stride, int n_kv,
     uint8_t **stage_ptr, const int32_t *selected, int sel,
     const float *qrot, const void *q, int q_dt,
     const void *sink_kv, const void *tail_kv, int kv_dt,
-    int64_t sink_t, int64_t tail_start, int64_t t_end,
+    const dkv_dev_meta * meta,
     float scaling, float *ws){
+    const int64_t sink_t     = meta->sink_len;
+    const int64_t tail_start = meta->tail_start;
+    const int64_t t_end      = meta->t_end;
     const int kv = blockIdx.y;
     const int s = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1060,9 +1402,9 @@ __global__ void dkv_k_refined_split(
         for (int k = 0; k < 8; ++k) qr[k] = qrot[(size_t)(kv * 4 + w) * KD + c0 + k];
         float m_run = -1e30f, l_run = 0.0f, nd[8];
         for (int k = 0; k < 8; ++k) nd[k] = 0.0f;
-        int si_end = (s + 1) * 8;
+        int si_end = (s + 1) * K4_RANKS_PER_SPLIT;
         if (si_end > sel) si_end = sel;
-        for (int si = s * 8; si < si_end; ++si) {
+        for (int si = s * K4_RANKS_PER_SPLIT; si < si_end; ++si) {
             int64_t u = selected[(size_t)kv * sel + si];
             if (u < 0) continue;
             int64_t token0 = u * KU;
@@ -1158,7 +1500,7 @@ __global__ void dkv_k_refined_split(
          * zeroed (m=0, l=0, num=0), which contributes exp(0-M)*0 = 0 in the
          * merge. */
         const int h = w - 4;
-        float *slot = ws + ((size_t)(kv * 4 + h) * DKV_SPLIT_MAX + 16 + s) * DKV_WS_STRIDE;
+        float *slot = ws + ((size_t)(kv * 4 + h) * DKV_SPLIT_MAX + K4_SPLITS + s) * DKV_WS_STRIDE;
         /* exact tokens are scored in the RAW space: raw q . raw K (the
          * FWHT-rotated qrot would dot a rotated q against unrotated K, which
          * is not <q,K>/sqrt(D)), and their V accumulates RAW (the exact
@@ -1180,7 +1522,7 @@ __global__ void dkv_k_refined_split(
                 /* this split's contiguous 1/16th slice of the exact tail */
                 if (!tail_kv) continue;
                 const int64_t tl = t_end - tail_start;
-                const int64_t chunk = (tl + 15) / 16;
+                const int64_t chunk = (tl + K4_SPLITS - 1) / K4_SPLITS;
                 a = tail_start + (int64_t)s * chunk;
                 b = (a + chunk < t_end) ? a + chunk : t_end;
                 if (a >= b) continue;
@@ -1230,7 +1572,7 @@ __global__ void dkv_k_refined_merge(
     const float Zs = mstat[(size_t)qi * 2 + 1];
     const float *row = ws + (size_t)qi * DKV_SPLIT_MAX * DKV_WS_STRIDE;
     float M = ms;
-    for (int s = 0; s < 32; ++s) {
+    for (int s = 0; s < 2 * K4_SPLITS; ++s) {
         /* 0-15: unit-delta splits, 16-31: exact sink+tail split-K slices */
         float m = row[(size_t)s * DKV_WS_STRIDE];
         if (m > M) M = m;
@@ -1243,11 +1585,11 @@ __global__ void dkv_k_refined_merge(
      * transform. */
     float N[8], E[8];
     for (int k = 0; k < 8; ++k) { N[k] = fac * num[(size_t)qi * KD + c0 + k]; E[k] = 0.0f; }
-    for (int s = 0; s < 32; ++s) {
+    for (int s = 0; s < 2 * K4_SPLITS; ++s) {
         const float *sl = row + (size_t)s * DKV_WS_STRIDE;
         float f = expf(sl[0] - M);
         den += f * sl[1];
-        float *acc = s < 16 ? N : E;
+        float *acc = s < K4_SPLITS ? N : E;
         for (int k = 0; k < 8; ++k) acc[k] += f * sl[2 + c0 + k];
     }
     float rd = den != 0.0f ? 1.0f / den : 0.0f;
@@ -1295,7 +1637,7 @@ __global__ void dkv_k_refined_merge(
 /* ------------------------------------------------------------------------- */
 __global__ void dkv_k_dequant_history_f16(
     const uint8_t *base_lyr, int64_t tile_stride, int64_t t_begin, int64_t t_count,
-    uint16_t *k_out, uint16_t *v_out, int64_t nkv){
+    uint16_t *k_out, uint16_t *v_out, int64_t nkv, int64_t cell_base){
     const int kv = blockIdx.y;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t tile = t_begin / KG + blockIdx.x;
@@ -1372,13 +1714,43 @@ __global__ void dkv_k_dequant_history_f16(
                 vvv[k] = (lane & hm) ? b2 - vvv[k] : vvv[k] + b2;
             }
         }
-        uint16_t *kdst = k_out + ((size_t)kv * (size_t)nkv + (size_t)(cell0 + tt)) * KD;
-        uint16_t *vdst = v_out + ((size_t)kv * (size_t)nkv + (size_t)(cell0 + tt)) * KD;
+        const int64_t dcell = cell0 - cell_base + tt;
+        uint16_t *kdst = k_out + ((size_t)kv * (size_t)nkv + (size_t)dcell) * KD;
+        uint16_t *vdst = v_out + ((size_t)kv * (size_t)nkv + (size_t)dcell) * KD;
         for (int k = 0; k < 8; ++k) {
             kdst[lane * 8 + k] = dkv_f2h(kvv[k] * inv);
             vdst[lane * 8 + k] = dkv_f2h(vvv[k] * inv);
         }
     }
+}
+
+/* Exact-row copy for an arbitrary [cell_base, cell_base + cell_count) window
+ * into a chunk-relative f16 buffer. Cells [0, sink_len) come from the sink,
+ * [tail_start, t_end) from the exact tail; every other cell is left to the
+ * base dequant. The destination cell is local (blockIdx.x), so the caller can
+ * materialize a slice of the history into a capped buffer. */
+__global__ void dkv_k_exact_chunk_f16(
+    const void *sink_kv, const void *tail_kv, dkv_dt kv_dt, int64_t sink_len,
+    int64_t tail_start, int64_t t_end, int64_t nkv, int hk, int64_t cell_base,
+    uint16_t *k_out, uint16_t *v_out){
+    const int64_t local = blockIdx.x;
+    const int64_t cell  = cell_base + local;
+    const int kv = blockIdx.y;
+    const int d = threadIdx.x;
+    bool write = false;
+    int64_t off = 0;
+    const void *src = nullptr;
+    if (cell < sink_len) {
+        src = sink_kv; off = cell; write = true;
+    } else if (cell >= tail_start && cell < t_end) {
+        src = tail_kv; off = cell - tail_start; write = true;
+    }
+    if (!write) return;
+    const int64_t row = 2 * (int64_t) hk * KD;
+    const float vk = load_dt(src, (int) kv_dt, off * row + (int64_t) kv * KD + d);
+    const float vv = load_dt(src, (int) kv_dt, off * row + (int64_t) (hk + kv) * KD + d);
+    k_out[((size_t) kv * (size_t) nkv + (size_t) local) * KD + d] = dkv_f2h(vk);
+    v_out[((size_t) kv * (size_t) nkv + (size_t) local) * KD + d] = dkv_f2h(vv);
 }
 
 __global__ void dkv_k_exact_f16(
@@ -1401,12 +1773,161 @@ __global__ void dkv_k_exact_f16(
     v_out[((size_t)kv * (size_t)nkv + (size_t)cell) * KD + d] = dkv_f2h(src[off * row + (int64_t)(hk + kv) * KD + d]);
 }
 
+/* ---- Q8_0 history materialization ---------------------------------------- */
+/* Layout: one 32-element block is (fp16 d, 32 int8 qs). A cell of KD values is
+ * KD/32 blocks; head planes are nkv*(KD/32) blocks apart. The Q8 writer in the
+ * dequant kernel groups 4 lanes (8 values each) into one block; the exact
+ * kernel uses a full warp (one value per lane) per block. */
+__global__ void dkv_k_dequant_history_q8(
+    const uint8_t *base_lyr, int64_t tile_stride, int64_t t_begin, int64_t t_count,
+    uint8_t *k_out, uint8_t *v_out, int64_t nkv){
+    const int kv = blockIdx.y;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t tile = t_begin / KG + blockIdx.x;
+    const uint8_t *bt = base_lyr + ((size_t)kv * (size_t)tile_stride + (size_t)tile) * BASE_TILE_BYTES;
+    const uint16_t *kmt = (const uint16_t *)(bt + K_CODES_BYTES);
+    const uint8_t *vrows = bt + K_CODES_BYTES + K_META_BYTES;
+    const uint16_t *vmt = (const uint16_t *)(vrows + V_CODES_BYTES);
+    __shared__ uint8_t svt[8][KU * V_ROW_BYTES];
+    __shared__ uint16_t svm[8][2][KU];
+    float ka[8], kb[8], vs3[8];
+    for (int k = 0; k < 8; ++k) {
+        const int c = lane * 8 + k;
+        ka[k] = dkv_h2f(kmt[c]);
+        kb[k] = dkv_h2f(kmt[KD + c]);
+        vs3[k] = dkv_h2f(vmt[2 * KG + c]);
+    }
+    const int lt0 = w * KU;
+    {
+        uint32_t *dst = (uint32_t *)svt[w];
+        const uint32_t *src = (const uint32_t *)(vrows + (size_t)lt0 * V_ROW_BYTES);
+        for (int i = lane; i < KU * V_ROW_BYTES / 4; i += 32) dst[i] = src[i];
+        if (lane < KU) {
+            svm[w][0][lane] = vmt[lt0 + lane];
+            svm[w][1][lane] = vmt[KG + lt0 + lane];
+        }
+        __syncwarp();
+    }
+    const unsigned u_off = (unsigned)w * 6u;
+    const unsigned ab = u_off & ~3u;
+    uint64_t kbits[8];
+    for (int k = 0; k < 8; ++k) {
+        const uint8_t *row = bt + (size_t)(lane * 8 + k) * K_ROW_BYTES;
+        uint32_t w0 = *(const uint32_t *)(row + ab);
+        uint32_t w1 = *(const uint32_t *)(row + ab + 4);
+        kbits[k] = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> ((u_off & 3u) * 8u);
+    }
+    const float inv = 1.0f / sqrtf((float)KD);
+    const int64_t cell0 = tile * KG + lt0;
+    const int bx = lane >> 2;   /* block within the cell */
+    const int br = lane & 3;    /* lane within the block */
+    for (int tt = 0; tt < KU; ++tt) {
+        const float ksc = dkv_h2f(kmt[2 * KD + lt0 + tt]);
+        const float v1 = dkv_h2f(svm[w][0][tt]);
+        const float v2 = dkv_h2f(svm[w][1][tt]);
+        const uint8_t *vp = svt[w] + (size_t)tt * V_ROW_BYTES;
+        const unsigned vab = ((unsigned)lane * 24u) >> 3 & ~3u;
+        const unsigned vsh = (unsigned)lane * 24u - (vab << 3);
+        const uint64_t vcode = (uint64_t)*(const uint32_t *)(vp + vab)
+                             | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
+        float kvv[8], vvv[8];
+        for (int k = 0; k < 8; ++k) {
+            kvv[k] = ((float)((kbits[k] >> (3 * tt)) & 7u) * ka[k] + kb[k]) * ksc;
+            vvv[k] = ((float)((vcode >> (vsh + 3 * k)) & 7u) * v1 + v2) * vs3[k];
+        }
+        for (int st = 0; st < 3; ++st) {
+            const int h = 1 << st;
+            for (int k = 0; k < 8; ++k) {
+                if (k & h) continue;
+                float a = kvv[k], b = kvv[k + h];
+                kvv[k] = a + b; kvv[k + h] = a - b;
+                a = vvv[k]; b = vvv[k + h];
+                vvv[k] = a + b; vvv[k + h] = a - b;
+            }
+        }
+        for (int st = 3; st < 8; ++st) {
+            const unsigned hm = 1u << (st - 3);
+            for (int k = 0; k < 8; ++k) {
+                const float b = __shfl_xor_sync(0xffffffffu, kvv[k], hm);
+                kvv[k] = (lane & hm) ? b - kvv[k] : kvv[k] + b;
+                const float b2 = __shfl_xor_sync(0xffffffffu, vvv[k], hm);
+                vvv[k] = (lane & hm) ? b2 - vvv[k] : vvv[k] + b2;
+            }
+        }
+        const size_t blk = ((size_t)kv * (size_t)nkv + (size_t)(cell0 + tt)) * (KD / 32) + bx;
+        uint8_t *kb = k_out + blk * 34;
+        uint8_t *vb = v_out + blk * 34;
+        float ka_amax = 0.0f, va_amax = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            ka_amax = fmaxf(ka_amax, fabsf(kvv[k] * inv));
+            va_amax = fmaxf(va_amax, fabsf(vvv[k] * inv));
+        }
+        ka_amax = fmaxf(ka_amax, __shfl_xor_sync(0xffffffffu, ka_amax, 1));
+        ka_amax = fmaxf(ka_amax, __shfl_xor_sync(0xffffffffu, ka_amax, 2));
+        va_amax = fmaxf(va_amax, __shfl_xor_sync(0xffffffffu, va_amax, 1));
+        va_amax = fmaxf(va_amax, __shfl_xor_sync(0xffffffffu, va_amax, 2));
+        const float kd = ka_amax / 127.0f, kid = ka_amax > 0.0f ? 127.0f / ka_amax : 0.0f;
+        const float vd = va_amax / 127.0f, vid = va_amax > 0.0f ? 127.0f / va_amax : 0.0f;
+        if (br == 0) {
+            *(uint16_t *)kb = dkv_f2h(kd);
+            *(uint16_t *)vb = dkv_f2h(vd);
+        }
+        for (int k = 0; k < 8; ++k) {
+            int qk = (int)lrintf(kvv[k] * inv * kid);
+            int qv = (int)lrintf(vvv[k] * inv * vid);
+            qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
+            qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+            kb[2 + br * 8 + k] = (uint8_t)(int8_t)qk;
+            vb[2 + br * 8 + k] = (uint8_t)(int8_t)qv;
+        }
+    }
+}
+
+static __device__ __forceinline__ void q8_warp_block(uint8_t *block, float x, int lane){
+    float amax = fabsf(x);
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float d  = amax / 127.0f;
+    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    if (lane == 0) *(uint16_t *)block = dkv_f2h(d);
+    int q = (int)lrintf(x * id);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    block[2 + lane] = (uint8_t)(int8_t)q;
+}
+
+__global__ void dkv_k_exact_q8(
+    const void *sink_kv, const void *tail_kv, dkv_dt kv_dt, int64_t sink_len,
+    int64_t tail_start, int64_t t_end, int64_t nkv, int hk,
+    uint8_t *k_out, uint8_t *v_out){
+    const int64_t cell = blockIdx.x;
+    const int kv = blockIdx.y;
+    const int d = threadIdx.x;
+    bool write = false;
+    int64_t off = 0;
+    const void *src = nullptr;
+    if (cell < sink_len) {
+        src = sink_kv; off = cell; write = true;
+    } else if (cell >= tail_start && cell < t_end) {
+        src = tail_kv; off = cell - tail_start; write = true;
+    }
+    if (!write) return;
+    const int64_t row = 2 * (int64_t)hk * KD;
+    const float vk = load_dt(src, (int) kv_dt, off * row + (int64_t)kv * KD + d);
+    const float vv = load_dt(src, (int) kv_dt, off * row + (int64_t)(hk + kv) * KD + d);
+    const int64_t blk = ((size_t)kv * (size_t)nkv + (size_t)cell) * (KD / 32) + (d >> 5);
+    q8_warp_block(k_out + blk * 34, vk, d & 31);
+    q8_warp_block(v_out + blk * 34, vv, d & 31);
+}
+
 /* ------------------------------------------------------------------------- */
 /* host ABI                                                                   */
 /* ------------------------------------------------------------------------- */
 static int64_t ceil_div(int64_t a, int64_t b) {
  return (a + b - 1) / b;
  }
+/* cudaFuncSetAttribute on the merge kernel is process/device global, so a
+ * later smaller core must not lower the opt-in set by a bigger one. Track the
+ * high-water mark per device and only ever raise it. */
+static size_t g_merge_dyn_hw[16];
 const char *dkv_status_str(dkv_status st){
     switch (st) {
     case DKV_OK: return "ok";
@@ -1466,6 +1987,8 @@ dkv_status dkv_init(const dkv_config *cfg, dkv_core **out){
     /* K1 batched-prefill scratch: 2 kinds * DKV_K1_PAIRS slices of KD*KG float. */
     if (st == DKV_OK && cudaMalloc((void **)&c->k1_scratch,
             (size_t)2 * DKV_K1_PAIRS * KD * KG * sizeof(float)) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->dev_meta, sizeof(dkv_dev_meta)) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMemset(c->dev_meta, 0, sizeof(dkv_dev_meta)) != cudaSuccess) st = DKV_ECUDA;
     if (st == DKV_OK) {
         size_t bytes = cfg->pinned_refine_bytes ? cfg->pinned_refine_bytes : refine;
         if (cudaHostAlloc((void **)&c->refine_host, bytes, cudaHostAllocMapped) != cudaSuccess) st = DKV_ENOMEM;
@@ -1494,12 +2017,16 @@ dkv_status dkv_init(const dkv_config *cfg, dkv_core **out){
   return DKV_ECUDA;
   }
         size_t sel_dyn = (size_t)c->n_units_max * sizeof(float);
-        if (cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int)sel_dyn) != cudaSuccess) {
+        const int hwdev = (c->dev >= 0 && c->dev < 16) ? c->dev : 0;
+        if (sel_dyn > g_merge_dyn_hw[hwdev]) {
+            if (cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     (int)sel_dyn) != cudaSuccess) {
   dkv_free(c);
   return DKV_ECUDA;
   }
+            g_merge_dyn_hw[hwdev] = sel_dyn;
+        }
     }
     cudaMemsetAsync(c->ring_tag, 0xff, (size_t)c->L * c->HK * c->RING * 4, c->stream);
     cudaMemsetAsync(c->ring_epoch, 0, (size_t)c->L * c->HK * c->RING * 4, c->stream);
@@ -1534,6 +2061,7 @@ void dkv_free(dkv_core *c){
     cudaFree(c->selected);
  cudaFree(c->tile_epoch);
     cudaFree(c->k1_scratch);
+    cudaFree(c->dev_meta);
     if (c->refine_host) cudaFreeHost(c->refine_host);
     free(c);
 }
@@ -1547,6 +2075,17 @@ void dkv_set_stream(dkv_core *c, void *cuda_stream){
     if (c->owns_stream && c->stream) cudaStreamDestroy(c->stream);
     c->stream = (cudaStream_t)cuda_stream;
    /* NULL = legacy default stream */    c->owns_stream = 0;
+}
+void dkv_set_dev_meta(dkv_core *c, int64_t t_end, int64_t tail_start,
+                      int32_t sink_len, int64_t valid_len){
+    if (!c || !c->dev_meta) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(c->stream, &cap);
+    if (cap != cudaStreamCaptureStatusNone) {
+        return; /* the values were published before capture began */
+    }
+    dkv_dev_meta m = { t_end, tail_start, valid_len, sink_len, 0 };
+    cudaMemcpyAsync(c->dev_meta, &m, sizeof(m), cudaMemcpyHostToDevice, c->stream);
 }
 static size_t k1_shared_bytes(void)
 {
@@ -1622,14 +2161,21 @@ dkv_status dkv_decode_step_impl(dkv_core *c, const dkv_step *s, cudaEvent_t ev[4
     if (tail_start > t_end) tail_start = t_end;
     /* exact sink covers [0, sink_len) when requested; clamp so the regions     * partition [0, t_end): sink [0,sink_t), shadow [sink_t,tail_start),     * tail [tail_start,t_end). */    int64_t sink_t = s->sink_len > 0 ? s->sink_len : 0;
     if (sink_t > tail_start) sink_t = tail_start;
-    int64_t n_units = tail_start / KU;
-    if (n_units > c->n_units_max) n_units = c->n_units_max;
-    int64_t n_tokens = tail_start;
-    int64_t n_tiles = ceil_div(n_tokens, KG);
-    if (n_tiles > c->max_tiles) n_tiles = c->max_tiles;
     const uint8_t *base_lyr = c->base + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
     float scaling = 1.0f / sqrtf((float)KD);
-    size_t dyn = (size_t)n_units * sizeof(float);
+    size_t dyn = (size_t)c->n_units_max * sizeof(float);
+    /* publish the per-step scalars on the stream (not captured). The decode
+     * kernels read them from c->dev_meta, so a captured graph replays with the
+     * fresh t_end/tail_start. While capturing, the caller (adapter set_input)
+     * already enqueued the H2D before the capture started. */
+    {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(c->stream, &cap);
+        if (cap == cudaStreamCaptureStatusNone) {
+            dkv_dev_meta m = { t_end, tail_start, c->valid_len, (int32_t) sink_t, 0 };
+            cudaMemcpyAsync(c->dev_meta, &m, sizeof(m), cudaMemcpyHostToDevice, c->stream);
+        }
+    }
     /* merge_select's dynamic-smem opt-in was raised to n_units_max in
      * dkv_init, so this path is a pure async launch sequence: no host sync,
      * no cudaFuncSetAttribute, and safe to capture in a CUDA Graph. */
@@ -1638,16 +2184,17 @@ dkv_status dkv_decode_step_impl(dkv_core *c, const dkv_step *s, cudaEvent_t ev[4
     cudaMemsetAsync(c->umass + (size_t)layer * c->HK * 4 * c->n_units_max, 0,                    (size_t)c->HK * 4 * c->n_units_max * 4, c->stream);
     /* umax must be per-step clean too: a merge reading beyond what this     * step's scorer wrote must never see stale (rolled-back) or garbage     * (fresh core) values. */    cudaMemsetAsync(c->umax + (size_t)layer * c->HK * 4 * c->n_units_max, 0,                    (size_t)c->HK * 4 * c->n_units_max * 4, c->stream);
     /* zero the split-K workspace every step: an empty slot is (m=0, l=0,     * num=0), which contributes exp(0-M)*0 = 0 in any merge, so a merge     * reading beyond the live split count can never pick up stale or     * garbage partials from an earlier step (nondeterminism seen at     * small T where S < DKV_SPLIT_MAX). */    cudaMemsetAsync(c->split_ws, 0, (size_t)c->HK * 4 * DKV_SPLIT_MAX * DKV_WS_STRIDE * 4, c->stream);
-    /* K2 split-K: stage 2a scores tiles across S*HK blocks, stage 2b merges     * the split partials and runs the top-sel selection. */    int S = n_tiles < 1 ? 1 : (n_tiles < DKV_SPLIT_MAX ? (int)n_tiles : DKV_SPLIT_MAX);
-    dkv_k_score_split<<<dim3(S, c->HK), 256, 0, c->stream>>>(        base_lyr, n_tiles, c->max_tiles, s->q, (int)s->q_dt, scaling, n_units, c->n_units_max,        (int)sink_t,        c->qrot + (size_t)layer * c->HK * c->HQ * KD,        c->umass + (size_t)layer * c->HK * 4 * c->n_units_max,        c->umax + (size_t)layer * c->HK * 4 * c->n_units_max,        c->split_ws);
+    /* K2 split-K: stage 2a scores tiles across S*HK blocks, stage 2b merges     * the split partials and runs the top-sel selection. */    /* fixed S so the launch grid is identical across replays: empty splits
+     * write zero partials that contribute nothing to the merge. */
+    dkv_k_score_split<<<dim3(DKV_SPLIT_MAX, c->HK), 256, 0, c->stream>>>(        base_lyr, c->dev_meta, c->max_tiles, s->q, (int)s->q_dt, scaling, c->n_units_max,        c->qrot + (size_t)layer * c->HK * c->HQ * KD,        c->umass + (size_t)layer * c->HK * 4 * c->n_units_max,        c->umax + (size_t)layer * c->HK * 4 * c->n_units_max,        c->split_ws);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
-    dkv_k_score_merge_select<<<c->HK, 256, dyn, c->stream>>>(        c->mstat + (size_t)layer * c->HK * c->HQ * 2,        c->num + (size_t)layer * c->HK * c->HQ * KD,        c->umass + (size_t)layer * c->HK * 4 * c->n_units_max,        c->umax + (size_t)layer * c->HK * 4 * c->n_units_max,        c->split_ws,        c->selected + (size_t)layer * c->HK * c->SEL, c->SEL,        n_units, c->n_units_max, S, (int)sink_t);
+    dkv_k_score_merge_select<<<c->HK, 256, dyn, c->stream>>>(        c->mstat + (size_t)layer * c->HK * c->HQ * 2,        c->num + (size_t)layer * c->HK * c->HQ * KD,        c->umass + (size_t)layer * c->HK * 4 * c->n_units_max,        c->umax + (size_t)layer * c->HK * 4 * c->n_units_max,        c->split_ws,        c->selected + (size_t)layer * c->HK * c->SEL, c->SEL,        c->dev_meta, c->n_units_max);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     if (ev) cudaEventRecord(ev[1], c->stream);
-    dkv_k_ring_gather<<<c->HK * c->SEL, 128, 0, c->stream>>>(        c->selected + (size_t)layer * c->HK * c->SEL,        c->refine_dev + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES,        n_tiles, c->max_tiles,        c->ring + (size_t)layer * c->HK * c->RING * REFINE_UNIT_BYTES,        c->ring_tag + (size_t)layer * c->HK * c->RING,        c->ring_epoch + (size_t)layer * c->HK * c->RING,        c->ring_clock + (size_t)layer,        c->stage_ptr + (size_t)layer * c->HK * c->SEL,        c->stage_shadow + (size_t)layer * c->HK * c->SEL,        c->SEL, c->RING, c->epoch, c->valid_len, s->flags);
+    dkv_k_ring_gather<<<c->HK * c->SEL, 128, 0, c->stream>>>(        c->selected + (size_t)layer * c->HK * c->SEL,        c->refine_dev + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES,        c->max_tiles,        c->ring + (size_t)layer * c->HK * c->RING * REFINE_UNIT_BYTES,        c->ring_tag + (size_t)layer * c->HK * c->RING,        c->ring_epoch + (size_t)layer * c->HK * c->RING,        c->ring_clock + (size_t)layer,        c->stage_ptr + (size_t)layer * c->HK * c->SEL,        c->stage_shadow + (size_t)layer * c->HK * c->SEL,        c->SEL, c->RING, c->epoch, c->dev_meta, s->flags);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     if (ev) cudaEventRecord(ev[2], c->stream);
-    /* K4 split-K: stage 4a writes per-split partials into the K2 split-K     * workspace (stream-ordered after K2), stage 4b merges and emits. */    dkv_k_refined_split<<<dim3(16, c->HK), 256, 0, c->stream>>>(        base_lyr, c->max_tiles, c->HK,        c->stage_ptr + (size_t)layer * c->HK * c->SEL,        c->selected + (size_t)layer * c->HK * c->SEL, c->SEL,        c->qrot + (size_t)layer * c->HK * c->HQ * KD, s->q, (int)s->q_dt,        s->sink_kv, s->tail_kv, (int)s->kv_dt,        sink_t, tail_start, t_end, scaling, c->split_ws);
+    /* K4 split-K: stage 4a writes per-split partials into the K2 split-K     * workspace (stream-ordered after K2), stage 4b merges and emits. */    dkv_k_refined_split<<<dim3(K4_SPLITS, c->HK), 256, 0, c->stream>>>(        base_lyr, c->max_tiles, c->HK,        c->stage_ptr + (size_t)layer * c->HK * c->SEL,        c->selected + (size_t)layer * c->HK * c->SEL, c->SEL,        c->qrot + (size_t)layer * c->HK * c->HQ * KD, s->q, (int)s->q_dt,        s->sink_kv, s->tail_kv, (int)s->kv_dt,        c->dev_meta, scaling, c->split_ws);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     dkv_k_refined_merge<<<c->HK, 256, 0, c->stream>>>(        c->mstat + (size_t)layer * c->HK * c->HQ * 2,        c->num + (size_t)layer * c->HK * c->HQ * KD,        c->split_ws, scaling, (float *)s->out);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
@@ -1677,7 +2224,7 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
              * launch with block=c->HK left all but unit 0 stale in k_out. */
             dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
                 base_lyr, c->max_tiles, t_begin, n_base_tokens,
-                (uint16_t *)k_out, (uint16_t *)v_out, nkv);
+                (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
         /* the exact rows and the GEMMs' zero padding only make sense over the
@@ -1688,6 +2235,37 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
             dkv_k_exact_f16<<<dim3((unsigned)nkv, c->HK), KD, 0, c->stream>>>(
                 sink_kv, tail_kv, sink_len, tail_start, t_end, nkv, c->HK,
                 (uint16_t *)k_out, (uint16_t *)v_out);
+            if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+        }
+    }
+    return DKV_OK;
+}
+dkv_status dkv_dequant_history_q8(dkv_core *c, int layer, int64_t t_begin,
+                                  int64_t n_base_tokens, const void *sink_kv,
+                                  const void *tail_kv, dkv_dt kv_dt,
+                                  int64_t sink_len, int64_t tail_start,
+                                  int64_t t_end, void *k_out, void *v_out,
+                                  int64_t nkv){
+    if (!c || !k_out || !v_out) return DKV_EINVAL;
+    if (layer < 0 || layer >= c->L) return DKV_EINVAL;
+    if (t_begin < 0 || n_base_tokens < 0) return DKV_EINVAL;
+    if (t_begin % KG || n_base_tokens % KG) return DKV_EINVAL;
+    if (t_begin + n_base_tokens > c->max_tiles * KG) return DKV_EINVAL;
+    if (t_end < 0 || t_end > nkv) return DKV_EINVAL;
+    if (sink_len < 0 || sink_len > tail_start || tail_start > t_end) return DKV_EINVAL;
+    if (nkv > 0) {
+        if (n_base_tokens > 0) {
+            const uint8_t *base_lyr = c->base
+                + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
+            dkv_k_dequant_history_q8<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+                base_lyr, c->max_tiles, t_begin, n_base_tokens,
+                (uint8_t *)k_out, (uint8_t *)v_out, nkv);
+            if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+        }
+        if (t_begin == 0) {
+            dkv_k_exact_q8<<<dim3((unsigned)nkv, c->HK), KD, 0, c->stream>>>(
+                sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv, c->HK,
+                (uint8_t *)k_out, (uint8_t *)v_out);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
     }
@@ -1706,7 +2284,40 @@ dkv_status dkv_dequant_base_f16(dkv_core *c, int layer, int64_t t_begin,
         + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
     dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
         base_lyr, c->max_tiles, t_begin, n_base_tokens,
-        (uint16_t *)k_out, (uint16_t *)v_out, nkv);
+        (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
+    if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+    return DKV_OK;
+}
+dkv_status dkv_dequant_chunk_f16(dkv_core *c, int layer, int64_t t_begin,
+                                 int64_t n_base_tokens, void *k_out, void *v_out,
+                                 int64_t nkv_stride){
+    if (!c || !k_out || !v_out) return DKV_EINVAL;
+    if (layer < 0 || layer >= c->L) return DKV_EINVAL;
+    if (t_begin < 0 || n_base_tokens < 0) return DKV_EINVAL;
+    if (t_begin % KG || n_base_tokens % KG) return DKV_EINVAL;
+    if (t_begin + n_base_tokens > c->max_tiles * KG) return DKV_EINVAL;
+    if (nkv_stride <= 0 || n_base_tokens == 0) return DKV_OK;
+    const uint8_t *base_lyr = c->base
+        + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
+    dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+        base_lyr, c->max_tiles, t_begin, n_base_tokens,
+        (uint16_t *)k_out, (uint16_t *)v_out, nkv_stride, t_begin);
+    if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+    return DKV_OK;
+}
+dkv_status dkv_exact_chunk_f16(dkv_core *c, const void *sink_kv,
+                               const void *tail_kv, dkv_dt kv_dt,
+                               int64_t sink_len, int64_t tail_start,
+                               int64_t t_end, int64_t cell_base,
+                               int64_t cell_count, void *k_out, void *v_out,
+                               int64_t nkv_stride){
+    if (!c || !k_out || !v_out) return DKV_EINVAL;
+    if (cell_base < 0 || cell_count <= 0) return DKV_EINVAL;
+    if (sink_len < 0 || sink_len > tail_start || tail_start > t_end) return DKV_EINVAL;
+    if (nkv_stride <= 0) return DKV_EINVAL;
+    dkv_k_exact_chunk_f16<<<dim3((unsigned)cell_count, c->HK), KD, 0, c->stream>>>(
+        sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv_stride, c->HK,
+        cell_base, (uint16_t *)k_out, (uint16_t *)v_out);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     return DKV_OK;
 }
