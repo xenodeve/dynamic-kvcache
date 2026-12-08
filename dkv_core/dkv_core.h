@@ -52,7 +52,19 @@ typedef struct {
     int64_t max_ctx;         /* capacity in tokens */
     int device;              /* CUDA device index */
     size_t pinned_refine_bytes; /* 0 = full refine copy in pinned RAM */
+    float logit_softcap;     /* 0 = exact Phase-3 path; >0 caps raw scores */
 } dkv_config;
+
+/* Phase 4 Stage A8: KV-ECC runtime hooks. Every field defaults to OFF (zero),
+ * which keeps the exact Phase 3 path bit-identical. No format change, no extra
+ * KV VRAM: a burst reuses the already-allocated ring_units refine slots. */
+typedef struct {
+    float s1_wsh_tau;     /* 0 = OFF; when > 0, inline burst if per-head wsh > tau */
+    int   burst_max;      /* 0 or <= pages_per_sel = OFF; 256/512 = burst ceiling */
+    int   halo_enable;    /* 0 = OFF; 1 = proactive Boundary Halo (u +/- 1) */
+    int   halo_peaks;     /* 0 = default 16 top peaks expanded by u +/- 1 */
+    int   s2_burst_next;  /* 0 = OFF; > 0 = forced burst ceiling for this step */
+} dkv_ecc_config;
 
 typedef struct dkv_core dkv_core;
 
@@ -190,6 +202,21 @@ dkv_status dkv_dequant_history_q8(dkv_core *c, int layer, int64_t t_begin,
  * captured. */
 void dkv_set_dev_meta(dkv_core *c, int64_t t_end, int64_t tail_start,
                       int32_t sink_len, int64_t valid_len);
+
+/* Stage A8: stage a KV-ECC config into the device step meta. The config is
+ * copied into the core and the per-step meta is republished on the stream, so
+ * the next decode step runs the selected arm with no rebuild and no realloc.
+ * Passing NULL (or an all-zero struct) switches every hook OFF (Phase 3 path).
+ * Must not be called while a CUDA stream capture is in flight. */
+DKV_API dkv_status dkv_set_ecc_config(dkv_core *ctx, const dkv_ecc_config *ecc);
+
+/* Stage A8 diagnostics: host-side readback of the last decode step's per-KV
+ * head shadow-mass leak (wsh in [0,1]) and active selection count. Explicit
+ * host readback ONLY - never called from dkv_decode_step, so the decode path
+ * keeps 0 D2H syncs and stays CUDA-Graph-safe. Arrays are indexed by KV head
+ * and each holds ctx->cfg.n_kv entries. Either output pointer may be NULL. */
+DKV_API dkv_status dkv_get_last_wsh(dkv_core *ctx, int layer,
+                                    float *out_wsh_per_kv, int *out_sel_active_per_kv);
 
 /* O(1) rollback: bump the epoch watermark. No memory is cleared. */
 dkv_status dkv_rollback(dkv_core *c, int64_t new_len);
