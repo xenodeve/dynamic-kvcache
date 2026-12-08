@@ -17,16 +17,19 @@ the live multi-model measurements the PC cannot run.
 
 **Goal:** prove `SFA16` generalizes from one point in model space (`Qwen3.5-4B`, `D=256`, `GQA=4`, 8 full-attention layers)
 to the four attention families that matter for adoption — larger GQA, `D=128`, no QK-Norm, SWA+Global hybrids, logit softcap,
-and 40-64 full-attention layers — and measure both the accuracy and the 24 GB-VRAM value proposition on a Colab L4 in **one**
+and 32-40 full-attention layers — and measure both the accuracy and the 24 GB-VRAM value proposition on a Colab L4 in **one**
 session.
 
 **Architecture of the work:**
 1. **Stage A (0 CU):** generalize `dkv_core/` and the `llama.cpp` adapter on the PC; pass `SELFTEST` and `STRESS` across all
    target geometries.
-2. **Stage B (one L4 session):** the 4-model cross-architecture matrix, smallest model first.
-3. **Stage C (same session, or Phase 4b):** multi-slot, multi-needle plus long-context PPL, the 40-64 layer PCIe roofline,
+2. **Stage B (one L4 session):** the 3-model cross-architecture matrix, smallest model first.
+3. **Stage C (same session, or Session 2):** multi-slot, multi-needle plus long-context PPL, the 32-40 layer PCIe roofline,
    and real-model rollback/fork.
-4. **Phase 4b (optional):** MoE and native-sparse/MXFP4 stretch models.
+4. **Stage D (dedicated L4 session):** 1M context scaling and the `SFA16` breaking-point curve against dense and sparse
+   drop, across all three 1M regimes — a native-1M 7B (full attention), a native-1M sparse-attention + MoE `Qwen4-35B-A3B`,
+   and a YaRN-extended 4B hybrid.
+5. **Phase 4b (optional):** MoE and native-sparse/MXFP4 stretch models.
 
 ---
 
@@ -36,12 +39,13 @@ session.
 - `head_dim ∈ {128, 256}` and GQA `G = n_q / n_kv ∈ {1..8}` in `dkv_core/`.
 - Optional attention logit softcapping, `cap * tanhf(s / cap)`.
 - Interception of **only** Global Full-Attention layers on SWA+Global hybrids; SWA layers stay on the native `llama.cpp` ring.
-- Four-model matrix on one L4, plus the Stage C tests.
+- Three-model matrix on one L4, plus the Stage C tests.
 - Pre-registered pass gates and a hard CU stop rule.
 
 **Out of scope for this plan**
 - NVMe Tier 2 / 512K-1M+ overflow, 4-bit aligned format, and state restore (separate Phase 4 slices).
-- MoE and native-sparse/MXFP4 are named only as Phase 4b stretch, not as a gate.
+- MoE and native-sparse/MXFP4 are named only as Phase 4b stretch, not as a gate — with one pre-registered exception:
+  the **single** `Qwen4-35B-A3B` native-sparse-attention + MoE probe in Stage D2 (one model, not a family matrix).
 - Any pooling of results across cards or accounts. The 4070 SUPER and the L4 are different cards with different labels
   even though both are `sm_89` (`docs/agents/colab.md` §1.10, §1.13).
 
@@ -56,10 +60,11 @@ results are `… · L4 24 GB sm_89 · <build>` and are never compared as if they
 |---|---|---|
 | Local card (Stage A) | RTX 4070 SUPER, `sm_89`, 12 GB | this PC |
 | Colab card (Stage B/C) | NVIDIA L4, 24 GB, `sm_89`, ~53 GB system RAM | `docs/agents/colab.md` |
+| Usable VRAM (L4, after ECC) | ~**22.49 GiB** (23,034 MiB `nvidia-smi` / 22.03 GiB `torch`) | `colab/README.md` |
 | Account | `colab-b` (nobody else's results are read) | `docs/agents/colab.md` §1.13 |
 | Balance | **107.43 CU** on `colab-b`; **238.64 CU** total across `a/b/c/d` (~115-130 L4 h) | developer, 2026-12-08 |
 | L4 rate | ~**2.0 CU/hr** (estimate; the live rate is read from `colab usage` before the VM opens) | `docs/agents/colab.md` §1.9 |
-| Session estimate | **~2.5-3.0 h** wall, **~5-6 CU**; **hard cap 7 CU** | this plan |
+| Session estimate | **~2.0-2.5 h** wall, **~4.5-5.0 CU**; **hard cap 7 CU** | this plan |
 
 **Pre-session rule (colab.md §1.16).** Read the balance and tell the developer before opening the VM. Dry-run every stage
 command on the PC. Open **one** VM, build once, reuse the binaries, pull results as each stage ends, and **stop the VM
@@ -78,9 +83,12 @@ Stage A is a hard prerequisite. No VM opens until every item below passes locall
 - The existing `D=256` `Qwen3.5-4B` path must stay byte-identical to Phases 1-3 when the template is instantiated at 256.
 
 ### A2. `dkv_core/`: generalize the GQA ratio `G = n_q / n_kv ∈ {1..8}`
-- Support `G=2` (Gemma-3-12B), `G=4` (Llama-3.1-8B, Qwen3.5-4B), `G=5` (Qwen3-14B), and `G=8` (Qwen3-32B).
-- The MMA result has 8 columns: **use residual columns 4-7 for `G` at most 4**, and add the **split/packed pass for
-  `G=5..8`** (keys reused across more query heads without a second materialisation of the K tile).
+- Support `G=2` (Gemma-3-12B), `G=4` (Llama-3.1-8B, Qwen3.5-4B), `G=5` (Qwen3-14B), and `G=8` (synthetic, and Qwen3-32B in
+  its Phase 4b run).
+- The MMA result has 8 columns. For `G` at most 4, **B columns 4..7 hold the ~fp22 rounding residual in a single MMA pass**.
+- For `G` in 5..8 (e.g. Qwen3-14B `G=5`, synthetic `G=8`) **do not drop residual columns 4..7**; instead run **2 MMA
+  sub-passes of up to 4 heads each**, each keeping its own residual in columns 4..7. On `D=128`, 2 sub-passes = **32 MMAs
+  total** (the same MMA count as `D=256, G=4`) while preserving the full ~fp22 precision (**K4 rel below 2e-5**).
 - `G=1` (MHA) is the degenerate case; `G=8` is the worst case for the packed pass.
 
 ### A3. `dkv_core/`: optional Logit Softcapping
@@ -110,30 +118,63 @@ Stage A is a hard prerequisite. No VM opens until every item below passes locall
 | Qwen3-32B | 128 | 8 | 0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | synthetic softcap | 256 | 2 | 50.0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | Gemma-style | 256 | 4 | 0 | `SELFTEST: PASS`, `STRESS: PASS` |
+| Qwen4 Sparse-Attn (MoE) | 256 | 8 | 0 | `SELFTEST: PASS`, `STRESS: PASS` (`n_kv=2`, `n_q=16`, 2-pass residual MMA at `D=256`) |
 
 Also required: the Qwen3.5-4B regression smoke is byte-identical to Phase 3, and the SWA-counter check is 0. If any row
-fails, fix locally and re-run; **no Colab VM opens on a failed local gate.**
+fails, fix locally and re-run; **no Colab VM opens on a failed local gate.** The `(D=256, n_kv=2, n_q=16, G=8)` row is
+the Stage D2 geometry: it exercises the worst-case packed pass (`G=8`) at `D=256` with only **2 KV heads**, so the
+2-pass residual MMA (A2) must keep columns 4..7 precise when `n_kv=2` rather than the usual 4.
+
+### A6. Unlock above-262K / 1M context in `K2b` (`dkv_k_score_merge_select`)
+- **The limit.** `sagg[]` (the per-unit shadow-mass accumulator) lives in **dynamic shared memory** as `n_units * 4`
+  bytes: **64 KB at 262K** (`n_units = 16,384`), **128 KB at 512K** (`32,768`), and **256 KB at 1M** (`65,536`). Anything
+  above 262K therefore **overflows `sm_89`'s 100 KB max smem/SM** (the current kernel already runs at 47.4 KB with
+  2 blocks/SM, so 128 KB cannot even be requested).
+- **Fix.** Pre-allocate a **global-memory `sagg_dev` workspace** (`n_units_max * 4` bytes = 256 KB/head, ~1 MB/layer at
+  `n_units_max = 65,536`) in `dkv_init`, and have `K2b` read/accumulate `sagg` from that workspace whenever
+  `n_units > 16,384`, keeping the fast in-smem path up to 262K (`n_units ≤ 16,384`). The global path must be
+  bit-identical to the smem path at 262K where both fit.
+- **Local verification (0 CU).** On the RTX 4070 SUPER, run the synthetic `K2b` selection/merge at `L = 524,288` and
+  `L = 1,048,576` (and cross-check `L = 262,144` old-smem vs new-global equality), confirming `SELFTEST`/`STRESS` PASS
+  **before opening any Colab VM**. Stage D is meaningless while `K2b` cannot select above 262K.
+
+### A7. Pre-session engine check — `qwen4_moe` GGUF support (0 CU)
+- **The check.** Before opening the Stage D L4 session, verify locally whether our `llama.cpp` fork
+  (`agentionai/llama.cpp` @ `dc255f2`, `feat/dkv-sfa16`) loads the **`qwen4_moe`** GGUF architecture that
+  `Qwen4-35B-A3B` (D2) exports. D2 needs native `qwen4_moe` support (Qwen Sparse Attention + MoE), not an adapter shim.
+- **If unsupported:** **pull/rebase upstream `llama.cpp` `qwen4_moe` support BEFORE opening the Stage D L4 session**,
+  then re-apply/re-verify the `dc255f2` SFA16 adapter on top and re-run the A5 gate. The D2 weights are a ~25-28 GiB
+  download that cannot be fetched twice inside the capped session, so a missing architecture would waste the whole D2 row.
+- This is a **0-CU local metadata/loader check**; it does not require a GPU, only `llama.cpp`'s `--model` load path
+  (or the GGUF architecture string) on the PC.
 
 ---
 
-## 3. Stage B — 4-model cross-architecture matrix (ONE Colab L4 24 GB session, ~4-6 CU)
+## 3. Stage B — 3-model cross-architecture matrix (ONE Colab L4 24 GB session, ~4-6 CU)
 
-**Execution order = cheapest and most likely to stop the rest first:** Llama-3.1-8B → Qwen3-14B → Gemma-3-12B → Qwen3-32B.
-If the largest model cannot fit, the three smaller results still stand. Build the `sm_89` binary once and reuse it.
+**Execution order = smallest first, so a later failure costs nothing already measured:** Llama-3.1-8B → Qwen3-14B →
+Gemma-3-12B. Build the `sm_89` binary once and reuse it. Total download is **~21 GiB** for the three `Q4_K_M` files,
+pulled with `HF_HUB_ENABLE_HF_TRANSFER=1` (hf_transfer) so the download does not eat the session.
+
+**Verified hardware fact — why B4 is dropped.** The Colab L4 24 GB card has only **~22.49 GiB usable VRAM after ECC**
+(23,034 MiB `nvidia-smi` / 22.03 GiB `torch`; `colab/README.md`). Qwen3-32B `Q4_K_M` (~19.8 GiB) + `SFA16` @ 65K
+(~3.4 GiB) + prefill/compute scratch (~0.7 GiB) = **~23.9 GiB**, which **OOMs**. B4 is therefore **not** in Stage B;
+Qwen3-32B moves to Phase 4b (C5) as optional stretch — either `IQ4_XS` on the L4 or `Q4_K_M` on an A100/48 GB. Stage B is
+now a crisp, **zero-OOM-risk 3-model cross-architecture matrix**.
 
 | # | Model | GGUF `Q4_K_M` | Layers | `D` | `n_kv` | `n_q` | `G` | Norms / layout | Why it is in the matrix |
 |---|---|---|---|---|---|---|---|---|---|
-| B1 | **Qwen3-14B** | ~9 GiB | 40 Full-Attn | 128 | 8 | 40 | 5 | QK-Norm | `5x` heavier KV than Qwen3.5-4B; `f16` KV 20 GiB OOMs at 131K, `q4_0` 5.6 GiB, `SFA16` ~4.3 GiB |
-| B2 | **Llama-3.1-8B-Instruct** | ~4.9 GiB | 32 Full-Attn | 128 | 8 | 32 | 4 | **no QK-Norm** | classic massive-outlier family: tests KVarN rotation **without** QK-Norm |
-| B3 | **Gemma-3-12B-IT** | ~7.3 GiB | 40 SWA (1024) + 8 Global | 256 | 8 | 16 | 2 | QK-Norm (+ softcap plumbing, see A3) | **Sparse/SWA-trained vs Full-Attention**: measures whether SWA models concentrate attention differently (`wsh`, ring-hit rate, recall, PPL) |
-| B4 | **Qwen3-32B** | ~19.8 GiB | 64 Full-Attn | 128 | 8 | 64 | 8 | QK-Norm | **killer use case on 24 GB**: ~4 GiB left where both `f16` (16 GiB) and `q4_0` (4.5 GiB) OOM at 65K while `SFA16` (~3.4 GiB) fits; stresses 64-layer PCIe miss traffic (~10-16 MB/tok, 8x Qwen3.5-4B) |
+| B1 | **Qwen3-14B** | ~9.0 GiB | 40 Full-Attn | 128 | 8 | 40 | 5 | QK-Norm | `5x` heavier KV than Qwen3.5-4B; `f16` KV OOMs at 131K while `SFA16` (~14 GiB model+KV) fits |
+| B2 | **Llama-3.1-8B-Instruct** | ~4.9 GiB | 32 Full-Attn | 128 | 8 | 32 | 4 | **no QK-Norm** | classic massive-outlier family: tests KVarN rotation **without** QK-Norm; fits up to 262K |
+| B3 | **Gemma-3-12B-IT** | ~7.3 GiB | 40 SWA (1024) + 8 Global | 256 | 8 | 16 | 2 | QK-Norm (no attention softcap, `docs/ERRATA.md` DKV-06; softcap plumbing per A3) | **Sparse/SWA-trained vs Full-Attention**: measures whether SWA models concentrate attention differently (`wsh`, ring-hit rate, recall, PPL) |
 
 ### Per-model measurements (pre-registered, same session)
 1. VRAM peak and KV breakdown at 4K / 16K / 32K / 65K, and at 131K where the model fits.
 2. Decode tok/s and prefill tok/s for `SFA16` vs dense `f16` / `q8_0` / `q4_0` at the same context.
 3. Byte-identical smoke: `Graph ON == Graph OFF == dense f32-KV`.
 4. Single needle at ≥50% depth, plus one multi-needle set (see C2).
-5. Long-context PPL for the four KV modes.
+5. Long-context PPL for the four KV modes, capped to a fixed **4,096-token evaluation window per depth** (65K / 131K) so
+   PPL does not blow the time budget.
 6. Long-context needle/PPL at the **longest context that fits all four modes**, then at the longest context that fits
    `SFA16` (the OOM-where-dense-OOMs row).
 
@@ -147,7 +188,7 @@ Gemma-3-12B is the only matrix model trained with mixed SWA+Global attention. Th
 
 ---
 
-## 4. Stage C — additional high-value tests (same L4 session, or Phase 4b)
+## 4. Stage C — additional high-value tests (same L4 session, or a dedicated Session 2 on `colab-b`)
 
 ### C1. Multi-slot concurrency (`-np 4..8`) on the 24 GB L4
 Measure how many concurrent long-context slots fit and sustain decode on the L4, and prove the claim that `SFA16` serves
@@ -161,10 +202,11 @@ Compare `f16 / q8_0 / q4_0 / SFA16` across:
 Use 4-8 needles placed at distinct depths; report per-needle recall, the count of needles lost that dense `q4_0` keeps, and
 PPL at identical context and prompt.
 
-### C3. 40-64 layer PCIe zero-copy gather roofline
-Measure K3 miss latency at **40 full-attention layers (Qwen3-14B, Gemma-3 Global set)** and **64 layers (Qwen3-32B)**.
-Record MB/tok and ms/tok attributable to the zero-copy gather. **Decision output:** whether CPU Partial Attention fallback
-is needed on 40-64 layer models, or whether PCIe still has headroom.
+### C3. 32-40 layer PCIe zero-copy gather roofline
+Measure K3 miss latency at **40 full-attention layers (Qwen3-14B, 5x Qwen3.5-4B)**, **32 full-attention layers
+(Llama-3.1-8B, 4x Qwen3.5-4B)**, with **Gemma-3-12B (8 Global layers, 40 SWA layers untouched) as the 8-layer control** —
+it is **not** "40 layers on Gemma-3". Record MB/tok and ms/tok attributable to the zero-copy gather. **Decision output:**
+whether CPU Partial Attention fallback is needed on 32-40 layer models, or whether PCIe still has headroom.
 
 ### C4. Real-model multi-turn `O(1)` rollback / fork consistency
 On a real model, run **append → rollback → fork** across turn boundaries and verify:
@@ -173,13 +215,73 @@ On a real model, run **append → rollback → fork** across turn boundaries and
 - no recurrent-state drift on the hybrid models.
 
 ### C5. Phase 4b optional stretch (not a gate)
+- **Qwen3-32B:** `IQ4_XS` on the L4 or `Q4_K_M` on an A100/48 GB — the L4's ~22.49 GiB usable VRAM after ECC cannot hold
+  `Q4_K_M` (~19.8 GiB) + `SFA16` @ 65K (~3.4 GiB) + scratch (~0.7 GiB) = ~23.9 GiB, so it lives here, not in Stage B.
 - **MoE:** `Qwen3-30B-A3B` — VRAM pressure for hot experts, does `SFA16` leave room for expert routing on 24 GB?
 - **Native-sparse / MXFP4:** `GPT-OSS-20B` and `Mistral-Small-24B` — does the adapter's rotation and precision logic hold
   on a native-sparse or MXFP4 checkpoint?
 
 ---
 
-## 5. Pre-registered pass gates
+## 5. Stage D — 1M Context Scaling & Breaking-Point Curve (dedicated Colab L4 session on `colab-b`, ~4-6 CU)
+
+**North-Star research goal.** Find the **true upper limit / breaking point `L_break`** of `SFA16` (fixed `sel=128` =
+2,048 refined tokens = 0.20% at 1M) versus Dense (`f16` / `q8_0` / `q4_0`) and Sparse Drop (eviction without the 3-bit
+shadow), and export plottable CSV/JSON curves across **`L ∈ {16K, 32K, 65K, 131K, 262K, 512K, 768K, 1M (1,048,576)}`**.
+Stage D runs only after Stage A A6 (and the A7 `qwen4_moe` engine check) passes locally and is a **separate VM session**
+from Stage B/C.
+
+**Three 1M test models** — all fit inside the L4's ~22.49 GiB usable VRAM + ~53 GiB system RAM; together they compare
+all three 1M regimes (native full-attention, native sparse-attention + MoE, and YaRN-extended hybrid).
+
+### D1 — Native 1M full attention (`Qwen2.5-7B-Instruct-1M`, `Q4_K_M` ~4.7 GiB)
+- 28 full-attention layers, `D=128`, `n_kv=4`, `n_q=28`, `G=7`; native 1M via dual-chunk/YaRN.
+- At `L=1,048,576`: `f16` KV = **56 GiB** (**OOMs past ~262K**), `q8_0` = **29.8 GiB** (**OOMs past ~512K**),
+  **`q4_0` = 15.75 GiB + 4.7 GiB weights = 20.45 GiB (fits)**, **`SFA16` = 11.38 GiB VRAM + ~14 GiB pinned RAM + 4.7 GiB
+  weights ≈ 16.7 GiB VRAM (5.8 GiB headroom)**.
+- Gives the baseline Native-1M dense full-attention curve: `SFA16` vs `q4_0` vs Sparse Drop all the way to 1M, plus
+  `f16` / `q8_0` up to their OOM walls.
+
+### D2 — Native 1M sparse attention + hybrid MoE (`Qwen4-35B-A3B`, `Q3_K_M` / `IQ4_XS`)
+- 40 layers = **10 × (3 Gated DeltaNet + 1 Qwen Sparse Attention)**; `D=256`, `n_kv=2`, `n_q=16`, `G=8`; **native
+  1,048,576** context (no YaRN extrapolation).
+- Weights: the MoE is ~**15-17 GiB** in VRAM (`Q3_K_M` / `IQ4_XS`), plus a **20B N-gram lookup table ~10 GiB** offloaded
+  to the Colab L4's ~53 GB **System RAM** (not VRAM). GGUF download is ~**25-28 GiB**.
+- At `L=1,048,576`: `dense f16` = **20.0 GiB** (**OOM!**), `dense q8_0` = **10.6 GiB** (**OOM with the weights!**),
+  `dense q4_0` = **5.6 GiB**, **`SFA16` = ONLY 4.06 GiB VRAM (+ 5.0 GiB pinned RAM)** — total VRAM ~**19.5-21 GiB**,
+  inside the L4's ~22.49 GiB usable.
+- Directly answers: **does a true Native 1M Sparse-Attention model (`Qwen Sparse Attention`) behave differently under
+  `SFA16` than a Native 1M Full-Attention model (`Qwen2.5-7B-1M`)?**
+
+### D3 — YaRN-extended 262K→1M hybrid (`Qwen3.5-4B`, `Q4_K_M` ~2.8 GiB)
+- 8 full-attention + 24 GDN layers, `D=256`, `n_kv=4`, `n_q=16`, `G=4`; YaRN 4x scaling to 1M.
+- At `L=1,048,576`: `q8_0` (~19.8 GiB), `q4_0` (~11.8 GiB), and **`SFA16` (~9.6 GiB VRAM + ~8 GiB RAM)** all fit on the
+  L4.
+- Directly isolates **YaRN positional extrapolation decay** (past the native 262K) from **KV-cache compression decay**
+  (`SFA16` vs `q4_0` vs `q8_0` vs Sparse Drop).
+
+### Five plottable curves recorded vs `L` (16K through 1M) → `curves-1m.csv` + `curves-1m.json`
+1. **Quality / decay vs `L`:** single-needle + multi-needle (4-8 needles) + fixed-window PPL (**4,096 eval tokens**) for
+   `f16`, `q8_0`, `q4_0`, Sparse Drop, and `SFA16` — pinpoints the exact `L_break`.
+2. **Shadow-mass leak `wsh(L)` and ring-hit % vs `L`:** tests whether fixed `sel=128` saturates at `512K-1M`, with the
+   optional `sel=256` ablation at 1M if `wsh` climbs.
+3. **Decode latency `ms/tok` and prefill `tok/s` vs `L`:** the exact scaling slope of `SFA16` vs `f16` / `q8_0` / `q4_0`
+   up to 1M.
+4. **Peak VRAM `MiB` vs `L`:** marks the exact OOM walls of `f16` and `q8_0` against `q4_0` and `SFA16`.
+5. **Three 1M regimes delta:** Native 1M full-attention (`Qwen2.5-7B-1M`) vs Native 1M sparse-attention + MoE
+   (`Qwen4-35B-A3B`) vs YaRN 262K→1M (`Qwen3.5-4B`) — isolates KV-compression decay, native-sparse-attention behaviour,
+   and positional-extrapolation decay from each other.
+
+**Why a dedicated session.** Stage D must not share a VM with Stage B/C: three 1M models (the 35B-A3B MoE the heaviest,
+~25-28 GiB download + ~10 GiB RAM lookup table) over eight context lengths need long prefill and PPL time that would blow
+the Stage B session's 7 CU cap. It runs on `colab-b` after A6 and A7 pass and Stage B/C are pulled, using ~4-5 CU of the
+remaining balance with its own 7 CU / 3.5 h hard cap. **Allowed split:** if L4 disk or time gets tight because of the
+~25-28 GiB `Qwen4-35B-A3B` download, run **D2 in its own clean L4 session** (pull D1 and D3 first, stop the VM, then
+start a fresh one for D2).
+
+---
+
+## 6. Pre-registered pass gates
 
 These are fixed before the run. The report states pass/fail per gate, per model, with its label.
 
@@ -189,31 +291,43 @@ These are fixed before the run. The report states pass/fail per gate, per model,
 | G2 | Single-needle recall | **100%** at ≥50% depth on every model/context that fits |
 | G3 | Multi-needle recall | No needle lost that dense `q4_0` keeps; per-needle recall reported |
 | G4 | VRAM | `SFA16` peak **< dense `q4_0`** at the same context (and always `< f16`) |
-| G5 | Decode speed | `SFA16` tok/s **≥ dense `q4_0`** and **≥ dense `f16`** at the longest context both fit |
-| G6 | Zero OOM where dense OOMs | Completes at the context where `f16` and `q4_0` OOM (Qwen3-32B @65K; Qwen3-14B `f16` @131K) |
+| G5a | Decode speed vs dense `f16` | `SFA16` tok/s ≥ dense `f16` at the longest context where dense `f16` fits (e.g. 65K on Qwen3-14B, 131K on Llama-3.1-8B / Gemma-3-12B) |
+| G5b | Decode speed vs dense `q4_0` | `SFA16` tok/s ≥ dense `q4_0` at 131K+ (the longest context where dense `q4_0` fits, e.g. 131K on Qwen3-14B, 131K-262K on Llama-3.1-8B / Gemma-3-12B) |
+| G6 | Zero OOM where dense OOMs | Completes at the context where `f16` and `q4_0` OOM (e.g. Qwen3-14B `f16` @131K) |
 | G7 | Long-context PPL | `ΔPPL(SFA16 − f16) ≤ ΔPPL(q4_0 − f16)` **and** `PPL(SFA16) ≤ PPL(q4_0)` at each context |
 | G8 | Rollback / fork | max abs diff `0.000e+00`; **0 stale IDs** |
 | G9 | SWA isolation | 0 SWA-layer interceptions on Gemma-3; dense modes untouched when `LLAMA_DKV_SFA16` is unset |
+| G10 | 1M curve completeness | `curves-1m.csv` + `curves-1m.json` exported for **all eight context lengths 16K..1M** on all three — D1, D2, and D3 — the exact `L_break` (or "no degradation up to 1M") reported honestly, and the `K2b` global-fallback verified |
 
 A gate that fails is reported as failed, with the model and context. No gate is moved after seeing data. If any of G1, G8,
 or G9 fails, the run stops and the result goes back to Stage A — the later models are not measured on a broken adapter.
 
 ---
 
-## 6. CU budget and stop rules
+## 7. CU budget and stop rules
 
 | Stage | Estimated wall | Estimated CU |
 |---|---|---|
-| VM start + `sm_89` build + model downloads | ~0.5 h | ~1.0 CU |
+| VM start + `sm_89` build + model downloads (~21 GiB, hf_transfer) | ~0.4 h | ~0.8 CU |
 | B1 Llama-3.1-8B | ~0.3 h | ~0.6 CU |
 | B2 Qwen3-14B | ~0.4 h | ~0.8 CU |
 | B3 Gemma-3-12B | ~0.4 h | ~0.8 CU |
-| B4 Qwen3-32B | ~0.6 h | ~1.2 CU |
-| C1-C4 (same session) | ~0.6-1.0 h | ~1.2-2.0 CU |
-| **Total** | **~2.5-3.0 h** | **~5-6 CU** |
+| C1-C4 (same session, else Session 2) | ~0.6-1.0 h | ~1.2-2.0 CU |
+| **Total (Stages A-C)** | **~2.0-2.5 h** | **~4.5-5.0 CU** |
+| **Stage D — 1M curve (separate VM session on `colab-b`; D1/D2/D3, D2 may split into its own clean session)** | **~1.5-2.5 h** | **~4-6 CU** |
+
+- **Downloads:** enable `HF_HUB_ENABLE_HF_TRANSFER=1`; the three `Q4_K_M` files are ~21 GiB (down from ~41 GiB with B4)
+  and must finish inside the row estimate. Stage D adds the ~25-28 GiB `Qwen4-35B-A3B` GGUF; **if L4 disk or time gets
+  tight, run D2 in its own clean L4 session** (pull D1/D3 first, stop the VM, then a fresh VM for D2).
+- **PPL budget:** cap each long-context PPL evaluation to a fixed **4,096-token window per depth** (65K / 131K) so PPL
+  cannot expand past its row estimate.
+- **Session split (allowed):** if Stage B exceeds **120 minutes**, stop cleanly after Stage B — pull every report/log and
+  stop the VM — then run Stage C (C1-C4) in a **dedicated Session 2** on `colab-b` (107.43 CU available) rather than
+  rushing into the hard stop.
 
 - **Hard cap: 7 CU or 3.5 h**, whichever comes first. The driver's own deadline is
-  `min(max_minutes, max_cu / live_rate)` less a margin (colab.md §1.6).
+  `min(max_minutes, max_cu / live_rate)` less a margin (colab.md §1.6). Stage D is a separate VM session with **its own
+  7 CU / 3.5 h cap**; it never shares a VM or a cap with Stage B/C.
 - **Hard stop rule:** stop the VM **immediately** after the last stage, pull every report/log first, and record the final
   balance. An idle VM burns units no test gets.
 - Only **107.43 CU** on `colab-b` is available to this plan; the other accounts are not touched. If a stage would exceed
@@ -223,39 +337,48 @@ or G9 fails, the run stops and the result goes back to Stage A — the later mod
 
 ---
 
-## 7. Deliverables
+## 8. Deliverables
 
 1. **Report** at `docs/reports/2026-12-08-phase4-cross-arch-colab-l4.md` (written after the run; the path is named here,
    not linked, because it does not exist yet). Parts: header/labels, Stage A gate table, per-model tables, Stage C,
-   pass/fail per gate, CU actuals, honest limits.
+   Stage D curves (`curves-1m.csv`/`.json`), pass/fail per gate, CU actuals, honest limits.
 2. **Ledger:** the Phase 4 row in [`docs/OPEN-WORK-LEDGER.md`](../../OPEN-WORK-LEDGER.md) moves from 🟢 plan to measured.
 3. **Synced docs** after measurement: `README.md`, `CONTEXT.md`, `PRODUCT.md`, `docs/benchmarks.md`, and
    `docs/dynamic-precision-attention.md`, in the same PR as the report.
-4. **Raw artifacts:** per-model `llama-bench` logs, needle/PPL JSON, VRAM logs, and the PCIe roofline CSV, pulled before
-   the VM stops.
+4. **Raw artifacts:** per-model `llama-bench` logs, needle/PPL JSON, VRAM logs, the PCIe roofline CSV, and the Stage D
+   `curves-1m.csv` + `curves-1m.json` for all three 1M regimes (D1/D2/D3), pulled before the VM stops.
 
 ---
 
-## 8. Risks and mitigations
+## 9. Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
-| L4 24 GB cannot fit Qwen3-32B + KV | Stage order puts it last; earlier results stand; `SFA16` target ~3.4 GiB KV @65K leaves ~4 GiB |
+| L4 24 GB usable VRAM (~22.49 GiB after ECC) cannot fit a matrix model + KV at the target context | smallest-first order; earlier results stand; each Stage-B model is checked against ~22.49 GiB usable; Qwen3-32B dropped to Phase 4b |
+| Stage B runs past 120 min and eats the Stage C budget | session-split rule in §7: stop after Stage B and run Stage C in a dedicated Session 2 |
 | L4 decode is bandwidth-bound and slower than the 4070 SUPER | Different card label, never pooled; the claim is VRAM fit and per-card parity, not the 4070 SUPER's tok/s |
 | Gemma-3 SWA interception touches a local layer | G9 counter + smoke; SWA layers remain on native ring |
 | Logit-softcap assumption is wrong for Gemma-3 | A3 evidence note; report the metadata value actually read (expected 0) |
 | A dense mode regresses when the adapter is active | G9 byte-identical dense-mode smoke when `LLAMA_DKV_SFA16` is unset |
 | CU overrun | 7 CU / 3.5 h hard cap, live rate, stop at last completed stage |
 | Adapter works on synthetic geometry but not a real model | Stage A gate uses the real GGUF paths where possible, and Stage B starts with the smallest real model |
+| `K2b` `sagg[]` overflows `sm_89` smem above 262K, so no 1M run is possible | A6 global-memory `sagg_dev` fallback, verified locally at 512K and 1M before any VM opens |
+| 1M prefill/PPL blows the Stage D time budget | dedicated session and its own 7 CU / 3.5 h cap; fixed 4,096-token PPL window; stop at the last completed context length |
+| The ~25-28 GiB `Qwen4-35B-A3B` download exhausts L4 disk/time | D2 may run in its own clean L4 session (D1/D3 first, stop the VM, fresh VM for D2); A7 checks `qwen4_moe` support locally before any download |
+| Our `llama.cpp` fork cannot load the `qwen4_moe` GGUF architecture | A7 pre-session check; pull/rebase upstream `qwen4_moe` support and re-verify the SFA16 adapter before opening Stage D |
 
 ---
 
-## 9. Definition of done
+## 10. Definition of done
 
-- Stage A: all five geometries pass `SELFTEST` + `STRESS` locally at 0 CU, plus the byte-identical regression and the
-  0-SWA-interception check.
-- Stage B: the four-model matrix runs in **one** L4 session, results pulled, VM stopped, gates G1-G9 reported per model.
+- Stage A: all six geometries pass `SELFTEST` + `STRESS` locally at 0 CU, plus the byte-identical regression, the
+  0-SWA-interception check, the A6 `K2b` 512K/1M global-fallback, and the A7 `qwen4_moe` engine support, all verified
+  locally.
+- Stage B: the three-model matrix runs in **one** L4 session, results pulled, VM stopped, gates G1-G9 reported per model.
 - Stage C: C1-C4 measured or explicitly deferred with a reason; C5 named as Phase 4b.
+- Stage D: `K2b` above-262K fallback verified locally; a dedicated L4 session exports `curves-1m.csv` + `curves-1m.json`
+  for all eight context lengths on D1, D2, and D3, with the exact `L_break` or an honest "no degradation up to 1M", and G10
+  reported.
 - Report, ledger, and synced docs merged with labels and CU actuals.
 - The final balance on `colab-b` is recorded, and no VM is left running.
 
@@ -280,14 +403,17 @@ RTX 4070 SUPER (`sm_89`, 12 GB) ในเครื่องก่อน ที�
 
 **เป้าหมาย:** พิสูจน์ว่า `SFA16` ขยายจากจุดเดียวใน model space (`Qwen3.5-4B`, `D=256`, `GQA=4`, 8 ชั้น full-attention)
 ไปยังสี่ตระกูล attention ที่สำคัญต่อการนำไปใช้ — GQA ใหญ่ขึ้น, `D=128`, ไม่มี QK-Norm, hybrid SWA+Global, logit softcap
-และ 40-64 ชั้น full-attention — พร้อมวัดทั้งความแม่นยำและคุณค่าของ VRAM 24 GB บน Colab L4 ใน **session เดียว**
+และ 32-40 ชั้น full-attention — พร้อมวัดทั้งความแม่นยำและคุณค่าของ VRAM 24 GB บน Colab L4 ใน **session เดียว**
 
 **โครงสร้างงาน:**
 1. **Stage A (0 CU):** ขยาย `dkv_core/` และ adapter ของ `llama.cpp` บนเครื่อง PC; ผ่าน `SELFTEST` และ `STRESS` ทุก geometry
-2. **Stage B (L4 session เดียว):** ชุดทดสอบ 4 โมเดลข้ามสถาปัตยกรรม โดยเริ่มจากโมเดลเล็กสุด
-3. **Stage C (session เดียวกัน หรือ Phase 4b):** multi-slot, multi-needle + long-context PPL, PCIe roofline 40-64 ชั้น
+2. **Stage B (L4 session เดียว):** ชุดทดสอบ 3 โมเดลข้ามสถาปัตยกรรม โดยเริ่มจากโมเดลเล็กสุด
+3. **Stage C (session เดียวกัน หรือ Session 2):** multi-slot, multi-needle + long-context PPL, PCIe roofline 32-40 ชั้น
    และ rollback/fork บนโมเดลจริง
-4. **Phase 4b (ทางเลือก):** โมเดล MoE และ native-sparse/MXFP4 แบบ stretch
+4. **Stage D (L4 session แยก):** การขยาย context 1M และเส้นโค้ง breaking point ของ `SFA16` เทียบ dense และ sparse drop
+   ครอบคลุมทั้งสามระบอบ 1M — 7B native-1M (full attention), `Qwen4-35B-A3B` native-1M sparse-attention + MoE และ
+   4B hybrid ที่ขยายด้วย YaRN
+5. **Phase 4b (ทางเลือก):** โมเดล MoE และ native-sparse/MXFP4 แบบ stretch
 
 ---
 
@@ -297,12 +423,13 @@ RTX 4070 SUPER (`sm_89`, 12 GB) ในเครื่องก่อน ที�
 - `head_dim ∈ {128, 256}` และ GQA `G = n_q / n_kv ∈ {1..8}` ใน `dkv_core/`
 - Logit softcapping แบบเลือกเปิดได้ `cap * tanhf(s / cap)`
 - ดักเฉพาะชั้น Global Full-Attention ใน hybrid SWA+Global; ชั้น SWA ปล่อยให้ `llama.cpp` ring ทำงานตามเดิม
-- ชุดทดสอบ 4 โมเดลบน L4 หนึ่ง session พร้อมการทดสอบ Stage C
+- ชุดทดสอบ 3 โมเดลบน L4 หนึ่ง session พร้อมการทดสอบ Stage C
 - ด่านผ่าน (pass gate) ที่ลงทะเบียนล่วงหน้า และกฎหยุด CU แบบแข็ง
 
 **ไม่อยู่ในขอบเขตของแผนนี้**
 - NVMe Tier 2 / 512K-1M+ overflow, รูปแบบ 4-bit aligned และ state restore (แยกเป็น slice ของ Phase 4)
-- MoE และ native-sparse/MXFP4 เป็นเพียง stretch ของ Phase 4b ไม่ใช่ gate
+- MoE และ native-sparse/MXFP4 เป็นเพียง stretch ของ Phase 4b ไม่ใช่ gate — ยกเว้นข้อยกเว้นที่ลงทะเบียนไว้ล่วงหน้าหนึ่งข้อ:
+  probe **เดียว** `Qwen4-35B-A3B` (native sparse-attention + MoE) ใน Stage D2 (หนึ่งโมเดล ไม่ใช่ชุดทั้งตระกูล)
 - ห้ามรวมผลข้ามการ์ดหรือข้ามบัญชี การ์ด 4070 SUPER กับ L4 เป็นคนละการ์ด คนละ label แม้ทั้งคู่จะเป็น `sm_89`
   (`docs/agents/colab.md` §1.10, §1.13)
 
@@ -317,10 +444,11 @@ RTX 4070 SUPER (`sm_89`, 12 GB) ในเครื่องก่อน ที�
 |---|---|---|
 | การ์ดในเครื่อง (Stage A) | RTX 4070 SUPER, `sm_89`, 12 GB | เครื่องนี้ |
 | การ์ด Colab (Stage B/C) | NVIDIA L4, 24 GB, `sm_89`, system RAM ~53 GB | `docs/agents/colab.md` |
+| VRAM ที่ใช้ได้ (L4, หลัง ECC) | ~**22.49 GiB** (23,034 MiB `nvidia-smi` / 22.03 GiB `torch`) | `colab/README.md` |
 | บัญชี | `colab-b` (ไม่อ่านผลของบัญชีอื่น) | `docs/agents/colab.md` §1.13 |
 | ยอดคงเหลือ | **107.43 CU** บน `colab-b`; รวม **238.64 CU** ทั้ง `a/b/c/d` (~115-130 ชม. L4) | developer, 2026-12-08 |
 | อัตรา L4 | ~**2.0 CU/ชม.** (ประมาณ; อัตราจริงอ่านจาก `colab usage` ก่อนเปิด VM) | `docs/agents/colab.md` §1.9 |
-| ประมาณการ session | **~2.5-3.0 ชม.** เวลาจริง, **~5-6 CU**; **เพดานแข็ง 7 CU** | แผนนี้ |
+| ประมาณการ session | **~2.0-2.5 ชม.** เวลาจริง, **~4.5-5.0 CU**; **เพดานแข็ง 7 CU** | แผนนี้ |
 
 **กฎก่อนเปิด session (colab.md §1.16)** อ่านยอดคงเหลือและแจ้ง developer ก่อนเปิด VM, dry-run ทุกคำสั่งของทุกสเตจบน PC,
 เปิด VM **ครั้งเดียว**, build ครั้งเดียวแล้วใช้ binary ซ้ำ, ดึงผลเมื่อจบแต่ละสเตจ และ **หยุด VM ทันทีเมื่อสเตจสุดท้ายจบ**
@@ -339,9 +467,12 @@ Stage A เป็นข้อกำหนดแข็ง ห้ามเปิ�
 - เส้นทาง `D=256` ของ `Qwen3.5-4B` ต้องยัง byte-identical กับ Phase 1-3 เมื่อ instantiate template ที่ 256
 
 ### A2. `dkv_core/`: ขยาย GQA ratio `G = n_q / n_kv ∈ {1..8}`
-- รองรับ `G=2` (Gemma-3-12B), `G=4` (Llama-3.1-8B, Qwen3.5-4B), `G=5` (Qwen3-14B) และ `G=8` (Qwen3-32B)
-- ผลของ MMA มี 8 คอลัมน์: **ใช้ residual columns 4-7 เมื่อ `G` ไม่เกิน 4** และเพิ่ม **split/packed pass สำหรับ `G=5..8`**
-  (ใช้ K ซ้ำข้าม query head มากขึ้นโดยไม่ต้อง materialise K tile ใหม่)
+- รองรับ `G=2` (Gemma-3-12B), `G=4` (Llama-3.1-8B, Qwen3.5-4B), `G=5` (Qwen3-14B) และ `G=8` (สังเคราะห์ และ Qwen3-32B
+  ในรัน Phase 4b ของมัน)
+- ผลของ MMA มี 8 คอลัมน์ สำหรับ `G` ไม่เกิน 4 **B columns 4..7 เก็บ residual การปัดเศษ ~fp22 ในการทำ MMA 1 pass**
+- สำหรับ `G` ใน 5..8 (เช่น Qwen3-14B `G=5`, สังเคราะห์ `G=8`) **ห้ามทิ้ง residual columns 4..7**; ให้รัน **2 MMA
+  sub-pass ครั้งละไม่เกิน 4 head** โดยแต่ละ pass เก็บ residual ของตัวเองไว้ใน columns 4..7 บน `D=128` 2 sub-pass =
+  **32 MMA รวม** (จำนวน MMA เท่ากับ `D=256, G=4`) พร้อมคงความแม่นยำ ~fp22 เต็ม (**K4 rel ต่ำกว่า 2e-5**)
 - `G=1` (MHA) เป็นกรณี degenerate; `G=8` เป็นกรณีแย่สุดของ packed pass
 
 ### A3. `dkv_core/`: Logit Softcapping แบบเลือกเปิดได้
@@ -370,30 +501,63 @@ Stage A เป็นข้อกำหนดแข็ง ห้ามเปิ�
 | Qwen3-32B | 128 | 8 | 0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | softcap สังเคราะห์ | 256 | 2 | 50.0 | `SELFTEST: PASS`, `STRESS: PASS` |
 | สไตล์ Gemma | 256 | 4 | 0 | `SELFTEST: PASS`, `STRESS: PASS` |
+| Qwen4 Sparse-Attn (MoE) | 256 | 8 | 0 | `SELFTEST: PASS`, `STRESS: PASS` (`n_kv=2`, `n_q=16`, 2-pass residual MMA ที่ `D=256`) |
 
 ต้องเพิ่มอีก: smoke regression ของ Qwen3.5-4B ต้อง byte-identical กับ Phase 3 และตัวนับ SWA ต้องเป็น 0 ถ้าแถวไหนไม่ผ่าน
-ให้แก้ในเครื่องแล้วรันใหม่; **ห้ามเปิด VM Colab เมื่อด่านในเครื่องยังไม่ผ่าน**
+ให้แก้ในเครื่องแล้วรันใหม่; **ห้ามเปิด VM Colab เมื่อด่านในเครื่องยังไม่ผ่าน** แถว `(D=256, n_kv=2, n_q=16, G=8)` คือ
+geometry ของ Stage D2: ทดสอบ packed pass กรณีแย่สุด (`G=8`) ที่ `D=256` โดยมี KV head เพียง **2** ตัว ดังนั้น residual
+MMA แบบ 2-pass (A2) ต้องคงความแม่นของคอลัมน์ 4..7 ไว้เมื่อ `n_kv=2` ไม่ใช่ 4 ตามปกติ
+
+### A6. ปลดล็อก context เกิน 262K / 1M ใน `K2b` (`dkv_k_score_merge_select`)
+- **ข้อจำกัด.** `sagg[]` (accumulator ของ shadow mass ต่อ unit) อยู่ใน **dynamic shared memory** ขนาด `n_units * 4`
+  ไบต์: **64 KB ที่ 262K** (`n_units = 16,384`), **128 KB ที่ 512K** (`32,768`) และ **256 KB ที่ 1M** (`65,536`) ดังนั้น
+  อะไรที่เกิน 262K จะ **ล้น `sm_89` ที่ smem/SM สูงสุด 100 KB** (kernel ปัจจุบันใช้ 47.4 KB ที่ 2 blocks/SM อยู่แล้ว จึงขอ
+  128 KB ไม่ได้เลย)
+- **วิธีแก้.** จอง workspace **global memory `sagg_dev`** ล่วงหน้า (`n_units_max * 4` ไบต์ = 256 KB/head, ~1 MB/layer ที่
+  `n_units_max = 65,536`) ใน `dkv_init` แล้วให้ `K2b` อ่าน/สะสม `sagg` จาก workspace นั้นเมื่อ `n_units > 16,384` โดยคง
+  เส้นทาง smem เร็วเดิมไว้ถึง 262K (`n_units ≤ 16,384`) เส้นทาง global ต้อง bit-identical กับเส้นทาง smem ที่ 262K ในจุด
+  ที่ทั้งคู่ใส่ได้
+- **Verify ในเครื่อง (0 CU).** บน RTX 4070 SUPER รัน selection/merge สังเคราะห์ของ `K2b` ที่ `L = 524,288` และ
+  `L = 1,048,576` (พร้อม cross-check `L = 262,144` ว่า smem เดิมกับ global ใหม่เท่ากัน) และยืนยัน `SELFTEST`/`STRESS`
+  PASS **ก่อนเปิด VM Colab ใด ๆ** Stage D ไม่มีความหมายขณะ `K2b` ยัง select เกิน 262K ไม่ได้
+
+### A7. ตรวจ engine ก่อน session — รองรับ architecture `qwen4_moe` (0 CU)
+- **สิ่งที่ต้องตรวจ.** ก่อนเปิด Stage D L4 session ให้ตรวจในเครื่องว่า `llama.cpp` fork ของเรา
+  (`agentionai/llama.cpp` @ `dc255f2`, `feat/dkv-sfa16`) โหลด architecture **`qwen4_moe`** ที่ `Qwen4-35B-A3B` (D2)
+  export ออกมาได้หรือไม่ D2 ต้องใช้ native `qwen4_moe` support (Qwen Sparse Attention + MoE) ไม่ใช่ adapter shim
+- **ถ้ายังไม่รองรับ:** **pull/rebase upstream `llama.cpp` `qwen4_moe` support ก่อนเปิด Stage D L4 session**, แล้วนำ
+  adapter SFA16 ของ `dc255f2` กลับมาใช้/verify ใหม่บนยอดนั้นและรันด่าน A5 ซ้ำ น้ำหนัก D2 เป็นดาวน์โหลด ~25-28 GiB ที่
+  ดึงซ้ำใน session ที่มีเพดานไม่ได้ ถ้า architecture ไม่รองรับจะเสียแถว D2 ทั้งแถว
+- นี่คือ **การตรวจ metadata/loader ในเครื่องที่ 0 CU** ไม่ต้องใช้ GPU ใช้เพียงเส้นทางโหลด `--model` ของ `llama.cpp`
+  (หรือ architecture string ใน GGUF) บน PC
 
 ---
 
-## 3. Stage B — ชุดทดสอบ 4 โมเดลข้ามสถาปัตยกรรม (Colab L4 24 GB หนึ่ง session, ~4-6 CU)
+## 3. Stage B — ชุดทดสอบ 3 โมเดลข้ามสถาปัตยกรรม (Colab L4 24 GB หนึ่ง session, ~4-6 CU)
 
-**ลำดับการรัน = ถูกสุดและหยุดส่วนที่เหลือได้ก่อน:** Llama-3.1-8B → Qwen3-14B → Gemma-3-12B → Qwen3-32B
-ถ้าโมเดลใหญ่สุดใส่ไม่ได้ ผลของสามโมเดลเล็กยังใช้ได้ Build binary `sm_89` ครั้งเดียวแล้วใช้ซ้ำ
+**ลำดับการรัน = เล็กสุดก่อน เพื่อให้การล้มเหลวทีหลังไม่เสียผลที่วัดไปแล้ว:** Llama-3.1-8B → Qwen3-14B → Gemma-3-12B
+Build binary `sm_89` ครั้งเดียวแล้วใช้ซ้ำ ดาวน์โหลดรวม **~21 GiB** สำหรับไฟล์ `Q4_K_M` สามไฟล์ ดึงด้วย
+`HF_HUB_ENABLE_HF_TRANSFER=1` (hf_transfer) เพื่อไม่ให้การดาวน์โหลดกินเวลา session
+
+**ข้อเท็จจริงฮาร์ดแวร์ที่ยืนยันแล้ว — ทำไมตัด B4 ออก** การ์ด Colab L4 24 GB มี **VRAM ที่ใช้ได้เพียง ~22.49 GiB หลัง ECC**
+(23,034 MiB `nvidia-smi` / 22.03 GiB `torch`; `colab/README.md`) Qwen3-32B `Q4_K_M` (~19.8 GiB) + `SFA16` @ 65K
+(~3.4 GiB) + prefill/compute scratch (~0.7 GiB) = **~23.9 GiB** ซึ่ง **OOM** ดังนั้น B4 **ไม่อยู่** ใน Stage B;
+Qwen3-32B ย้ายไป Phase 4b (C5) เป็น stretch ทางเลือก — จะเป็น `IQ4_XS` บน L4 หรือ `Q4_K_M` บน A100/48 GB ก็ได้
+Stage B ตอนนี้เป็น **ชุดทดสอบ 3 โมเดลข้ามสถาปัตยกรรมที่ความเสี่ยง OOM เป็นศูนย์**
 
 | # | โมเดล | GGUF `Q4_K_M` | ชั้น | `D` | `n_kv` | `n_q` | `G` | Norms / layout | เหตุผลที่อยู่ในชุด |
 |---|---|---|---|---|---|---|---|---|---|
-| B1 | **Qwen3-14B** | ~9 GiB | 40 Full-Attn | 128 | 8 | 40 | 5 | QK-Norm | KV หนักกว่า Qwen3.5-4B `5x`; `f16` KV 20 GiB OOM ที่ 131K, `q4_0` 5.6 GiB, `SFA16` ~4.3 GiB |
-| B2 | **Llama-3.1-8B-Instruct** | ~4.9 GiB | 32 Full-Attn | 128 | 8 | 32 | 4 | **ไม่มี QK-Norm** | ตระกูล massive-outlier คลาสสิก: ทดสอบ KVarN rotation **โดยไม่มี** QK-Norm |
-| B3 | **Gemma-3-12B-IT** | ~7.3 GiB | 40 SWA (1024) + 8 Global | 256 | 8 | 16 | 2 | QK-Norm (+ softcap plumbing, ดู A3) | **Sparse/SWA-trained vs Full-Attention**: วัดว่าโมเดล SWA กระจุก attention ต่างออกไปหรือไม่ (`wsh`, ring-hit rate, recall, PPL) |
-| B4 | **Qwen3-32B** | ~19.8 GiB | 64 Full-Attn | 128 | 8 | 64 | 8 | QK-Norm | **killer use case บน 24 GB**: เหลือ ~4 GiB โดยทั้ง `f16` (16 GiB) และ `q4_0` (4.5 GiB) OOM ที่ 65K แต่ `SFA16` (~3.4 GiB) ใส่ได้; ทดสอบ miss traffic PCIe 64 ชั้น (~10-16 MB/tok, 8x ของ Qwen3.5-4B) |
+| B1 | **Qwen3-14B** | ~9.0 GiB | 40 Full-Attn | 128 | 8 | 40 | 5 | QK-Norm | KV หนักกว่า Qwen3.5-4B `5x`; `f16` KV OOM ที่ 131K แต่ `SFA16` (~14 GiB model+KV) ใส่ได้ |
+| B2 | **Llama-3.1-8B-Instruct** | ~4.9 GiB | 32 Full-Attn | 128 | 8 | 32 | 4 | **ไม่มี QK-Norm** | ตระกูล massive-outlier คลาสสิก: ทดสอบ KVarN rotation **โดยไม่มี** QK-Norm; ใส่ได้ถึง 262K |
+| B3 | **Gemma-3-12B-IT** | ~7.3 GiB | 40 SWA (1024) + 8 Global | 256 | 8 | 16 | 2 | QK-Norm (ไม่มี attention softcap, `docs/ERRATA.md` DKV-06; softcap plumbing ตาม A3) | **Sparse/SWA-trained vs Full-Attention**: วัดว่าโมเดล SWA กระจุก attention ต่างออกไปหรือไม่ (`wsh`, ring-hit rate, recall, PPL) |
 
 ### การวัดต่อโมเดล (ลงทะเบียนล่วงหน้า, session เดียวกัน)
 1. VRAM peak และ KV breakdown ที่ 4K / 16K / 32K / 65K และที่ 131K ในกรณีที่โมเดลใส่ได้
 2. Decode tok/s และ prefill tok/s ของ `SFA16` เทียบ dense `f16` / `q8_0` / `q4_0` ที่ context เดียวกัน
 3. Smoke แบบ byte-identical: `Graph ON == Graph OFF == dense f32-KV`
 4. Single needle ที่ความลึก ≥50% พร้อมชุด multi-needle (ดู C2)
-5. Long-context PPL ของทั้งสี่โหมด KV
+5. Long-context PPL ของทั้งสี่โหมด KV จำกัดที่ **หน้าต่างประเมิน 4,096 token ต่อความลึก** (65K / 131K) เพื่อไม่ให้ PPL
+   กินเกินงบเวลา
 6. Needle/PPL ที่ **context ยาวสุดที่ทั้งสี่โหมดใส่ได้** แล้วจึงวัดที่ context ยาวสุดที่ `SFA16` ใส่ได้ (แถว OOM-where-dense-OOMs)
 
 ### การเปรียบเทียบของ B3 (แกนวิทยาศาสตร์)
@@ -406,7 +570,7 @@ Gemma-3-12B เป็นโมเดลเดียวในชุดที่�
 
 ---
 
-## 4. Stage C — การทดสอบเพิ่มเติมที่มีคุณค่าสูง (session เดียวกัน หรือ Phase 4b)
+## 4. Stage C — การทดสอบเพิ่มเติมที่มีคุณค่าสูง (session เดียวกัน หรือ Session 2 แยกบน `colab-b`)
 
 ### C1. Multi-slot concurrency (`-np 4..8`) บน L4 24 GB
 วัดว่ามีกี่ slot ที่ context ยาวพร้อมกันและ decode ได้ต่อเนื่องบน L4 และพิสูจน์ข้ออ้างว่า `SFA16` ให้
@@ -420,10 +584,11 @@ Gemma-3-12B เป็นโมเดลเดียวในชุดที่�
 ใช้ 4-8 เข็มที่ความลึกต่างกัน; รายงาน recall ต่อเข็ม, จำนวนเข็มที่หายแต่ dense `q4_0` ยังเก็บได้ และ PPL ที่ context
 กับ prompt เดียวกัน
 
-### C3. PCIe zero-copy gather roofline 40-64 ชั้น
-วัด K3 miss latency ที่ **40 ชั้น full-attention (Qwen3-14B, ชุด Global ของ Gemma-3)** และ **64 ชั้น (Qwen3-32B)**
-บันทึก MB/tok และ ms/tok ที่เกิดจาก zero-copy gather **ผลลัพธ์เพื่อตัดสินใจ:** ต้องมี CPU Partial Attention fallback
-บนโมเดล 40-64 ชั้นหรือไม่ หรือ PCIe ยังมี headroom
+### C3. PCIe zero-copy gather roofline 32-40 ชั้น
+วัด K3 miss latency ที่ **40 ชั้น full-attention (Qwen3-14B, 5x Qwen3.5-4B)**, **32 ชั้น full-attention
+(Llama-3.1-8B, 4x Qwen3.5-4B)** โดยมี **Gemma-3-12B (8 Global layers, 40 SWA layers ไม่ถูกแตะ) เป็นตัวควบคุม 8 ชั้น** —
+**ไม่ใช่** "40 layers บน Gemma-3" บันทึก MB/tok และ ms/tok ที่เกิดจาก zero-copy gather **ผลลัพธ์เพื่อตัดสินใจ:** ต้องมี
+CPU Partial Attention fallback บนโมเดล 32-40 ชั้นหรือไม่ หรือ PCIe ยังมี headroom
 
 ### C4. ความสอดคล้องของ `O(1)` rollback / fork บนโมเดลจริง
 บนโมเดลจริง รัน **append → rollback → fork** ข้ามเทิร์น และตรวจ:
@@ -432,13 +597,72 @@ Gemma-3-12B เป็นโมเดลเดียวในชุดที่�
 - ไม่มี recurrent-state drift บนโมเดล hybrid
 
 ### C5. Phase 4b stretch (ทางเลือก, ไม่ใช่ gate)
+- **Qwen3-32B:** `IQ4_XS` บน L4 หรือ `Q4_K_M` บน A100/48 GB — VRAM ที่ใช้ได้ของ L4 (~22.49 GiB หลัง ECC) ใส่ `Q4_K_M`
+  (~19.8 GiB) + `SFA16` @ 65K (~3.4 GiB) + scratch (~0.7 GiB) = ~23.9 GiB ไม่ได้ จึงอยู่ตรงนี้ ไม่ใช่ใน Stage B
 - **MoE:** `Qwen3-30B-A3B` — แรงกดดัน VRAM จาก hot experts, `SFA16` เหลือที่ให้ expert routing บน 24 GB หรือไม่?
 - **Native-sparse / MXFP4:** `GPT-OSS-20B` และ `Mistral-Small-24B` — ตรรกะ rotation และ precision ของ adapter ยังใช้ได้
   กับ checkpoint native-sparse หรือ MXFP4 หรือไม่?
 
 ---
 
-## 5. ด่านผ่านที่ลงทะเบียนล่วงหน้า
+## 5. Stage D — การขยาย context 1M & เส้นโค้ง breaking point (Colab L4 session แยกบน `colab-b`, ~4-6 CU)
+
+**เป้าหมายวิจัยหลัก (North-Star).** หา **ขีดจำกัดบนจริง / breaking point `L_break`** ของ `SFA16` (fix `sel=128` =
+2,048 refined token = 0.20% ที่ 1M) เทียบกับ Dense (`f16` / `q8_0` / `q4_0`) และ Sparse Drop (eviction โดยไม่มี 3-bit
+shadow) พร้อม export เส้นโค้ง CSV/JSON ที่ plot ได้ตลอด **`L ∈ {16K, 32K, 65K, 131K, 262K, 512K, 768K, 1M
+(1,048,576)}`**
+
+Stage D รันหลัง A6 (และด่าน A7 `qwen4_moe`) ของ Stage A ผ่านในเครื่องเท่านั้น และเป็น **VM session แยก** จาก Stage B/C
+
+**สามโมเดลทดสอบ 1M** — ทั้งหมดใส่ใน VRAM ที่ใช้ได้ ~22.49 GiB ของ L4 + system RAM ~53 GiB ได้ และเมื่อรวมกันจะเทียบ
+ทั้งสามระบอบ 1M (native full-attention, native sparse-attention + MoE และ hybrid ที่ขยายด้วย YaRN)
+
+### D1 — Native 1M full attention (`Qwen2.5-7B-Instruct-1M`, `Q4_K_M` ~4.7 GiB)
+- 28 ชั้น full-attention, `D=128`, `n_kv=4`, `n_q=28`, `G=7`; native 1M ผ่าน dual-chunk/YaRN
+- ที่ `L=1,048,576`: `f16` KV = **56 GiB** (**OOM เกิน ~262K**), `q8_0` = **29.8 GiB** (**OOM เกิน ~512K**),
+  **`q4_0` = 15.75 GiB + weight 4.7 GiB = 20.45 GiB (ใส่ได้)**, **`SFA16` = 11.38 GiB VRAM + pinned RAM ~14 GiB + weight
+  4.7 GiB ≈ 16.7 GiB VRAM (headroom 5.8 GiB)**
+- ให้เส้นโค้งฐาน Native-1M dense full-attention: `SFA16` vs `q4_0` vs Sparse Drop จนถึง 1M (พร้อม `f16` / `q8_0`
+  จนถึงกำแพง OOM ของมัน)
+
+### D2 — Native 1M sparse attention + hybrid MoE (`Qwen4-35B-A3B`, `Q3_K_M` / `IQ4_XS`)
+- 40 ชั้น = **10 × (3 Gated DeltaNet + 1 Qwen Sparse Attention)**; `D=256`, `n_kv=2`, `n_q=16`, `G=8`; context
+  **native 1,048,576** (ไม่ต้องใช้ YaRN extrapolation)
+- น้ำหนัก: MoE ~**15-17 GiB** ใน VRAM (`Q3_K_M` / `IQ4_XS`) บวก **N-gram lookup table 20B ~10 GiB** ที่ offload ไปยัง
+  **System RAM ~53 GB** ของ Colab L4 (ไม่ใช่ VRAM) ดาวน์โหลด GGUF ~**25-28 GiB**
+- ที่ `L=1,048,576`: `dense f16` = **20.0 GiB** (**OOM!**), `dense q8_0` = **10.6 GiB** (**OOM เมื่อรวม weight!**),
+  `dense q4_0` = **5.6 GiB**, **`SFA16` = เพียง 4.06 GiB VRAM (+ pinned RAM 5.0 GiB)** — VRAM รวม ~**19.5-21 GiB**
+  ซึ่งอยู่ใน ~22.49 GiB ที่ใช้ได้ของ L4
+- ตอบคำถามตรง ๆ: **โมเดล Native 1M Sparse-Attention จริง (`Qwen Sparse Attention`) ทำงานภายใต้ `SFA16` ต่างจากโมเดล
+  Native 1M Full-Attention (`Qwen2.5-7B-1M`) หรือไม่?**
+
+### D3 — Hybrid YaRN 262K→1M (`Qwen3.5-4B`, `Q4_K_M` ~2.8 GiB)
+- 8 ชั้น full-attention + 24 GDN, `D=256`, `n_kv=4`, `n_q=16`, `G=4`; YaRN 4x ขยายถึง 1M
+- ที่ `L=1,048,576`: `q8_0` (~19.8 GiB), `q4_0` (~11.8 GiB) และ **`SFA16` (~9.6 GiB VRAM + RAM ~8 GiB)** ใส่บน L4 ได้ทั้งหมด
+- แยก **การเสื่อมจาก YaRN positional extrapolation** (เกิน native 262K) ออกจาก **การเสื่อมจากการบีบ KV cache** (`SFA16`
+  vs `q4_0` vs `q8_0` vs Sparse Drop) ได้ตรง ๆ
+
+### ห้าเส้นโค้งที่ plot ได้ บันทึกเทียบ `L` (16K ถึง 1M) → `curves-1m.csv` + `curves-1m.json`
+1. **Quality / decay vs `L`:** single-needle + multi-needle (4-8 เข็ม) + fixed-window PPL (**4,096 eval token**) ของ
+   `f16`, `q8_0`, `q4_0`, Sparse Drop และ `SFA16` — ชี้ `L_break` ที่แน่นอน
+2. **Shadow-mass leak `wsh(L)` และ ring-hit % vs `L`:** ทดสอบว่า `sel=128` แบบ fix อิ่มตัวที่ `512K-1M` หรือไม่ พร้อม
+   ablation `sel=256` แบบเลือกได้ที่ 1M ถ้า `wsh` ไต่ขึ้น
+3. **Decode latency `ms/tok` และ prefill `tok/s` vs `L`:** ความชันการขยายจริงของ `SFA16` vs `f16` / `q8_0` / `q4_0`
+   จนถึง 1M
+4. **Peak VRAM `MiB` vs `L`:** ทำเครื่องหมายกำแพง OOM ที่แน่นอนของ `f16` และ `q8_0` เทียบ `q4_0` และ `SFA16`
+5. **เดลต้าสามระบอบ 1M:** Native 1M full-attention (`Qwen2.5-7B-1M`) vs Native 1M sparse-attention + MoE
+   (`Qwen4-35B-A3B`) vs YaRN 262K→1M (`Qwen3.5-4B`) — แยกการเสื่อมจากการบีบ KV, พฤติกรรมของ native sparse-attention และ
+   การเสื่อมจาก positional extrapolation ออกจากกัน
+
+**ทำไมต้องแยก session.** Stage D ห้ามใช้ VM ร่วมกับ Stage B/C: สามโมเดล 1M (ตัว MoE 35B-A3B หนักสุด ดาวน์โหลด ~25-28 GiB
++ lookup table ใน RAM ~10 GiB) และแปดความยาว context ต้องใช้เวลา prefill และ PPL ยาว ซึ่งจะทำให้งบ 7 CU ของ session
+Stage B แตก มันรันบน `colab-b` หลัง A6 และ A7 ผ่านและ Stage B/C ถูกดึงผลแล้ว ใช้ ~4-5 CU จากยอดคงเหลือ พร้อมเพดานแข็ง
+ของตัวเอง 7 CU / 3.5 ชม. **แยกได้ (อนุญาต):** ถ้า disk หรือเวลาบน L4 ตึงเพราะดาวน์โหลด `Qwen4-35B-A3B` ~25-28 GiB
+ให้รัน **D2 ใน L4 session ใหม่ที่สะอาดแยกต่างหาก** (ดึง D1 และ D3 ก่อน หยุด VM แล้วเปิดใหม่สำหรับ D2)
+
+---
+
+## 6. ด่านผ่านที่ลงทะเบียนล่วงหน้า
 
 ค่าต่อไปนี้ถูกกำหนดก่อนรัน รายงานต้องระบุ pass/fail ต่อ gate ต่อโมเดล พร้อม label
 
@@ -448,31 +672,41 @@ Gemma-3-12B เป็นโมเดลเดียวในชุดที่�
 | G2 | Single-needle recall | **100%** ที่ความลึก ≥50% ทุกโมเดล/context ที่ใส่ได้ |
 | G3 | Multi-needle recall | ไม่มีเข็มที่หายซึ่ง dense `q4_0` ยังเก็บได้; รายงาน recall ต่อเข็ม |
 | G4 | VRAM | `SFA16` peak **< dense `q4_0`** ที่ context เดียวกัน (และน้อยกว่า `f16` เสมอ) |
-| G5 | Decode speed | `SFA16` tok/s **≥ dense `q4_0`** และ **≥ dense `f16`** ที่ context ยาวสุดที่ทั้งคู่ใส่ได้ |
-| G6 | Zero OOM where dense OOMs | รันจบที่ context ที่ `f16` และ `q4_0` OOM (Qwen3-32B @65K; Qwen3-14B `f16` @131K) |
+| G5a | Decode speed เทียบ dense `f16` | `SFA16` tok/s ≥ dense `f16` ที่ context ยาวสุดที่ dense `f16` ใส่ได้ (เช่น 65K บน Qwen3-14B, 131K บน Llama-3.1-8B / Gemma-3-12B) |
+| G5b | Decode speed เทียบ dense `q4_0` | `SFA16` tok/s ≥ dense `q4_0` ที่ 131K+ (context ยาวสุดที่ dense `q4_0` ใส่ได้ เช่น 131K บน Qwen3-14B, 131K-262K บน Llama-3.1-8B / Gemma-3-12B) |
+| G6 | Zero OOM where dense OOMs | รันจบที่ context ที่ `f16` และ `q4_0` OOM (เช่น Qwen3-14B `f16` @131K) |
 | G7 | Long-context PPL | `ΔPPL(SFA16 − f16) ≤ ΔPPL(q4_0 − f16)` **และ** `PPL(SFA16) ≤ PPL(q4_0)` ทุก context |
 | G8 | Rollback / fork | max abs diff `0.000e+00`; **0 stale IDs** |
 | G9 | SWA isolation | 0 การดักชั้น SWA บน Gemma-3; โหมด dense ไม่ถูกแตะเมื่อไม่ตั้ง `LLAMA_DKV_SFA16` |
+| G10 | ความครบของเส้นโค้ง 1M | export `curves-1m.csv` + `curves-1m.json` ครบ **ทั้งแปดความยาว context 16K..1M** บนทั้งสาม — D1, D2 และ D3 — รายงาน `L_break` ที่แน่นอน (หรือ "ไม่เสื่อมถึง 1M") ตามจริง และยืนยัน `K2b` global-fallback |
 
 gate ใดล้มเหลวให้รายงานว่าล้มเหลว พร้อมโมเดลและ context ห้ามเลื่อน gate หลังเห็นข้อมูล ถ้า G1, G8 หรือ G9 ตัวใดตัวหนึ่ง
 ล้มเหลว ให้หยุดการรันและส่งผลกลับไป Stage A — ห้ามวัดโมเดลถัดไปบน adapter ที่พัง
 
 ---
 
-## 6. งบ CU และกฎการหยุด
+## 7. งบ CU และกฎการหยุด
 
 | สเตจ | เวลาจริงประมาณ | CU ประมาณ |
 |---|---|---|
-| เปิด VM + build `sm_89` + ดาวน์โหลดโมเดล | ~0.5 ชม. | ~1.0 CU |
+| เปิด VM + build `sm_89` + ดาวน์โหลดโมเดล (~21 GiB, hf_transfer) | ~0.4 ชม. | ~0.8 CU |
 | B1 Llama-3.1-8B | ~0.3 ชม. | ~0.6 CU |
 | B2 Qwen3-14B | ~0.4 ชม. | ~0.8 CU |
 | B3 Gemma-3-12B | ~0.4 ชม. | ~0.8 CU |
-| B4 Qwen3-32B | ~0.6 ชม. | ~1.2 CU |
-| C1-C4 (session เดียวกัน) | ~0.6-1.0 ชม. | ~1.2-2.0 CU |
-| **รวม** | **~2.5-3.0 ชม.** | **~5-6 CU** |
+| C1-C4 (session เดียวกัน, หรือ Session 2) | ~0.6-1.0 ชม. | ~1.2-2.0 CU |
+| **รวม (Stage A-C)** | **~2.0-2.5 ชม.** | **~4.5-5.0 CU** |
+| **Stage D — เส้นโค้ง 1M (VM session แยกบน `colab-b`; D1/D2/D3 โดย D2 อาจแยกเป็น session ใหม่ที่สะอาด)** | **~1.5-2.5 ชม.** | **~4-6 CU** |
 
+- **ดาวน์โหลด:** เปิด `HF_HUB_ENABLE_HF_TRANSFER=1`; ไฟล์ `Q4_K_M` สามไฟล์รวม ~21 GiB (ลดจาก ~41 GiB เมื่อมี B4)
+  และต้องจบภายในเวลาประมาณของแถวนั้น Stage D เพิ่ม GGUF `Qwen4-35B-A3B` ~25-28 GiB; **ถ้า disk หรือเวลาบน L4 ตึง
+  ให้รัน D2 ใน L4 session ใหม่ที่สะอาดแยกต่างหาก** (ดึง D1/D3 ก่อน หยุด VM แล้วเปิดใหม่สำหรับ D2)
+- **งบ PPL:** จำกัดการประเมิน long-context PPL แต่ละครั้งที่ **หน้าต่าง 4,096 token ต่อความลึก** (65K / 131K) เพื่อไม่ให้
+  PPL กินเกินเวลาประมาณของแถว
+- **แยก session (อนุญาต):** ถ้า Stage B ใช้เกิน **120 นาที** ให้หยุดอย่างสะอาดหลัง Stage B — ดึง report/log ให้ครบแล้วหยุด
+  VM — แล้วรัน Stage C (C1-C4) ใน **Session 2 แยกต่างหาก** บน `colab-b` (มี 107.43 CU) แทนที่จะเร่งจนชนเพดานแข็ง
 - **เพดานแข็ง: 7 CU หรือ 3.5 ชม.** แล้วแต่ค่าใดถึงก่อน deadline ของ driver คือ
-  `min(max_minutes, max_cu / rate ที่วัดได้)` ลบ margin (colab.md §1.6)
+  `min(max_minutes, max_cu / rate ที่วัดได้)` ลบ margin (colab.md §1.6) Stage D เป็น VM session แยกที่มี **เพดานของตัวเอง
+  7 CU / 3.5 ชม.**; ไม่ใช้ VM หรือเพดานร่วมกับ Stage B/C
 - **กฎหยุดแข็ง:** หยุด VM **ทันที** หลังสเตจสุดท้าย ดึง report/log ให้ครบก่อน แล้วบันทึกยอดคงเหลือสุดท้าย
   VM ที่ว่างเปล่าเผา CU ที่ไม่มี test ไหนได้ประโยชน์
 - แผนนี้ใช้ได้เฉพาะ **107.43 CU** บน `colab-b`; ไม่แตะบัญชีอื่น ถ้าสเตจใดจะเกินเพดาน ให้ตัดที่สเตจที่เสร็จล่าสุด
@@ -481,38 +715,45 @@ gate ใดล้มเหลวให้รายงานว่าล้มเ
 
 ---
 
-## 7. สิ่งที่ส่งมอบ
+## 8. สิ่งที่ส่งมอบ
 
 1. **รายงาน** ที่ `docs/reports/2026-12-08-phase4-cross-arch-colab-l4.md` (เขียนหลังรัน; ระบุ path ไว้ตรงนี้ ไม่ได้ link
-   เพราะยังไม่มีไฟล์) ประกอบด้วย: header/label, ตาราง gate ของ Stage A, ตารางต่อโมเดล, Stage C, pass/fail ต่อ gate,
-   CU จริง และข้อจำกัดตามตรง
+   เพราะยังไม่มีไฟล์) ประกอบด้วย: header/label, ตาราง gate ของ Stage A, ตารางต่อโมเดล, Stage C, เส้นโค้ง Stage D
+   (`curves-1m.csv`/`.json`), pass/fail ต่อ gate, CU จริง และข้อจำกัดตามตรง
 2. **Ledger:** แถว Phase 4 ใน [`docs/OPEN-WORK-LEDGER.md`](../../OPEN-WORK-LEDGER.md) เปลี่ยนจาก 🟢 แผน เป็น วัดแล้ว
 3. **Docs ที่ sync หลังวัด:** `README.md`, `CONTEXT.md`, `PRODUCT.md`, `docs/benchmarks.md` และ
    `docs/dynamic-precision-attention.md` ใน PR เดียวกับรายงาน
-4. **Artifact ดิบ:** log `llama-bench` ต่อโมเดล, JSON ของ needle/PPL, log VRAM และ CSV ของ PCIe roofline ดึงออกมาก่อน
-   VM หยุด
+4. **Artifact ดิบ:** log `llama-bench` ต่อโมเดล, JSON ของ needle/PPL, log VRAM, CSV ของ PCIe roofline และ
+   `curves-1m.csv` + `curves-1m.json` ของ Stage D สำหรับทั้งสามระบอบ 1M (D1/D2/D3) ดึงออกมาก่อน VM หยุด
 
 ---
 
-## 8. ความเสี่ยงและการรับมือ
+## 9. ความเสี่ยงและการรับมือ
 
 | ความเสี่ยง | การรับมือ |
 |---|---|
-| L4 24 GB ใส่ Qwen3-32B + KV ไม่ได้ | จัดลำดับไว้ท้ายสุด; ผลก่อนหน้ายังใช้ได้; เป้า `SFA16` ~3.4 GiB KV @65K เหลือ ~4 GiB |
+| L4 24 GB VRAM ที่ใช้ได้ (~22.49 GiB หลัง ECC) ใส่โมเดลใน matrix + KV ไม่ได้ที่ context เป้าหมาย | เรียงเล็กสุดก่อน; ผลก่อนหน้ายังใช้ได้; ตรวจแต่ละโมเดล Stage B เทียบ ~22.49 GiB; Qwen3-32B ย้ายไป Phase 4b |
+| Stage B ใช้เกิน 120 นาทีและกินงบ Stage C | กฎแยก session ใน §7: หยุดหลัง Stage B แล้วรัน Stage C ใน Session 2 |
 | L4 decode ติด bandwidth และช้ากว่า 4070 SUPER | คนละ label ห้ามรวม; ข้ออ้างคือ VRAM ที่ใส่ได้และ parity ต่อการ์ด ไม่ใช่ tok/s ของ 4070 SUPER |
 | การดัก SWA ของ Gemma-3 ไปโดน layer local | ตัวนับ G9 + smoke; ชั้น SWA อยู่บน native ring |
 | สมมติฐาน logit softcap ของ Gemma-3 ผิด | หมายเหตุหลักฐาน A3; รายงานค่าที่อ่านจาก metadata จริง (คาดว่า 0) |
 | โหมด dense ถอยหลังเมื่อ adapter ทำงาน | smoke byte-identical ของ dense mode เมื่อไม่ตั้ง `LLAMA_DKV_SFA16` (G9) |
 | ใช้ CU เกิน | เพดานแข็ง 7 CU / 3.5 ชม., อัตราจริง, หยุดที่สเตจที่เสร็จล่าสุด |
 | Adapter ผ่าน geometry สังเคราะห์แต่ไม่ผ่านโมเดลจริง | ด่าน Stage A ใช้ path GGUF จริงเท่าที่ทำได้ และ Stage B เริ่มจากโมเดลจริงที่เล็กสุด |
+| `K2b` `sagg[]` ล้น smem ของ `sm_89` เกิน 262K จึงรัน 1M ไม่ได้ | fallback `sagg_dev` บน global memory ใน A6, verify ในเครื่องที่ 512K และ 1M ก่อนเปิด VM |
+| prefill/PPL ที่ 1M กินงบเวลา Stage D | session แยกและเพดานของตัวเอง 7 CU / 3.5 ชม.; หน้าต่าง PPL fix 4,096 token; หยุดที่ความยาว context ที่เสร็จล่าสุด |
+| ดาวน์โหลด `Qwen4-35B-A3B` ~25-28 GiB กิน disk/เวลาบน L4 | D2 อาจรันใน L4 session ใหม่ที่สะอาดแยก (D1/D3 ก่อน หยุด VM แล้วเปิดใหม่สำหรับ D2); A7 ตรวจ `qwen4_moe` ในเครื่องก่อนดาวน์โหลด |
+| `llama.cpp` fork โหลด architecture GGUF `qwen4_moe` ไม่ได้ | ด่าน A7 ก่อน session; pull/rebase upstream `qwen4_moe` support และ verify adapter SFA16 ใหม่ก่อนเปิด Stage D |
 
 ---
 
-## 9. นิยามของ "เสร็จ"
+## 10. นิยามของ "เสร็จ"
 
-- Stage A: ทั้งห้า geometry ผ่าน `SELFTEST` + `STRESS` ในเครื่องที่ 0 CU พร้อม regression byte-identical และการตรวจ
-  0 การดัก SWA
-- Stage B: ชุด 4 โมเดลรันใน L4 **session เดียว**, ดึงผลแล้ว, หยุด VM แล้ว, รายงาน gate G1-G9 ต่อโมเดล
+- Stage A: ทั้งหก geometry ผ่าน `SELFTEST` + `STRESS` ในเครื่องที่ 0 CU พร้อม regression byte-identical, การตรวจ
+  0 การดัก SWA, fallback `K2b` 512K/1M ของ A6 และการรองรับ engine `qwen4_moe` ของ A7 ที่ verify ในเครื่อง
+- Stage B: ชุด 3 โมเดลรันใน L4 **session เดียว**, ดึงผลแล้ว, หยุด VM แล้ว, รายงาน gate G1-G9 ต่อโมเดล
 - Stage C: C1-C4 วัดครบหรือเลื่อนออกอย่างชัดเจนพร้อมเหตุผล; C5 ระบุเป็น Phase 4b
+- Stage D: verify fallback `K2b` เกิน 262K ในเครื่อง; L4 session แยก export `curves-1m.csv` + `curves-1m.json` ครบทั้ง
+  แปดความยาว context บน D1, D2 และ D3 พร้อม `L_break` ที่แน่นอนหรือ "ไม่เสื่อมถึง 1M" ตามจริง และรายงาน G10
 - รายงาน, ledger และ docs ที่ sync ถูก merge พร้อม label และ CU จริง
 - บันทึกยอดคงเหลือสุดท้ายบน `colab-b` และไม่มี VM ถูกทิ้งไว้ให้ทำงาน
