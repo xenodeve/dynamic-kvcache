@@ -17,7 +17,7 @@ _Avoid_: sparse attention or selective attention (as a name for DKV), DPA
 
 ## Active Architecture (`SFA16`) — 2026-12-07
 
-**Status:** Phase -1A held-out confirmation (`#121`, `#132`, `#147`) and free-running RULER (`#137`, `96/96`) **passed** on `Qwen3.5-4B bf16` (`HF transformers`). No engine or CUDA kernel is built yet; local CUDA zero-copy gather microbenchmark (`#132`) is measured on RTX 5060 Ti (PCIe 4.0 x4 PCH). Next: **Phase 0 engine slice on `Strata-xeno`** (NVFP4 W4A8). Historical RFC v3.0 (pre-`SFA16` sparse/Foveated design) is preserved in `docs/master-plan.md`.
+**Status:** Phase -1A held-out confirmation (`#121`, `#132`, `#147`) and free-running RULER (`#137`, `96/96`) **passed** on `Qwen3.5-4B bf16` (`HF transformers`). Phase 0/1 engine E2E now runs on **`llama.cpp`** (primary) and `Strata-xeno` (secondary); local CUDA zero-copy gather microbenchmark (`#132`) is measured on RTX 5060 Ti (PCIe 4.0 x4 PCH). **Engine (2026-12-08, ADR 0003):** primary prototype & benchmark engine is **`llama.cpp`** (`agentionai/llama.cpp` @ `dc255f2`, `Qwen3.5-4B` Q4_K_M, `-fa 1`); `dkv_core/` stays engine-agnostic and **`Strata-xeno`** (NVFP4 W4A8) is the secondary verification target. Historical RFC v3.0 (pre-`SFA16` sparse/Foveated design) is preserved in `docs/master-plan.md`.
 
 ### Scope
 
@@ -77,7 +77,7 @@ _ไม่ควรใช้_: sparse attention หรือ selective attention
 
 ## สถาปัตยกรรมที่ใช้งานจริง (`SFA16`) — 2026-12-07
 
-**สถานะ:** การยืนยัน Phase -1A บนชุด held-out (`#121`, `#132`, `#147`) และ free-running RULER (`#137`, `96/96`) **ผ่านหมดแล้ว** บน `Qwen3.5-4B bf16` (`HF transformers`) ยังไม่ได้สร้าง engine หรือ CUDA kernel; วัด microbenchmark zero-copy gather (`#132`) บน RTX 5060 Ti (PCIe 4.0 x4 ผ่าน Chipset) แล้ว ขั้นต่อไปคือ **Phase 0 engine slice บน `Strata-xeno`** (NVFP4 W4A8) ส่วน RFC v3.0 เดิม (ยุค sparse/Foveated) เก็บไว้เป็นประวัติใน `docs/master-plan.md`
+**สถานะ:** การยืนยัน Phase -1A บนชุด held-out (`#121`, `#132`, `#147`) และ free-running RULER (`#137`, `96/96`) **ผ่านหมดแล้ว** บน `Qwen3.5-4B bf16` (`HF transformers`) E2E engine Phase 0/1 รันบน **`llama.cpp`** (primary) และ `Strata-xeno` (secondary) แล้ว; วัด microbenchmark zero-copy gather (`#132`) บน RTX 5060 Ti (PCIe 4.0 x4 ผ่าน Chipset) แล้ว **Engine (2026-12-08, ADR 0003):** engine หลักสำหรับ prototype & benchmark คือ **`llama.cpp`** (`agentionai/llama.cpp` @ `dc255f2`, `Qwen3.5-4B` Q4_K_M, `-fa 1`); `dkv_core/` ยัง engine-agnostic และ **`Strata-xeno`** (NVFP4 W4A8) เป็นเป้าหมายตรวจสอบรอง ส่วน RFC v3.0 เดิม (ยุค sparse/Foveated) เก็บไว้เป็นประวัติใน `docs/master-plan.md`
 
 ### ขอบเขต
 
