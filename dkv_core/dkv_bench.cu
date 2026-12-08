@@ -25,6 +25,7 @@ static void usage(void)
     printf("dkv_bench: GPU parity/microbench for dkv_core (SFA16).\n");
     printf("  --cuda-info   print device properties\n");
     printf("  --gpu         run the full K1..K4 parity + rollback + 8-layer bench\n");
+    printf("  --selftest    alias for --gpu (Phase 4 gate entry point)\n");
     printf("  (no args)     print this help; does not touch the GPU\n");
 }
 
@@ -58,7 +59,7 @@ int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--cuda-info")) return cuda_info();
-        if (!strcmp(argv[i], "--gpu")) return run_gpu();
+        if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--selftest")) return run_gpu();
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(); return 0; }
         fprintf(stderr, "unknown arg: %s\n", argv[i]);
         usage();

@@ -2,8 +2,37 @@
 /* dkv_kernels.cu - SFA16 CUDA core: the four kernels + host ABI. * * Fixed Phase-0 geometry (validated in dkv_init): G=128 tokens/tile, * D=256 head_dim, U=16 tokens/unit. Base = 3-bit KVarN + fp16 meta in VRAM; * refine = 4-bit nest4 in pinned Host RAM (mapped, zero-copy); ring in VRAM. * * GPU vs CPU parity: dkv_cpu.c is the bit-exact oracle. The GPU path uses an * FWHT rotation and fixed block-tree reductions, so it is expected to match * codes/meta except at rounding boundaries; the GPU gate is dequant relative * <= 1e-6 plus identical unit selection. Run dkv_bench.exe --gpu once the * device is free (Worker 3 owns the GPU during Phase 0 bring-up). */
 #include "dkv_internal.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* Phase 4 A1: the geometry kernels are templated on the head dimension. To
+ * keep the Phase-3 D=256 path source-compatible (and byte-identical), the KD
+ * token is made a C++ name that a `template<int KD>` parameter shadows: the
+ * object-like K/V layout macros (K_CODES_BYTES, V_ROW_BYTES, ...) expand at
+ * the use site and pick up the template parameter inside a kernel, while the
+ * host ABI below still sees the D=256 Geometry used by the non-templated
+ * helpers. REFINE_UNIT_BYTES becomes 16*D (K refine D*8 B + V refine 8*D B). */
+#undef KD
+#undef REFINE_UNIT_BYTES
+static constexpr int KD = 256;             /* host-side Phase-3 default */
+#define REFINE_UNIT_BYTES (16 * KD)
+
+static __host__ __device__ constexpr int dkv_ct_log2(int v) { return v <= 1 ? 0 : 1 + dkv_ct_log2(v >> 1); }
+
+/* log2-space raw-score softcap (A3): cap * tanh(raw/cap), raw = s2/log2(e).
+ * When cap <= 0 the value is returned unchanged, which keeps the Phase-3
+ * zero-softcap path bit-identical with no extra arithmetic on the result. */
+static __device__ __forceinline__ float dkv_cap_log2(float s2, float cap)
+{
+    if (!(cap > 0.0f)) return s2;
+    const float LOG2E = 1.4426950408889634f;
+    return cap * tanhf((s2 / LOG2E) / cap) * LOG2E;
+}
+static __device__ __forceinline__ float dkv_cap_raw(float s, float cap)
+{
+    if (!(cap > 0.0f)) return s;
+    return cap * tanhf(s / cap);
+}
 /* ------------------------------------------------------------------------- */
 /* device helpers                                                             */
 /* ------------------------------------------------------------------------- */
@@ -27,6 +56,7 @@ static __device__ __forceinline__ int64_t meta_n_units(const dkv_dev_meta *m, in
 static __device__ __forceinline__ int64_t meta_n_tiles(const dkv_dev_meta *m){
     return (m->tail_start + KG - 1) / KG;
 }
+template<int KD>
 static __device__ void fwht_block(float *s, int tid){
     for (int h = 1;
  h < KD;
@@ -103,6 +133,7 @@ static __device__ __forceinline__ float warp_sum(float v){
 /* ------------------------------------------------------------------------- */
 /* K1: encode one tile. grid=2 (block 0 K, block 1 V), block=KD.              */
 /* ------------------------------------------------------------------------- */
+template<int KD>
 __global__ void dkv_k_encode_tile(const void *kx, const void *vx, int dt,
                                   const uint8_t *base_lyr,
                                   const uint8_t *refine_lyr,
@@ -160,7 +191,7 @@ __global__ void dkv_k_encode_tile(const void *kx, const void *vx, int dt,
  tt < KG;
  ++tt) {
         sw[tid] = load_dt(xp, dt, (long long)(tt) * tstride + tid);
-        fwht_block(sw, tid);
+        fwht_block<KD>(sw, tid);
         V[(size_t)tt * KD + tid] = sw[tid] * inv;
         __syncthreads();
     }
@@ -622,7 +653,7 @@ for (int b = 0;
  else {
             if (kind != 1) continue;
             int o = off - REFINE_UNIT_BYTES / 2;
-            int ti = o / 128, cb = o % 128, t = u * KU + ti;
+            int ti = o / (KD / 2), cb = o % (KD / 2), t = u * KU + ti;
             refine[idx] = (uint8_t)((rc[(size_t)t * KD + 2 * cb] & 0x0f) |                                    ((rc[(size_t)t * KD + 2 * cb + 1] & 0x0f) << 4));
         }
     }
@@ -682,11 +713,13 @@ static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 /* per unit in the unit-max normalization with that max in umax; K2b rescales */
 /* both into the final max spaces.                                          */
 /* ------------------------------------------------------------------------- */
+template<int KD, bool CAP>
 __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
     const uint8_t *base_lyr, const dkv_dev_meta * meta, int64_t tile_stride,
     const void *q, int q_dt, float scaling,
     int64_t ustride,
-    float *qrot, float *umass, float *umax, float *ws){
+    float *qrot, float *umass, float *umax, float *ws,
+    int G, int head_base, float logit_softcap){
     const int64_t n_tiles  = meta_n_tiles(meta);
     const int64_t n_units  = meta_n_units(meta, ustride);
     const int     sink_len = meta->sink_len;
@@ -728,39 +761,50 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
     const int w = tid >> 5, lane = tid & 31;
     const float inv = 1.0f / sqrtf((float)KD);
     const float scales2 = scaling * 1.4426950408889634f;  /* * log2(e) */
-    /* this block scores KV head kv, whose query heads are q[kv*4 .. kv*4+3] */
-    for (int i = tid; i < 4 * KD; i += blockDim.x)
-        sq[i] = load_dt(q, q_dt, (long long)kv * 4 * KD + i);
+    constexpr int RG = KD / 32;               /* channels held by one lane */
+    constexpr int LS = dkv_ct_log2(RG);       /* FWHT stages inside a lane */
+    constexpr int LT = dkv_ct_log2(KD);       /* FWHT stages total */
+    const int HP = (G - head_base < 4) ? (G - head_base) : 4;  /* local heads */
+    /* this block scores KV head kv, local query heads [head_base, head_base+4);
+     * query heads outside the model's G are staged as zero so the unused MMA
+     * columns cannot move any selected unit (A2 G in {1..8}). */
+    for (int i = tid; i < 4 * KD; i += blockDim.x) {
+        const int hh = i / KD, c = i - hh * KD;
+        sq[i] = (hh < HP)
+            ? load_dt(q, q_dt, (long long)(kv * G + head_base + hh) * KD + c)
+            : 0.0f;
+    }
     __syncthreads();
     /* FWHT rotation via an in-register warp butterfly: O(D log D) shuffle
-     * stages instead of the old O(D^2) hsign dot product. Warp w owns query
-     * head w; each lane holds its 8 (contiguous) channels, stages h<8 stay in
-     * registers, stages h>=8 exchange through __shfl_xor_sync. Only split 0
-     * publishes qrot: every other split block computes the identical
-     * rotation and writing it S times races for nothing. */
+     * stages instead of the old O(D^2) hsign dot product. Warp w owns local
+     * query head w; each lane holds RG contiguous channels, stages below RG
+     * stay in registers, stages from RG up exchange through __shfl_xor_sync.
+     * Only split 0 publishes qrot: every other split block computes the
+     * identical rotation and writing it S times races for nothing. */
     if (w < 4) {
-        float v[8];
-        for (int k = 0; k < 8; ++k) v[k] = sq[w * KD + lane * 8 + k];
-        for (int st = 0; st < 3; ++st) {
+        float v[RG];
+        for (int k = 0; k < RG; ++k) v[k] = sq[w * KD + lane * RG + k];
+        for (int st = 0; st < LS; ++st) {
             const int h = 1 << st;
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < RG; ++k) {
                 if (k & h) continue;
                 float a = v[k], b = v[k + h];
                 v[k] = a + b;
                 v[k + h] = a - b;
             }
         }
-        for (int st = 3; st < 8; ++st) {
-            const unsigned hm = 1u << (st - 3);
-            for (int k = 0; k < 8; ++k) {
+        for (int st = LS; st < LT; ++st) {
+            const unsigned hm = 1u << (st - LS);
+            for (int k = 0; k < RG; ++k) {
                 float b = __shfl_xor_sync(0xffffffffu, v[k], hm);
                 v[k] = (lane & hm) ? b - v[k] : v[k] + b;
             }
         }
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < RG; ++k) {
             float r = v[k] * inv;
-            srot[w][lane * 8 + k] = r;      /* channel-major, one store stream */
-            if (sp == 0) qrot[(size_t)(kv * 4 + w) * KD + lane * 8 + k] = r;
+            srot[w][lane * RG + k] = r;      /* channel-major, one store stream */
+            if (sp == 0 && head_base + w < G)
+                qrot[(size_t)(kv * G + head_base + w) * KD + lane * RG + k] = r;
         }
     }
     __syncthreads();
@@ -776,10 +820,10 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
      * the two split the 16 channel groups by m parity and [2 heads][2 rows]
      * [8 groups] is the same 32 floats the old gather filled -- but with no
      * per-group shuffle at all. */
-    float acc[2][2][8];
+    float acc[2][2][KD / 32];
     for (int a = 0; a < 2; ++a)
         for (int b = 0; b < 2; ++b)
-            for (int k = 0; k < 8; ++k) acc[a][b][k] = 0.0f;
+            for (int k = 0; k < KD / 32; ++k) acc[a][b][k] = 0.0f;
     for (int h = 0; h < 4; ++h) {
         mw[h] = -1e30f;                     /* log2 space */
         lw[h] = 0.0f;
@@ -818,20 +862,23 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
         {
             /* 48 bytes = six 8-byte words; unit k starts at byte 6k, so every
              * funnel shift below has a compile-time offset (no local array,
-             * which ptxas had been spilling to the local frame). */
-            const unsigned long long *rp =
-                (const unsigned long long *)(svt + (size_t)tid * K_ROW_BYTES);
-            const unsigned long long q0 = rp[0], q1 = rp[1], q2 = rp[2];
-            const unsigned long long q3 = rp[3], q4 = rp[4], q5 = rp[5];
-            const unsigned long long M48 = 0xFFFFFFFFFFFFull;
-            su.kpk[0][tid] = q0 & M48;
-            su.kpk[1][tid] = ((q0 >> 48) | (q1 << 16)) & M48;
-            su.kpk[2][tid] = ((q1 >> 32) | (q2 << 32)) & M48;
-            su.kpk[3][tid] = ((q2 >> 16) | (q3 << 48)) & M48;
-            su.kpk[4][tid] = q3 & M48;
-            su.kpk[5][tid] = ((q3 >> 48) | (q4 << 16)) & M48;
-            su.kpk[6][tid] = ((q4 >> 32) | (q5 << 32)) & M48;
-            su.kpk[7][tid] = (q5 >> 16) & M48;
+             * which ptxas had been spilling to the local frame). Guard the
+             * channel index: the block is 256 threads but D may be 128. */
+            if (tid < KD) {
+                const unsigned long long *rp =
+                    (const unsigned long long *)(svt + (size_t)tid * K_ROW_BYTES);
+                const unsigned long long q0 = rp[0], q1 = rp[1], q2 = rp[2];
+                const unsigned long long q3 = rp[3], q4 = rp[4], q5 = rp[5];
+                const unsigned long long M48 = 0xFFFFFFFFFFFFull;
+                su.kpk[0][tid] = q0 & M48;
+                su.kpk[1][tid] = ((q0 >> 48) | (q1 << 16)) & M48;
+                su.kpk[2][tid] = ((q1 >> 32) | (q2 << 32)) & M48;
+                su.kpk[3][tid] = ((q2 >> 16) | (q3 << 48)) & M48;
+                su.kpk[4][tid] = q3 & M48;
+                su.kpk[5][tid] = ((q3 >> 48) | (q4 << 16)) & M48;
+                su.kpk[6][tid] = ((q4 >> 32) | (q5 << 32)) & M48;
+                su.kpk[7][tid] = (q5 >> 16) & M48;
+            }
         }
         __syncthreads();
         /* Per-tile channel constants, computed once by warp 0 and published
@@ -860,7 +907,7 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
         {
             float kb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             float tmax = 0.0f;
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < RG; ++k) {
                 const int c = lane + 32 * k;
                 const float kbf = dkv_h2f(skm[KD + c]);
                 const float kav = dkv_h2f(skm[c]);
@@ -883,19 +930,21 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
             const float sc = (gmax > 0.0f) ? gmax * (1.0f / 1024.0f) : 1.0f;
             const float qk = (gmax > 0.0f) ? (1.0f / sc) : 1.0f;
             qka_scale = sc;
-            const int ck = lane + 32 * w;      /* this warp's 32 channels */
-            svs3[ck] = dkv_h2f(svm2[2 * KG + ck]);
-            const float qks = dkv_h2f(skm[ck]) * qk;
-            const uint16_t b0 = dkv_f2h(srot[0][ck] * qks);
-            const uint16_t b1 = dkv_f2h(srot[1][ck] * qks);
-            const uint16_t b2 = dkv_f2h(srot[2][ck] * qks);
-            const uint16_t b3 = dkv_f2h(srot[3][ck] * qks);
-            sqka[0][ck] = b0; sqka[1][ck] = b1;
-            sqka[2][ck] = b2; sqka[3][ck] = b3;
-            sqkaR[0][ck] = dkv_f2h(srot[0][ck] * qks - dkv_h2f(b0));
-            sqkaR[1][ck] = dkv_f2h(srot[1][ck] * qks - dkv_h2f(b1));
-            sqkaR[2][ck] = dkv_f2h(srot[2][ck] * qks - dkv_h2f(b2));
-            sqkaR[3][ck] = dkv_f2h(srot[3][ck] * qks - dkv_h2f(b3));
+            if (w < RG) {
+                const int ck = lane + 32 * w;      /* this warp's 32 channels */
+                svs3[ck] = dkv_h2f(svm2[2 * KG + ck]);
+                const float qks = dkv_h2f(skm[ck]) * qk;
+                const uint16_t b0 = dkv_f2h(srot[0][ck] * qks);
+                const uint16_t b1 = dkv_f2h(srot[1][ck] * qks);
+                const uint16_t b2 = dkv_f2h(srot[2][ck] * qks);
+                const uint16_t b3 = dkv_f2h(srot[3][ck] * qks);
+                sqka[0][ck] = b0; sqka[1][ck] = b1;
+                sqka[2][ck] = b2; sqka[3][ck] = b3;
+                sqkaR[0][ck] = dkv_f2h(srot[0][ck] * qks - dkv_h2f(b0));
+                sqkaR[1][ck] = dkv_f2h(srot[1][ck] * qks - dkv_h2f(b1));
+                sqkaR[2][ck] = dkv_f2h(srot[2][ck] * qks - dkv_h2f(b2));
+                sqkaR[3][ck] = dkv_f2h(srot[3][ck] * qks - dkv_h2f(b3));
+            }
         }
         __syncthreads();
         const int64_t u = tile * (KG / KU) + w;
@@ -968,13 +1017,19 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
                     const int h0 = 2 * t4;
                     if (gid >= tsk) {
                         const float kk0 = dkv_h2f(svm[w][0][gid]) * scales2;
-                        se[w][gid][h0] = (d[0] * qka_scale + qkb[h0]) * kk0;
-                        se[w][gid][h0 + 1] = (d[1] * qka_scale + qkb[h0 + 1]) * kk0;
+                        float v0 = (d[0] * qka_scale + qkb[h0]) * kk0;
+                        float v1 = (d[1] * qka_scale + qkb[h0 + 1]) * kk0;
+                        if constexpr (CAP) { v0 = dkv_cap_log2(v0, logit_softcap); v1 = dkv_cap_log2(v1, logit_softcap); }
+                        se[w][gid][h0] = v0;
+                        se[w][gid][h0 + 1] = v1;
                     }
                     if (gid + 8 >= tsk) {
                         const float kk8 = dkv_h2f(svm[w][0][gid + 8]) * scales2;
-                        se[w][gid + 8][h0] = (d[2] * qka_scale + qkb[h0]) * kk8;
-                        se[w][gid + 8][h0 + 1] = (d[3] * qka_scale + qkb[h0 + 1]) * kk8;
+                        float v2 = (d[2] * qka_scale + qkb[h0]) * kk8;
+                        float v3 = (d[3] * qka_scale + qkb[h0 + 1]) * kk8;
+                        if constexpr (CAP) { v2 = dkv_cap_log2(v2, logit_softcap); v3 = dkv_cap_log2(v3, logit_softcap); }
+                        se[w][gid + 8][h0] = v2;
+                        se[w][gid + 8][h0 + 1] = v3;
                     }
                 }
             }
@@ -1008,7 +1063,7 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
                     if ((lane & 1) == (h >> 1)) {
                         const int hp = h & 1;
                         for (int b = 0; b < 2; ++b)
-                            for (int k = 0; k < 8; ++k) acc[hp][b][k] *= fr;
+                            for (int k = 0; k < KD / 32; ++k) acc[hp][b][k] *= fr;
                     }
                     mw[h] = m2;
                 }
@@ -1028,9 +1083,10 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
                 if (!skipV)
                     for (int h = 0; h < 4; ++h) lw[h] += aloc[h];
             }
-            float *ub = umass + (size_t)(kv * 4) * ustride + u;
-            float *mb = umax + (size_t)(kv * 4) * ustride + u;
+            float *ub = umass + (size_t)(kv * G + head_base) * ustride + u;
+            float *mb = umax + (size_t)(kv * G + head_base) * ustride + u;
             for (int h = 0; h < 4; ++h) {
+                if (head_base + h >= G) continue;
                 ub[(size_t)h * ustride] = aloc[h];
                 mb[(size_t)h * ustride] = mloc[h] * 0.6931471805599453f;
             }
@@ -1093,7 +1149,7 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
                     v2a[hh] = warp_sum(a) * 0.125f;
                 }
             }
-            for (int m = 0; m < 16; ++m) {
+            for (int m = 0; m < KD / 16; ++m) {
                 const unsigned cn = (unsigned)m * 16u;
                 const unsigned chA = cn + (unsigned)gid;
                 const unsigned bitA = 3u * chA;
@@ -1159,27 +1215,116 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
          * channel exactly once. */
         if ((t4W & 1) == (h >> 1)) {
             const int hp = h & 1;
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < KD / 32; ++j) {
                 const int m = 2 * j + (t4W >> 1);
                 su.sN[w][m * 16 + gidW] = acc[hp][0][j];
                 su.sN[w][m * 16 + gidW + 8] = acc[hp][1][j];
             }
         }
         __syncthreads();
-        float *p = ws + ((size_t)(kv * 4 + h) * S + sp) * DKV_WS_STRIDE;
+        const bool hv = (head_base + h) < G;
         float mf = smfin[h];
         float l = 0.0f;
         for (int i = 0; i < 8; ++i) l += sl[i][h] * exp2f(sm[i][h] - mf);
-        if (tid == 0) {
-            p[0] = mf * 0.6931471805599453f;   /* back to natural-log space */
-            p[1] = l;
+        if (hv) {
+            float *p = ws + ((size_t)(kv * G + head_base + h) * S + sp) * DKV_WS_STRIDE;
+            if (tid == 0) {
+                p[0] = mf * 0.6931471805599453f;   /* back to natural-log space */
+                p[1] = l;
+            }
+            if (tid < KD) {
+                float n = 0.0f;
+                for (int i = 0; i < 8; ++i) n += su.sN[i][tid] * exp2f(sm[i][h] - mf);
+                p[2 + tid] = n;
+            }
         }
-        float n = 0.0f;
-        for (int i = 0; i < 8; ++i) n += su.sN[i][tid] * exp2f(sm[i][h] - mf);
-        p[2 + tid] = n;
         __syncthreads();
     }
 }
+/* ------------------------------------------------------------------------- */
+/* A8 KV-ECC K2b helpers.                                                    */
+/* ------------------------------------------------------------------------- */
+#define K2B_MAX_RING   512                     /* ring_units ceiling (shared) */
+#define K2B_HSET_BITS  11
+#define K2B_HSET       (1 << K2B_HSET_BITS)    /* 2048-slot unit-id set, 8 KB */
+
+/* Stable top-1 extraction over sagg[] (largest value, ties -> lower unit id).
+ * All threads return the same id; only thread 0 mutates sagg/selected. */
+static __device__ __forceinline__ int32_t
+k2b_pick(float *sagg, float *sval, int64_t *sid, int64_t n_units, int64_t sink_units)
+{
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    float bv = -1e30f;
+    int64_t bid = -1;
+    for (int64_t u = sink_units + tid; u < n_units; u += blockDim.x) {
+        float v = sagg[u];
+        if (v > bv || (v == bv && bid >= 0 && u < bid)) { bv = v; bid = u; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float v2 = __shfl_down_sync(0xffffffffu, bv, off);
+        int64_t id2 = __shfl_down_sync(0xffffffffu, bid, off);
+        if (v2 > bv || (v2 == bv && bid >= 0 && id2 < bid)) { bv = v2; bid = id2; }
+    }
+    if (lane == 0) { sval[w] = bv; sid[w] = bid; }
+    __syncthreads();
+    if (w == 0) {
+        float v = (lane < 8) ? sval[lane] : -1e30f;
+        int64_t id = (lane < 8) ? sid[lane] : -1;
+        for (int off = 4; off > 0; off >>= 1) {
+            float v2 = __shfl_down_sync(0xffffffffu, v, off);
+            int64_t id2 = __shfl_down_sync(0xffffffffu, id, off);
+            if (v2 > v || (v2 == v && id >= 0 && id2 < id)) { v = v2; id = id2; }
+        }
+        if (lane == 0) { sval[8] = v; sid[8] = id; }
+    }
+    __syncthreads();
+    float fv = sval[8];
+    int64_t fid = sid[8];
+    __syncthreads();
+    if (fv <= -1e29f || fid < 0) return -1;
+    return (int32_t)fid;
+}
+
+/* Block-wide sum (all threads receive the result). */
+static __device__ __forceinline__ float k2b_block_sum(float v, float *smem)
+{
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+    v = warp_sum(v);
+    if (lane == 0) smem[w] = v;
+    __syncthreads();
+    if (w == 0) {
+        float x = (lane < nw) ? smem[lane] : 0.0f;
+        x = warp_sum(x);
+        if (lane == 0) smem[0] = x;
+    }
+    __syncthreads();
+    float r = smem[0];
+    __syncthreads();
+    return r;
+}
+
+/* Open-addressed int32 unit-id set (thread-0 only; K2b inserts <= 2*RING). */
+static __device__ __forceinline__ int k2b_hslot(int32_t uid)
+{
+    return (int)(((uint32_t)uid * 2654435761u) >> (32 - K2B_HSET_BITS));
+}
+static __device__ __forceinline__ int k2b_hmember(const int32_t *hset, int32_t uid)
+{
+    int h = k2b_hslot(uid);
+    while (hset[h] != -1) {
+        if (hset[h] == uid) return 1;
+        h = (h + 1) & (K2B_HSET - 1);
+    }
+    return 0;
+}
+static __device__ __forceinline__ void k2b_hins(int32_t *hset, int32_t uid)
+{
+    int h = k2b_hslot(uid);
+    while (hset[h] != -1 && hset[h] != uid) h = (h + 1) & (K2B_HSET - 1);
+    hset[h] = uid;
+}
+
 /* ------------------------------------------------------------------------- */
 /* K2b: merge the S split partials into the final (m, l, num), normalize     */
 /* umass into the final max space, aggregate the 4 query heads and run the   */
@@ -1187,20 +1332,48 @@ __global__ void __launch_bounds__(256, 2) dkv_k_score_split(
 /* iterative argmax extraction over the shared sagg[] array.                */
 /* grid=HK, block=256.                                                       */
 /* ------------------------------------------------------------------------- */
-__global__ void dkv_k_score_merge_select(    float *mstat, float *num, float *umass, const float *umax, const float *ws,    int32_t *selected, int sel, const dkv_dev_meta * meta, int64_t ustride){
+template<int KD>
+__global__ void dkv_k_score_merge_select(
+    float *mstat, float *num, float *umass, const float *umax, const float *ws,
+    int32_t *selected, int32_t *ring_slots, int max_sel,
+    dkv_dev_meta * meta, int64_t ustride, int G,
+    float *sagg_dev, int force_global)
+{
     const int64_t n_units  = meta_n_units(meta, ustride);
     const int     S        = DKV_SPLIT_MAX;
     const int     sink_len = meta->sink_len;
-    extern __shared__ float sagg[];
-   /* n_units aggregated masses (host-sized) */    __shared__ float sval[256];
+    /* A6: sagg[] is n_units floats. Up to 16,384 units (262K tokens) it fits
+     * the 64 KB dynamic-smem window; above that the host pre-allocated the
+     * per-(layer,KV head) global sagg_dev workspace and this kernel switches
+     * to it. force_global is a test-only override (bit-identical check at
+     * 262K). The smem path is used for every small core exactly as Phase 3. */
+    extern __shared__ float sagg_s[];
+    __shared__ float sval[256];
     __shared__ int64_t sid[256];
+    __shared__ float sred[32];
+    __shared__ int32_t sown[K2B_MAX_RING];
+    __shared__ int32_t hset[K2B_HSET];
+    __shared__ int s_sel_eff;
     const int kv = blockIdx.x;
+    const bool use_global = (n_units > 16384) || force_global;
+    float *sagg = use_global ? (sagg_dev + (size_t)kv * ustride) : sagg_s;
     const int tid = threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
+    constexpr int RG = KD / 32;
     const int64_t sink_units = ((int64_t)sink_len + KU - 1) / KU;
-    /* merge the S split partials per query head (warps 0-3). S can exceed the
-     * warp width (up to DKV_SPLIT_MAX), so stride sp by 32 per lane. */    if (w < 4) {
-        const float *wb = ws + (size_t)(kv * 4 + w) * S * DKV_WS_STRIDE;
+    /* A8: selection capacity. max_sel is the selected_ids/ring_slots stride;
+     * ring_units caps how many distinct refine units can live in VRAM. */
+    int ring_units = meta->ring_units;
+    if (ring_units <= 0) ring_units = max_sel;
+    if (ring_units > K2B_MAX_RING) ring_units = K2B_MAX_RING;
+    if (max_sel <= 0 || max_sel > ring_units) max_sel = ring_units;
+    int base_sel = meta->base_sel;
+    if (base_sel <= 0 || base_sel > ring_units) base_sel = max_sel;
+    const int64_t n_elig64 = n_units > sink_units ? n_units - sink_units : 0;
+    /* merge the S split partials per query head (one warp per head; G<=8). S
+     * can exceed the warp width (up to DKV_SPLIT_MAX), so stride sp by 32. */
+    if (w < G) {
+        const float *wb = ws + (size_t)(kv * G + w) * S * DKV_WS_STRIDE;
         float M = -1e30f;
         for (int sp = lane; sp < S; sp += 32)
             M = fmaxf(M, wb[(size_t)sp * DKV_WS_STRIDE]);
@@ -1214,42 +1387,47 @@ __global__ void dkv_k_score_merge_select(    float *mstat, float *num, float *um
             lf += wb[(size_t)sp * DKV_WS_STRIDE + 1]
                 * expf(wb[(size_t)sp * DKV_WS_STRIDE] - M);
         lf = warp_sum(lf);
-        float Nf[8];
-        for (int k = 0; k < 8; ++k) Nf[k] = 0.0f;
+        float Nf[RG];
+        for (int k = 0; k < RG; ++k) Nf[k] = 0.0f;
         /* one pass over the splits: lanes read consecutive floats of each
          * slot (coalesced), the rescale expf is computed once per split
-         * instead of once per (split, channel), and the 8 per-lane sums
-         * form independent FADD chains. Per-channel accumulation order
-         * over splits is unchanged. */
+         * instead of once per (split, channel), and the per-lane sums form
+         * independent FADD chains. Per-channel accumulation order over splits
+         * is unchanged. */
         for (int s2 = 0; s2 < S; ++s2) {
             const float *wb2 = wb + (size_t)s2 * DKV_WS_STRIDE;
             const float e2 = expf(wb2[0] - M);
-            for (int k = 0; k < 8; ++k) Nf[k] += wb2[2 + lane * 8 + k] * e2;
+            for (int k = 0; k < RG; ++k) Nf[k] += wb2[2 + lane * RG + k] * e2;
         }
         if (lane == 0) {
-            mstat[(size_t)(kv * 4 + w) * 2 + 0] = M;
-            mstat[(size_t)(kv * 4 + w) * 2 + 1] = lf;
+            mstat[(size_t)(kv * G + w) * 2 + 0] = M;
+            mstat[(size_t)(kv * G + w) * 2 + 1] = lf;
         }
-        for (int k = 0;
- k < 8;
- ++k)            num[(size_t)(kv * 4 + w) * KD + lane * 8 + k] = Nf[k];
+        for (int k = 0; k < RG; ++k)
+            num[(size_t)(kv * G + w) * KD + lane * RG + k] = Nf[k];
     }
     __syncthreads();
-    /* normalize umass into the per-head final max space (K4's invariant) and     * aggregate over the 4 heads; materialised once in shared memory. */    float Mh[4], Zh[4];
-    for (int h = 0;
- h < 4;
- ++h) {
-        Mh[h] = mstat[(size_t)(kv * 4 + h) * 2 + 0];
-        Zh[h] = mstat[(size_t)(kv * 4 + h) * 2 + 1];
+    /* normalize umass into the per-head final max space (K4's invariant) and
+     * aggregate over the G query heads; materialised once in shared memory.  The 8-way
+     * unrolled loop keeps Mh/Zh compile-time indexed (registers) while G stays
+     * a runtime geometry value. */
+    float Mh[8], Zh[8];
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        if (h < G) {
+            Mh[h] = mstat[(size_t)(kv * G + h) * 2 + 0];
+            Zh[h] = mstat[(size_t)(kv * G + h) * 2 + 1];
+        } else {
+            Mh[h] = 0.0f;
+            Zh[h] = 1.0f;
+        }
     }
-    for (int64_t u = tid;
- u < n_units;
- u += blockDim.x) {
+    for (int64_t u = tid; u < n_units; u += blockDim.x) {
         float agg = 0.0f;
-        for (int h = 0;
- h < 4;
- ++h) {
-            size_t idx = (size_t)(kv * 4 + h) * ustride + u;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            if (h >= G) continue;
+            size_t idx = (size_t)(kv * G + h) * ustride + u;
             float uw = umass[idx] * expf(umax[idx] - Mh[h]);
             umass[idx] = uw;
             agg += uw / (Zh[h] > 0.0f ? Zh[h] : 1.0f);
@@ -1257,102 +1435,164 @@ __global__ void dkv_k_score_merge_select(    float *mstat, float *num, float *um
         sagg[u] = agg;
     }
     __syncthreads();
-    /* units overlapping the exact sink [0, sink_len) are excluded from the     * top-`sel`: their tokens are scored exactly by K4, so selecting them     * would double-count (shadow correction on top of the exact sink). */        /* top-`sel` selection (largest aggregate, ties -> lower unit id) by
-     * iterative argmax extraction. The old block-wide tree needed 10
-     * __syncthreads per rank (measured ~4.7 ms at 131K context); this
-     * version reduces within warps by shuffles and syncs the block twice
-     * per rank. */
-    for (int r = 0; r < sel; ++r) {
-        float bv = -1e30f;
-        int64_t bid = -1;
-        for (int64_t u = sink_units + tid; u < n_units; u += blockDim.x) {
-            float v = sagg[u];
-            if (v > bv || (v == bv && bid >= 0 && u < bid)) {
-                bv = v;
-                bid = u;
-            }
-        }
-        /* warp-level argmax over the lanes' candidates */
-        for (int off = 16; off > 0; off >>= 1) {
-            float v2 = __shfl_down_sync(0xffffffffu, bv, off);
-            int64_t id2 = __shfl_down_sync(0xffffffffu, bid, off);
-            if (v2 > bv || (v2 == bv && bid >= 0 && id2 < bid)) {
-                bv = v2;
-                bid = id2;
-            }
-        }
-        if (lane == 0) {
-            sval[w] = bv;
-            sid[w] = bid;
+    /* total eligible shadow mass, for the per-head shadow-mass leak wsh. */
+    float lsum = 0.0f;
+    for (int64_t u = sink_units + tid; u < n_units; u += blockDim.x) lsum += sagg[u];
+    const float total_mass = k2b_block_sum(lsum, sred);
+
+    /* Stage 1: the Phase-3 base top-`base_sel`, which also fixes wsh. Units
+     * overlapping the exact sink [0,sink_len) were excluded (K4 scores them
+     * exactly). */
+    int base_n = base_sel;
+    if (base_n > (int)n_elig64) base_n = (int)n_elig64;
+    if (base_n > ring_units) base_n = ring_units;
+    const size_t gidx = (size_t)kv * (size_t)max_sel;
+    float top_mass = 0.0f;
+    for (int r = 0; r < base_n; ++r) {
+        int32_t id = k2b_pick(sagg, sval, sid, n_units, sink_units);
+        if (tid == 0 && id >= 0) {
+            top_mass += sagg[id];
+            sagg[id] = -1e30f;
+            selected[gidx + r] = id;
         }
         __syncthreads();
-        /* warp 0 folds the 8 warp-bests; ties -> lower unit id */
-        if (w == 0) {
-            float v = (lane < 8) ? sval[lane] : -1e30f;
-            int64_t id = (lane < 8) ? sid[lane] : -1;
-            for (int off = 4; off > 0; off >>= 1) {
-                float v2 = __shfl_down_sync(0xffffffffu, v, off);
-                int64_t id2 = __shfl_down_sync(0xffffffffu, id, off);
-                if (v2 > v || (v2 == v && id >= 0 && id2 < id)) {
-                    v = v2;
-                    id = id2;
-                }
-            }
-            if (lane == 0) {
-                sval[8] = v;
-                sid[8] = id;
-                if (v <= -1e29f) {
-                    /* fewer than sel candidates remain: park a loser so
-                    * every thread breaks after the barrier */
-                } else {
-                    selected[(size_t)kv * sel + r] = (int32_t)id;
-                    sagg[id] = -1e30f;
-                }
-            }
-        }
-        __syncthreads();
-        if (sval[8] <= -1e29f) break;
     }
+    /* Stage 2: decide sel_active from wsh / the S2 next-step trigger, then
+     * select any extra burst ranks (device-side; 0 D2H). */
+    if (tid == 0) {
+        float wsh = 0.0f;
+        if (total_mass > 0.0f) {
+            wsh = 1.0f - top_mass / total_mass;
+            if (wsh < 0.0f) wsh = 0.0f;
+            if (wsh > 1.0f) wsh = 1.0f;
+        }
+        meta->last_wsh[kv] = wsh;
+        int se = base_sel;
+        if (meta->s2_burst_next > se) se = meta->s2_burst_next;
+        if (meta->s1_wsh_tau > 0.0f && wsh > meta->s1_wsh_tau && meta->burst_max > base_sel)
+            se = meta->burst_max;
+        if (se > ring_units) se = ring_units;
+        if (se > (int)n_elig64) se = (int)n_elig64;
+        if (se < base_n) se = base_n;
+        s_sel_eff = se;
+    }
+    __syncthreads();
+    int count = s_sel_eff;
+    for (int r = base_n; r < count; ++r) {
+        int32_t id = k2b_pick(sagg, sval, sid, n_units, sink_units);
+        if (tid == 0 && id >= 0) {
+            sagg[id] = -1e30f;
+            selected[gidx + r] = id;
+        }
+        __syncthreads();
+    }
+    /* Stage 3: proactive Boundary Halo - append the u +/- 1 neighbours of the
+     * top halo_peaks selected units, deduplicated, strictly inside the shadow
+     * window [sink_units, n_units). */
+    if (meta->halo_enable) {
+        for (int i = tid; i < K2B_HSET; i += blockDim.x) hset[i] = -1;
+        __syncthreads();
+        if (tid == 0) {
+            int hp = meta->halo_peaks > 0 ? meta->halo_peaks : 16;
+            int sel_cap = meta->burst_max > base_sel + 2 * hp ? meta->burst_max
+                                                              : base_sel + 2 * hp;
+            if (sel_cap > ring_units) sel_cap = ring_units;
+            for (int r = 0; r < count; ++r) k2b_hins(hset, selected[gidx + r]);
+            int peaks = hp < count ? hp : count;
+            for (int p = 0; p < peaks && count < sel_cap; ++p) {
+                int32_t pu = selected[gidx + p];
+                for (int d = -1; d <= 1; d += 2) {
+                    int64_t nb = (int64_t)pu + d;
+                    if (nb < sink_units || nb >= n_units) continue;
+                    int32_t nu = (int32_t)nb;
+                    if (k2b_hmember(hset, nu)) continue;
+                    k2b_hins(hset, nu);
+                    selected[gidx + count] = nu;
+                    if (++count >= sel_cap) break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    /* Stage 4: alias-free ring-slot assignment. 512 distinct selected units
+     * must always occupy 512 distinct slots, so probe on collision instead of
+     * the wrap-prone unit_id % ring_units. */
+    for (int i = tid; i < ring_units; i += blockDim.x) sown[i] = -1;
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t R = (uint32_t)ring_units;
+        for (int r = 0; r < count; ++r) {
+            int32_t u = selected[gidx + r];
+            uint32_t s = (uint32_t)u % R;
+            int guard = 0;
+            while (sown[s] != -1 && sown[s] != u && guard < ring_units) {
+                if (++s >= R) s = 0;
+                ++guard;
+            }
+            sown[s] = u;
+            ring_slots[gidx + r] = (int32_t)s;
+        }
+        meta->sel_active[kv] = count;
+    }
+    __syncthreads();
 }
-/* K3: ring gather. grid=(HK*SEL), block=128, 4096 B per unit, zero-copy.    */
+/* K3: ring gather. grid=(HK*ring_units), block=128. Fixed grid dim so the
+ * launch is CUDA-Graph-safe; ranks >= sel_active early-exit. The ring slot is
+ * the alias-free one K2b assigned for this (head, rank). */
 /* ------------------------------------------------------------------------- */
-__global__ void dkv_k_ring_gather(    const int32_t *selected,    const uint8_t *refine_lyr, int64_t tile_stride,    uint8_t *ring_lyr, uint32_t *tag, uint32_t *epoch, int32_t *clockp,    uint8_t **stage_ptr, uint8_t *stage_shadow,    int sel, int ring_units, uint32_t cur_epoch, const dkv_dev_meta * meta, unsigned flags){
+template<int KD>
+__global__ void dkv_k_ring_gather(
+    const int32_t *selected, const int32_t *ring_slots, const uint8_t *refine_lyr,
+    int64_t tile_stride, uint8_t *ring_lyr, uint32_t *tag, uint32_t *epoch,
+    int32_t *clockp, uint8_t **stage_ptr, uint8_t *stage_shadow, int max_sel,
+    int ring_units, uint32_t cur_epoch, const dkv_dev_meta * meta, unsigned flags)
+{
     const int64_t valid_len = meta->valid_len;
-    const int kv = blockIdx.x / sel, si = blockIdx.x % sel;
+    const int kv = blockIdx.x / max_sel, si = blockIdx.x % max_sel;
     const int tid = threadIdx.x;
-    const int64_t u = selected[(size_t)kv * sel + si];
-    /* an unfilled rank (n_units < sel, e.g. after rollback) is -1 */    if (u < 0) {
- stage_ptr[(size_t)blockIdx.x] = NULL;
- stage_shadow[(size_t)blockIdx.x] = 1;
- return;
- }
+    if (si >= meta->sel_active[kv]) {
+        stage_ptr[(size_t)blockIdx.x] = NULL;
+        stage_shadow[(size_t)blockIdx.x] = 1;
+        return;
+    }
+    const int64_t u = selected[(size_t)kv * max_sel + si];
+    /* an unfilled rank (n_units < sel, e.g. after rollback) is -1 */
+    if (u < 0) {
+        stage_ptr[(size_t)blockIdx.x] = NULL;
+        stage_shadow[(size_t)blockIdx.x] = 1;
+        return;
+    }
     const int64_t token0 = u * KU;
     if (token0 + KU > valid_len) {
         stage_ptr[(size_t)blockIdx.x] = NULL;
- stage_shadow[(size_t)blockIdx.x] = 1;
- return;
+        stage_shadow[(size_t)blockIdx.x] = 1;
+        return;
     }
     const int64_t tile = token0 / KG;
     const int lu = (int)(token0 % KG) / KU;
-    const size_t off = ((size_t)kv * (size_t)tile_stride + (size_t)tile) * REFINE_TILE_BYTES                       + (size_t)lu * REFINE_UNIT_BYTES;
-    /* one ring table per KV head: slot = kv * ring_units + (unit_id % ring_units).     * Cross-head collisions are impossible by construction; within a head only     * the ring wrap can alias, and the tag/epoch stamp below rejects it. */    const uint32_t uk = (uint32_t)(token0 / KU);
-    uint32_t h = (uint32_t)kv * (uint32_t)ring_units + uk % (uint32_t)ring_units;
+    const size_t off = ((size_t)kv * (size_t)tile_stride + (size_t)tile) * REFINE_TILE_BYTES
+                     + (size_t)lu * REFINE_UNIT_BYTES;
+    /* K2b guarantees one distinct slot per selected rank, so two of this
+     * head's selected units can never alias a slot in the same step. */
+    const uint32_t uk = (uint32_t)(token0 / KU);
+    int32_t hs = ring_slots[(size_t)kv * max_sel + si];
+    if (hs < 0 || hs >= ring_units) hs = (int32_t)(uk % (uint32_t)ring_units);
+    uint32_t h = (uint32_t)kv * (uint32_t)ring_units + (uint32_t)hs;
     uint8_t *slot = ring_lyr + (size_t)h * REFINE_UNIT_BYTES;
     if (!(tag[h] == uk && epoch[h] == cur_epoch)) {
-        for (int i = tid * 16;
- i < REFINE_UNIT_BYTES;
- i += blockDim.x * 16) {
+        for (int i = tid * 16; i < REFINE_UNIT_BYTES; i += blockDim.x * 16) {
             *(uint4 *)(slot + i) = *(const uint4 *)(refine_lyr + off + i);
         }
         __syncthreads();
         if (tid == 0) {
- tag[h] = uk;
- epoch[h] = cur_epoch;
- atomicAdd((unsigned int *)clockp, 1u);
- }
+            tag[h] = uk;
+            epoch[h] = cur_epoch;
+            atomicAdd((unsigned int *)clockp, 1u);
+        }
     }
     (void)flags;
-   /* DKV_LATE: shadow fallback is always graceful via stage_ptr */    stage_ptr[(size_t)blockIdx.x] = slot;
+    /* DKV_LATE: shadow fallback is always graceful via stage_ptr */
+    stage_ptr[(size_t)blockIdx.x] = slot;
     stage_shadow[(size_t)blockIdx.x] = 0;
 }
 /* ------------------------------------------------------------------------- */
@@ -1379,13 +1619,14 @@ __global__ void dkv_k_ring_gather(    const int32_t *selected,    const uint8_t 
 /* ------------------------------------------------------------------------- */
 #define K4_SPLITS 32
 #define K4_RANKS_PER_SPLIT  (128 / K4_SPLITS)
+template<int KD, bool CAP>
 __global__ void dkv_k_refined_split(
     const uint8_t *base_lyr, int64_t tile_stride, int n_kv,
-    uint8_t **stage_ptr, const int32_t *selected, int sel,
+    uint8_t **stage_ptr, const int32_t *selected, int max_sel,
     const float *qrot, const void *q, int q_dt,
     const void *sink_kv, const void *tail_kv, int kv_dt,
     const dkv_dev_meta * meta,
-    float scaling, float *ws){
+    float scaling, float *ws, int G, float logit_softcap){
     const int64_t sink_t     = meta->sink_len;
     const int64_t tail_start = meta->tail_start;
     const int64_t t_end      = meta->t_end;
@@ -1393,231 +1634,240 @@ __global__ void dkv_k_refined_split(
     const int s = blockIdx.x;
     const int tid = threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
-    const int c0 = lane * 8;
+    constexpr int RG = KD / 32;
+    constexpr int VSH3 = RG * 3;              /* V code bits per lane */
+    const int c0 = lane * RG;
     if (w < 4) {
-        /* Eq. 8 delta partial over this split's selected unit ranks: 8
-         * ranks per split, 16 splits cover the full top-sel of 128. */
-        float *slot = ws + ((size_t)(kv * 4 + w) * DKV_SPLIT_MAX + s) * DKV_WS_STRIDE;
-        float qr[8];
-        for (int k = 0; k < 8; ++k) qr[k] = qrot[(size_t)(kv * 4 + w) * KD + c0 + k];
-        float m_run = -1e30f, l_run = 0.0f, nd[8];
-        for (int k = 0; k < 8; ++k) nd[k] = 0.0f;
-        int si_end = (s + 1) * K4_RANKS_PER_SPLIT;
-        if (si_end > sel) si_end = sel;
-        for (int si = s * K4_RANKS_PER_SPLIT; si < si_end; ++si) {
-            int64_t u = selected[(size_t)kv * sel + si];
-            if (u < 0) continue;
-            int64_t token0 = u * KU;
-            if (token0 + KU > t_end) continue;
-            const uint8_t *unit = stage_ptr[(size_t)(kv * sel + si)];
-            if (!unit) continue;
-            /* shadowed rank: keep the K2 shadow weight */
-            int64_t tile = token0 / KG;
-            const uint8_t *kt = base_lyr + ((size_t)kv * (size_t)tile_stride + (size_t)tile) * BASE_TILE_BYTES;
-            const uint16_t *kmt = (const uint16_t *)(kt + K_CODES_BYTES);
-            const uint8_t *vt = kt + K_CODES_BYTES + K_META_BYTES;
-            const uint16_t *vmt = (const uint16_t *)(vt + V_CODES_BYTES);
-            float ksc[8], kzp[8], vch[8];
-            for (int k = 0; k < 8; ++k) {
-                int c = c0 + k;
-                ksc[k] = dkv_h2f(kmt[c]);
-                kzp[k] = dkv_h2f(kmt[KD + c]);
-                vch[k] = dkv_h2f(vmt[2 * KG + c]);
-            }
-            /* Hoist the unit's 16 K base codes per channel (48 contiguous
-             * bits at byte offset (token0 % KG)/KU * 6) out of the tt loop:
-             * two aligned 32-bit words per channel, zero K loads inside. */
-            const unsigned u_off = (unsigned)((token0 % KG) / KU) * 6u;
-            const unsigned ab = u_off & ~3u;
-            uint64_t kbits[8];
-            for (int k = 0; k < 8; ++k) {
-                const uint8_t *row = kt + (size_t)(c0 + k) * K_ROW_BYTES;
-                uint32_t w0 = *(const uint32_t *)(row + ab);
-                uint32_t w1 = *(const uint32_t *)(row + ab + 4);
-                kbits[k] = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> ((u_off & 3u) * 8u);
-            }
-            /* Hoist the rank's K refine nibbles: 8 bytes per channel, 8-byte
-             * aligned -> one 64-bit load per channel, zero refine byte
-             * loads inside the tt loop. */
-            uint64_t kref[8];
-            for (int k = 0; k < 8; ++k)
-                kref[k] = *(const uint64_t *)(unit + (size_t)(c0 + k) * 8);
-            int lt = (int)(token0 % KG);
-            for (int tt = 0; tt < KU; ++tt, ++lt) {
-                float kst = dkv_h2f(kmt[2 * KD + lt]);
-                float vsc = dkv_h2f(vmt[lt]);
-                float vzp = dkv_h2f(vmt[KG + lt]);
-                /* the lane's 8 V base codes: 24 consecutive bits, two words */
-                const uint8_t *vp = vt + (size_t)lt * V_ROW_BYTES;
-                const unsigned vab = ((unsigned)lane * 24u) >> 3 & ~3u;
-                const unsigned vsh = (unsigned)lane * 24u - (vab << 3);
-                const uint64_t vv = (uint64_t)*(const uint32_t *)(vp + vab)
-                                  | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
-                /* the lane's 8 V refine nibbles for this token: one word */
-                const uint32_t wv = *(const uint32_t *)(unit + REFINE_UNIT_BYTES / 2
-                                                       + (size_t)tt * 128 + (size_t)(c0 >> 1));
-                float ps = 0.0f, pr = 0.0f;
-                for (int k = 0; k < 8; ++k) {
-                    float q3 = (float)((kbits[k] >> (3 * tt)) & 7u);
-                    unsigned kr = (unsigned)(kref[k] >> ((tt >> 1) * 8 + ((tt & 1) << 2))) & 0xfu;
-                    float qf = (q3 - 0.5f + ((float)kr + 0.5f) / 16.0f);
-                    ps += qr[k] * ((q3 * ksc[k] + kzp[k]) * kst);
-                    pr += qr[k] * ((qf * ksc[k] + kzp[k]) * kst);
+        /* Eq. 8 delta partials: warps 0..3 own query heads w, w+4, ...; the
+         * 16 splits cover the full top-sel of 128 ranks. */
+        for (int hh = w; hh < G; hh += 4) {
+            float *slot = ws + ((size_t)(kv * G + hh) * DKV_SPLIT_MAX + s) * DKV_WS_STRIDE;
+            float qr[RG];
+            for (int k = 0; k < RG; ++k) qr[k] = qrot[(size_t)(kv * G + hh) * KD + c0 + k];
+            float m_run = -1e30f, l_run = 0.0f, nd[RG];
+            for (int k = 0; k < RG; ++k) nd[k] = 0.0f;
+            /* A8: contiguous per-split slice of [0, sel_active). At the
+             * Phase-3 sel_active == 128 this is exactly [s*4, (s+1)*4), so the
+             * floating-point summation order (and the golden hash) is kept. */
+            const int sa = meta->sel_active[kv];
+            const int rps = (sa + K4_SPLITS - 1) / K4_SPLITS;
+            int si_begin = s * rps;
+            int si_end = si_begin + rps;
+            if (si_begin > sa) si_begin = sa;
+            if (si_end > sa) si_end = sa;
+            for (int si = si_begin; si < si_end; ++si) {
+                int64_t u = selected[(size_t)kv * max_sel + si];
+                if (u < 0) continue;
+                int64_t token0 = u * KU;
+                if (token0 + KU > t_end) continue;
+                const uint8_t *unit = stage_ptr[(size_t)(kv * max_sel + si)];
+                if (!unit) continue;
+                /* shadowed rank: keep the K2 shadow weight */
+                int64_t tile = token0 / KG;
+                const uint8_t *kt = base_lyr + ((size_t)kv * (size_t)tile_stride + (size_t)tile) * BASE_TILE_BYTES;
+                const uint16_t *kmt = (const uint16_t *)(kt + K_CODES_BYTES);
+                const uint8_t *vt = kt + K_CODES_BYTES + K_META_BYTES;
+                const uint16_t *vmt = (const uint16_t *)(vt + V_CODES_BYTES);
+                float ksc[RG], kzp[RG], vch[RG];
+                for (int k = 0; k < RG; ++k) {
+                    int c = c0 + k;
+                    ksc[k] = dkv_h2f(kmt[c]);
+                    kzp[k] = dkv_h2f(kmt[KD + c]);
+                    vch[k] = dkv_h2f(vmt[2 * KG + c]);
                 }
-                float ls = warp_sum(ps) * scaling;
-                float lr = warp_sum(pr) * scaling;
-                float mc = ls > lr ? ls : lr;
-                if (mc > m_run) {
-                    float f = expf(m_run - mc);
-                    l_run *= f;
-                    for (int k = 0; k < 8; ++k) nd[k] *= f;
-                    m_run = mc;
+                /* Hoist the unit's 16 K base codes per channel (48 contiguous
+                 * bits at byte offset (token0 % KG)/KU * 6) out of the tt loop:
+                 * two aligned 32-bit words per channel, zero K loads inside. */
+                const unsigned u_off = (unsigned)((token0 % KG) / KU) * 6u;
+                const unsigned ab = u_off & ~3u;
+                uint64_t kbits[RG];
+                for (int k = 0; k < RG; ++k) {
+                    const uint8_t *row = kt + (size_t)(c0 + k) * K_ROW_BYTES;
+                    uint32_t w0 = *(const uint32_t *)(row + ab);
+                    uint32_t w1 = *(const uint32_t *)(row + ab + 4);
+                    kbits[k] = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> ((u_off & 3u) * 8u);
                 }
-                float es = expf(ls - m_run), er = expf(lr - m_run);
-                for (int k = 0; k < 8; ++k) {
-                    float q3v = (float)((vv >> (vsh + 3 * k)) & 7u);
-                    unsigned rv = (wv >> ((k >> 1) * 8 + ((k & 1) << 2))) & 0xfu;
-                    float vs = (q3v * vsc + vzp) * vch[k];
-                    float qfv = (q3v - 0.5f + ((float)rv + 0.5f) / 16.0f);
-                    float vr = (qfv * vsc + vzp) * vch[k];
-                    nd[k] += er * vr - es * vs;
+                /* Hoist the rank's K refine nibbles: 8 bytes per channel. */
+                uint64_t kref[RG];
+                for (int k = 0; k < RG; ++k)
+                    kref[k] = *(const uint64_t *)(unit + (size_t)(c0 + k) * 8);
+                int lt = (int)(token0 % KG);
+                for (int tt = 0; tt < KU; ++tt, ++lt) {
+                    float kst = dkv_h2f(kmt[2 * KD + lt]);
+                    float vsc = dkv_h2f(vmt[lt]);
+                    float vzp = dkv_h2f(vmt[KG + lt]);
+                    /* the lane's RG V base codes: RG*3 consecutive bits */
+                    const uint8_t *vp = vt + (size_t)lt * V_ROW_BYTES;
+                    const unsigned vab = ((unsigned)lane * (unsigned)VSH3) >> 3 & ~3u;
+                    const unsigned vsh = (unsigned)lane * (unsigned)VSH3 - (vab << 3);
+                    const uint64_t vv = (uint64_t)*(const uint32_t *)(vp + vab)
+                                      | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
+                    /* the lane's V refine nibbles for this token: RG nibbles */
+                    const uint8_t *vrb = unit + REFINE_UNIT_BYTES / 2
+                                       + (size_t)tt * (KD / 2) + (size_t)(c0 >> 1);
+                    uint32_t wv;
+                    if (RG >= 8) wv = *(const uint32_t *)vrb;
+                    else wv = *(const uint16_t *)vrb;
+                    float ps = 0.0f, pr = 0.0f;
+                    for (int k = 0; k < RG; ++k) {
+                        float q3 = (float)((kbits[k] >> (3 * tt)) & 7u);
+                        unsigned kr = (unsigned)(kref[k] >> ((tt >> 1) * 8 + ((tt & 1) << 2))) & 0xfu;
+                        float qf = (q3 - 0.5f + ((float)kr + 0.5f) / 16.0f);
+                        ps += qr[k] * ((q3 * ksc[k] + kzp[k]) * kst);
+                        pr += qr[k] * ((qf * ksc[k] + kzp[k]) * kst);
+                    }
+                    float ls = warp_sum(ps) * scaling;
+                    float lr = warp_sum(pr) * scaling;
+                    if constexpr (CAP) { ls = dkv_cap_raw(ls, logit_softcap); lr = dkv_cap_raw(lr, logit_softcap); }
+                    float mc = ls > lr ? ls : lr;
+                    if (mc > m_run) {
+                        float f = expf(m_run - mc);
+                        l_run *= f;
+                        for (int k = 0; k < RG; ++k) nd[k] *= f;
+                        m_run = mc;
+                    }
+                    float es = expf(ls - m_run), er = expf(lr - m_run);
+                    for (int k = 0; k < RG; ++k) {
+                        float q3v = (float)((vv >> (vsh + 3 * k)) & 7u);
+                        unsigned rv = (wv >> ((k >> 1) * 8 + ((k & 1) << 2))) & 0xfu;
+                        float vs = (q3v * vsc + vzp) * vch[k];
+                        float qfv = (q3v - 0.5f + ((float)rv + 0.5f) / 16.0f);
+                        float vr = (qfv * vsc + vzp) * vch[k];
+                        nd[k] += er * vr - es * vs;
+                    }
+                    l_run += er - es;
                 }
-                l_run += er - es;
             }
+            if (lane == 0) {
+                slot[0] = m_run;
+                slot[1] = l_run;
+            }
+            for (int k = 0; k < RG; ++k) slot[2 + c0 + k] = nd[k];
         }
-        if (lane == 0) {
-            slot[0] = m_run;
-            slot[1] = l_run;
-        }
-        for (int k = 0; k < 8; ++k) slot[2 + c0 + k] = nd[k];
     }
     else {
-        /* exact partials: warp 4+h of split s owns q head h's share. Split 0
-         * scores the whole exact sink [0,sink_t) into slot 16 (a few tokens,
-         * done once); every split s scores a contiguous 1/16th slice of the
-         * exact tail [tail_start,t_end) of q head h into slot 16+s (K4
-         * exact-tail split-K). A split with no exact tokens leaves its slot
-         * zeroed (m=0, l=0, num=0), which contributes exp(0-M)*0 = 0 in the
-         * merge. */
-        const int h = w - 4;
-        float *slot = ws + ((size_t)(kv * 4 + h) * DKV_SPLIT_MAX + K4_SPLITS + s) * DKV_WS_STRIDE;
-        /* exact tokens are scored in the RAW space: raw q . raw K (the
-         * FWHT-rotated qrot would dot a rotated q against unrotated K, which
-         * is not <q,K>/sqrt(D)), and their V accumulates RAW (the exact
-         * slots stay out of the merge's final FWHT, which only un-rotates
-         * the base/refine parts' rotated-V space). */
-        float qr[8];
-        for (int k = 0; k < 8; ++k)
-            qr[k] = load_dt(q, q_dt, (int64_t)(kv * 4 + h) * KD + c0 + k);
-        float m_run = -1e30f, l_run = 0.0f, N[8];
-        for (int k = 0; k < 8; ++k) N[k] = 0.0f;
-        for (int pass = 0; pass < 2; ++pass) {
-            int64_t a, b;
-            const void *kvp;
-            if (pass == 0) {
-                /* the exact sink: scored once, by split 0 only */
-                if (s != 0) continue;
-                a = 0; b = sink_t; kvp = sink_kv;
-            } else {
-                /* this split's contiguous 1/16th slice of the exact tail */
-                if (!tail_kv) continue;
-                const int64_t tl = t_end - tail_start;
-                const int64_t chunk = (tl + K4_SPLITS - 1) / K4_SPLITS;
-                a = tail_start + (int64_t)s * chunk;
-                b = (a + chunk < t_end) ? a + chunk : t_end;
-                if (a >= b) continue;
-                kvp = tail_kv;
+        /* exact partials: warp 4+h of split s owns q head h's share (heads
+         * h, h+4, ...). Split 0 scores the whole exact sink [0,sink_t) into
+         * slot 32; every split s scores a contiguous 1/16th slice of the
+         * exact tail [tail_start,t_end) into slot 32+s. A split with no exact
+         * tokens leaves its slot zeroed (contributes exp(0-M)*0 = 0). */
+        for (int hh = w - 4; hh < G; hh += 4) {
+            float *slot = ws + ((size_t)(kv * G + hh) * DKV_SPLIT_MAX + K4_SPLITS + s) * DKV_WS_STRIDE;
+            /* exact tokens are scored in the RAW space: raw q . raw K, and
+             * their V accumulates RAW (the merge adds them after the FWHT). */
+            float qr[RG];
+            for (int k = 0; k < RG; ++k)
+                qr[k] = load_dt(q, q_dt, (int64_t)(kv * G + hh) * KD + c0 + k);
+            float m_run = -1e30f, l_run = 0.0f, N[RG];
+            for (int k = 0; k < RG; ++k) N[k] = 0.0f;
+            for (int pass = 0; pass < 2; ++pass) {
+                int64_t a, b;
+                const void *kvp;
+                if (pass == 0) {
+                    /* the exact sink: scored once, by split 0 only */
+                    if (s != 0) continue;
+                    a = 0; b = sink_t; kvp = sink_kv;
+                } else {
+                    /* this split's contiguous 1/16th slice of the exact tail */
+                    if (!tail_kv) continue;
+                    const int64_t tl = t_end - tail_start;
+                    const int64_t chunk = (tl + K4_SPLITS - 1) / K4_SPLITS;
+                    a = tail_start + (int64_t)s * chunk;
+                    b = (a + chunk < t_end) ? a + chunk : t_end;
+                    if (a >= b) continue;
+                    kvp = tail_kv;
+                }
+                for (int64_t t = a; t < b; ++t) {
+                    int64_t lt = pass == 0 ? t : (t - tail_start);
+                    float part = 0.0f;
+                    for (int k = 0; k < RG; ++k) {
+                        int c = c0 + k;
+                        float kvv = load_dt(kvp, kv_dt, (lt * 2 + 0) * (int64_t)n_kv * KD + (int64_t)kv * KD + c);
+                        part += qr[k] * kvv;
+                    }
+                    float le = warp_sum(part) * scaling;
+                    if constexpr (CAP) le = dkv_cap_raw(le, logit_softcap);
+                    if (le > m_run) {
+                        float f = expf(m_run - le);
+                        l_run *= f;
+                        for (int k = 0; k < RG; ++k) N[k] *= f;
+                        m_run = le;
+                    }
+                    float we = expf(le - m_run);
+                    for (int k = 0; k < RG; ++k) {
+                        int c = c0 + k;
+                        float vvv = load_dt(kvp, kv_dt, (lt * 2 + 1) * (int64_t)n_kv * KD + (int64_t)kv * KD + c);
+                        N[k] += we * vvv;
+                    }
+                    l_run += we;
+                }
             }
-            for (int64_t t = a; t < b; ++t) {
-                int64_t lt = pass == 0 ? t : (t - tail_start);
-                float part = 0.0f;
-                for (int k = 0; k < 8; ++k) {
-                    int c = c0 + k;
-                    float kvv = load_dt(kvp, kv_dt, (lt * 2 + 0) * (int64_t)n_kv * KD + (int64_t)kv * KD + c);
-                    part += qr[k] * kvv;
-                }
-                float le = warp_sum(part) * scaling;
-                if (le > m_run) {
-                    float f = expf(m_run - le);
-                    l_run *= f;
-                    for (int k = 0; k < 8; ++k) N[k] *= f;
-                    m_run = le;
-                }
-                float we = expf(le - m_run);
-                for (int k = 0; k < 8; ++k) {
-                    int c = c0 + k;
-                    float vvv = load_dt(kvp, kv_dt, (lt * 2 + 1) * (int64_t)n_kv * KD + (int64_t)kv * KD + c);
-                    N[k] += we * vvv;
-                }
-                l_run += we;
+            if (lane == 0) {
+                slot[0] = m_run;
+                slot[1] = l_run;
             }
+            for (int k = 0; k < RG; ++k) slot[2 + c0 + k] = N[k];
         }
-        if (lane == 0) {
-            slot[0] = m_run;
-            slot[1] = l_run;
-        }
-        for (int k = 0; k < 8; ++k) slot[2 + c0 + k] = N[k];
     }
 }
+template<int KD>
 __global__ void dkv_k_refined_merge(
     const float *mstat, const float *num, const float *ws,
-    float scaling, float *out){
+    float scaling, float *out, int G){
     const int kv = blockIdx.x;
     const int tid = threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
-    const int c0 = lane * 8;
-    if (w >= 4) return;
-    const int qi = kv * 4 + w;
+    constexpr int RG = KD / 32;
+    constexpr int LS = dkv_ct_log2(RG);
+    constexpr int LT = dkv_ct_log2(KD);
+    const int c0 = lane * RG;
+    if (w >= G) return;                       /* one warp per query head */
+    const int qi = kv * G + w;
     const float ms = mstat[(size_t)qi * 2 + 0];
     const float Zs = mstat[(size_t)qi * 2 + 1];
     const float *row = ws + (size_t)qi * DKV_SPLIT_MAX * DKV_WS_STRIDE;
     float M = ms;
     for (int s = 0; s < 2 * K4_SPLITS; ++s) {
-        /* 0-15: unit-delta splits, 16-31: exact sink+tail split-K slices */
+        /* 0-31: unit-delta splits, 32-63: exact sink+tail split-K slices */
         float m = row[(size_t)s * DKV_WS_STRIDE];
         if (m > M) M = m;
     }
     float fac = expf(ms - M);
     float den = fac * Zs;
-    /* slots 0-15 live in the base's rotated-V space (the final FWHT below
-     * un-rotates them); the exact slots 16-31 (split 0's sink + each
-     * split's 1/16th tail slice) are RAW V and are added after the
-     * transform. */
-    float N[8], E[8];
-    for (int k = 0; k < 8; ++k) { N[k] = fac * num[(size_t)qi * KD + c0 + k]; E[k] = 0.0f; }
+    /* slot bands 0-31 live in the base's rotated-V space (the final FWHT
+     * below un-rotates them); the exact slots 32-63 are RAW V. */
+    float N[RG], E[RG];
+    for (int k = 0; k < RG; ++k) { N[k] = fac * num[(size_t)qi * KD + c0 + k]; E[k] = 0.0f; }
     for (int s = 0; s < 2 * K4_SPLITS; ++s) {
         const float *sl = row + (size_t)s * DKV_WS_STRIDE;
         float f = expf(sl[0] - M);
         den += f * sl[1];
         float *acc = s < K4_SPLITS ? N : E;
-        for (int k = 0; k < 8; ++k) acc[k] += f * sl[2 + c0 + k];
+        for (int k = 0; k < RG; ++k) acc[k] += f * sl[2 + c0 + k];
     }
     float rd = den != 0.0f ? 1.0f / den : 0.0f;
-    for (int k = 0; k < 8; ++k) N[k] *= rd;
-    /* O(D log D) in-register warp butterfly replaces the old O(D^2) hsign
-     * dot product: out = scaling * H * N, written straight to global.
-     * Stages h<8 pair k with k^h inside the lane's 8 registers (pairs are
-     * enumerated by !(k & h), NOT by strides of 2h); stages h>=8 exchange
-     * through __shfl_xor_sync with lane mask h/8. */
-    for (int st = 0; st < 3; ++st) {
+    for (int k = 0; k < RG; ++k) N[k] *= rd;
+    /* O(D log D) in-register warp butterfly: out = scaling * H * N. */
+    for (int st = 0; st < LS; ++st) {
         const int h = 1 << st;
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < RG; ++k) {
             if (k & h) continue;
             float a = N[k], b = N[k + h];
             N[k] = a + b;
             N[k + h] = a - b;
         }
     }
-    for (int st = 3; st < 8; ++st) {
-        const unsigned hm = 1u << (st - 3);
-        for (int k = 0; k < 8; ++k) {
+    for (int st = LS; st < LT; ++st) {
+        const unsigned hm = 1u << (st - LS);
+        for (int k = 0; k < RG; ++k) {
             float b = __shfl_xor_sync(0xffffffffu, N[k], hm);
             N[k] = (lane & hm) ? b - N[k] : N[k] + b;
         }
     }
     /* the base part needs the FWHT + scaling to come back to raw V; the
      * exact part is already raw V and only carries the softmax's 1/den. */
-    for (int k = 0; k < 8; ++k) out[(size_t)qi * KD + lane * 8 + k] = N[k] * scaling + E[k] * rd;
+    for (int k = 0; k < RG; ++k)
+        out[(size_t)qi * KD + lane * RG + k] = N[k] * scaling + E[k] * rd;
 }
 /* ------------------------------------------------------------------------- */
 /* Batched prefill.                                                          */
@@ -1635,11 +1885,16 @@ __global__ void dkv_k_refined_merge(
 /*    [tok][2][HK][D], K then V), [t_end, nkv) zeroed (the GEMMs' padding);  */
 /*    cells [sink_len, tail_start) stay with the base dequant.               */
 /* ------------------------------------------------------------------------- */
+template<int KD>
 __global__ void dkv_k_dequant_history_f16(
     const uint8_t *base_lyr, int64_t tile_stride, int64_t t_begin, int64_t t_count,
     uint16_t *k_out, uint16_t *v_out, int64_t nkv, int64_t cell_base){
     const int kv = blockIdx.y;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    constexpr int RG = KD / 32;
+    constexpr int LS = dkv_ct_log2(RG);
+    constexpr int LT = dkv_ct_log2(KD);
+    constexpr int VSH3 = RG * 3;
     const int64_t tile = t_begin / KG + blockIdx.x;
     const uint8_t *bt = base_lyr + ((size_t)kv * (size_t)tile_stride + (size_t)tile) * BASE_TILE_BYTES;
     const uint16_t *kmt = (const uint16_t *)(bt + K_CODES_BYTES);
@@ -1648,9 +1903,9 @@ __global__ void dkv_k_dequant_history_f16(
     __shared__ uint8_t svt[8][KU * V_ROW_BYTES];   /* the warp's unit: 16 V rows */
     __shared__ uint16_t svm[8][2][KU];             /* per-token V scale / zp */
     /* per-channel meta is constant across the tile's tokens */
-    float ka[8], kb[8], vs3[8];
-    for (int k = 0; k < 8; ++k) {
-        const int c = lane * 8 + k;
+    float ka[RG], kb[RG], vs3[RG];
+    for (int k = 0; k < RG; ++k) {
+        const int c = lane * RG + k;
         ka[k] = dkv_h2f(kmt[c]);
         kb[k] = dkv_h2f(kmt[KD + c]);
         vs3[k] = dkv_h2f(vmt[2 * KG + c]);
@@ -1669,9 +1924,9 @@ __global__ void dkv_k_dequant_history_f16(
     /* the unit's 16 K codes per channel: 48 contiguous bits, two aligned words */
     const unsigned u_off = (unsigned)w * 6u;
     const unsigned ab = u_off & ~3u;
-    uint64_t kbits[8];
-    for (int k = 0; k < 8; ++k) {
-        const uint8_t *row = bt + (size_t)(lane * 8 + k) * K_ROW_BYTES;
+    uint64_t kbits[RG];
+    for (int k = 0; k < RG; ++k) {
+        const uint8_t *row = bt + (size_t)(lane * RG + k) * K_ROW_BYTES;
         uint32_t w0 = *(const uint32_t *)(row + ab);
         uint32_t w1 = *(const uint32_t *)(row + ab + 4);
         kbits[k] = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> ((u_off & 3u) * 8u);
@@ -1682,22 +1937,22 @@ __global__ void dkv_k_dequant_history_f16(
         const float ksc = dkv_h2f(kmt[2 * KD + lt0 + tt]);
         const float v1 = dkv_h2f(svm[w][0][tt]);
         const float v2 = dkv_h2f(svm[w][1][tt]);
-        /* the lane's 8 V codes: 24 consecutive bits, two words */
+        /* the lane's RG V codes: RG*3 consecutive bits, two words */
         const uint8_t *vp = svt[w] + (size_t)tt * V_ROW_BYTES;
-        const unsigned vab = ((unsigned)lane * 24u) >> 3 & ~3u;
-        const unsigned vsh = (unsigned)lane * 24u - (vab << 3);
+        const unsigned vab = ((unsigned)lane * (unsigned)VSH3) >> 3 & ~3u;
+        const unsigned vsh = (unsigned)lane * (unsigned)VSH3 - (vab << 3);
         const uint64_t vcode = (uint64_t)*(const uint32_t *)(vp + vab)
                              | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
-        float kvv[8], vvv[8];
-        for (int k = 0; k < 8; ++k) {
+        float kvv[RG], vvv[RG];
+        for (int k = 0; k < RG; ++k) {
             kvv[k] = ((float)((kbits[k] >> (3 * tt)) & 7u) * ka[k] + kb[k]) * ksc;
             vvv[k] = ((float)((vcode >> (vsh + 3 * k)) & 7u) * v1 + v2) * vs3[k];
         }
-        /* inverse FWHT (H^T = H): stages 0..2 pair inside the lane's 8
-         * registers, 3..7 across lanes; the layout comes back lanes-first. */
-        for (int st = 0; st < 3; ++st) {
+        /* inverse FWHT (H^T = H): stages below RG pair inside a lane's
+         * registers, the rest exchange across lanes; lanes-first layout. */
+        for (int st = 0; st < LS; ++st) {
             const int h = 1 << st;
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < RG; ++k) {
                 if (k & h) continue;
                 float a = kvv[k], b = kvv[k + h];
                 kvv[k] = a + b; kvv[k + h] = a - b;
@@ -1705,9 +1960,9 @@ __global__ void dkv_k_dequant_history_f16(
                 vvv[k] = a + b; vvv[k + h] = a - b;
             }
         }
-        for (int st = 3; st < 8; ++st) {
-            const unsigned hm = 1u << (st - 3);
-            for (int k = 0; k < 8; ++k) {
+        for (int st = LS; st < LT; ++st) {
+            const unsigned hm = 1u << (st - LS);
+            for (int k = 0; k < RG; ++k) {
                 const float b = __shfl_xor_sync(0xffffffffu, kvv[k], hm);
                 kvv[k] = (lane & hm) ? b - kvv[k] : kvv[k] + b;
                 const float b2 = __shfl_xor_sync(0xffffffffu, vvv[k], hm);
@@ -1717,18 +1972,18 @@ __global__ void dkv_k_dequant_history_f16(
         const int64_t dcell = cell0 - cell_base + tt;
         uint16_t *kdst = k_out + ((size_t)kv * (size_t)nkv + (size_t)dcell) * KD;
         uint16_t *vdst = v_out + ((size_t)kv * (size_t)nkv + (size_t)dcell) * KD;
-        for (int k = 0; k < 8; ++k) {
-            kdst[lane * 8 + k] = dkv_f2h(kvv[k] * inv);
-            vdst[lane * 8 + k] = dkv_f2h(vvv[k] * inv);
+        for (int k = 0; k < RG; ++k) {
+            kdst[lane * RG + k] = dkv_f2h(kvv[k] * inv);
+            vdst[lane * RG + k] = dkv_f2h(vvv[k] * inv);
         }
     }
 }
-
 /* Exact-row copy for an arbitrary [cell_base, cell_base + cell_count) window
  * into a chunk-relative f16 buffer. Cells [0, sink_len) come from the sink,
  * [tail_start, t_end) from the exact tail; every other cell is left to the
  * base dequant. The destination cell is local (blockIdx.x), so the caller can
  * materialize a slice of the history into a capped buffer. */
+template<int KD>
 __global__ void dkv_k_exact_chunk_f16(
     const void *sink_kv, const void *tail_kv, dkv_dt kv_dt, int64_t sink_len,
     int64_t tail_start, int64_t t_end, int64_t nkv, int hk, int64_t cell_base,
@@ -1753,6 +2008,7 @@ __global__ void dkv_k_exact_chunk_f16(
     v_out[((size_t) kv * (size_t) nkv + (size_t) local) * KD + d] = dkv_f2h(vv);
 }
 
+template<int KD>
 __global__ void dkv_k_exact_f16(
     const float *sink_kv, const float *tail_kv, int64_t sink_len, int64_t tail_start,
     int64_t t_end, int64_t nkv, int hk, uint16_t *k_out, uint16_t *v_out){
@@ -1778,11 +2034,17 @@ __global__ void dkv_k_exact_f16(
  * KD/32 blocks; head planes are nkv*(KD/32) blocks apart. The Q8 writer in the
  * dequant kernel groups 4 lanes (8 values each) into one block; the exact
  * kernel uses a full warp (one value per lane) per block. */
+template<int KD>
 __global__ void dkv_k_dequant_history_q8(
     const uint8_t *base_lyr, int64_t tile_stride, int64_t t_begin, int64_t t_count,
     uint8_t *k_out, uint8_t *v_out, int64_t nkv){
     const int kv = blockIdx.y;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    constexpr int RG = KD / 32;
+    constexpr int LS = dkv_ct_log2(RG);
+    constexpr int LT = dkv_ct_log2(KD);
+    constexpr int VSH3 = RG * 3;
+    constexpr int LPB = 32 / RG;             /* lanes per 32-value q8 block */
     const int64_t tile = t_begin / KG + blockIdx.x;
     const uint8_t *bt = base_lyr + ((size_t)kv * (size_t)tile_stride + (size_t)tile) * BASE_TILE_BYTES;
     const uint16_t *kmt = (const uint16_t *)(bt + K_CODES_BYTES);
@@ -1790,9 +2052,9 @@ __global__ void dkv_k_dequant_history_q8(
     const uint16_t *vmt = (const uint16_t *)(vrows + V_CODES_BYTES);
     __shared__ uint8_t svt[8][KU * V_ROW_BYTES];
     __shared__ uint16_t svm[8][2][KU];
-    float ka[8], kb[8], vs3[8];
-    for (int k = 0; k < 8; ++k) {
-        const int c = lane * 8 + k;
+    float ka[RG], kb[RG], vs3[RG];
+    for (int k = 0; k < RG; ++k) {
+        const int c = lane * RG + k;
         ka[k] = dkv_h2f(kmt[c]);
         kb[k] = dkv_h2f(kmt[KD + c]);
         vs3[k] = dkv_h2f(vmt[2 * KG + c]);
@@ -1810,34 +2072,34 @@ __global__ void dkv_k_dequant_history_q8(
     }
     const unsigned u_off = (unsigned)w * 6u;
     const unsigned ab = u_off & ~3u;
-    uint64_t kbits[8];
-    for (int k = 0; k < 8; ++k) {
-        const uint8_t *row = bt + (size_t)(lane * 8 + k) * K_ROW_BYTES;
+    uint64_t kbits[RG];
+    for (int k = 0; k < RG; ++k) {
+        const uint8_t *row = bt + (size_t)(lane * RG + k) * K_ROW_BYTES;
         uint32_t w0 = *(const uint32_t *)(row + ab);
         uint32_t w1 = *(const uint32_t *)(row + ab + 4);
         kbits[k] = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> ((u_off & 3u) * 8u);
     }
     const float inv = 1.0f / sqrtf((float)KD);
     const int64_t cell0 = tile * KG + lt0;
-    const int bx = lane >> 2;   /* block within the cell */
-    const int br = lane & 3;    /* lane within the block */
+    const int bx = lane / LPB;   /* block within the cell (KD/32 blocks) */
+    const int br = lane % LPB;   /* lane within the block */
     for (int tt = 0; tt < KU; ++tt) {
         const float ksc = dkv_h2f(kmt[2 * KD + lt0 + tt]);
         const float v1 = dkv_h2f(svm[w][0][tt]);
         const float v2 = dkv_h2f(svm[w][1][tt]);
         const uint8_t *vp = svt[w] + (size_t)tt * V_ROW_BYTES;
-        const unsigned vab = ((unsigned)lane * 24u) >> 3 & ~3u;
-        const unsigned vsh = (unsigned)lane * 24u - (vab << 3);
+        const unsigned vab = ((unsigned)lane * (unsigned)VSH3) >> 3 & ~3u;
+        const unsigned vsh = (unsigned)lane * (unsigned)VSH3 - (vab << 3);
         const uint64_t vcode = (uint64_t)*(const uint32_t *)(vp + vab)
                              | ((uint64_t)*(const uint32_t *)(vp + vab + 4) << 32);
-        float kvv[8], vvv[8];
-        for (int k = 0; k < 8; ++k) {
+        float kvv[RG], vvv[RG];
+        for (int k = 0; k < RG; ++k) {
             kvv[k] = ((float)((kbits[k] >> (3 * tt)) & 7u) * ka[k] + kb[k]) * ksc;
             vvv[k] = ((float)((vcode >> (vsh + 3 * k)) & 7u) * v1 + v2) * vs3[k];
         }
-        for (int st = 0; st < 3; ++st) {
+        for (int st = 0; st < LS; ++st) {
             const int h = 1 << st;
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < RG; ++k) {
                 if (k & h) continue;
                 float a = kvv[k], b = kvv[k + h];
                 kvv[k] = a + b; kvv[k + h] = a - b;
@@ -1845,9 +2107,9 @@ __global__ void dkv_k_dequant_history_q8(
                 vvv[k] = a + b; vvv[k + h] = a - b;
             }
         }
-        for (int st = 3; st < 8; ++st) {
-            const unsigned hm = 1u << (st - 3);
-            for (int k = 0; k < 8; ++k) {
+        for (int st = LS; st < LT; ++st) {
+            const unsigned hm = 1u << (st - LS);
+            for (int k = 0; k < RG; ++k) {
                 const float b = __shfl_xor_sync(0xffffffffu, kvv[k], hm);
                 kvv[k] = (lane & hm) ? b - kvv[k] : kvv[k] + b;
                 const float b2 = __shfl_xor_sync(0xffffffffu, vvv[k], hm);
@@ -1858,27 +2120,27 @@ __global__ void dkv_k_dequant_history_q8(
         uint8_t *kb = k_out + blk * 34;
         uint8_t *vb = v_out + blk * 34;
         float ka_amax = 0.0f, va_amax = 0.0f;
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < RG; ++k) {
             ka_amax = fmaxf(ka_amax, fabsf(kvv[k] * inv));
             va_amax = fmaxf(va_amax, fabsf(vvv[k] * inv));
         }
-        ka_amax = fmaxf(ka_amax, __shfl_xor_sync(0xffffffffu, ka_amax, 1));
-        ka_amax = fmaxf(ka_amax, __shfl_xor_sync(0xffffffffu, ka_amax, 2));
-        va_amax = fmaxf(va_amax, __shfl_xor_sync(0xffffffffu, va_amax, 1));
-        va_amax = fmaxf(va_amax, __shfl_xor_sync(0xffffffffu, va_amax, 2));
+        for (int m = 1; m < LPB; m <<= 1) {
+            ka_amax = fmaxf(ka_amax, __shfl_xor_sync(0xffffffffu, ka_amax, m));
+            va_amax = fmaxf(va_amax, __shfl_xor_sync(0xffffffffu, va_amax, m));
+        }
         const float kd = ka_amax / 127.0f, kid = ka_amax > 0.0f ? 127.0f / ka_amax : 0.0f;
         const float vd = va_amax / 127.0f, vid = va_amax > 0.0f ? 127.0f / va_amax : 0.0f;
         if (br == 0) {
             *(uint16_t *)kb = dkv_f2h(kd);
             *(uint16_t *)vb = dkv_f2h(vd);
         }
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < RG; ++k) {
             int qk = (int)lrintf(kvv[k] * inv * kid);
             int qv = (int)lrintf(vvv[k] * inv * vid);
             qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
             qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
-            kb[2 + br * 8 + k] = (uint8_t)(int8_t)qk;
-            vb[2 + br * 8 + k] = (uint8_t)(int8_t)qv;
+            kb[2 + br * RG + k] = (uint8_t)(int8_t)qk;
+            vb[2 + br * RG + k] = (uint8_t)(int8_t)qv;
         }
     }
 }
@@ -1894,6 +2156,7 @@ static __device__ __forceinline__ void q8_warp_block(uint8_t *block, float x, in
     block[2 + lane] = (uint8_t)(int8_t)q;
 }
 
+template<int KD>
 __global__ void dkv_k_exact_q8(
     const void *sink_kv, const void *tail_kv, dkv_dt kv_dt, int64_t sink_len,
     int64_t tail_start, int64_t t_end, int64_t nkv, int hk,
@@ -1927,7 +2190,7 @@ static int64_t ceil_div(int64_t a, int64_t b) {
 /* cudaFuncSetAttribute on the merge kernel is process/device global, so a
  * later smaller core must not lower the opt-in set by a bigger one. Track the
  * high-water mark per device and only ever raise it. */
-static size_t g_merge_dyn_hw[16];
+static size_t g_merge_dyn_hw[2][16];
 const char *dkv_status_str(dkv_status st){
     switch (st) {
     case DKV_OK: return "ok";
@@ -1940,105 +2203,142 @@ const char *dkv_status_str(dkv_status st){
 }
 dkv_status dkv_init(const dkv_config *cfg, dkv_core **out){
     if (!cfg || !out) return DKV_EINVAL;
-    if (cfg->head_dim != KD || cfg->group != KG || cfg->unit != KU) return DKV_EINVAL;
-    if (cfg->n_layers <= 0 || cfg->n_kv != 4 || cfg->n_q != 16) return DKV_EINVAL;
+    if (cfg->head_dim != 128 && cfg->head_dim != 256) return DKV_EINVAL;
+    if (cfg->group != KG || cfg->unit != KU) return DKV_EINVAL;
+    if (cfg->n_layers <= 0 || cfg->n_kv <= 0 || cfg->n_kv > 8) return DKV_EINVAL;
+    if (cfg->n_q <= 0 || (cfg->n_q % cfg->n_kv) != 0) return DKV_EINVAL;
+    const int G = cfg->n_q / cfg->n_kv;
+    if (G < 1 || G > 8) return DKV_EINVAL;
     if (cfg->max_ctx <= 0 || cfg->ring_units <= 0 || cfg->pages_per_sel <= 0) return DKV_EINVAL;
+    if (cfg->pages_per_sel > K4_SPLITS * K4_RANKS_PER_SPLIT) return DKV_EINVAL;
+    /* A8: the KV-ECC burst ceiling is the ring capacity, tracked on-device
+     * with K2B_MAX_RING shared slots. */
+    if (cfg->ring_units > K2B_MAX_RING) return DKV_EINVAL;
+    if (cfg->pages_per_sel > cfg->ring_units) return DKV_EINVAL;
     dkv_core *c = (dkv_core *)calloc(1, sizeof *c);
     if (!c) return DKV_ENOMEM;
     c->cfg = *cfg;
     c->L = cfg->n_layers;
- c->HK = cfg->n_kv;
- c->HQ = cfg->n_q;
-    c->QG = cfg->n_q / cfg->n_kv;
- c->SEL = cfg->pages_per_sel;
+    c->HK = cfg->n_kv;
+    c->HQ = cfg->n_q;
+    c->QG = G;
+    c->G = G;
+    c->D = cfg->head_dim;
+    c->Gpass = (G + 3) / 4;
+    c->ws_stride = 2 + c->D;
+    c->btb = dkv_base_tile_bytes(c->D);
+    c->rtb = dkv_refine_tile_bytes(c->D);
+    c->rub = dkv_refine_unit_bytes(c->D);
+    c->logit_softcap = cfg->logit_softcap;
+    c->SEL = cfg->pages_per_sel;
     c->RING = cfg->ring_units;
- c->dev = cfg->device;
+    c->dev = cfg->device;
     c->max_tiles = ceil_div(cfg->max_ctx, KG);
     c->n_units_max = c->max_tiles * (KG / KU);
     c->epoch = 1;
- c->valid_len = 0;
-    size_t base = (size_t)c->L * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
-    size_t refine = (size_t)c->L * c->HK * (size_t)c->max_tiles * REFINE_TILE_BYTES;
+    c->valid_len = 0;
+    size_t base = (size_t)c->L * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+    size_t refine = (size_t)c->L * c->HK * (size_t)c->max_tiles * (size_t)c->rtb;
     if (cudaSetDevice(cfg->device) != cudaSuccess) {
- free(c);
- return DKV_ECUDA;
- }
+        free(c);
+        return DKV_ECUDA;
+    }
     if (cudaStreamCreate(&c->stream) != cudaSuccess) {
- free(c);
- return DKV_ECUDA;
- }
+        free(c);
+        return DKV_ECUDA;
+    }
     c->owns_stream = 1;
     dkv_status st = DKV_OK;
     if (cudaMalloc((void **)&c->base, base) != cudaSuccess) st = DKV_ENOMEM;
-    /* one ring table per KV head: HK * RING slots per layer. */    if (st == DKV_OK && cudaMalloc((void **)&c->ring, (size_t)c->L * c->HK * c->RING * REFINE_UNIT_BYTES) != cudaSuccess) st = DKV_ENOMEM;
+    /* one ring table per KV head: HK * RING slots per layer. */
+    if (st == DKV_OK && cudaMalloc((void **)&c->ring, (size_t)c->L * c->HK * c->RING * c->rub) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->ring_tag, (size_t)c->L * c->HK * c->RING * 4) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->ring_epoch, (size_t)c->L * c->HK * c->RING * 4) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->ring_clock, (size_t)c->L * 4) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->stage_ptr, (size_t)c->L * c->HK * c->SEL * sizeof(void *)) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->stage_shadow, (size_t)c->L * c->HK * c->SEL) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->mstat, (size_t)c->L * c->HK * c->HQ * 2 * 4) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->num, (size_t)c->L * c->HK * c->HQ * KD * 4) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->qrot, (size_t)c->L * c->HK * c->HQ * KD * 4) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->umass, (size_t)c->L * c->HK * 4 * c->n_units_max * 4) != cudaSuccess) st = DKV_ENOMEM;
-    /* K2 split-K scratch: per (KV head, query head, split) (m, l, num) plus a     * umass-shaped per-unit max buffer for the merge pass. */    if (st == DKV_OK && cudaMalloc((void **)&c->split_ws, (size_t)c->HK * 4 * DKV_SPLIT_MAX * DKV_WS_STRIDE * 4) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->umax, (size_t)c->L * c->HK * 4 * c->n_units_max * 4) != cudaSuccess) st = DKV_ENOMEM;
-    if (st == DKV_OK && cudaMalloc((void **)&c->selected, (size_t)c->L * c->HK * c->SEL * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->stage_ptr, (size_t)c->L * c->HK * c->RING * sizeof(void *)) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->stage_shadow, (size_t)c->L * c->HK * c->RING) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->mstat, (size_t)c->L * c->HQ * 2 * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->num, (size_t)c->L * c->HQ * c->D * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->qrot, (size_t)c->L * c->HQ * c->D * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->umass, (size_t)c->L * c->HQ * c->n_units_max * 4) != cudaSuccess) st = DKV_ENOMEM;
+    /* K2 split-K scratch: per (query head, split) (m, l, num). Stream-ordered
+     * decode reuses this workspace across layers, so it is sized per head
+     * only (not per layer), exactly like the Phase-3 HK*4 heads. */
+    if (st == DKV_OK && cudaMalloc((void **)&c->split_ws, (size_t)c->HQ * DKV_SPLIT_MAX * c->ws_stride * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->umax, (size_t)c->L * c->HQ * c->n_units_max * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->sagg_dev, (size_t)c->L * c->HK * c->n_units_max * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->selected, (size_t)c->L * c->HK * c->RING * 4) != cudaSuccess) st = DKV_ENOMEM;
+    if (st == DKV_OK && cudaMalloc((void **)&c->ring_slots, (size_t)c->L * c->HK * c->RING * 4) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->tile_epoch, (size_t)c->L * c->HK * c->max_tiles * 4) != cudaSuccess) st = DKV_ENOMEM;
-    /* K1 batched-prefill scratch: 2 kinds * DKV_K1_PAIRS slices of KD*KG float. */
+    /* K1 batched-prefill scratch: 2 kinds * DKV_K1_PAIRS slices of D*KG float. */
     if (st == DKV_OK && cudaMalloc((void **)&c->k1_scratch,
-            (size_t)2 * DKV_K1_PAIRS * KD * KG * sizeof(float)) != cudaSuccess) st = DKV_ENOMEM;
+            (size_t)2 * DKV_K1_PAIRS * c->D * KG * sizeof(float)) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMalloc((void **)&c->dev_meta, sizeof(dkv_dev_meta)) != cudaSuccess) st = DKV_ENOMEM;
     if (st == DKV_OK && cudaMemset(c->dev_meta, 0, sizeof(dkv_dev_meta)) != cudaSuccess) st = DKV_ECUDA;
+    if (st == DKV_OK) {
+        /* A8: default ECC = all zeros (Phase 3 path). The static geometry
+         * fields live in the same device meta as the per-step scalars. */
+        memset(&c->meta_host, 0, sizeof c->meta_host);
+        memset(&c->ecc, 0, sizeof c->ecc);
+        c->meta_host.base_sel = c->SEL;
+        c->meta_host.ring_units = c->RING;
+        c->meta_host.max_sel = c->RING;
+        if (cudaMemcpy(c->dev_meta, &c->meta_host, sizeof c->meta_host,
+                       cudaMemcpyHostToDevice) != cudaSuccess) st = DKV_ECUDA;
+    }
     if (st == DKV_OK) {
         size_t bytes = cfg->pinned_refine_bytes ? cfg->pinned_refine_bytes : refine;
         if (cudaHostAlloc((void **)&c->refine_host, bytes, cudaHostAllocMapped) != cudaSuccess) st = DKV_ENOMEM;
         else if (cudaHostGetDevicePointer((void **)&c->refine_dev, c->refine_host, 0) != cudaSuccess) st = DKV_ENOMEM;
     }
     if (st != DKV_OK) {
- dkv_free(c);
- return st;
- }
+        dkv_free(c);
+        return st;
+    }
     /* Opt in to every dynamic shared-memory size the decode/prefill path can
-     * ever ask for, ONCE, here. Doing it per call (the old code) makes the
-     * very first dkv_decode_step / dkv_prefill_encode_tile fail inside a
-     * CUDA Graph capture, because cudaFuncSetAttribute is a host call.
-     * dkv_decode_step now issues only async memsets + kernel launches so a
-     * caller can capture it directly. */
+     * ever ask for, ONCE, here, so dkv_decode_step stays a pure async launch
+     * sequence and is safe to capture in a CUDA Graph. */
     {
-        size_t k1_shared = (size_t)KD * sizeof(float) +
+        size_t k1_shared = (size_t)c->D * sizeof(float) +
                            4 * (size_t)KG * sizeof(float) +
-                           (size_t)KD * KG + (size_t)KD +
-                           (size_t)(KD / 32) * KD * sizeof(float) +
-                           (size_t)(KD / 32) * sizeof(float);
-        if (cudaFuncSetAttribute((const void *)&dkv_k_encode_tile,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int)k1_shared) != cudaSuccess) {
-  dkv_free(c);
-  return DKV_ECUDA;
-  }
-        size_t sel_dyn = (size_t)c->n_units_max * sizeof(float);
+                           (size_t)c->D * KG + (size_t)c->D +
+                           (size_t)(c->D / 32) * c->D * sizeof(float) +
+                           (size_t)(c->D / 32) * sizeof(float);
+        cudaError_t e1 = (c->D == 128)
+            ? cudaFuncSetAttribute((const void *)&dkv_k_encode_tile<128>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, (int)k1_shared)
+            : cudaFuncSetAttribute((const void *)&dkv_k_encode_tile<256>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, (int)k1_shared);
+        if (e1 != cudaSuccess) { dkv_free(c); return DKV_ECUDA; }
+        /* A6: the smem sagg[] path only ever needs 64 KB (16,384 units). A
+         * larger core still allocates that fixed window (so it can use the
+         * fast path up to 262K) and falls back to sagg_dev above it. */
+        size_t units_cap = c->n_units_max;
+        if (units_cap > 16384) units_cap = 16384;
+        size_t sel_dyn = units_cap * sizeof(float);
         const int hwdev = (c->dev >= 0 && c->dev < 16) ? c->dev : 0;
-        if (sel_dyn > g_merge_dyn_hw[hwdev]) {
-            if (cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     (int)sel_dyn) != cudaSuccess) {
-  dkv_free(c);
-  return DKV_ECUDA;
-  }
-            g_merge_dyn_hw[hwdev] = sel_dyn;
+        const int didx = (c->D == 128) ? 0 : 1;
+        if (sel_dyn > g_merge_dyn_hw[didx][hwdev]) {
+            cudaError_t e2 = (c->D == 128)
+                ? cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select<128>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sel_dyn)
+                : cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select<256>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sel_dyn);
+            if (e2 != cudaSuccess) { dkv_free(c); return DKV_ECUDA; }
+            g_merge_dyn_hw[didx][hwdev] = sel_dyn;
         }
     }
     cudaMemsetAsync(c->ring_tag, 0xff, (size_t)c->L * c->HK * c->RING * 4, c->stream);
     cudaMemsetAsync(c->ring_epoch, 0, (size_t)c->L * c->HK * c->RING * 4, c->stream);
     cudaMemsetAsync(c->ring_clock, 0, (size_t)c->L * 4, c->stream);
-    cudaMemsetAsync(c->selected, 0xff, (size_t)c->L * c->HK * c->SEL * 4, c->stream);
+    cudaMemsetAsync(c->selected, 0xff, (size_t)c->L * c->HK * c->RING * 4, c->stream);
     cudaMemsetAsync(c->tile_epoch, 0, (size_t)c->L * c->HK * c->max_tiles * 4, c->stream);
-    cudaMemsetAsync(c->umass, 0, (size_t)c->L * c->HK * 4 * c->n_units_max * 4, c->stream);
-    cudaMemsetAsync(c->stage_shadow, 0, (size_t)c->L * c->HK * c->SEL, c->stream);
+    cudaMemsetAsync(c->umass, 0, (size_t)c->L * c->HQ * c->n_units_max * 4, c->stream);
+    cudaMemsetAsync(c->stage_shadow, 0, (size_t)c->L * c->HK * c->RING, c->stream);
     if (cudaStreamSynchronize(c->stream) != cudaSuccess) {
- dkv_free(c);
- return DKV_ECUDA;
- }
+        dkv_free(c);
+        return DKV_ECUDA;
+    }
     *out = c;
     return DKV_OK;
 }
@@ -2046,20 +2346,22 @@ void dkv_free(dkv_core *c){
     if (!c) return;
     if (c->owns_stream && c->stream) cudaStreamDestroy(c->stream);
     cudaFree(c->base);
- cudaFree(c->ring);
- cudaFree(c->ring_tag);
+    cudaFree(c->ring);
+    cudaFree(c->ring_tag);
     cudaFree(c->ring_epoch);
- cudaFree(c->ring_clock);
+    cudaFree(c->ring_clock);
     cudaFree(c->stage_ptr);
- cudaFree(c->stage_shadow);
+    cudaFree(c->stage_shadow);
     cudaFree(c->mstat);
- cudaFree(c->num);
- cudaFree(c->qrot);
- cudaFree(c->umass);
+    cudaFree(c->num);
+    cudaFree(c->qrot);
+    cudaFree(c->umass);
     cudaFree(c->umax);
- cudaFree(c->split_ws);
+    cudaFree(c->split_ws);
+    cudaFree(c->sagg_dev);
     cudaFree(c->selected);
- cudaFree(c->tile_epoch);
+    cudaFree(c->ring_slots);
+    cudaFree(c->tile_epoch);
     cudaFree(c->k1_scratch);
     cudaFree(c->dev_meta);
     if (c->refine_host) cudaFreeHost(c->refine_host);
@@ -2076,6 +2378,20 @@ void dkv_set_stream(dkv_core *c, void *cuda_stream){
     c->stream = (cudaStream_t)cuda_stream;
    /* NULL = legacy default stream */    c->owns_stream = 0;
 }
+/* Republish the whole device meta from the host shadow. The A8 ECC config and
+ * geometry stay put; only the per-step scalars change. sel_active/last_wsh are
+ * device outputs and are overwritten by K2b before K3/K4 read them. */
+static void dkv_publish_meta(dkv_core *c, int64_t t_end, int64_t tail_start,
+                             int32_t sink_len, int64_t valid_len)
+{
+    c->meta_host.t_end = t_end;
+    c->meta_host.tail_start = tail_start;
+    c->meta_host.valid_len = valid_len;
+    c->meta_host.sink_len = sink_len;
+    c->meta_host.s2_burst_next = c->ecc.s2_burst_next;
+    cudaMemcpyAsync(c->dev_meta, &c->meta_host, sizeof(c->meta_host),
+                    cudaMemcpyHostToDevice, c->stream);
+}
 void dkv_set_dev_meta(dkv_core *c, int64_t t_end, int64_t tail_start,
                       int32_t sink_len, int64_t valid_len){
     if (!c || !c->dev_meta) return;
@@ -2084,18 +2400,62 @@ void dkv_set_dev_meta(dkv_core *c, int64_t t_end, int64_t tail_start,
     if (cap != cudaStreamCaptureStatusNone) {
         return; /* the values were published before capture began */
     }
-    dkv_dev_meta m = { t_end, tail_start, valid_len, sink_len, 0 };
-    cudaMemcpyAsync(c->dev_meta, &m, sizeof(m), cudaMemcpyHostToDevice, c->stream);
+    dkv_publish_meta(c, t_end, tail_start, sink_len, valid_len);
 }
-static size_t k1_shared_bytes(void)
+
+dkv_status dkv_set_ecc_config(dkv_core *ctx, const dkv_ecc_config *ecc)
 {
-    /* sw[KD] f32, tok0/tok1/rtk/rr1[KG] f32, rc[KD*KG] u8, srow[KD] u8,
-     * fbuf[(KD/32)*KD] f32, fres[KD/32] f32 = 44320 B (< 48 KB). */
-    return (size_t)KD * sizeof(float) +
+    if (!ctx || !ctx->dev_meta) return DKV_EINVAL;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(ctx->stream, &cap);
+    if (cap != cudaStreamCaptureStatusNone) return DKV_ESTATE;
+    dkv_ecc_config e;
+    if (ecc) e = *ecc; else memset(&e, 0, sizeof e);
+    if (e.s1_wsh_tau < 0.0f) return DKV_EINVAL;
+    if (e.burst_max < 0 || e.burst_max > ctx->RING) return DKV_EINVAL;
+    if (e.halo_enable < 0 || e.halo_peaks < 0) return DKV_EINVAL;
+    if (e.s2_burst_next < 0 || e.s2_burst_next > ctx->RING) return DKV_EINVAL;
+    ctx->ecc = e;
+    ctx->meta_host.s1_wsh_tau = e.s1_wsh_tau;
+    ctx->meta_host.burst_max = e.burst_max;
+    ctx->meta_host.halo_enable = e.halo_enable ? 1 : 0;
+    ctx->meta_host.halo_peaks = e.halo_peaks;
+    ctx->meta_host.s2_burst_next = e.s2_burst_next;
+    ctx->meta_host.base_sel = ctx->SEL;
+    ctx->meta_host.ring_units = ctx->RING;
+    ctx->meta_host.max_sel = ctx->RING;
+    /* The ECC config is static across steps, so staging it once here is enough;
+     * the per-step publish below only refreshes the scalars. */
+    if (cudaMemcpyAsync(ctx->dev_meta, &ctx->meta_host, sizeof(ctx->meta_host),
+                        cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+        return DKV_ECUDA;
+    if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) return DKV_ECUDA;
+    return DKV_OK;
+}
+
+dkv_status dkv_get_last_wsh(dkv_core *ctx, int layer,
+                            float *out_wsh_per_kv, int *out_sel_active_per_kv)
+{
+    if (!ctx || !ctx->dev_meta) return DKV_EINVAL;
+    if (layer < 0 || layer >= ctx->L) return DKV_EINVAL;
+    dkv_dev_meta m;
+    if (cudaMemcpy(&m, ctx->dev_meta, sizeof m, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return DKV_ECUDA;
+    for (int kv = 0; kv < ctx->HK && kv < DKV_MAX_KV_HEADS; ++kv) {
+        if (out_wsh_per_kv) out_wsh_per_kv[kv] = m.last_wsh[kv];
+        if (out_sel_active_per_kv) out_sel_active_per_kv[kv] = m.sel_active[kv];
+    }
+    return DKV_OK;
+}
+static size_t k1_shared_bytes(int D)
+{
+    /* sw[D] f32, tok0/tok1/rtk/rr1[KG] f32, rc[D*KG] u8, srow[D] u8,
+     * fbuf[(D/32)*D] f32, fres[D/32] f32. */
+    return (size_t)D * sizeof(float) +
            4 * (size_t)KG * sizeof(float) +
-           (size_t)KD * KG + (size_t)KD +
-           (size_t)(KD / 32) * KD * sizeof(float) +
-           (size_t)(KD / 32) * sizeof(float);
+           (size_t)D * KG + (size_t)D +
+           (size_t)(D / 32) * D * sizeof(float) +
+           (size_t)(D / 32) * sizeof(float);
 }
 
 dkv_status dkv_prefill_encode_tile(dkv_core *c, int layer, int kv, int64_t tile,
@@ -2104,13 +2464,16 @@ dkv_status dkv_prefill_encode_tile(dkv_core *c, int layer, int kv, int64_t tile,
     if (layer < 0 || layer >= c->L || kv < 0 || kv >= c->HK) return DKV_EINVAL;
     if (tile < 0 || tile >= c->max_tiles) return DKV_EINVAL;
     /* One (tile, kv) pair: hk_batch == 1 keeps the caller's per-head
-     * [KG][KD] buffers meaningful; scratch slice = kind*1 + 0. */
-    size_t shared = k1_shared_bytes();
-    dkv_k_encode_tile<<<dim3(2, 1), KD, shared, c->stream>>>(
-        k, v, (int)dt,
-        c->base + (size_t)layer * c->HK * c->max_tiles * BASE_TILE_BYTES,
-        c->refine_dev + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES,
-        c->max_tiles, (int)tile, kv, 1, c->k1_scratch);
+     * [KG][D] buffers meaningful; scratch slice = kind*1 + 0. */
+    size_t shared = k1_shared_bytes(c->D);
+    uint8_t *bl = c->base + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+    uint8_t *rl = c->refine_dev + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->rtb;
+    if (c->D == 128)
+        dkv_k_encode_tile<128><<<dim3(2, 1), 128, shared, c->stream>>>(
+            k, v, (int)dt, bl, rl, c->max_tiles, (int)tile, kv, 1, c->k1_scratch);
+    else
+        dkv_k_encode_tile<256><<<dim3(2, 1), 256, shared, c->stream>>>(
+            k, v, (int)dt, bl, rl, c->max_tiles, (int)tile, kv, 1, c->k1_scratch);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     int64_t end = (tile + 1) * KG;
     if (end > c->valid_len) c->valid_len = end;
@@ -2128,26 +2491,58 @@ dkv_status dkv_prefill_encode_batch(dkv_core *c, int layer, int64_t tile_start,
     int chunk_tiles = DKV_K1_PAIRS / hk;      /* pairs = tiles * HK */
     if (chunk_tiles < 1) chunk_tiles = 1;
     const size_t esz = (dt == DKV_F32) ? sizeof(float) : sizeof(uint16_t);
-    const size_t per_tile = (size_t)KG * hk * KD * esz;   /* tokens*HK*D */
+    const size_t per_tile = (size_t)KG * hk * c->D * esz;   /* tokens*HK*D */
     uint8_t *base_lyr = c->base
-        + (size_t)layer * c->HK * c->max_tiles * BASE_TILE_BYTES;
+        + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
     uint8_t *ref_lyr = c->refine_dev
-        + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES;
-    const size_t shared = k1_shared_bytes();
+        + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->rtb;
+    const size_t shared = k1_shared_bytes(c->D);
     for (int done = 0; done < n_tiles; done += chunk_tiles) {
         int nt = n_tiles - done;
         if (nt > chunk_tiles) nt = chunk_tiles;
         const void *kb = (const char *)k_batch + (size_t)done * per_tile;
         const void *vb = (const char *)v_batch + (size_t)done * per_tile;
-        dkv_k_encode_tile<<<dim3(2, nt * hk), KD, shared, c->stream>>>(
-            kb, vb, (int)dt, base_lyr, ref_lyr, c->max_tiles,
-            (int)(tile_start + done), 0, hk, c->k1_scratch);
+        if (c->D == 128)
+            dkv_k_encode_tile<128><<<dim3(2, nt * hk), 128, shared, c->stream>>>(
+                kb, vb, (int)dt, base_lyr, ref_lyr, c->max_tiles,
+                (int)(tile_start + done), 0, hk, c->k1_scratch);
+        else
+            dkv_k_encode_tile<256><<<dim3(2, nt * hk), 256, shared, c->stream>>>(
+                kb, vb, (int)dt, base_lyr, ref_lyr, c->max_tiles,
+                (int)(tile_start + done), 0, hk, c->k1_scratch);
         if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     }
     int64_t end = (tile_start + n_tiles) * KG;
     if (end > c->valid_len) c->valid_len = end;
     return DKV_OK;
 }
+/* Softcap is a compile-time template bool so the default cap=0 path carries
+ * no tanh and no per-score predicate: Phase-3 throughput is unchanged. */
+template<int KD, bool CAP>
+static void dkv_launch_k2a(dkv_core *c, const dkv_step *s, int layer,
+                           int head_base, const uint8_t *base_lyr, float scaling)
+{
+    dkv_k_score_split<KD, CAP><<<dim3(DKV_SPLIT_MAX, c->HK), 256, 0, c->stream>>>(
+        base_lyr, c->dev_meta, c->max_tiles, s->q, (int)s->q_dt, scaling,
+        c->n_units_max,
+        c->qrot + (size_t)layer * c->HQ * c->D,
+        c->umass + (size_t)layer * c->HQ * c->n_units_max,
+        c->umax + (size_t)layer * c->HQ * c->n_units_max,
+        c->split_ws, c->G, head_base, c->logit_softcap);
+}
+template<int KD, bool CAP>
+static void dkv_launch_k4a(dkv_core *c, const dkv_step *s, int layer,
+                           const uint8_t *base_lyr, float scaling)
+{
+    dkv_k_refined_split<KD, CAP><<<dim3(K4_SPLITS, c->HK), 256, 0, c->stream>>>(
+        base_lyr, c->max_tiles, c->HK,
+        c->stage_ptr + (size_t)layer * c->HK * c->RING,
+        c->selected + (size_t)layer * c->HK * c->RING, c->RING,
+        c->qrot + (size_t)layer * c->HQ * c->D, s->q, (int)s->q_dt,
+        s->sink_kv, s->tail_kv, (int)s->kv_dt,
+        c->dev_meta, scaling, c->split_ws, c->G, c->logit_softcap);
+}
+
 dkv_status dkv_decode_step_impl(dkv_core *c, const dkv_step *s, cudaEvent_t ev[4]){
     if (!c || !s || !s->q || !s->out) return DKV_EINVAL;
     const int layer = s->layer;
@@ -2159,48 +2554,139 @@ dkv_status dkv_decode_step_impl(dkv_core *c, const dkv_step *s, cudaEvent_t ev[4
      * exact tail region. */
     int64_t tail_start = s->tail_kv ? s->tail_start : t_end;
     if (tail_start > t_end) tail_start = t_end;
-    /* exact sink covers [0, sink_len) when requested; clamp so the regions     * partition [0, t_end): sink [0,sink_t), shadow [sink_t,tail_start),     * tail [tail_start,t_end). */    int64_t sink_t = s->sink_len > 0 ? s->sink_len : 0;
+    /* exact sink covers [0, sink_len) when requested; clamp so the regions
+     * partition [0, t_end): sink [0,sink_t), shadow [sink_t,tail_start),
+     * tail [tail_start,t_end). */
+    int64_t sink_t = s->sink_len > 0 ? s->sink_len : 0;
     if (sink_t > tail_start) sink_t = tail_start;
-    const uint8_t *base_lyr = c->base + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
-    float scaling = 1.0f / sqrtf((float)KD);
-    size_t dyn = (size_t)c->n_units_max * sizeof(float);
-    /* publish the per-step scalars on the stream (not captured). The decode
+    const uint8_t *base_lyr = c->base + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+    float scaling = 1.0f / sqrtf((float)c->D);
+    const float cap = c->logit_softcap;
+    /* A6: the smem sagg[] window is fixed at min(n_units_max,16384) floats;
+     * above 262K the kernel switches to sagg_dev inside the same launch. */
+    size_t units_cap = c->n_units_max;
+    if (units_cap > 16384) units_cap = 16384;
+    size_t dyn = units_cap * sizeof(float);
+    const int force_global = (s->flags & DKV_FORCE_GLOBAL_SAGG) ? 1 : 0;
+/* publish the per-step scalars on the stream (not captured). The decode
      * kernels read them from c->dev_meta, so a captured graph replays with the
      * fresh t_end/tail_start. While capturing, the caller (adapter set_input)
      * already enqueued the H2D before the capture started. */
     {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing(c->stream, &cap);
-        if (cap == cudaStreamCaptureStatusNone) {
-            dkv_dev_meta m = { t_end, tail_start, c->valid_len, (int32_t) sink_t, 0 };
-            cudaMemcpyAsync(c->dev_meta, &m, sizeof(m), cudaMemcpyHostToDevice, c->stream);
+        cudaStreamCaptureStatus capst = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(c->stream, &capst);
+        if (capst == cudaStreamCaptureStatusNone) {
+            dkv_publish_meta(c, t_end, tail_start, (int32_t)sink_t, c->valid_len);
         }
     }
-    /* merge_select's dynamic-smem opt-in was raised to n_units_max in
-     * dkv_init, so this path is a pure async launch sequence: no host sync,
-     * no cudaFuncSetAttribute, and safe to capture in a CUDA Graph. */
-    /* unfilled ranks must be a sentinel, not stale ids from an earlier (longer)     * decode: after rollback n_units can be < sel. */    cudaMemsetAsync(c->selected + (size_t)layer * c->HK * c->SEL, 0xff,                    (size_t)c->HK * c->SEL * 4, c->stream);
+    /* unfilled ranks must be a sentinel, not stale ids from an earlier
+     * (longer) decode: after rollback n_units can be < sel. */
+    cudaMemsetAsync(c->selected + (size_t)layer * c->HK * c->RING, 0xff,
+                    (size_t)c->HK * c->RING * 4, c->stream);
     if (ev) cudaEventRecord(ev[0], c->stream);
-    cudaMemsetAsync(c->umass + (size_t)layer * c->HK * 4 * c->n_units_max, 0,                    (size_t)c->HK * 4 * c->n_units_max * 4, c->stream);
-    /* umax must be per-step clean too: a merge reading beyond what this     * step's scorer wrote must never see stale (rolled-back) or garbage     * (fresh core) values. */    cudaMemsetAsync(c->umax + (size_t)layer * c->HK * 4 * c->n_units_max, 0,                    (size_t)c->HK * 4 * c->n_units_max * 4, c->stream);
-    /* zero the split-K workspace every step: an empty slot is (m=0, l=0,     * num=0), which contributes exp(0-M)*0 = 0 in any merge, so a merge     * reading beyond the live split count can never pick up stale or     * garbage partials from an earlier step (nondeterminism seen at     * small T where S < DKV_SPLIT_MAX). */    cudaMemsetAsync(c->split_ws, 0, (size_t)c->HK * 4 * DKV_SPLIT_MAX * DKV_WS_STRIDE * 4, c->stream);
-    /* K2 split-K: stage 2a scores tiles across S*HK blocks, stage 2b merges     * the split partials and runs the top-sel selection. */    /* fixed S so the launch grid is identical across replays: empty splits
-     * write zero partials that contribute nothing to the merge. */
-    dkv_k_score_split<<<dim3(DKV_SPLIT_MAX, c->HK), 256, 0, c->stream>>>(        base_lyr, c->dev_meta, c->max_tiles, s->q, (int)s->q_dt, scaling, c->n_units_max,        c->qrot + (size_t)layer * c->HK * c->HQ * KD,        c->umass + (size_t)layer * c->HK * 4 * c->n_units_max,        c->umax + (size_t)layer * c->HK * 4 * c->n_units_max,        c->split_ws);
-    if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
-    dkv_k_score_merge_select<<<c->HK, 256, dyn, c->stream>>>(        c->mstat + (size_t)layer * c->HK * c->HQ * 2,        c->num + (size_t)layer * c->HK * c->HQ * KD,        c->umass + (size_t)layer * c->HK * 4 * c->n_units_max,        c->umax + (size_t)layer * c->HK * 4 * c->n_units_max,        c->split_ws,        c->selected + (size_t)layer * c->HK * c->SEL, c->SEL,        c->dev_meta, c->n_units_max);
+    cudaMemsetAsync(c->umass + (size_t)layer * c->HQ * c->n_units_max, 0,
+                    (size_t)c->HQ * c->n_units_max * 4, c->stream);
+    /* umax must be per-step clean too: a merge reading beyond what this
+     * step's scorer wrote must never see stale (rolled-back) or garbage
+     * (fresh core) values. */
+    cudaMemsetAsync(c->umax + (size_t)layer * c->HQ * c->n_units_max, 0,
+                    (size_t)c->HQ * c->n_units_max * 4, c->stream);
+    /* zero the split-K workspace every step: an empty slot is (m=0, l=0,
+     * num=0), which contributes exp(0-M)*0 = 0 in any merge. The workspace is
+     * stream-ordered and reused per layer, so one zeroing per step suffices. */
+    cudaMemsetAsync(c->split_ws, 0,
+                    (size_t)c->HQ * DKV_SPLIT_MAX * c->ws_stride * 4, c->stream);
+    /* K2a: one launch per 4-head MMA sub-pass (A2: G>4 needs 2 passes, each
+     * keeping its own ~fp22 rounding residual in B columns 4..7). */
+    for (int p = 0; p < c->Gpass; ++p) {
+        const int head_base = p * 4;
+        if (cap > 0.0f) {
+            if (c->D == 128) dkv_launch_k2a<128, true>(c, s, layer, head_base, base_lyr, scaling);
+            else             dkv_launch_k2a<256, true>(c, s, layer, head_base, base_lyr, scaling);
+        } else {
+            if (c->D == 128) dkv_launch_k2a<128, false>(c, s, layer, head_base, base_lyr, scaling);
+            else             dkv_launch_k2a<256, false>(c, s, layer, head_base, base_lyr, scaling);
+        }
+        if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+    }
+    /* K2b: merge the split partials, normalize, aggregate and select. */
+    if (c->D == 128)
+        dkv_k_score_merge_select<128><<<c->HK, 256, dyn, c->stream>>>(
+            c->mstat + (size_t)layer * c->HQ * 2,
+            c->num + (size_t)layer * c->HQ * c->D,
+            c->umass + (size_t)layer * c->HQ * c->n_units_max,
+            c->umax + (size_t)layer * c->HQ * c->n_units_max,
+            c->split_ws,
+            c->selected + (size_t)layer * c->HK * c->RING,
+            c->ring_slots + (size_t)layer * c->HK * c->RING, c->RING,
+            c->dev_meta, c->n_units_max, c->G,
+            c->sagg_dev + (size_t)layer * c->HK * c->n_units_max, force_global);
+    else
+        dkv_k_score_merge_select<256><<<c->HK, 256, dyn, c->stream>>>(
+            c->mstat + (size_t)layer * c->HQ * 2,
+            c->num + (size_t)layer * c->HQ * c->D,
+            c->umass + (size_t)layer * c->HQ * c->n_units_max,
+            c->umax + (size_t)layer * c->HQ * c->n_units_max,
+            c->split_ws,
+            c->selected + (size_t)layer * c->HK * c->RING,
+            c->ring_slots + (size_t)layer * c->HK * c->RING, c->RING,
+            c->dev_meta, c->n_units_max, c->G,
+            c->sagg_dev + (size_t)layer * c->HK * c->n_units_max, force_global);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     if (ev) cudaEventRecord(ev[1], c->stream);
-    dkv_k_ring_gather<<<c->HK * c->SEL, 128, 0, c->stream>>>(        c->selected + (size_t)layer * c->HK * c->SEL,        c->refine_dev + (size_t)layer * c->HK * c->max_tiles * REFINE_TILE_BYTES,        c->max_tiles,        c->ring + (size_t)layer * c->HK * c->RING * REFINE_UNIT_BYTES,        c->ring_tag + (size_t)layer * c->HK * c->RING,        c->ring_epoch + (size_t)layer * c->HK * c->RING,        c->ring_clock + (size_t)layer,        c->stage_ptr + (size_t)layer * c->HK * c->SEL,        c->stage_shadow + (size_t)layer * c->HK * c->SEL,        c->SEL, c->RING, c->epoch, c->dev_meta, s->flags);
+    /* K3: ring gather. Fixed grid HK*RING; ranks >= sel_active early-exit. */
+    if (c->D == 128)
+        dkv_k_ring_gather<128><<<c->HK * c->RING, 128, 0, c->stream>>>(
+            c->selected + (size_t)layer * c->HK * c->RING,
+            c->ring_slots + (size_t)layer * c->HK * c->RING,
+            c->refine_dev + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->rtb,
+            c->max_tiles,
+            c->ring + (size_t)layer * c->HK * c->RING * c->rub,
+            c->ring_tag + (size_t)layer * c->HK * c->RING,
+            c->ring_epoch + (size_t)layer * c->HK * c->RING,
+            c->ring_clock + (size_t)layer,
+            c->stage_ptr + (size_t)layer * c->HK * c->RING,
+            c->stage_shadow + (size_t)layer * c->HK * c->RING,
+            c->RING, c->RING, c->epoch, c->dev_meta, s->flags);
+    else
+        dkv_k_ring_gather<256><<<c->HK * c->RING, 128, 0, c->stream>>>(
+            c->selected + (size_t)layer * c->HK * c->RING,
+            c->ring_slots + (size_t)layer * c->HK * c->RING,
+            c->refine_dev + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->rtb,
+            c->max_tiles,
+            c->ring + (size_t)layer * c->HK * c->RING * c->rub,
+            c->ring_tag + (size_t)layer * c->HK * c->RING,
+            c->ring_epoch + (size_t)layer * c->HK * c->RING,
+            c->ring_clock + (size_t)layer,
+            c->stage_ptr + (size_t)layer * c->HK * c->RING,
+            c->stage_shadow + (size_t)layer * c->HK * c->RING,
+            c->RING, c->RING, c->epoch, c->dev_meta, s->flags);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     if (ev) cudaEventRecord(ev[2], c->stream);
-    /* K4 split-K: stage 4a writes per-split partials into the K2 split-K     * workspace (stream-ordered after K2), stage 4b merges and emits. */    dkv_k_refined_split<<<dim3(K4_SPLITS, c->HK), 256, 0, c->stream>>>(        base_lyr, c->max_tiles, c->HK,        c->stage_ptr + (size_t)layer * c->HK * c->SEL,        c->selected + (size_t)layer * c->HK * c->SEL, c->SEL,        c->qrot + (size_t)layer * c->HK * c->HQ * KD, s->q, (int)s->q_dt,        s->sink_kv, s->tail_kv, (int)s->kv_dt,        c->dev_meta, scaling, c->split_ws);
-    if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
-    dkv_k_refined_merge<<<c->HK, 256, 0, c->stream>>>(        c->mstat + (size_t)layer * c->HK * c->HQ * 2,        c->num + (size_t)layer * c->HK * c->HQ * KD,        c->split_ws, scaling, (float *)s->out);
+    /* K4 split-K: stage 4a writes per-split partials into the K2 workspace
+     * (stream-ordered after K2), stage 4b merges and emits. */
+    if (c->D == 128) {
+        if (cap > 0.0f) dkv_launch_k4a<128, true>(c, s, layer, base_lyr, scaling);
+        else            dkv_launch_k4a<128, false>(c, s, layer, base_lyr, scaling);
+        if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+        dkv_k_refined_merge<128><<<c->HK, 256, 0, c->stream>>>(
+            c->mstat + (size_t)layer * c->HQ * 2,
+            c->num + (size_t)layer * c->HQ * c->D,
+            c->split_ws, scaling, (float *)s->out, c->G);
+    } else {
+        if (cap > 0.0f) dkv_launch_k4a<256, true>(c, s, layer, base_lyr, scaling);
+        else            dkv_launch_k4a<256, false>(c, s, layer, base_lyr, scaling);
+        if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
+        dkv_k_refined_merge<256><<<c->HK, 256, 0, c->stream>>>(
+            c->mstat + (size_t)layer * c->HQ * 2,
+            c->num + (size_t)layer * c->HQ * c->D,
+            c->split_ws, scaling, (float *)s->out, c->G);
+    }
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     if (ev) cudaEventRecord(ev[3], c->stream);
     return DKV_OK;
 }
+
 dkv_status dkv_decode_step(dkv_core *c, const dkv_step *s){
     return dkv_decode_step_impl(c, s, NULL);
 }
@@ -2219,22 +2705,30 @@ dkv_status dkv_dequant_history_f16(dkv_core *c, int layer, int64_t t_begin,
     if (nkv > 0) {
         if (n_base_tokens > 0) {
             const uint8_t *base_lyr = c->base
-                + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
-            /* block=256 (8 warps, warp w dequantizes unit w of the tile); a
-             * launch with block=c->HK left all but unit 0 stale in k_out. */
-            dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
-                base_lyr, c->max_tiles, t_begin, n_base_tokens,
-                (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
+                + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+            /* block=256 (8 warps, warp w dequantizes unit w of the tile). */
+            if (c->D == 128)
+                dkv_k_dequant_history_f16<128><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+                    base_lyr, c->max_tiles, t_begin, n_base_tokens,
+                    (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
+            else
+                dkv_k_dequant_history_f16<256><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+                    base_lyr, c->max_tiles, t_begin, n_base_tokens,
+                    (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
         /* the exact rows and the GEMMs' zero padding only make sense over the
          * whole history (t_begin == 0); a tiled caller handles them itself.
-         * grid=(nkv, HK): blockIdx.x = cell, blockIdx.y = KV head (the kernel
-         * reads both); a 1-D launch left heads 1..3's exact cells stale. */
+         * grid=(nkv, HK): blockIdx.x = cell, blockIdx.y = KV head. */
         if (t_begin == 0) {
-            dkv_k_exact_f16<<<dim3((unsigned)nkv, c->HK), KD, 0, c->stream>>>(
-                sink_kv, tail_kv, sink_len, tail_start, t_end, nkv, c->HK,
-                (uint16_t *)k_out, (uint16_t *)v_out);
+            if (c->D == 128)
+                dkv_k_exact_f16<128><<<dim3((unsigned)nkv, c->HK), 128, 0, c->stream>>>(
+                    sink_kv, tail_kv, sink_len, tail_start, t_end, nkv, c->HK,
+                    (uint16_t *)k_out, (uint16_t *)v_out);
+            else
+                dkv_k_exact_f16<256><<<dim3((unsigned)nkv, c->HK), 256, 0, c->stream>>>(
+                    sink_kv, tail_kv, sink_len, tail_start, t_end, nkv, c->HK,
+                    (uint16_t *)k_out, (uint16_t *)v_out);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
     }
@@ -2256,16 +2750,26 @@ dkv_status dkv_dequant_history_q8(dkv_core *c, int layer, int64_t t_begin,
     if (nkv > 0) {
         if (n_base_tokens > 0) {
             const uint8_t *base_lyr = c->base
-                + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
-            dkv_k_dequant_history_q8<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
-                base_lyr, c->max_tiles, t_begin, n_base_tokens,
-                (uint8_t *)k_out, (uint8_t *)v_out, nkv);
+                + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+            if (c->D == 128)
+                dkv_k_dequant_history_q8<128><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+                    base_lyr, c->max_tiles, t_begin, n_base_tokens,
+                    (uint8_t *)k_out, (uint8_t *)v_out, nkv);
+            else
+                dkv_k_dequant_history_q8<256><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+                    base_lyr, c->max_tiles, t_begin, n_base_tokens,
+                    (uint8_t *)k_out, (uint8_t *)v_out, nkv);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
         if (t_begin == 0) {
-            dkv_k_exact_q8<<<dim3((unsigned)nkv, c->HK), KD, 0, c->stream>>>(
-                sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv, c->HK,
-                (uint8_t *)k_out, (uint8_t *)v_out);
+            if (c->D == 128)
+                dkv_k_exact_q8<128><<<dim3((unsigned)nkv, c->HK), 128, 0, c->stream>>>(
+                    sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv, c->HK,
+                    (uint8_t *)k_out, (uint8_t *)v_out);
+            else
+                dkv_k_exact_q8<256><<<dim3((unsigned)nkv, c->HK), 256, 0, c->stream>>>(
+                    sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv, c->HK,
+                    (uint8_t *)k_out, (uint8_t *)v_out);
             if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
         }
     }
@@ -2281,10 +2785,15 @@ dkv_status dkv_dequant_base_f16(dkv_core *c, int layer, int64_t t_begin,
     if (t_begin + n_base_tokens > c->max_tiles * KG) return DKV_EINVAL;
     if (nkv <= 0 || n_base_tokens == 0) return DKV_OK;
     const uint8_t *base_lyr = c->base
-        + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
-    dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
-        base_lyr, c->max_tiles, t_begin, n_base_tokens,
-        (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
+        + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+    if (c->D == 128)
+        dkv_k_dequant_history_f16<128><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+            base_lyr, c->max_tiles, t_begin, n_base_tokens,
+            (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
+    else
+        dkv_k_dequant_history_f16<256><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+            base_lyr, c->max_tiles, t_begin, n_base_tokens,
+            (uint16_t *)k_out, (uint16_t *)v_out, nkv, 0);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     return DKV_OK;
 }
@@ -2298,10 +2807,15 @@ dkv_status dkv_dequant_chunk_f16(dkv_core *c, int layer, int64_t t_begin,
     if (t_begin + n_base_tokens > c->max_tiles * KG) return DKV_EINVAL;
     if (nkv_stride <= 0 || n_base_tokens == 0) return DKV_OK;
     const uint8_t *base_lyr = c->base
-        + (size_t)layer * c->HK * (size_t)c->max_tiles * BASE_TILE_BYTES;
-    dkv_k_dequant_history_f16<<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
-        base_lyr, c->max_tiles, t_begin, n_base_tokens,
-        (uint16_t *)k_out, (uint16_t *)v_out, nkv_stride, t_begin);
+        + (size_t)layer * c->HK * (size_t)c->max_tiles * (size_t)c->btb;
+    if (c->D == 128)
+        dkv_k_dequant_history_f16<128><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+            base_lyr, c->max_tiles, t_begin, n_base_tokens,
+            (uint16_t *)k_out, (uint16_t *)v_out, nkv_stride, t_begin);
+    else
+        dkv_k_dequant_history_f16<256><<<dim3((unsigned)(n_base_tokens / KG), c->HK), 256, 0, c->stream>>>(
+            base_lyr, c->max_tiles, t_begin, n_base_tokens,
+            (uint16_t *)k_out, (uint16_t *)v_out, nkv_stride, t_begin);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     return DKV_OK;
 }
@@ -2315,9 +2829,14 @@ dkv_status dkv_exact_chunk_f16(dkv_core *c, const void *sink_kv,
     if (cell_base < 0 || cell_count <= 0) return DKV_EINVAL;
     if (sink_len < 0 || sink_len > tail_start || tail_start > t_end) return DKV_EINVAL;
     if (nkv_stride <= 0) return DKV_EINVAL;
-    dkv_k_exact_chunk_f16<<<dim3((unsigned)cell_count, c->HK), KD, 0, c->stream>>>(
-        sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv_stride, c->HK,
-        cell_base, (uint16_t *)k_out, (uint16_t *)v_out);
+    if (c->D == 128)
+        dkv_k_exact_chunk_f16<128><<<dim3((unsigned)cell_count, c->HK), 128, 0, c->stream>>>(
+            sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv_stride, c->HK,
+            cell_base, (uint16_t *)k_out, (uint16_t *)v_out);
+    else
+        dkv_k_exact_chunk_f16<256><<<dim3((unsigned)cell_count, c->HK), 256, 0, c->stream>>>(
+            sink_kv, tail_kv, kv_dt, sink_len, tail_start, t_end, nkv_stride, c->HK,
+            cell_base, (uint16_t *)k_out, (uint16_t *)v_out);
     if (cudaGetLastError() != cudaSuccess) return DKV_ECUDA;
     return DKV_OK;
 }
@@ -2331,3 +2850,143 @@ dkv_status dkv_rollback(dkv_core *c, int64_t new_len){
 int64_t dkv_valid_len(const dkv_core *c) {
  return c ? c->valid_len : 0;
  }
+
+
+
+/* ------------------------------------------------------------------------- */
+/* A6 dedicated gate: K2b must select cleanly at 512K/1M and the global sagg */
+/* path must be bit-identical to the smem path at 262K (16,384 units).      */
+/* ------------------------------------------------------------------------- */
+int dkv_gpu_a6_test(void)
+{
+    const int HK = 4, G = 4, D = 256, SEL = 128, S = DKV_SPLIT_MAX;
+    const int stride = 2 + D;
+    const int HQ = HK * G;
+    const int64_t Ls[3] = { 262144, 524288, 1048576 };
+    int bad = 0;
+
+    if (cudaFuncSetAttribute((const void *)&dkv_k_score_merge_select<256>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)(16384 * sizeof(float))) != cudaSuccess) {
+        printf("  A6: merge smem opt-in failed\n");
+        return 1;
+    }
+
+    float *hws = (float *)malloc((size_t)HQ * S * stride * sizeof(float));
+    float *humass0 = (float *)malloc((size_t)HQ * 65536 * sizeof(float));
+    float *humax0 = (float *)malloc((size_t)HQ * 65536 * sizeof(float));
+    float *humassA = (float *)malloc((size_t)HQ * 65536 * sizeof(float));
+    float *humassB = (float *)malloc((size_t)HQ * 65536 * sizeof(float));
+    int32_t *hselA = (int32_t *)malloc((size_t)HK * SEL * sizeof(int32_t));
+    int32_t *hselB = (int32_t *)malloc((size_t)HK * SEL * sizeof(int32_t));
+    if (!hws || !humass0 || !humax0 || !humassA || !humassB || !hselA || !hselB) {
+        printf("  A6: host alloc failed\n");
+        return 1;
+    }
+    /* deterministic split partials: 32 live splits, 96 empty (m=0,l=0,num=0). */
+    for (int hh = 0; hh < HQ; ++hh) {
+        for (int sp = 0; sp < S; ++sp) {
+            float *sl = hws + ((size_t)hh * S + sp) * stride;
+            if (sp < 32) {
+                sl[0] = -0.01f * (float)sp - 0.001f * (float)hh;
+                sl[1] = 0.5f + 0.01f * (float)sp;
+                for (int c = 0; c < D; ++c)
+                    sl[2 + c] = sinf((float)(sp * 257 + c + hh * 13) * 1e-3f) * 0.01f;
+            } else {
+                for (int c = 0; c < stride; ++c) sl[c] = 0.0f;
+            }
+        }
+    }
+    for (int64_t i = 0; i < (int64_t)HQ * 65536; ++i)
+        humass0[i] = 0.5f + fmodf((float)(i % 1000) * 0.37f + (float)(i / 65536) * 0.11f, 1.0f);
+    for (int64_t i = 0; i < (int64_t)HQ * 65536; ++i)
+        humax0[i] = -1.0f - 0.01f * (float)(i % 7);
+
+    for (int li = 0; li < 3; ++li) {
+        const int64_t L = Ls[li];
+        const int64_t n_units = L / KU;
+        /* only the first n_units entries of each head are live */
+        float *dws = NULL, *dumass = NULL, *dumax = NULL, *dsagg = NULL;
+        float *dmstat = NULL, *dnum = NULL;
+        int32_t *dsel = NULL, *dslots = NULL;
+        dkv_dev_meta *dmeta = NULL;
+        size_t nbytes = (size_t)n_units * sizeof(float);
+        if (cudaMalloc((void **)&dws, (size_t)HQ * S * stride * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&dumass, nbytes * HQ) != cudaSuccess ||
+            cudaMalloc((void **)&dumax, nbytes * HQ) != cudaSuccess ||
+            cudaMalloc((void **)&dsagg, nbytes * HK) != cudaSuccess ||
+            cudaMalloc((void **)&dmstat, (size_t)HQ * 2 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&dnum, (size_t)HQ * D * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&dsel, (size_t)HK * SEL * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **)&dslots, (size_t)HK * SEL * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **)&dmeta, sizeof(dkv_dev_meta)) != cudaSuccess) {
+            printf("  A6 L=%lld: device alloc failed\n", (long long)L);
+            bad = 1; goto a6_next;
+        }
+        cudaMemcpy(dws, hws, (size_t)HQ * S * stride * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dumass, humass0, nbytes * HQ, cudaMemcpyHostToDevice);
+        cudaMemcpy(dumax, humax0, nbytes * HQ, cudaMemcpyHostToDevice);
+        cudaMemset(dsagg, 0, nbytes * HK);
+        dkv_dev_meta m = { L, L, L, 0, 0 };
+        m.base_sel = SEL;
+        m.ring_units = SEL;
+        m.max_sel = SEL;
+        cudaMemcpy(dmeta, &m, sizeof m, cudaMemcpyHostToDevice);
+
+        const int npass = (li == 0) ? 2 : 1;
+        for (int pass = 0; pass < npass; ++pass) {
+            const int force_global = (li == 0 && pass == 1) ? 1 : 0;
+            float *umass = (pass == 0) ? dumass : dumass;
+            if (pass == 1) {
+                cudaMemcpy(dumass, humass0, nbytes * HQ, cudaMemcpyHostToDevice);
+                cudaMemset(dsagg, 0, nbytes * HK);
+            }
+            size_t dyn = (size_t)((n_units < 16384) ? n_units : 16384) * sizeof(float);
+            cudaMemset(dsel, 0xff, (size_t)HK * SEL * sizeof(int32_t));
+            dkv_k_score_merge_select<256><<<HK, 256, dyn>>>(
+                dmstat, dnum, umass, dumax, dws, dsel, dslots, SEL, dmeta,
+                n_units, G, dsagg, force_global);
+            cudaError_t e = cudaDeviceSynchronize();
+            if (e != cudaSuccess) {
+                printf("  A6 L=%lld pass %d: launch failed: %s\n",
+                       (long long)L, pass, cudaGetErrorString(e));
+                bad = 1; goto a6_next;
+            }
+            cudaMemcpy((pass == 0) ? humassA : humassB, umass, nbytes * HQ, cudaMemcpyDeviceToHost);
+            cudaMemcpy((pass == 0) ? hselA : hselB, dsel,
+                       (size_t)HK * SEL * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        }
+        if (li == 0) {
+            int diff = memcmp(hselA, hselB, (size_t)HK * SEL * sizeof(int32_t)) != 0;
+            int udiff = memcmp(humassA, humassB, nbytes * HQ) != 0;
+            int validated = 1;
+            for (int i = 0; i < HK * SEL; ++i)
+                if (hselA[i] < 0 || hselA[i] >= n_units) validated = 0;
+            printf("  A6 K2b L=%lld (n_units=%lld): smem vs global selected %s,"
+                   " umass %s, selection range %s\n",
+                   (long long)L, (long long)n_units,
+                   diff ? "DIFF" : "bit-identical", udiff ? "DIFF" : "bit-identical",
+                   validated ? "ok" : "OUT OF RANGE");
+            if (diff || udiff || !validated) bad = 1;
+        } else {
+            int validated = 1, dup = 0;
+            for (int i = 0; i < HK * SEL; ++i) {
+                if (hselB[i] < 0 || hselB[i] >= n_units) validated = 0;
+                for (int j = i + 1; j < HK * SEL; ++j)
+                    if (hselB[i] == hselB[j] && (i / SEL) == (j / SEL)) ++dup;
+            }
+            printf("  A6 K2b L=%lld (n_units=%lld): global sagg path %s,"
+                   " selection range %s, duplicate ids %d\n",
+                   (long long)L, (long long)n_units,
+                   (validated ? "clean" : "OUT OF RANGE"),
+                   validated ? "ok" : "bad", dup);
+            if (!validated || dup) bad = 1;
+        }
+a6_next:
+        cudaFree(dws); cudaFree(dumass); cudaFree(dumax); cudaFree(dsagg);
+        cudaFree(dmstat); cudaFree(dnum); cudaFree(dsel); cudaFree(dslots); cudaFree(dmeta);
+    }
+    free(hws); free(humass0); free(humax0); free(humassA); free(humassB);
+    free(hselA); free(hselB);
+    return bad;
+}
