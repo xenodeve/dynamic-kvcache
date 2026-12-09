@@ -175,7 +175,9 @@ G6 still unknown (no depth where f16 *and* q4_0 both OOM).
 - A dedicated control session (`p4b1q`, `--steps smoke,ladder`, colab-b, started 16:24 ICT) runs dense
   f16/`q4_0`/`q8_0` against SFA16 at 16K/65K/131K to fill exactly that cell; its result decides whether the
   65K failure is a SFA16 regression or a property of the probe/model.
-- G7/G3 therefore stay **unknown** for B1 until that control lands.
+- **The control landed (2026-12-10, `p4b1d`, same build/card): dense f16 at 16K = PPL 1.0519 / needles 4/4, at 65K = PPL 1.0315 / needles **4/4**; dense `q4_0` at 16K = 1.0452 / 4/4 and at 65K = 1.0160 / **4/4**. Dense `q8_0` at 16K = 1.0517 / 4/4 (65K cut by the stage budget), and dense `q4_0` at 131K collapsed for the reference itself (PPL 6.99, 0/4), so 131K is not a usable quality length for this model.
+- **Verdict: this is a SFA16 regression, not a probe artifact.** At 65K SFA16 keeps **0/4** needles and PPL 1.2883 where both dense arms keep 4/4 at PPL 1.03/1.02, and at 16K SFA16 already sits 1 % under `q4_0` (1.0560 vs 1.0452). B1 therefore **fails G3** (a needle is lost that dense `q4_0` keeps) and **fails G7** at both lengths. The failure is length-gated and model-specific: Gemma-3-12B keeps 4/4 at 65K (base arm) and the B2/D3 ladders never reached 65K.
+- **Candidate mechanism (unconfirmed):** the refine budget is fixed — SEL = 128 units/head × 16 tokens = 2,048 tokens per head per step, i.e. 12.5 % of a 16K context but 3.1 % of 65K — while K2b selects the top units from **3-bit** scores against 4× more competing units. The needle's unit can then fall outside the refined set and live only in the coarse shadow. Two falsification tests are queued: a needle placed inside the last 2K tokens (tail-exact) at 65K, and SEL = 512 at 65K under a pre-registered ladder (ADR 0004 allows raising SEL; it costs speed, not quality).
 
 **B1 / B2 dense-side quality**: _(pending — see above and Part 6)._
 
@@ -241,12 +243,12 @@ advantage (≈ 6.7 GiB on the 8B card) in exchange for the short-context speed.
 | Gate / item | Status | Reason |
 |---|---|---|
 | G2 single-needle | unknown | the eval tool exports multi-needle hits/total only; the pre-registered single probe never ran (suite defect, unfixed) |
-| G3 (B1/B2/D3) | unknown | no same-length dense pair in those packs |
+| G3 | **fail** on B1 (65K: SFA16 0/4 vs dense 4/4); unknown on B2/B3/D3 | the B1 dense control (`p4b1d`) gives the same-length pair; B2/D3 ladders were cut before 65K, B3 passes |
 | G4 | **fail** | SFA16 peak stays above `q4_0` at every depth shorter than ~100K (B1 passes only at 131K: 14,214 vs 14,856; B3 only at 131K: 10,578 vs 10,828) |
 | G5a | **fail** on B1 (65K 9.78 vs 12.66), **pass** on B2 (131K 14.07 vs 9.39) and B3 (131K 18.58 vs 14.57) | the fixed tax is recovered only once the dense arm is itself slow enough — model- and GPU-specific, not a property of the arm |
 | G5b | **pass** on B2 (262K 9.02 vs 5.02) and B1 (131K 6.70 vs 5.64), **fail** on B3 (18.58 vs 18.89) | likewise; B3 misses by 1.7 % |
 | G6 | partial | B1 has f16 OOM at 131K but q4_0 still runs there; a depth where both dense arms OOM was not reached |
-| G7 (B1/B2) | _(pending)_ | quality stage not reached |
+| G7 | **fail** on B1 (16K 1.0560 vs `q4_0` 1.0452; 65K 1.2883 vs 1.0160) and B3 (PPL above both dense arms); B2 unknown | B1 dense control `p4b1d`, B3 ladder |
 | G8 | partial | `ROLLBACK_EXACT=1` but the tool exports no stale-ID count; the 0-stale half is unverified |
 | G10 | partial | D3 missing 786K/1M; D1 not run (driver stall); D2 deferred (`ERRATA`/`p4d2`) |
 | G11 | unknown | no `extra_io_pct`/`wsh` metric is exported; the 65K needle loss in the ECC arms is a qualitative warning |
@@ -528,3 +530,15 @@ decline line บรรทัดเดียว, `DKV_ACTIVE=0`, stock dense cach
 | c | 72.23 | 70.97 |
 | d | 11.16 | 7.81 |
 | **รวม** | **230.78** | **≈175.80** |
+
+## อัปเดต 2026-12-10 — ผล dense control ของ B1 (`p4b1d`)
+
+รันเดียวกัน (build `afbd83d`, L4) ด้วย dense ล้วน เป็น reference ที่ขาดไปของ B1:
+- dense **f16**: 16K = PPL 1.0519 / needle **4/4**, 65K = PPL 1.0315 / needle **4/4**
+- dense **q4_0**: 16K = 1.0452 / **4/4**, 65K = 1.0160 / **4/4**
+- dense **q8_0**: 16K = 1.0517 / **4/4** (65K ถูกตัดด้วย budget ของ stage)
+- dense **q4_0** ที่ 131K: PPL 6.99 / needle 0/4 ⇒ 131K ไม่ใช่ความยาวที่ใช้ตัดสินคุณภาพของโมเดลนี้ได้ แม้แต่ reference เองก็พัง
+
+**สรุป: เป็น regression ของ SFA16 จริง ไม่ใช่ปัญหาของ probe** — ที่ 65K SFA16 ได้ needle **0/4** และ PPL 1.2883 ขณะที่ dense ทั้งสองแขนได้ 4/4 ที่ PPL ~1.02–1.03; ที่ 16K SFA16 ก็ต่ำกว่า `q4_0` อยู่แล้ว (1.0560 vs 1.0452) ⇒ **B1 ตก G3** (เข็มที่ dense `q4_0` เก็บได้แต่ SFA16 เก็บไม่ได้) และ **ตก G7** ทั้งสองความยาว; ความล้มเหลวนี้ขึ้นกับความยาวและขึ้นกับโมเดล (Gemma-3-12B ยังได้ 4/4 ที่ 65K ส่วน B2/D3 ไม่ถึง 65K)
+
+**กลไกที่ต้องสงสัยอันดับ 1 (ยังไม่ยืนยัน):** งบ refine คงที่ — SEL = 128 unit/head × 16 token = 2,048 token/head/step = 12.5 % ของ 16K แต่ 3.1 % ของ 65K — ขณะที่ K2b เลือก unit จากคะแนน **3-bit** ท่ามกลาง unit ที่แข่งขันมากกว่า 4 เท่า ⇒ unit ของเข็มอาจหลุดออกจากชุดที่ถูก refine และเหลืออยู่แค่ใน shadow หยาบ. การทดสอบที่ตั้งคิวไว้: วางเข็มใน 2K ท้ายที่ 65K (tail-exact) และทดลอง **SEL = 512** ที่ 65K ภายใต้ ladder ที่ลงทะเบียนก่อน (ADR 0004 อนุญาตให้ *เพิ่ม* SEL เพราะแลกความเร็ว ไม่ได้แลกคุณภาพ)
