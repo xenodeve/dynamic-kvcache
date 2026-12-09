@@ -6,6 +6,38 @@
 
 ---
 
+## Phase 4: cross-architecture SFA16 on Colab L4 — what holds, what fails, and the quality-first split (2026-12-09), branch `feat/phase4-report`
+
+**Goal:** run the three-model L4 matrix on the memfix build (`afbd83d`), report every pre-registered gate
+honestly, and stop spending effort on anything that trades quality for speed. Full bilingual report:
+[`docs/reports/2026-12-09-phase4-cross-arch-colab-l4.md`](docs/reports/2026-12-09-phase4-cross-arch-colab-l4.md);
+decision record [`docs/adr/0004-quality-first-latency-and-dispatch.md`](docs/adr/0004-quality-first-latency-and-dispatch.md);
+gate amendment in the Phase 4 plan §6; new ERRATA rows DKV-21/22/23.
+
+**Measured (Colab L4 `sm_89` 22.5 GiB; RTX 5060 Ti `sm_120` locally; suite `run_vm_suite.py` rev 3):**
+- **B2 Llama-3.1-8B is the model where the design's regime is reached:** SFA16 decode overtakes `f16`
+  between 32K and 65K and `q4_0` by 65K (131K: 14.07 vs 9.39 / 9.63 tok/s; 262K: 9.02 vs 5.02, `f16` and
+  `q8_0` OOM), peak VRAM drops below `q4_0` from 131K (9,328 vs 9,934) → **G5a and G5b pass**.
+- **B3 Gemma-3-12B:** G5a pass (131K 18.58 vs 14.57), G5b fail by 1.7 % (vs `q4_0` 18.89), **G7 fail**
+  (SFA16 PPL above both dense references at 16K/65K/131K), needles equal dense to 65K with plain SFA16 but
+  the KV-ECC arms lose 1–2 of 4 needles at 65K.
+- **B1 Qwen3-14B:** G5b pass (131K 6.70 vs 5.64), G5a fail (65K 9.78 vs 12.66), G4 fail below ~100K; the
+  only arm that completes 131K (`f16` OOM) and the strongest prefill (128 vs 110 tok/s).
+- **Local Blackwell 8B crossover:** ≈75K vs `f16`, ≈91K vs `q4_0`; that measured row seeds the dispatch.
+- **Quality bar not reached where it matters:** SFA16 PPL sits above `q4_0` on B3 (G7 fail), and the
+  B1/B2 ladders were cut before their dense arms, so their 65K needle loss is recorded as **unattributed**,
+  not as a result. KL vs E2 `q8_0` — the project's actual worth-it bar — is still unmeasured by this suite.
+- **Engine work landed in the fork (default-off, verified):** `LLAMA_DKV_AUTO`/`MIN_CTX` context dispatch and
+  `LLAMA_DKV_REFINE=vram` (byte-identical; +0 % / +0.6 % / +4.1 % decode at d0/4K/16K, `ERRATA DKV-22`), plus
+  a fix for a **pre-existing** core-reuse abort (`ERRATA DKV-23`). Adaptive Top-K was **rejected** on the
+  developer's quality-first instruction and `pages_per_sel = 128` is frozen.
+
+**Open:** B1/B2 dense-control ladder (`p4b1q` running), D1 1M curves (driver stall), D2 Qwen4-35B (model load
+fails), C1 multi-slot (refused by design), `docs/benchmarks.md` + ledger sync for Phase 4.
+
+---
+
+
 ## Phase 3: Tensor-Core K2 roofline + llama.cpp runtime + dual-GPU showdown (2026-12-08), branch `feat/phase3-k2-roofline`
 
 **Goal:** break the K2 compute wall with tensor cores, make the llama.cpp SFA16 runtime practical at long
