@@ -346,7 +346,8 @@ These are fixed before the run. The report states pass/fail per gate, per model,
 
 | # | Gate | Pass condition |
 |---|---|---|
-| G1 | Smoke parity | `Graph ON == Graph OFF == dense f32-KV`, byte-identical (SHA-256) per model |
+| G1 | Graph parity (fail-closed) | `SFA16 graph ON == graph OFF`, byte-identical (SHA-256) per model — CUDA-graph capture must not change the numerics |
+| G1b | Short-context numerical delta (recorded) | dense `f32` and dense `f16` vs SFA16 on the smoke prompt: SHA and first-divergence recorded per model; **never fail-closed** — quality is carried by G5a/G5b/G7 and the G2/G3 needles |
 | G2 | Single-needle recall | **100%** at ≥50% depth on every model/context that fits |
 | G3 | Multi-needle recall | No needle lost that dense `q4_0` keeps; per-needle recall reported |
 | G4 | VRAM | `SFA16` peak **< dense `q4_0`** at the same context (and always `< f16`) |
@@ -361,6 +362,20 @@ These are fixed before the run. The report states pass/fail per gate, per model,
 
 A gate that fails is reported as failed, with the model and context. No gate is moved after seeing data. If any of G1, G8,
 or G9 fails, the run stops and the result goes back to Stage A — the later models are not measured on a broken adapter.
+
+**Amendment 2026-12-09 — G1 (state before any result is judged by it).** The G1 row above replaces the
+pre-registered `Graph ON == Graph OFF == dense f32-KV` byte-identity condition. That condition was
+**impossible** on any build whose prefill takes the DKV path: on `e42685d`/`124f8cb` the gate compared dense
+against dense because the DKV prefill hook never ran (`ERRATA DKV-19`), and `afbd83d` fixes the hook so dense
+and SFA16 genuinely differ — but not because of the cache type: `p4b2r2` (suite rev 3) measured the L4 dense
+f32 arm and the L4 dense f16 arm at the **same** SHA, both different from SFA16, while the same build and model
+on the RTX 5060 Ti give one SHA for all four arms. The dense attention path's own numerics are machine-dependent,
+so "dense == SFA16 byte-identical" is not a property the engine can have across machines. Making it a pass
+condition would therefore either stop every valid run or invite re-labeling; splitting it is the only honest
+option. **Nothing is re-judged:** no measured row changes verdict, no failing gate becomes passing, and `G1b`
+is reported as a number, not a verdict (`ERRATA DKV-21`, suite rev 3). The claim the amendment drops — "SFA16
+reproduces dense at short context" — is withdrawn, not replaced by a weaker pass; quality evidence at the
+measured lengths stays where it was registered (G5a/G5b for memory and speed, G7 for PPL, G2/G3 for needles).
 
 ---
 
@@ -787,7 +802,8 @@ Stage B แตก มันรันบน `colab-b` หลัง A6 และ A
 
 | # | ด่าน | เงื่อนไขผ่าน |
 |---|---|---|
-| G1 | Smoke parity | `Graph ON == Graph OFF == dense f32-KV` byte-identical (SHA-256) ต่อโมเดล |
+| G1 | Graph parity (fail-closed) | `SFA16 graph ON == graph OFF` byte-identical (SHA-256) ต่อโมเดล — การจับ CUDA graph ต้องไม่เปลี่ยนค่าเชิงตัวเลข |
+| G1b | Short-context numerical delta (บันทึกผล) | dense `f32` และ dense `f16` เทียบ SFA16 บน smoke prompt: บันทึก SHA และตำแหน่งที่เริ่มต่างต่อโมเดล; **ไม่ทำให้ run ตาย (never fail-closed)** — คุณภาพถูกตัดสินด้วย G5a/G5b/G7 และเข็ม G2/G3 |
 | G2 | Single-needle recall | **100%** ที่ความลึก ≥50% ทุกโมเดล/context ที่ใส่ได้ |
 | G3 | Multi-needle recall | ไม่มีเข็มที่หายซึ่ง dense `q4_0` ยังเก็บได้; รายงาน recall ต่อเข็ม |
 | G4 | VRAM | `SFA16` peak **< dense `q4_0`** ที่ context เดียวกัน (และน้อยกว่า `f16` เสมอ) |
@@ -802,6 +818,20 @@ Stage B แตก มันรันบน `colab-b` หลัง A6 และ A
 
 gate ใดล้มเหลวให้รายงานว่าล้มเหลว พร้อมโมเดลและ context ห้ามเลื่อน gate หลังเห็นข้อมูล ถ้า G1, G8 หรือ G9 ตัวใดตัวหนึ่ง
 ล้มเหลว ให้หยุดการรันและส่งผลกลับไป Stage A — ห้ามวัดโมเดลถัดไปบน adapter ที่พัง
+
+**แก้ไขเพิ่มเติม 2026-12-09 — G1 (กำหนดก่อนมีผลลัพธ์ใดถูกตัดสินด้วยเกตนี้).** แถว G1 ข้างบนแทนเงื่อนไขที่
+ลงทะเบียนไว้เดิม `Graph ON == Graph OFF == dense f32-KV` ซึ่ง**เป็นไปไม่ได้**บน build ที่ prefill เข้าเส้นทาง DKV:
+บน `e42685d`/`124f8cb` เกตนี้เทียบ dense กับ dense เพราะ hook ของ DKV prefill ไม่เคยรัน (`ERRATA DKV-19`)
+`afbd83d` แก้ hook นั้น ความต่างระหว่าง dense กับ SFA16 จึงเกิดจริง — แต่**ไม่ใช่เพราะ cache type**:
+`p4b2r2` (suite rev 3) วัดแขน dense f32 และ dense f16 บน L4 ได้ SHA **เดียวกัน** `e1d53dbd…` ซึ่งต่างจาก SFA16,
+ขณะที่ build และโมเดลเดียวกันบน RTX 5060 Ti ให้ SHA เดียวกันทั้งสี่แขน (`a4f2fedc…`). แปลว่า numerics ของ
+**เส้นทาง dense เอง** ขึ้นกับเครื่อง (kernel ที่ L4 เลือกต่างจาก Blackwell; `n_threads` 6 กับ 14 ก็ต่าง) ส่วน kernel
+ของ SFA16 ให้ผลตรงกันทั้งสองเครื่อง. การเอา "dense == SFA16 byte-identical" เป็นเงื่อนไขผ่านจะทำให้
+ทุก run ที่ถูกต้องหยุด หรือเชิญให้เปลี่ยนป้ายผล — การแยกเกตจึงเป็นทางเดียวที่ซื่อตรง. **ไม่มีอะไรถูกตัดสินใหม่:**
+ไม่มีแถวที่วัดแล้วเปลี่ยนผล ไม่มีเกตที่ล้มเหลวกลายเป็นผ่าน และ `G1b` รายงานเป็นตัวเลข ไม่ใช่คำตัดสิน
+(`ERRATA DKV-21`, suite rev 3). ข้ออ้างที่การแก้ไขนี้ถอนคือ "SFA16 reproduces dense ที่ context สั้น" —
+ถอน ไม่ใช่แทนด้วยเกตที่อ่อนลง; หลักฐานคุณภาพที่ความยาวที่วัดยังอยู่ที่เดิม (G5a/G5b สำหรับหน่วยความจำและความเร็ว,
+G7 สำหรับ PPL, G2/G3 สำหรับเข็ม)
 
 ---
 
