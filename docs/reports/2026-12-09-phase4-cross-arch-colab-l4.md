@@ -12,7 +12,7 @@
 (`sm_120`, 16,311 MiB, GPU 1) for the latency/memory matrix. Every run pinned
 `CUDA_DEVICE_ORDER=PCI_BUS_ID`; the local runs used `CUDA_VISIBLE_DEVICES=1`, GPU 0 (RTX 4070 SUPER) was
 never touched.
-**CU:** 230.78 → ≈175.8 across Wave 1–3 (≈55 CU spent; per-account balances in Appendix A).
+**CU:** 230.78 → **142.75** across Waves 1–3 and the B1 controls (**≈88.03 CU** spent, of which ≈19.8 CU was a VM left idle; per-account balances in Appendix A).
 
 **Honesty caveats up front.**
 - **Gate G1 was redefined before any result was judged by it** (`ERRATA DKV-21`): the pre-registered
@@ -258,13 +258,15 @@ advantage (≈ 6.7 GiB on the 8B card) in exchange for the short-context speed.
 
 ## Appendix A — CU ledger
 
-| account | start | end (2026-12-09 14:44 ICT) |
+| account | start | end (2026-12-10 01:24 ICT) |
 |---|---|---|
-| a | 20.42 | 8.30 |
-| b | 98.13 | 88.72 |
-| c | 72.23 | 70.97 |
-| d | 11.16 | 7.81 |
-| **total** | **230.78** | **≈175.80** |
+| a | 20.42 | 3.75 |
+| b | 98.13 | 68.09 |
+| c | 72.23 | 68.32 |
+| d | 11.16 | 2.59 |
+| **total** | **230.78** | **142.75** |
+
+Total spent **≈88.03 CU**, of which **≈19.8 CU** was a VM left idle on colab-b for ~6.5 h after `p4b1q` was cut (the driver failed to stop it; the agent stopped it on return). All four accounts are back to `Active assignments = 0`.
 
 
 ---
@@ -282,7 +284,7 @@ advantage (≈ 6.7 GiB on the 8B card) in exchange for the short-context speed.
 **Hardware:** Colab **L4** (`sm_89`, 22,563 MiB) สำหรับ matrix ข้ามสถาปัตยกรรม; เครื่อง local **RTX 5060 Ti**
 (`sm_120`, 16,311 MiB, GPU 1) สำหรับ matrix latency/memory ทุก run pin
 `CUDA_DEVICE_ORDER=PCI_BUS_ID`; run บนเครื่อง local ใช้ `CUDA_VISIBLE_DEVICES=1` ไม่ได้แตะ GPU 0 (RTX 4070 SUPER) เลย
-**CU:** 230.78 → ≈175.8 ตลอด Wave 1–3 (ใช้ไป ≈55 CU; ยอดคงเหลือรายบัญชีอยู่ใน Appendix A)
+**CU:** 230.78 → **142.75** ตลอด Wave 1–3 และ control ของ B1 (**ใช้ไป ≈88.03 CU** โดย ≈19.8 CU เป็น VM ที่ค้าง idle; ยอดคงเหลือรายบัญชีอยู่ใน Appendix A)
 
 **ข้อควรระวังความซื่อตรงก่อนอื่น**
 - **gate G1 ถูกนิยามใหม่ก่อนจะใช้ตัดสินผลแถวไหน** (`ERRATA DKV-21`): เงื่อนไข "dense == SFA16
@@ -523,13 +525,15 @@ decline line บรรทัดเดียว, `DKV_ACTIVE=0`, stock dense cach
 
 ## ภาคผนวก A — บัญชี CU
 
-| account | เริ่ม | จบ (2026-12-09 14:44 ICT) |
+| account | เริ่ม | จบ (2026-12-10 01:24 ICT) |
 |---|---|---|
-| a | 20.42 | 8.30 |
-| b | 98.13 | 88.72 |
-| c | 72.23 | 70.97 |
-| d | 11.16 | 7.81 |
-| **รวม** | **230.78** | **≈175.80** |
+| a | 20.42 | 3.75 |
+| b | 98.13 | 68.09 |
+| c | 72.23 | 68.32 |
+| d | 11.16 | 2.59 |
+| **รวม** | **230.78** | **142.75** |
+
+ใช้ไปทั้งหมด **≈88.03 CU** โดย **≈19.8 CU** เป็น VM ที่ค้าง idle บน colab-b ~6.5 ชม. หลัง `p4b1q` ถูกตัด (driver ไม่ยอม stop; agent สั่ง stop เองเมื่อกลับมา) — ตอนนี้ทุก account `Active assignments = 0`
 
 ## อัปเดต 2026-12-10 — ผล dense control ของ B1 (`p4b1d`)
 
@@ -542,3 +546,6 @@ decline line บรรทัดเดียว, `DKV_ACTIVE=0`, stock dense cach
 **สรุป: เป็น regression ของ SFA16 จริง ไม่ใช่ปัญหาของ probe** — ที่ 65K SFA16 ได้ needle **0/4** และ PPL 1.2883 ขณะที่ dense ทั้งสองแขนได้ 4/4 ที่ PPL ~1.02–1.03; ที่ 16K SFA16 ก็ต่ำกว่า `q4_0` อยู่แล้ว (1.0560 vs 1.0452) ⇒ **B1 ตก G3** (เข็มที่ dense `q4_0` เก็บได้แต่ SFA16 เก็บไม่ได้) และ **ตก G7** ทั้งสองความยาว; ความล้มเหลวนี้ขึ้นกับความยาวและขึ้นกับโมเดล (Gemma-3-12B ยังได้ 4/4 ที่ 65K ส่วน B2/D3 ไม่ถึง 65K)
 
 **กลไกที่ต้องสงสัยอันดับ 1 (ยังไม่ยืนยัน):** งบ refine คงที่ — SEL = 128 unit/head × 16 token = 2,048 token/head/step = 12.5 % ของ 16K แต่ 3.1 % ของ 65K — ขณะที่ K2b เลือก unit จากคะแนน **3-bit** ท่ามกลาง unit ที่แข่งขันมากกว่า 4 เท่า ⇒ unit ของเข็มอาจหลุดออกจากชุดที่ถูก refine และเหลืออยู่แค่ใน shadow หยาบ. การทดสอบที่ตั้งคิวไว้: วางเข็มใน 2K ท้ายที่ 65K (tail-exact) และทดลอง **SEL = 512** ที่ 65K ภายใต้ ladder ที่ลงทะเบียนก่อน (ADR 0004 อนุญาตให้ *เพิ่ม* SEL เพราะแลกความเร็ว ไม่ได้แลกคุณภาพ)
+
+
+
