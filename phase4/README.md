@@ -8,6 +8,7 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 |---|---|
 | `setup_and_build.sh` | on the VM: check the L4, verify the source tarball's sha256, build `llama-bench`, `llama-completion`, `dkv-phase4-eval`, download the GGUF |
 | `run_vm_suite.py` | on the VM: one model's gates (G1, G9, G8), speed and VRAM sweep, KV-ECC ladder, needles, PPL and C1 concurrency, resumable |
+| `bundle.py` | on this PC: pack `C:/Strata-exp/phase4-bundle/` (the plans' upload folder) from this repo, with a hash manifest |
 | `aggregate_phase4.py` | on this PC: merge the pulled run directories into `phase4-aggregate.{json,md}` |
 | `plans/plan-w*.json` | one Colab driver plan per run (wave 1-3), in the mip-research driver format that [`colab/`](../colab/README.md) uses |
 
@@ -26,9 +27,10 @@ itself is not committed (38 MB).
    `sha256sum llamacpp-dkv-src.tar.gz > llamacpp-dkv-src.sha256`. `git archive` packs tracked files only, as the
    original did, and leaves out `.git`. `setup_and_build.sh` checks the tarball against the `.sha256` and handles a
    tarball with or without one top-level directory.
-2. Put the tarball, the `.sha256`, `setup_and_build.sh` and `run_vm_suite.py` where the plan's `uploads` expect them.
-   Rev 3 plans hard-code `C:/Strata-exp/phase4-bundle/`; edit the local side of each upload pair, or copy the
-   files there.
+2. Pack the upload folder from this repo:
+   `python phase4/bundle.py pack --engine-tarball llamacpp-dkv-src.tar.gz`. Every plan uploads from
+   `C:/Strata-exp/phase4-bundle/`, and packing it from the repo is what stops a re-run from shipping an older suite.
+   `MANIFEST.json` records the sha256 of each packed file and the suite revision.
 3. Run the plan with mip-research's driver, with `USERPROFILE` set to a Colab account folder, as
    [`colab/`](../colab/README.md) does: `python D:/Github/mip-research/scripts/colab/session_driver.py
    phase4/plans/plan-w1-b2-llama31-8b.json`. It runs the `setup` stage, then the `suite` stage, and pulls

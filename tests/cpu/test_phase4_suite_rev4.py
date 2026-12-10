@@ -144,3 +144,31 @@ def test_m12_dense_fallback_is_not_labelled_sfa16(tmp_path):
     rows = s.multislot_output_rows()
     assert len(rows) == 1
     assert rows[0].get("kv_type") != "sfa16", rows[0]
+
+
+# The plans upload from C:/Strata-exp/phase4-bundle/. That folder must be packed from this repo, or a re-run
+# silently ships the rev 3 suite (advisor, 2026-12-10).
+def test_bundle_pack_copies_the_repo_suite_and_records_hashes(tmp_path):
+    import hashlib
+
+    B = _load("phase4_bundle", PHASE4 / "bundle.py")
+    tgz = tmp_path / "src.tar.gz"
+    tgz.write_bytes(b"engine source")
+    out = tmp_path / "bundle"
+    B.pack(out, tgz)
+    for name in ("run_vm_suite.py", "setup_and_build.sh"):
+        assert (out / name).read_bytes() == (PHASE4 / name).read_bytes(), name
+    assert (out / "llamacpp-dkv-src.tar.gz").read_bytes() == b"engine source"
+    digest = hashlib.sha256(b"engine source").hexdigest()
+    assert (out / "llamacpp-dkv-src.sha256").read_text(encoding="utf-8").split()[0] == digest
+    manifest = json.loads((out / "MANIFEST.json").read_text(encoding="utf-8"))
+    assert manifest["suite_rev"] == M.SUITE_REV
+    assert manifest["files"]["llamacpp-dkv-src.tar.gz"] == digest
+
+
+def test_every_plan_uploads_only_files_the_bundle_packs():
+    B = _load("phase4_bundle", PHASE4 / "bundle.py")
+    for p in sorted((PHASE4 / "plans").glob("plan-*.json")):
+        for local, _remote in json.loads(p.read_text(encoding="utf-8"))["uploads"]:
+            assert local.startswith(B.DEFAULT_OUT + "/"), (p.name, local)
+            assert local.rsplit("/", 1)[1] in B.PACKED, (p.name, local)
