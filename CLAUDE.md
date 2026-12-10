@@ -4,21 +4,27 @@ Operating manual for the coding agent, which is this repo's primary developer.
 
 ## North star
 
-DKV is a **proposed** KV cache architecture (RFC v3.0, `docs/master-plan.md`): full KV for every page, moved across three
-tiers; the core chooses pages by Axis 1, and Axis 2 and the rest are candidates that need evidence first. **No engine is built
-yet.** **Phase -1A (offline trace replay) passed on held-out, 2026-12-06 (#121):**
-- The design is **A16**: a 3.5-bit shadow of every token in VRAM, per-head 16-token refine units from a q8_0 copy on
-  NVMe, and a Delta-Page Ring Buffer at C = 64. It was chosen on dev rows already seen, then confirmed on held-out.
-- Median KL is **1.064× plain q8_0 (E2)**, the convention papers use, and 1.126× E2S (q8_0 with sink and tail bf16).
-  Lead with the common convention, then the stricter bar: `docs/measurement-strictness.md`.
-- `vram_frac` 0.244 and `mem_total` 0.25 are computed, not measured.
-- A20's residual format is proven only with A12's Page selection; A16 with it (A16R) runs in #131.
-- Phase 0 replay (#126, #127): A16's NVMe p95 is 9.54 ms per token with an 80-Page Hot RAM cache (`mem_total` 0.27),
-  against an assumed 12.2 ms step.
-- The closest prior art is StrataFlux (arXiv 2611.08363); #132 measures its configuration as the baseline to beat.
+DKV is a **proposed** KV cache architecture (RFC v3.0, `docs/master-plan.md`): full KV for every page, moved across
+three tiers; the core chooses pages by Axis 1, and Axis 2 and the rest are candidates that need evidence first. The engine
+exists: Phase 0–3 kernels run in standalone `dkv_core/` and in `llama.cpp` (fork `xenodeve/llama.cpp-dkv`, pinned in
+`third_party/llama.cpp-dkv/`), but its kernel numerics are not independently verified (`docs/ERRATA.md` DKV-25).
+- **The design point is SFA16 (#147):** a 3-bit KVarN shadow of every token in VRAM, a nested `+4`-bit refinement in
+  pinned host RAM (no SSD), and a Delta-Page Ring Buffer at C = 64. KV VRAM max 0.2456 and `mem_total` (VRAM + RAM, scale
+  metadata included) 0.492 are **computed** from bit widths, not measured. #147 re-read the 18 held-out rows #121 had
+  already read, and its run is archive-only, so its confirmation is weak (DKV-26).
+- **History: A16 (#121, 2026-12-06).** Phase -1A (offline trace replay) passed on held-out with A16, the earlier
+  design-selection result: median KL **1.064× plain q8_0 (E2)**, the convention papers use, and 1.126× E2S (q8_0 with
+  sink and tail bf16). Lead with the common convention, then the stricter bar: `docs/measurement-strictness.md`.
+  `vram_frac` 0.244 is computed. Its q8_0 copy sat on NVMe; counted on the bar's VRAM + RAM tier (copy in RAM) A16 is
+  ≈ 0.77 and fails the third clause, and the 0.25 once quoted for it counts the NVMe tier, which the bar text does not
+  state. Phase 0 replay (#126, #127): A16's NVMe p95 is 9.54 ms per token with an 80-Page Hot RAM cache, against an
+  assumed 12.2 ms step.
+- The closest prior art is StrataFlux (arXiv 2611.08363); #132 measured its configuration as the baseline to beat.
+- **Phase 4's rev-3 rows are history only.** Suite rev 4 and the engine fixes are in progress, and paper-grade numbers
+  come only from the #182 re-measure. Phase 4 PPL is a repetition-window score: it detects damage, it does not rank
+  quality.
 
-The next stage is **Phase 0**: the engine, kernels, measured tokens/s and NVMe I/O. Every number before it is bf16 HF,
-not NVFP4.
+Every Phase -1A quality number is bf16 HF, not NVFP4.
 
 Every number in the RFC is a target or a premise until a record measures it. Never repeat an RFC
 figure as a measured fact; `README.md` names two premises that are already in doubt.
@@ -28,7 +34,9 @@ dense q8_0 (median per-question KL ratio vs E2 ≤ 1.5, not merely better than q
 and total memory (VRAM + RAM, `mem_total`) about q8_0 dense or less (≤ 0.60, E2 is 0.53). A full q8_0 copy in RAM beside a
 sub-q4 VRAM shadow (A12, `mem_total` ≈ 0.80) fails the third. Report `mem_total` and KL vs E2 for every arm; prefer designs
 that remove redundancy (#113 Amendment 1, A20). Because DKV pays more total memory than dense KV, push KL as low as the
-design allows: among arms that meet the bar, the lowest KL wins (#116).
+design allows: among arms that meet the bar, the lowest KL wins (#116). The Phase -1A harness gates the third clause
+on the NVMe tier (`mem_total_nvme`, `phase1a/ablation.py:233`) while this text states VRAM + RAM; which tier rules
+is an open developer decision.
 
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 

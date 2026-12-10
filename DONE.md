@@ -6,6 +6,29 @@
 
 ---
 
+## Phase 4 suite versioned and the DKV engine fork pinned (2026-12-10), PR #181 (merged `8b633d8`, closes #180)
+
+**Goal:** put the Phase 4 measurement stack in the repo so a clone alone can rebuild what the runs used.
+
+**Shipped:**
+- `phase4/`: `run_vm_suite.py` (rev 3), `setup_and_build.sh`, `aggregate_phase4.py` and the 13 `plan-w*.json`, imported
+  byte-identical (blob equality checked with `git hash-object --no-filters`); `.gitattributes` keeps `phase4/*.sh` LF
+  and the CRLF plans `-text`. Four ruff findings cleared, lint only.
+- `third_party/llama.cpp-dkv/`: `pin.json`, `README.md` and `phase4-rev3.patch` pin fork `xenodeve/llama.cpp-dkv`
+  `phase4-rev3-source` @ `4069ba2` (upstream `agentionai/llama.cpp` @ `dc255f2`). Applying the patch gives tree
+  `4c332ff`, equal to the fork commit's tree. `tests/cpu/test_phase4_pin.py` went red, then green.
+- Verify now lints `phase4` (`.claude/t4.json`, the CI `test` job, `CLAUDE.md`).
+
+**Found on the way:** the Phase 4 tarball `c0b45a97…` matched no commit. It was engine `4954c77` plus uncommitted edits
+in six files, packed CRLF; `phase4-rev3-source` records it, equal file by file with CRs stripped. **Corrected after
+merge (#182, `docs/ERRATA.md` DKV-28):** the pin is the source of the L4 Wave 2/3 runs only, not of every Phase 4
+number. Wave 1 built from tarball `29bfb335…` (an earlier, superseded `p4b1` build used `2fed9f2e…`) and is unpinned, and the local rows are `201a347`.
+
+**Open (#182):** suite rev 4, the engine fixes in the fork (DKV-24 chunk-prefill fix, shift guard) and the moved pin,
+a binary/GGUF/pin id in every row, then the paper-grade re-measure.
+
+---
+
 ## Phase 4: cross-architecture SFA16 on Colab L4 — what holds, what fails, and the quality-first split (2026-12-09), branch `feat/phase4-report`
 
 **Goal:** run the three-model L4 matrix on the memfix build (`afbd83d`), report every pre-registered gate
@@ -34,6 +57,12 @@ gate amendment in the Phase 4 plan §6; new ERRATA rows DKV-21/22/23.
 
 **Open:** B1/B2 dense-control ladder (`p4b1q` running), D1 1M curves (driver stall), D2 Qwen4-35B (model load
 fails), C1 multi-slot (refused by design), `docs/benchmarks.md` + ledger sync for Phase 4.
+
+**Corrected (#182, 2026-12-10):** the ≈75K/≈91K crossover is withdrawn: no `f16` crossover is measured and the `q4_0`
+one lies between 65K and 131K (`docs/ERRATA.md` DKV-27); B3's G5b is indeterminate at n = 1, not a fail; the B1/B2
+65K needle loss is the adapter bug of DKV-24, not a property of SFA16; `p4b1q` finished as an SFA16 ladder repeat,
+and the dense control is `p4b1d`; Wave 1 is unpinned and the local rows are `201a347` (DKV-28). Every rev-3 row
+is superseded by the #182 re-measure.
 
 ---
 

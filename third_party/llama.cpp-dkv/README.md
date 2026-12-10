@@ -5,7 +5,13 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 3 (the source of every Phase 4 number, #173 #177 #178)
+## Pin: Phase 4 rev 3 (the source of the L4 Wave 2/3 numbers only, #173 #177 #178)
+
+This pin is the source of the Colab L4 **Wave 2 and Wave 3** runs only (`p4b3r`, `p4d3`, `p4b1q`, `p4b1r`, `p4b2r`,
+`p4b1d`, `p4b2r2` and `p4d2` record tarball `c0b45a97…` in their `setup.log`). It is **not** the source of every Phase 4 number: Wave 1
+(`p4b1`, `p4b2`, `p4b3`, `p4d1`) built from tarball `29bfb335…` (an earlier, superseded `p4b1` build used `2fed9f2e…`), reconciled to no commit, so its
+numbers are unpinned; and the local RTX 5060 Ti rows are build `201a347`. See
+[`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-28.
 
 | field | value |
 |---|---|
@@ -15,7 +21,7 @@ its own directory here (#180).
 | tree after apply | `4c332ff35a9f4aaaac95dfabe2ae71f66629db13`, equal to the fork commit's tree (checked 2026-12-10) |
 | suite tarball | `llamacpp-dkv-src.tar.gz`, sha256 `c0b45a97c469bc0f4c4383fd3de19bbf4eb5973083aecca632c9abc754d96970` |
 
-**Provenance gap, found 2026-12-10.** The tarball the Phase 4 runs built from matched no commit. It was engine commit
+**Provenance gap, found 2026-12-10.** The tarball the Wave 2/3 runs built from matched no commit. It was engine commit
 `4954c77` plus uncommitted edits in six files: `dkv_kernels.cu`, `llama-graph.cpp`, `llama-kv-cache.cpp`,
 `llama-kv-cache.h`, `llama-model.cpp` and `tools/dkv-phase4-eval/main.cpp`. It was packed with CRLF line endings.
 `phase4-rev3-source` is that commit plus those edits with the CRs stripped. Every tarball file, with its CRs
