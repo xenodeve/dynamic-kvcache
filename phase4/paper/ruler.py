@@ -33,7 +33,11 @@ DEVIATIONS (each recorded in the manifest):
 
   python -m phase4.paper.ruler fetch-assets --assets C:/Strata-exp/paper-data/ruler-assets
   python -m phase4.paper.ruler generate --assets ... --gguf m.gguf --tokenizer llama-tokenize.exe --out DIR \
-      --lengths 8192,16384 --num-samples 30 [--pilot] [--model-template '{task_template}']
+      --lengths 8192,16384 --num-samples 30 [--pilot] [--model-template chat|base|'<template.py string>']
+
+Model template: by default each model's own chat template from its GGUF (instruct models), one user turn, no system
+prompt, generation prompt appended, thinking disabled (Qwen3/Qwen3.5 get their empty think block); the rendered
+prefix/suffix and their sha256 go to the manifest. ``base`` (RULER's plain ``{task_template}``) stays available.
 """
 
 from __future__ import annotations
@@ -260,8 +264,80 @@ def split_sentences(text):
 DEPTHS = list(np.round(np.linspace(0, 100, num=40, endpoint=True)).astype(int))
 
 
+SENTINEL = "\x00RULER_TASK_TEMPLATE\x00"
+
+
+def _esc(text):
+    return text.replace("{", "{{").replace("}", "}}")
+
+
 def build_template(task_kind, model_template):
-    return model_template.format(task_template=TASKS[task_kind]["template"]) + TASKS[task_kind]["answer_prefix"]
+    """RULER prepare.py: model template around the task template, then the answer prefix.
+
+    ``model_template``: a template.py string with ``{task_template}`` (``base`` = ``"{task_template}"``), or a rendered
+    chat template ``{"prefix", "suffix"}`` (braces in it are escaped for the generators' ``str.format``).
+    """
+    task, prefix = TASKS[task_kind]["template"], TASKS[task_kind]["answer_prefix"]
+    if isinstance(model_template, dict):
+        return _esc(model_template["prefix"]) + task + _esc(model_template["suffix"]) + prefix
+    return model_template.format(task_template=task) + prefix
+
+
+def chat_model_template(chat_template, bos_token="", eos_token="", enable_thinking=False):
+    """Render the model's own chat template (Jinja, as HF does) around one user turn, generation prompt appended,
+    no system prompt, thinking disabled (``enable_thinking=False``: Qwen3/Qwen3.5 emit an empty think block).
+
+    The BOS text is stripped from the front when the template prints it: the tokenizer adds BOS itself.
+    """
+    import jinja2  # a dependency of the pinned transformers
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    def raise_exception(msg):
+        raise jinja2.exceptions.TemplateError(msg)
+
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env.globals.update(raise_exception=raise_exception, strftime_now=lambda f: "")
+    rendered = env.from_string(chat_template).render(
+        messages=[{"role": "user", "content": SENTINEL}], add_generation_prompt=True,
+        enable_thinking=enable_thinking, bos_token=bos_token, eos_token=eos_token)
+    if rendered.count(SENTINEL) != 1:
+        raise ValueError("chat template did not place the user turn exactly once")
+    stripped = bool(bos_token) and rendered.startswith(bos_token)
+    if stripped:
+        rendered = rendered[len(bos_token):]
+    prefix, suffix = rendered.split(SENTINEL)
+    return {"prefix": prefix, "suffix": suffix, "enable_thinking": enable_thinking, "bos_stripped": stripped,
+            "sha256": common.sha256_text(rendered), "template_sha256": common.sha256_text(chat_template)}
+
+
+def gguf_chat_meta(path):
+    """The GGUF's ``tokenizer.chat_template`` and its BOS / EOS token texts (gguf-py, a dev dependency)."""
+    from gguf import GGUFReader
+
+    r = GGUFReader(str(path))
+
+    def field_str(f, i=0):
+        return bytes(f.parts[f.data[i]]).decode("utf-8")
+
+    def field_int(key):
+        f = r.fields.get(key)
+        return None if f is None else int(f.parts[f.data[0]][0])
+
+    tmpl = r.fields.get("tokenizer.chat_template")
+    toks = r.fields.get("tokenizer.ggml.tokens")
+    bos, eos = field_int("tokenizer.ggml.bos_token_id"), field_int("tokenizer.ggml.eos_token_id")
+    return {"chat_template": field_str(tmpl) if tmpl is not None else None,
+            "bos_token": field_str(toks, bos) if toks is not None and bos is not None else "",
+            "eos_token": field_str(toks, eos) if toks is not None and eos is not None else ""}
+
+
+def model_template_from_gguf(path, enable_thinking=False):
+    meta = gguf_chat_meta(path)
+    if not meta["chat_template"]:
+        raise ValueError("%s has no tokenizer.chat_template; pass --model-template base" % path)
+    mt = chat_model_template(meta["chat_template"], meta["bos_token"], meta["eos_token"], enable_thinking)
+    mt["source"] = "gguf:tokenizer.chat_template"
+    return mt
 
 
 def _split_prefix(task_kind, input_text):
@@ -681,7 +757,8 @@ def main(argv=None):
     g.add_argument("--num-final", type=int, default=30, help="final sample count (pilot qa questions start after it)")
     g.add_argument("--seed", type=int, default=42)
     g.add_argument("--pilot", action="store_true")
-    g.add_argument("--model-template", default="{task_template}", help="RULER template.py entry; base by default")
+    g.add_argument("--model-template", default="chat",
+                   help="chat (the GGUF's own template, thinking off; default), base, or a template.py string")
     a = p.parse_args(argv)
     if a.cmd == "fetch-assets":
         print(json.dumps(fetch_assets(a.assets), indent=2))
@@ -698,10 +775,16 @@ def main(argv=None):
 
     out = Path(a.out)
     seed, pre = seeds_for(a.pilot, a.seed, a.num_final)
+    if a.model_template == "chat":
+        mt = model_template_from_gguf(a.gguf)
+    elif a.model_template == "base":
+        mt = "{task_template}"
+    else:
+        mt = a.model_template
     files = {}
     for task in a.tasks.split(","):
         for L in [int(x) for x in a.lengths.split(",")]:
-            rows = generate(task, L, a.num_samples, lambda t: len(ids(t)), assets, seed, a.model_template, pre)
+            rows = generate(task, L, a.num_samples, lambda t: len(ids(t)), assets, seed, mt, pre)
             path = out / ("%s-%d.jsonl" % (task, L))
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -713,7 +796,7 @@ def main(argv=None):
     common.atomic_write_json(out / "manifest.json", {
         "schema": "dkv-paper-ruler/1", "created": common.iso_now(), "ruler_commit": RULER_COMMIT,
         "tasks": a.tasks.split(","), "lengths": a.lengths, "num_samples": a.num_samples, "seed": seed,
-        "pre_samples": pre, "pilot": a.pilot, "model_template": a.model_template,
+        "pre_samples": pre, "pilot": a.pilot, "model_template": mt,
         "gguf": a.gguf, "gguf_sha256": common.sha256_file(a.gguf), "tokenizer_sha256": common.sha256_file(a.tokenizer),
         "length_unit": "tokens of input+answer_prefix in the GGUF tokenizer, BOS included, + max_new",
         "deviations": ["D1 regex sentence split", "D2 essay haystack = gkamradt part only, overflow refused",

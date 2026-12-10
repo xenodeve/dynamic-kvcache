@@ -68,6 +68,15 @@ if opt("--mode") == "kl":
                     k = float("nan")
                 row.update(kl_mean=k, kl_p50=k / 2, kl_p90=k * 2, kl_p99=k * 4, kl_max=k * 8,
                            top1_agree=1.0 - k, ref_nll_mean=base - k / 2, nll_mean=base + k / 2)
+            if opt("--per-token"):
+                S = 4 - (1 if mode_cfg.get("per_token_short") else 0)
+                with open(opt("--per-token"), "a") as pt:
+                    for i in range(S):
+                        if opt("--ref-read"):
+                            pt.write("0 %d %d %d 7 %.9g %.9g %d\n" % (L, i, L - 4 + i, base, k * (0.5 + i / 3.0),
+                                                                     1 if i else 0))
+                        else:
+                            pt.write("0 %d %d %d 7 %.9g\n" % (L, i, L - 4 + i, base))
         out.write(json.dumps(row) + "\n")
 else:
     for line in open(opt("--prompts")):
@@ -95,9 +104,9 @@ def calls_of(path):
     return [json.loads(x) for x in Path(path).read_text().splitlines()] if Path(path).exists() else []
 
 
-def make_docs(tmp_path, lengths=(40, 40, 10), sets=("pilot", "heldout", "heldout")):
-    entries = [({"id": "b%d" % i, "set": s, "title": "t", "url": "u"}, list(range(1, n + 1)))
-               for i, (n, s) in enumerate(zip(lengths, sets, strict=False))]
+def make_docs(tmp_path, lengths=(40, 40, 10), sets=(["pilot"], ["main"], ["main"])):
+    entries = [({"id": "b%d" % i, "sets": s, "title": "t", "url": "u"}, list(range(1, n + 1)))
+               for i, (n, s) in enumerate(zip(lengths, sets, strict=True))]
     corpus.write_tokens(tmp_path / "tok", entries)
     return tmp_path / "tok" / "pg19.bin", tmp_path / "tok" / "pg19.json"
 
@@ -136,26 +145,36 @@ def no_gpu(monkeypatch):
 # corpus
 # ---------------------------------------------------------------------------
 
-def test_pilot_and_heldout_never_overlap_and_depend_only_on_seed():
-    ids = ["pg19-%d" % i for i in range(100)]
-    p1, h1 = corpus.pools(ids, 182, 20)
-    p2, h2 = corpus.pools(list(reversed(ids)), 182, 20)
-    assert (p1, h1) == (p2, h2)          # input order does not matter
-    assert not set(p1) & set(h1) and set(p1) | set(h1) == set(ids)
-    counts_a = {"m1": {b: 200 for b in ids}}
-    counts_b = {"m1": {b: 200 for b in ids}, "m2": {b: (200 if i % 2 else 10) for i, b in enumerate(ids)}}
-    sa = corpus.select(ids, counts_a, 182, 3, 20, 100, 20)
-    sb = corpus.select(ids, counts_b, 182, 3, 20, 100, 20)
-    for s in (sa, sb):
-        assert not set(s["pilot"]) & set(s["heldout"])
-        assert set(s["pilot"]) <= set(p1) and set(s["heldout"]) <= set(h1)   # a new tokenizer never moves a book
+def split_counts():
+    """40 books; m2's tokenizer is denser, so some books reach 128K (long_min) only in m2."""
+    ids = ["pg19-%d" % i for i in range(40)]
+    m1 = {b: (300 if i < 12 else 150 if i < 34 else 50) for i, b in enumerate(ids)}
+    m2 = {b: (300 if i < 15 else 150 if i < 34 else 50) for i, b in enumerate(ids)}
+    return ids, {"m1": m1, "m2": m2}
+
+
+def test_split_pilot_never_reaches_128k_and_never_overlaps_final():
+    ids, counts = split_counts()
+    s = corpus.select(ids, counts, 182, n_pilot=3, n_main=20, main_min=100, long_min=250)
+    assert s == corpus.select(list(reversed(ids)), counts, 182, n_pilot=3, n_main=20, main_min=100, long_min=250)
+    assert len(s["pilot"]) == 3 and len(s["main"]) == 20
+    for b in s["pilot"]:                                   # pilot: 64K-eligible everywhere, 128K-eligible nowhere
+        assert all(c[b] >= 100 and c[b] < 250 for c in counts.values())
+    assert not set(s["pilot"]) & set(s["main"])
+    for tag, c in counts.items():                          # 128K: every eligible book of that tokenizer, none pilot
+        assert s["long"][tag] == [b for b in s["order"] if c[b] >= 250]
+        assert not set(s["long"][tag]) & set(s["pilot"])
+    assert len(s["long"]["m1"]) == 12 and len(s["long"]["m2"]) == 15
+    assert s["eligibility"]["m2"]["long"] == sorted(b for b in ids if counts["m2"][b] >= 250)
+    assert all(counts["m1"][b] >= 100 and counts["m2"][b] >= 100 for b in s["main"])
 
 
 def test_select_refuses_rather_than_relaxing_min_tokens():
-    ids = ["b%d" % i for i in range(30)]
-    counts = {"m": {b: (200 if i < 5 else 50) for i, b in enumerate(ids)}}
+    ids, counts = split_counts()
     with pytest.raises(ValueError, match="too few books"):
-        corpus.select(ids, counts, 1, 3, 20, 100, 10)
+        corpus.select(ids, counts, 1, n_pilot=3, n_main=40, main_min=100, long_min=250)
+    with pytest.raises(ValueError, match="too few books"):   # no book below 128K left for the pilot
+        corpus.select(ids, {"m": {b: 300 for b in ids}}, 1, n_pilot=3, n_main=20, main_min=100, long_min=250)
 
 
 def test_prepare_writes_tool_index_sets_and_manifest_hashes(tmp_path):
@@ -171,14 +190,20 @@ def test_prepare_writes_tool_index_sets_and_manifest_hashes(tmp_path):
         assert parse_special is False and add_bos is True
         return [1] + [7] * len(text.split())
 
-    m = corpus.prepare(tmp_path / "pg.parquet", "sha", {"m": tok}, tmp_path / "o", seed=5, n_pilot=2, n_heldout=3,
-                       min_tokens=60, pilot_pool=4)
-    assert not set(m["sets"]["pilot"]) & set(m["sets"]["heldout"])
+    m = corpus.prepare(tmp_path / "pg.parquet", "sha", {"m": tok}, tmp_path / "o", seed=5, n_pilot=2, n_main=3,
+                       main_min=60, long_min=140)
+    sets = m["sets"]
+    assert not set(sets["pilot"]) & (set(sets["main"]) | set(sets["long"]["m"]))
+    assert len(sets["long"]["m"]) == 3 and m["n"]["m"] == {"pilot": 2, "main": 3, "long": 3}
     idx = json.loads((tmp_path / "o" / "m" / "pg19.json").read_text())
     arr = np.fromfile(tmp_path / "o" / "m" / "pg19.bin", dtype="<i4")
-    assert [e["id"] for e in idx] == m["sets"]["pilot"] + m["sets"]["heldout"]
+    by = {e["id"]: e for e in idx}
+    assert set(by) == set(sets["pilot"]) | set(sets["main"]) | set(sets["long"]["m"])
+    for b in sets["long"]["m"]:
+        assert "long" in by[b]["sets"]
     assert sum(e["length"] for e in idx) == arr.size and idx[1]["offset"] == idx[0]["length"]
     assert arr[idx[1]["offset"]] == 1                                    # BOS kept at each document start
+    assert "paired bootstrap" in m["selection"]["long_note"]
     for rel, sha in m["files"].items():
         assert common.sha256_file(tmp_path / "o" / rel) == sha
 
@@ -323,7 +348,7 @@ def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tm
     assert {r["doc"] for r in skip} == {"b2"}                                # too short: SKIP, not run per arm
     r = next(x for x in ok if x["arm"] == "sfa16")
     for k in ("fork_commit", "binary_sha256", "gguf_sha256", "gpu", "gpu_used_mib", "argv", "env", "dkv_status",
-              "wall_s", "set", "phase"):
+              "wall_s", "sets", "phase"):
         assert k in r, k
     assert r["fork_commit"] == "c314da1b8" and r["sfa16_confirmed"] is True
     assert r["gpu"]["name"] == "RTX 5060 Ti" and r["gpu_used_mib"] == {"0": 900, "1": 300}
@@ -570,3 +595,101 @@ def test_analysis_differences_inside_the_aa_floor_are_ties():
             r["kl_mean"] = 0.05   # a noisy floor, wider than SFA16 - q4_0 = -0.04
     m = analyze.analyze(rows, dict(CFG, margin_nats=0.06))["models"]["m"]["kl"]["1024"]
     assert m["q2"]["sfa16-q4_0"]["verdict"] == "tie_within_aa_floor"
+
+
+# ---------------------------------------------------------------------------
+# orchestrator follow-ups: 128K set, chat template, per-token percentiles
+# ---------------------------------------------------------------------------
+
+def test_runner_uses_the_long_set_above_the_threshold_and_the_main_set_below(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20, 60))
+    make_docs(tmp_path, lengths=(40, 40, 10, 80), sets=(["pilot"], ["main"], ["main"], ["long"]))
+    p = json.loads(plan.read_text())
+    p["kl"]["long_threshold"] = 30
+    plan.write_text(json.dumps(p))
+    assert run.main(["--plan", str(plan)]) == 0
+    seen = {(r["doc"], r["L"]) for r in rows_of(tmp_path)}
+    assert seen == {("b1", 20), ("b2", 20), ("b3", 60)}
+
+
+def test_runner_per_token_dump_lands_in_the_row_and_a_short_dump_is_an_error(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    p = json.loads(plan.read_text())
+    p["kl"]["per_token"] = True
+    plan.write_text(json.dumps(p))
+    assert run.main(["--plan", str(plan)]) == 0
+    q8 = next(r for r in rows_of(tmp_path) if r["arm"] == "q8_0")
+    assert q8["tok_kl"] == pytest.approx([0.01 * (0.5 + i / 3.0) for i in range(4)])
+    assert q8["tok_top1"] == [0, 1, 1, 1] and len(q8["tok_nll"]) == 4
+    (tmp_path / "out" / "final" / "rows.jsonl").unlink()
+    monkeypatch.setenv("FAKE_ENGINE_MODE", json.dumps({"per_token_short": True}))
+    assert run.main(["--plan", str(plan)]) == run.EXIT_ERROR
+    assert rows_of(tmp_path)[0]["reason"].startswith("per_token")
+
+
+def test_analysis_percentiles_from_per_token_data_and_p95_unavailable_without_it():
+    rows = synthetic_rows()
+    m = analyze.analyze(rows, CFG)["models"]["m"]["kl"]["1024"]
+    assert m["q1"]["sfa16"]["kl_p95"] == "unavailable"
+    toks = [0.001 * i for i in range(512)]
+    for r in rows:
+        if r["arm"] == "sfa16":
+            r["tok_kl"] = toks
+    m = analyze.analyze(rows, CFG)["models"]["m"]["kl"]["1024"]
+    want = sorted(toks)[int(math.floor(0.95 * 511 + 0.5))]   # the engine's nearest-rank rule
+    assert m["q1"]["sfa16"]["kl_p95"]["mean"] == pytest.approx(want)
+    assert m["q1"]["sfa16"]["kl_p99"]["mean"] == pytest.approx(sorted(toks)[int(math.floor(0.99 * 511 + 0.5))])
+    assert analyze.nearest_rank([3.0, 1.0, 2.0], 0.5) == 2.0
+
+
+QWEN_LIKE = (
+    "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+    "{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}"
+    "{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}"
+    "{%- endif %}")
+LLAMA_LIKE = ("{{- bos_token }}{%- for message in messages %}{{- '<|start_header_id|>' + message['role'] + "
+              "'<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}{%- endfor %}"
+              "{%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\\n\\n' }}{%- endif %}")
+
+
+def test_chat_template_renders_user_turn_generation_prompt_and_no_thinking():
+    mt = ruler.chat_model_template(QWEN_LIKE, bos_token="", eos_token="<|im_end|>")
+    assert mt["prefix"] == "<|im_start|>user\n" and mt["suffix"] == "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert mt["enable_thinking"] is False and len(mt["sha256"]) == 64
+    r = ruler.generate("niah_single_2", 1500, 1, count_words, FakeAssets(), model_template=mt)[0]
+    assert r["prompt"].startswith("<|im_start|>user\nA special magic number")
+    assert "</think>\n\n The special magic number for" in r["prompt"]   # answer prefix after the empty think block
+
+
+def test_chat_template_strips_bos_text_and_survives_braces():
+    mt = ruler.chat_model_template(LLAMA_LIKE + "{{- '{x}' }}", bos_token="<|begin_of_text|>", eos_token="<|eot_id|>")
+    assert mt["bos_stripped"] is True and not mt["prefix"].startswith("<|begin_of_text|>")
+    r = ruler.generate("vt", 1500, 1, count_words, FakeAssets(), model_template=mt)[0]
+    assert r["prompt"].startswith("<|start_header_id|>user") and r["prompt"].endswith("{x}" + r["answer_prefix"])
+
+
+def test_margin_unset_never_yields_comparable():
+    for window in (None, 0.5):
+        m = analyze.analyze(synthetic_rows(window_kl=window), dict(CFG, margin_nats=None))["models"]["m"]["kl"]["1024"]
+        assert all(v["verdict"] != "comparable" for v in m["q2"].values())
+
+
+def test_chat_template_and_special_tokens_are_read_from_the_gguf(tmp_path):
+    import gguf
+
+    path = tmp_path / "tiny.gguf"
+    w = gguf.GGUFWriter(str(path), "llama")
+    w.add_chat_template(QWEN_LIKE)
+    w.add_token_list(["<s>", "<|im_end|>", "a"])
+    w.add_bos_token_id(0)
+    w.add_eos_token_id(1)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    meta = ruler.gguf_chat_meta(path)
+    assert meta == {"chat_template": QWEN_LIKE, "bos_token": "<s>", "eos_token": "<|im_end|>"}
+    mt = ruler.model_template_from_gguf(path)
+    assert mt["source"] == "gguf:tokenizer.chat_template" and mt["suffix"].endswith("</think>\n\n")

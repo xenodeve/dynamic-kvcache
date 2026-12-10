@@ -5,8 +5,9 @@ documents (the same resampled documents for both arms of a difference); RULER ro
 over samples plus an exact McNemar test on fully-correct answers. Every bootstrap is seeded from ``config.seed`` and
 the comparison's label (sha256), so adding a comparison never shifts another's CI and a rerun is byte-identical.
 
-  Q1  KL(dense || arm): mean, p50, p90, p99 of the per-token KL (per document from the engine), top-1 agreement.
-      The engine reports p50/p90/p99/max, not p95 (the protocol names p95; see the report's notes).
+  Q1  KL(dense || arm): mean and p50/p90/p95/p99 of the per-token KL per document, top-1 agreement. Percentiles
+      come from the ``--per-token`` dump (engine's nearest-rank rule) when every row of the arm has it; otherwise
+      the engine row's p50/p90/p99 and p95 = "unavailable", never interpolated.
   Q2  paired difference SFA16 - q8_0 and SFA16 - q4_0 in nats of mean KL. "closer" when the CI upper bound < 0;
       "comparable" only when the CI upper bound <= ``margin_nats`` (pre-registered in the config from the A/A
       floor); with no margin in the config there is no "comparable" verdict.
@@ -39,6 +40,13 @@ import numpy as np
 from phase4.paper import common
 
 KL_STATS = ("kl_mean", "kl_p50", "kl_p90", "kl_p99", "top1_agree")
+PCTS = {"kl_p50": 0.50, "kl_p90": 0.90, "kl_p95": 0.95, "kl_p99": 0.99}
+
+
+def nearest_rank(values, q):
+    """The engine's percentile (paper-eval-lib.h): sorted v[llround(q * (n - 1))]."""
+    v = sorted(values)
+    return v[min(int(math.floor(q * (len(v) - 1) + 0.5)), len(v) - 1)]
 DEFAULTS = {"seed": 182, "n_boot": 10000, "alpha": 0.05, "reference_arm": "dense", "aa_arm": "dense_aa",
             "sfa16_arm": "sfa16", "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"],
             "window_arm": "window", "margin_nats": None, "ruler_reference": "dense",
@@ -131,8 +139,20 @@ def analyze_kl(rows, cfg):
         docs_all = sorted(by.get(ref, {}))
         res = {"n_docs": len(docs_all), "q1": {}, "q2": {}, "q3": {}}
         for arm in sorted(a for a in by if a != ref):
-            res["q1"][arm] = {k: summary([by[arm][d].get(k) for d in sorted(by[arm])], cfg, "q1|%s|%s|%s" % (L, arm, k))
-                              for k in KL_STATS}
+            docs = sorted(by[arm])
+            q1 = {k: summary([by[arm][d].get(k) for d in docs], cfg, "q1|%s|%s|%s" % (L, arm, k))
+                  for k in ("kl_mean", "top1_agree")}
+            if docs and all(by[arm][d].get("tok_kl") for d in docs):
+                for k, q in PCTS.items():   # every percentile from the per-token dump, one rule
+                    q1[k] = summary([nearest_rank(by[arm][d]["tok_kl"], q) for d in docs], cfg,
+                                    "q1|%s|%s|%s" % (L, arm, k))
+                q1["percentile_source"] = "per_token"
+            else:
+                for k in ("kl_p50", "kl_p90", "kl_p99"):
+                    q1[k] = summary([by[arm][d].get(k) for d in docs], cfg, "q1|%s|%s|%s" % (L, arm, k))
+                q1["kl_p95"] = "unavailable"
+                q1["percentile_source"] = "engine_row"
+            res["q1"][arm] = q1
             dn = [by[arm][d]["nll_mean"] - by[arm][d]["ref_nll_mean"] for d in sorted(by[arm])
                   if common.finite(by[arm][d].get("nll_mean")) and common.finite(by[arm][d].get("ref_nll_mean"))]
             s = summary(dn, cfg, "q3|%s|%s" % (L, arm))
@@ -244,8 +264,8 @@ def analyze(rows, cfg, include_pilot=False):
                          "ruler": analyze_ruler([r for r in rows if r.get("kind") == "ruler"
                                                  and r.get("model") == model
                                                  and r.get("phase", "final") in phases], cfg)}
-    notes = ["KL percentiles are the engine's p50/p90/p99 per document; the protocol's p95 is not reported by "
-             "dkv-paper-eval and cannot be recomputed after the ref file is deleted."]
+    notes = ["KL percentiles: from the per-token dump (--per-token) when every row of an arm carries it, else the "
+             "engine's per-document p50/p90/p99; p95 is then 'unavailable' (never interpolated)."]
     if include_pilot:
         notes.append("PILOT ROWS INCLUDED: not a claim.")
     if provisional:
@@ -269,12 +289,13 @@ def markdown(res):
         out += ["", "## %s" % model, "", "Build: `%s`" % json.dumps(m["build"], sort_keys=True)]
         for L, k in m["kl"].items():
             out += ["", "### KL, L = %s (%d documents)" % (L, k["n_docs"]), "",
-                    "| arm | KL mean | KL p50 | KL p90 | KL p99 | top-1 | dNLL | PPL ratio |",
-                    "|---|---|---|---|---|---|---|---|"]
+                    "| arm | KL mean | KL p50 | KL p90 | KL p95 | KL p99 | top-1 | dNLL | PPL ratio |",
+                    "|---|---|---|---|---|---|---|---|---|"]
             for arm, q in k["q1"].items():
                 q3 = k["q3"][arm]
-                out.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
-                    arm, _ci(q["kl_mean"]), _ci(q["kl_p50"]), _ci(q["kl_p90"]), _ci(q["kl_p99"]),
+                p95 = q["kl_p95"] if isinstance(q["kl_p95"], str) else _ci(q["kl_p95"])
+                out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                    arm, _ci(q["kl_mean"]), _ci(q["kl_p50"]), _ci(q["kl_p90"]), p95, _ci(q["kl_p99"]),
                     _ci(q["top1_agree"]), _ci(q3["dnll"]), _ci(q3["ppl_ratio"])))
             out += ["", "| Q2 paired difference (nats) | mean [95% CI] | n | dropped | verdict |", "|---|---|---|---|---|"]
             for label, s in k["q2"].items():

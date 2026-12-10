@@ -127,6 +127,22 @@ def judge(arm, row, text):
     return row.get("status") or "ERROR", fields
 
 
+def read_per_token(path, L, S):
+    """``--per-token`` lines "doc_index L i pos token nll [kl top1_match]" -> row fields, or an ERROR reason."""
+    lines = [x.split() for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()] \
+        if Path(path).exists() else []
+    lines = [x for x in lines if len(x) >= 6 and int(x[1]) == L]
+    if len(lines) != S or [int(x[2]) for x in lines] != list(range(S)):
+        return {"status": "ERROR", "reason": "per_token: %d lines for L=%d, expected %d" % (len(lines), L, S)}
+    out = {"tok_nll": [float(x[5]) for x in lines]}
+    if all(len(x) >= 8 for x in lines):
+        out["tok_kl"] = [float(x[6]) for x in lines]
+        out["tok_top1"] = [int(x[7]) for x in lines]
+    if not all(common.finite(v) for v in out["tok_nll"] + out.get("tok_kl", [])):
+        return {"status": "ERROR", "reason": "per_token: nonfinite value"}
+    return out
+
+
 def status_tail(text):
     for d in common.parse_dkv_status(text or ""):
         if d.get("active") == 1 and isinstance(d.get("tail"), int):
@@ -207,9 +223,14 @@ class Runner:
 
     # -- KL ---------------------------------------------------------------
     def kl_docs(self):
-        idx = json.loads(Path(self.plan["kl"]["index"]).read_text(encoding="utf-8"))
-        want = "pilot" if self.pilot else "heldout"
-        return [d for d in idx if d.get("set", "heldout") == want]
+        return json.loads(Path(self.plan["kl"]["index"]).read_text(encoding="utf-8"))
+
+    def wanted(self, d, L):
+        """Pilot docs in the pilot; final: the 128K set above ``long_threshold``, the 20-book main set below."""
+        sets = d.get("sets") or [d.get("set")]
+        if self.pilot:
+            return "pilot" in sets
+        return ("long" if L > int(self.plan["kl"].get("long_threshold", 65536)) else "main") in sets
 
     def kl_key(self, doc, L, arm):
         return "kl|%s|%s|%d|%s" % (self.plan["model"], doc, L, arm)
@@ -217,6 +238,8 @@ class Runner:
     def run_kl(self):
         for d in self.kl_docs():
             for L in self.plan["kl"]["lengths"]:
+                if not self.wanted(d, L):
+                    continue
                 pending = [a for a in self.arms if self.kl_key(d["id"], L, a) not in self.done]
                 if pending:
                     self.kl_group(d, L, pending)
@@ -266,9 +289,15 @@ class Runner:
         out = self.work / ("out-%s.jsonl" % safe_name(a))
         if out.exists():
             out.unlink()
+        pt = self.work / ("pt-%s.txt" % safe_name(a))
+        if pt.exists():
+            pt.unlink()
+        if self.plan["kl"].get("per_token"):
+            args = args + ["--per-token", str(pt)]
         rc, text, meta = self.call(arm, args + ["--out", str(out)], "kl-%s-%d-%s" % (d["id"], L, a))
         rows = common.read_jsonl(out)
-        base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L, set=d.get("set"))
+        base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L,
+                    sets=d.get("sets") or [d.get("set")])
         if rc != 0 or len(rows) != 1:
             why = "engine rc=%d, %d rows: %s" % (rc, len(rows), meta["stderr_tail"])
             row = dict(base, status="ERROR", reason=why)
@@ -276,6 +305,8 @@ class Runner:
             row = self._engine_row(base, arm, rows[0], text)
             if row["status"] == "OK" and any(k in rows[0] and not common.finite(rows[0][k]) for k in KL_METRICS):
                 row.update(status="ERROR", reason="nonfinite_metric")
+            if row["status"] == "OK" and self.plan["kl"].get("per_token"):
+                row.update(read_per_token(pt, L, int(self.plan["kl"].get("score", 512))))
             if row["status"] == "OK" and arm.get("sfa16"):
                 self.tail = status_tail(meta["dkv_status_text"]) or self.tail
         if record:
