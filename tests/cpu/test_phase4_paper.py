@@ -6,6 +6,7 @@ No GPU, no download, no model: the engine is a small Python script (``FAKE_ENGIN
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -144,15 +145,36 @@ ARMS = [{"name": "dense", "ctk": "f16", "ctv": "f16"},
         {"name": "window", "window": "tail"}]
 
 
+FAKE_GGUF = b"GGUF-fake"
+
+
+def write_corpus_manifest(tmp_path, tag="tok", gguf_bytes=FAKE_GGUF):
+    """What ``corpus.prepare`` writes next to the per-tag dirs: the GGUF it tokenized for and every file's sha."""
+    files = {"%s/%s" % (tag, n): common.sha256_file(tmp_path / tag / n) for n in ("pg19.bin", "pg19.json")}
+    common.atomic_write_json(tmp_path / "manifest.json", {
+        "schema": "dkv-paper-pg19/2", "files": files,
+        "tokenization": {"tokenizers": {tag: {"gguf_sha256": hashlib.sha256(gguf_bytes).hexdigest()}}}})
+
+
+def write_ruler_manifest(d, pilot=False, gguf_bytes=FAKE_GGUF):
+    """What ``ruler generate`` writes next to the prompts files."""
+    files = {f.name: common.sha256_file(f) for f in sorted(Path(d).glob("*.jsonl"))}
+    common.atomic_write_json(Path(d) / "manifest.json", {"schema": "dkv-paper-ruler/1", "pilot": pilot,
+                                                         "gguf_sha256": hashlib.sha256(gguf_bytes).hexdigest(),
+                                                         "files": files})
+
+
 def make_plan(tmp_path, engine, arms=ARMS, lengths=(20, 30), ruler_dir=None):
     bin_, idx = make_docs(tmp_path)
+    write_corpus_manifest(tmp_path)
     gguf = tmp_path / "m.gguf"
-    gguf.write_bytes(b"GGUF-fake")
+    gguf.write_bytes(FAKE_GGUF)
     plan = {"model": "m", "gguf": str(gguf), "engine": engine, "out_dir": str(tmp_path / "out"),
             "cuda_visible_devices": "1",
             "kl": {"docs": str(bin_), "index": str(idx), "lengths": list(lengths), "score": 4},
             "arms": arms}
     if ruler_dir:
+        write_ruler_manifest(ruler_dir)
         plan["ruler"] = {"prompts_dir": str(ruler_dir), "pilot_prompts_dir": str(ruler_dir),
                          "arms": ["dense", "q8_0", "sfa16"]}
     p = tmp_path / "plan.json"
@@ -641,6 +663,7 @@ def test_runner_uses_the_long_set_above_the_threshold_and_the_main_set_below(tmp
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20, 60))
     make_docs(tmp_path, lengths=(40, 40, 10, 80), sets=(["pilot"], ["main"], ["main"], ["long"]))
+    write_corpus_manifest(tmp_path)
     p = json.loads(plan.read_text())
     p["kl"]["long_threshold"] = 30
     plan.write_text(json.dumps(p))
@@ -836,3 +859,57 @@ def test_runner_records_the_kv_types_it_passed_on_every_row(tmp_path, monkeypatc
     assert (by["q4_0"]["ctk"], by["q4_0"]["ctv"]) == ("q4_0", "q4_0")
     assert (by["dense"]["ctk"], by["dense"]["ctv"]) == ("f16", "f16")
     assert (by["sfa16"]["ctk"], by["sfa16"]["ctv"]) == (None, None)
+
+
+# Finding 3: the corpus and the prompts are bound to the model (GGUF sha), to their files, and (RULER) to the phase.
+def _edit_json(path, fn):
+    j = json.loads(Path(path).read_text(encoding="utf-8"))
+    fn(j)
+    Path(path).write_text(json.dumps(j), encoding="utf-8")
+
+
+@pytest.mark.parametrize("breakit,why", [
+    (lambda j: j["tokenization"]["tokenizers"]["tok"].update(gguf_sha256="0" * 64), "gguf"),
+    (lambda j: j["tokenization"].update(tokenizers={}), "gguf"),
+    (lambda j: j["files"].update({"tok/pg19.bin": "0" * 64}), "pg19.bin"),
+    (lambda j: j["files"].update({"tok/pg19.json": "0" * 64}), "pg19.json")])
+def test_runner_refuses_a_corpus_not_built_for_this_model_or_these_files(tmp_path, monkeypatch, capsys, breakit, why):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine)
+    _edit_json(tmp_path / "manifest.json", breakit)
+    assert run.main(["--plan", str(plan)]) == run.EXIT_ERROR
+    assert not calls_of(calls) and why in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("breakit,why,pilot", [
+    (lambda j: j.update(gguf_sha256="0" * 64), "gguf", False),
+    (lambda j: j.update(pilot=True), "pilot", False),
+    (lambda j: None, "pilot", True),
+    (lambda j: j["files"].update({"niah_single_2-64.jsonl": "0" * 64}), "niah_single_2-64.jsonl", False),
+    (lambda j: j["files"].clear(), "niah_single_2-64.jsonl", False)])
+def test_runner_refuses_ruler_prompts_not_built_for_this_model_phase_or_files(tmp_path, monkeypatch, capsys, breakit,
+                                                                               why, pilot):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    write_prompts(tmp_path / "ruler")
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
+    _edit_json(tmp_path / "ruler" / "manifest.json", breakit)
+    assert run.main(["--plan", str(plan), "--only", "ruler"] + (["--pilot"] if pilot else [])) == run.EXIT_ERROR
+    assert not calls_of(calls) and why in capsys.readouterr().err
+
+
+def test_runner_records_corpus_and_prompt_hashes_on_every_row(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    write_prompts(tmp_path / "ruler")
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
+    assert run.main(["--plan", str(plan)]) == 0
+    rows = rows_of(tmp_path)
+    kl = [r for r in rows if r["kind"] == "kl"]
+    ru = [r for r in rows if r["kind"] == "ruler"]
+    assert kl and ru
+    for r in kl:   # SKIP rows too
+        assert r["corpus_manifest_sha256"] == common.sha256_file(tmp_path / "manifest.json")
+        assert r["docs_sha256"] == common.sha256_file(tmp_path / "tok" / "pg19.bin")
+        assert r["index_sha256"] == common.sha256_file(tmp_path / "tok" / "pg19.json")
+    for r in ru:
+        assert r["ruler_manifest_sha256"] == common.sha256_file(tmp_path / "ruler" / "manifest.json")
+        assert r["prompts_sha256"] == common.sha256_file(tmp_path / "ruler" / "niah_single_2-64.jsonl")

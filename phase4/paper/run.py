@@ -21,6 +21,10 @@ passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``,
 or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
 ``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
+Bindings (checked before the first call, ERROR on a mismatch): the PG19 manifest must name the plan's GGUF sha256
+for the docs' tag and the docs + index files by sha256; the RULER manifest must name the GGUF, ``pilot`` equal to
+--pilot, and every prompts file by sha256. Rows carry those shas.
+
 Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is done and never re-run. A group whose
 reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
 reference row.
@@ -254,6 +258,53 @@ class Runner:
             "cuda_visible_devices": self.plan.get("cuda_visible_devices"),
         }
 
+    # -- bindings: the corpus and the prompts belong to this GGUF, these files and (RULER) this phase ------------
+    def bind_corpus(self):
+        """PG19 ``manifest.json`` (``corpus.prepare``; default ``<docs>/../../manifest.json``, tag = the docs' dir):
+        it must name this GGUF for the tag and the plan's docs + index files by sha256. The pilot/final split is
+        the index's ``sets``, so the index sha binds the phase too (the corpus manifest has no ``pilot`` flag)."""
+        kl = self.plan["kl"]
+        docs, index = Path(kl["docs"]), Path(kl["index"])
+        mpath = Path(kl.get("manifest") or docs.parent.parent / "manifest.json")
+        tag = kl.get("tag") or docs.parent.name
+        if not mpath.exists():
+            raise RuntimeError("corpus manifest %s not found" % mpath)
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        want = ((m.get("tokenization") or {}).get("tokenizers") or {}).get(tag, {}).get("gguf_sha256")
+        if want != self.prov["gguf_sha256"]:
+            raise RuntimeError("corpus %s tag %s was tokenized for gguf_sha256 %s, the plan's GGUF is %s"
+                               % (mpath, tag, want, self.prov["gguf_sha256"]))
+        got = {}
+        for name, path in (("pg19.bin", docs), ("pg19.json", index)):
+            got[name] = common.sha256_file(path)
+            if (m.get("files") or {}).get("%s/%s" % (tag, name)) != got[name]:
+                raise RuntimeError("corpus %s: %s sha256 %s is not the manifest's %s/%s"
+                                   % (mpath, path, got[name], tag, name))
+        self.prov.update(corpus_manifest_sha256=common.sha256_file(mpath), corpus_tag=tag,
+                         docs_sha256=got["pg19.bin"], index_sha256=got["pg19.json"])
+
+    def bind_ruler(self, pdir):
+        """RULER ``<prompts_dir>/manifest.json`` (``ruler generate``): this GGUF, this phase (``pilot``), and every
+        prompts file listed with its sha256; returns {file name: sha256}."""
+        mpath = Path(pdir) / "manifest.json"
+        if not mpath.exists():
+            raise RuntimeError("RULER manifest %s not found" % mpath)
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        if m.get("gguf_sha256") != self.prov["gguf_sha256"]:
+            raise RuntimeError("RULER prompts %s were built for gguf_sha256 %s, the plan's GGUF is %s"
+                               % (pdir, m.get("gguf_sha256"), self.prov["gguf_sha256"]))
+        if m.get("pilot") is not self.pilot:
+            raise RuntimeError("RULER prompts %s: manifest pilot=%r but this run is --pilot=%r"
+                               % (pdir, m.get("pilot"), self.pilot))
+        shas = {}
+        for f in sorted(Path(pdir).glob("*.jsonl")):
+            shas[f.name] = common.sha256_file(f)
+            if (m.get("files") or {}).get(f.name) != shas[f.name]:
+                raise RuntimeError("RULER prompts %s: %s is not in the manifest with sha256 %s"
+                                   % (pdir, f.name, shas[f.name]))
+        self.prov["ruler_manifest_sha256"] = common.sha256_file(mpath)
+        return shas
+
     def gpu_fields(self):
         cards = gpu_query()
         if not cards:
@@ -323,6 +374,7 @@ class Runner:
         return "kl|%s|%s|%d|%s" % (self.plan["model"], doc, L, arm)
 
     def run_kl(self):
+        self.bind_corpus()
         for d in self.kl_docs():
             for L in self.plan["kl"]["lengths"]:
                 if not self.wanted(d, L):
@@ -415,17 +467,18 @@ class Runner:
         if not rc:
             return
         pdir = Path(rc["pilot_prompts_dir"] if self.pilot else rc["prompts_dir"])
+        shas = self.bind_ruler(pdir)
         for f in sorted(pdir.glob("*.jsonl")):
             samples = common.read_jsonl(f)
             for a in rc.get("arms", list(self.arms)):
                 todo = [s for s in samples if self.ruler_key(s, a) not in self.done]
                 if todo:
-                    self.ruler_call(a, todo, rc)
+                    self.ruler_call(a, todo, rc, shas[f.name])
 
     def ruler_key(self, s, a):
         return "ruler|%s|%s|%d|%d|%s" % (self.plan["model"], s["task"], s["L"], s["index"], a)
 
-    def ruler_call(self, a, samples, rc):
+    def ruler_call(self, a, samples, rc, prompts_sha256):
         arm = self.arms[a]
         L = max(s["L"] for s in samples)
         prompts = self.work / ("prompts-%s.jsonl" % safe_name(a))
@@ -442,7 +495,7 @@ class Runner:
         for s in samples:
             base = dict(meta, kind="ruler", key=self.ruler_key(s, a), arm=a, task=s["task"], L=s["L"],
                         index=s["index"], sample_id=s["id"], set=self.phase, outputs=s["outputs"],
-                        n_prompt_expected=s["n_prompt"])
+                        n_prompt_expected=s["n_prompt"], prompts_sha256=prompts_sha256)
             eng = got.get(str(s["id"]))
             if code != 0 or eng is None:
                 self.emit(dict(base, status="ERROR", reason="engine rc=%d, no row: %s" % (code, meta["stderr_tail"])))
