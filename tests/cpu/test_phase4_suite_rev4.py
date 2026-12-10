@@ -308,3 +308,104 @@ def test_s13_failed_context_with_no_prior_ok_stays_error(tmp_path):
     state["results"]["bench:f16:d524288"] = _bench("f16", 524288, "ERROR", ftcc=True)
     s = make_suite("D1", state, tmp_path)
     assert s.bench_map()[("f16", 524288)]["status"] == "ERROR"
+
+
+# S-1: G1/G9/G8 are fail-closed: only "pass" lets the run go on.
+def _rollback_rec(stale=None, **extra):
+    rec = {"step": "rollback", "status": "OK", "rollback_exact": 1, "rollback_exact_bool": True,
+           "stale_ids": stale, "metrics": {}}
+    rec.update(extra)
+    return rec
+
+
+def test_s1_g8_unmeasurable_must_stop(tmp_path):
+    state = make_state()
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec()
+    s = make_suite("B2", state, tmp_path)
+    with pytest.raises(M.GateFailure):
+        s.step_rollback()
+    assert s.state["gates"]["G8"]["status"] == "unmeasurable"
+    assert (tmp_path / "FAIL_CLOSED_G8.json").exists()
+
+
+def test_s1_allow_unverified_g8_continues_without_claiming_a_pass(tmp_path):
+    state = make_state()
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec()
+    s = make_suite("B2", state, tmp_path)
+    s.args.allow_unverified_g8 = True
+    s.step_rollback()
+    g8 = s.state["gates"]["G8"]
+    assert g8["status"] == "unmeasurable", g8
+    assert "allow-unverified-g8" in g8["detail"]
+    assert s.state["g8_waiver"]["flag"] == "--allow-unverified-g8"
+
+
+def test_s1_a_stopped_session_resumes_with_the_flag(tmp_path):
+    state = passing_smoke(make_state())
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec()
+    s = make_suite("B2", state, tmp_path)
+    with pytest.raises(M.GateFailure):
+        s.step_rollback()
+    assert s.gate_pass_recorded() is None
+    s.args.allow_unverified_g8 = True
+    s.step_rollback()
+    assert s.state["gates"]["G8"]["status"] == "unmeasurable"
+
+
+def test_s1_the_flag_does_not_waive_a_failed_rollback(tmp_path):
+    state = make_state()
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec(status="ERROR", rollback_exact=0, rollback_exact_bool=False)
+    s = make_suite("B2", state, tmp_path)
+    s.args.allow_unverified_g8 = True
+    with pytest.raises(M.GateFailure):
+        s.step_rollback()
+
+
+def test_s1_evaluator_exception_must_not_launder_g1(tmp_path, monkeypatch):
+    state = passing_smoke(make_state())
+    state["results"]["smoke:sfa16_graph_off"]["sha"] = "b" * 64
+    s = make_suite("B2", state, tmp_path)
+
+    def boom():
+        raise TypeError("'>=' not supported")
+    monkeypatch.setattr(s, "bench_map", boom)
+    assert s.evaluate_gates()["G1"]["status"] == "fail"
+    with pytest.raises(M.GateFailure):
+        s.step_smoke()
+
+
+def test_s1_evaluator_exception_in_a_fail_closed_gate_stops_and_says_why(tmp_path, monkeypatch):
+    state = passing_smoke(make_state())
+    s = make_suite("B2", state, tmp_path)
+
+    def boom():
+        raise KeyError("sha")
+    monkeypatch.setattr(s, "smoke_records", boom)
+    with pytest.raises(M.GateFailure):
+        s.step_smoke()
+    payload = json.loads((tmp_path / "FAIL_CLOSED_EVAL_ERROR.json").read_text(encoding="utf-8"))
+    assert "gate evaluation error" in payload["reason"], payload
+
+
+# M3 guard (reviewer): dropping the early abort for an older-rev fail must not let a real failure through.
+def test_m3_an_older_rev_fail_that_still_fails_ends_fail_closed(tmp_path):
+    state = passing_smoke(make_state(suite_rev=2))
+    state["results"]["smoke:sfa16_graph_off"]["sha"] = "b" * 64
+    state["gates"] = {"G1": {"status": "fail", "detail": "rev 2 rule"}}
+    s = make_suite("B1", state, tmp_path)
+    assert s.gate_pass_recorded() is None
+    with pytest.raises(M.GateFailure):
+        s.step_smoke()
+    payload = json.loads((tmp_path / "FAIL_CLOSED_G1_G9.json").read_text(encoding="utf-8"))
+    assert payload["source_suite_rev"] == M.SUITE_REV
+
+
+# Found while fixing S-1: a session cut during smoke (SFA16 runs not yet recorded) flushed G1 = "fail", and the
+# resume then aborted with exit 3 at the top of run().  A run that has not happened is "unknown", not "fail".
+def test_s1_smoke_not_yet_run_is_not_a_recorded_fail(tmp_path):
+    state = make_state()
+    state["results"]["smoke:dense_f32"] = smoke_rec(active=0, kv="f32")
+    s = make_suite("B2", state, tmp_path)
+    s.flush()
+    assert s.state["gates"]["G1"]["status"] == "unknown"
+    assert s.gate_pass_recorded() is None

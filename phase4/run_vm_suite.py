@@ -141,6 +141,7 @@ SMOKE_KEYS = [
     "smoke:sfa16_graph_off",
 ]
 ROLLBACK_KEY = "rollback:2048"
+FAIL_CLOSED_GATES = ("G1", "G9", "G8")
 GATE_NAMES = ["G1", "G1b", "G2", "G3", "G4", "G5a", "G5b", "G6", "G7",
               "G8", "G9", "G10", "G11"]
 
@@ -1043,7 +1044,8 @@ class Suite(object):
         names = ["run_state.json", "bench_sweep.json", "bench_sweep.csv",
                  "ladder.json", "ladder.csv", "multislot.json",
                  "curves-1m.json", "curves-1m.csv", "summary.json",
-                 "FAIL_CLOSED_G1_G9.json", "FAIL_CLOSED_G8.json"]
+                 "FAIL_CLOSED_G1_G9.json", "FAIL_CLOSED_G8.json",
+                 "FAIL_CLOSED_EVAL_ERROR.json"]
         existing = [n for n in names if (self.out / n).exists()]
         if not existing:
             return
@@ -1129,11 +1131,9 @@ class Suite(object):
             return
         self.state["updated_at"] = iso_now()
         self.state["deadline_epoch"] = self.deadline
-        try:
-            self.state["gates"] = self.evaluate_gates()
-            self.state["gates_suite_rev"] = SUITE_REV
-        except Exception:
-            pass
+        # Q3: flush() owns state["gates"]; everything else reads them from here.
+        self.state["gates"] = self.evaluate_gates()
+        self.state["gates_suite_rev"] = SUITE_REV
         atomic_write_json(self.state_path, self.state)
         try:
             self.write_result_files()
@@ -1603,6 +1603,52 @@ class Suite(object):
         return argv
 
     # ------------------------------------------------------------------
+    # Fail-closed checkpoint
+    # ------------------------------------------------------------------
+    def check_fail_closed(self, names, kind, what):
+        """Stop unless every gate in ``names`` is "pass" (S-1).
+
+        "unknown", "unmeasurable" and "error" stop like "fail": a fail-closed
+        gate that was not shown to hold does not let the run spend CU on
+        measurements.  An evaluator error writes FAIL_CLOSED_EVAL_ERROR.json
+        with the exception.  The one waiver is G8 "unmeasurable" (the tool
+        prints no stale-ID count) under --allow-unverified-g8; G8 keeps its
+        status, and the waiver is recorded in the state.
+        """
+        self.flush()
+        gates = self.state["gates"]
+        bad = {g: gates[g].get("status") for g in names
+               if gates[g].get("status") != "pass"}
+        self.log("%s: %s" % (what, ", ".join(
+            "%s=%s" % (g, gates[g].get("status")) for g in names)))
+        if not bad:
+            return gates
+        if bad == {"G8": "unmeasurable"} and getattr(
+                self.args, "allow_unverified_g8", False):
+            if not self.state.get("g8_waiver"):
+                self.state["g8_waiver"] = {
+                    "flag": "--allow-unverified-g8", "at": iso_now(),
+                    "detail": gates["G8"].get("detail")}
+                self.state.setdefault("notes", []).append(
+                    "G8 unmeasurable (no stale-ID count); continued under "
+                    "--allow-unverified-g8")
+                self.flush()
+            self.log("G8 is unmeasurable; continuing under "
+                     "--allow-unverified-g8 (G8 is not passed)", "WARN")
+            return self.state["gates"]
+        errors = ["%s: %s" % (g, gates[g].get("detail")) for g in bad
+                  if bad[g] == "error"]
+        if errors:
+            kind, reason = "EVAL_ERROR", "; ".join(errors)
+        else:
+            reason = "%s did not pass: %s" % (what, ", ".join(
+                "%s=%s (%s)" % (g, st, gates[g].get("detail"))
+                for g, st in bad.items()))
+        self.write_fail_closed(kind, gates, reason,
+                               gate_status=next(iter(bad.values())))
+        raise GateFailure(3, "%s fail-closed" % kind)
+
+    # ------------------------------------------------------------------
     # Step 1: G1 + G9 smoke parity (FAIL-CLOSED)
     # ------------------------------------------------------------------
     def build_smoke_argv(self, case):
@@ -1651,13 +1697,8 @@ class Suite(object):
         ]
         existing = [self.state["results"].get(k) for k in SMOKE_KEYS]
         if all(existing):
-            gates = self.evaluate_gates()
-            self.state["gates"] = gates
-            self.flush()
-            if gates["G1"]["status"] == "fail" or gates["G9"]["status"] == "fail":
-                self.write_fail_closed("G1_G9", gates,
-                                       "recorded smoke parity failure")
-                raise GateFailure(3, "G1/G9 fail-closed")
+            self.check_fail_closed(("G1", "G9"), "G1_G9",
+                                   "recorded smoke parity")
             self.log("G1/G9 smoke: already completed and passing; skipping")
             return
 
@@ -1720,28 +1761,15 @@ class Suite(object):
             }
             self.record(key, rec)
 
-        gates = self.evaluate_gates()
-        self.state["gates"] = gates
-        self.flush()
-        self.log("G1: %s; G1b: %s; G9: %s" % (gates["G1"]["status"],
-                                              gates["G1b"]["status"],
-                                              gates["G9"]["status"]))
-        if gates["G1"]["status"] == "fail" or gates["G9"]["status"] == "fail":
-            self.write_fail_closed("G1_G9", gates, "smoke parity failed")
-            raise GateFailure(3, "G1/G9 fail-closed")
+        self.check_fail_closed(("G1", "G9"), "G1_G9", "smoke parity")
 
     # ------------------------------------------------------------------
     # Step 2: G8 / C4 rollback parity (FAIL-CLOSED)
     # ------------------------------------------------------------------
     def step_rollback(self):
         if ROLLBACK_KEY in self.state["results"]:
-            gates = self.evaluate_gates()
-            self.state["gates"] = gates
-            self.flush()
-            if gates["G8"]["status"] == "fail":
-                self.write_fail_closed("G8", gates, "recorded rollback failure")
-                raise GateFailure(3, "G8 fail-closed")
-            self.log("G8 rollback: already completed and passing; skipping")
+            self.check_fail_closed(("G8",), "G8", "recorded rollback parity")
+            self.log("G8 rollback: already completed; skipping")
             return
 
         if not self.bins.get("eval"):
@@ -1749,7 +1777,6 @@ class Suite(object):
             gates["G8"] = {"status": "fail",
                            "detail": "dkv-phase4-eval is missing; rollback gate "
                                      "cannot run"}
-            self.state["gates"] = gates
             self.write_fail_closed("G8", gates,
                                    "dkv-phase4-eval is missing")
             raise GateFailure(3, "G8 fail-closed (no eval binary)")
@@ -1807,13 +1834,7 @@ class Suite(object):
         }
         self.record(ROLLBACK_KEY, rec)
 
-        gates = self.evaluate_gates()
-        self.state["gates"] = gates
-        self.flush()
-        self.log("G8: %s" % gates["G8"]["status"])
-        if gates["G8"]["status"] == "fail":
-            self.write_fail_closed("G8", gates, "rollback parity failed")
-            raise GateFailure(3, "G8 fail-closed")
+        self.check_fail_closed(("G8",), "G8", "rollback parity")
 
     # ------------------------------------------------------------------
     # Step 3: speed and peak-VRAM sweep
@@ -2430,17 +2451,36 @@ class Suite(object):
         return values
 
     def evaluate_gates(self):
-        try:
-            return self._evaluate_gates()
-        except Exception as exc:
-            detail = "gate evaluation error: %s" % exc
-            return {g: {"status": "unknown", "detail": detail}
-                    for g in GATE_NAMES}
+        """Evaluate every gate; never raises (flush() and rescoring call it).
 
-    def _evaluate_gates(self):
+        Rev 4 (S-1): the fail-closed gates G1/G1b/G9/G8 are evaluated on their
+        own, so an exception in another gate cannot hide them.  An exception in
+        the fail-closed part is not turned into "unknown": those gates get
+        status "error", which stops the run (check_fail_closed).
+        """
+        gates = {}
+        try:
+            gates.update(self._fail_closed_gates())
+        except Exception as exc:
+            detail = "gate evaluation error: %s: %s" % (type(exc).__name__, exc)
+            for g in FAIL_CLOSED_GATES + ("G1b",):
+                gates[g] = {"status": "error", "detail": detail}
+        try:
+            measured = dict(gates)
+            self._measurement_gates(measured)
+            gates = measured
+        except Exception as exc:
+            detail = "gate evaluation error: %s: %s" % (type(exc).__name__, exc)
+            for g in GATE_NAMES:
+                gates.setdefault(g, {"status": "unknown", "detail": detail})
+        # Ensure every gate is present.
+        for g in GATE_NAMES:
+            gates.setdefault(g, {"status": "unknown", "detail": "not evaluated"})
+        return gates
+
+    def _fail_closed_gates(self):
         gates = {}
         smoke = self.smoke_records()
-        bench = self.bench_map()
 
         # ---- G1: graph parity (hard) + G1b: dense delta (recorded) ----
         # Suite rev 3 (ERRATA DKV-21).  Before the memfix build, every DKV
@@ -2469,7 +2509,16 @@ class Suite(object):
         if _bad(off_run):
             sfa_bad.append("SFA16 graph OFF")
 
-        if sfa_bad:
+        if on_run is None or off_run is None:
+            # Not run yet (e.g. a cut during smoke): unknown, not a recorded
+            # fail that would abort the resume.  check_fail_closed stops on
+            # anything but "pass" once smoke has run.
+            gates["G1"] = {"status": "unknown",
+                           "detail": "SFA16 smoke run(s) not recorded yet",
+                           "shas": shas}
+            gates["G1b"] = {"status": "unknown",
+                            "detail": "SFA16 smoke run(s) missing"}
+        elif sfa_bad:
             gates["G1"] = {
                 "status": "fail",
                 "detail": "SFA16 smoke run(s) did not complete or produced no "
@@ -2632,11 +2681,17 @@ class Suite(object):
         elif rb.get("status") == "OK" and rb.get("rollback_exact_bool") is True:
             stale = rb.get("stale_ids")
             if stale is None:
+                # Rev 4 (S-1): the shipped eval tool prints no stale-ID count,
+                # so this half cannot be measured.  Say so; never "pass".
+                waiver = self.state.get("g8_waiver")
                 gates["G8"] = {
-                    "status": "unknown",
+                    "status": "unmeasurable",
                     "detail": "ROLLBACK_EXACT=1, but the eval tool does not "
                               "report stale IDs; the 0-stale-IDs half of the "
-                              "gate is unverified",
+                              "gate cannot be measured, so G8 is not passed%s" %
+                              ("" if not waiver else
+                               " [run continued under %s at %s]" %
+                               (waiver.get("flag"), waiver.get("at"))),
                     "rollback_exact": rb.get("rollback_exact"),
                     "stale_ids": None,
                 }
@@ -2663,6 +2718,41 @@ class Suite(object):
                 "rollback_exact": rb.get("rollback_exact"),
                 "stale_ids": rb.get("stale_ids"),
             }
+
+        # A fail-closed decision already written to disk is sticky, even when
+        # the underlying run record is missing (e.g. the eval binary was absent)
+        # — but only while the gate that produced it still means the same thing.
+        # Suite rev 3 redefined G1 (byte parity -> graph parity), so a decision
+        # recorded by an older revision must not re-fail the new G1/G9; the
+        # recorded rows are re-scored by the current evaluator instead.
+        fc = self.state.get("fail_closed") or {}
+        if fc.get("gate") == "G8" and fc.get("gate_status", "fail") == "fail":
+            # Only a real failure is sticky.  A stop because G8 was
+            # unmeasurable (or the evaluator raised) is re-evaluated, so a
+            # rerun with --allow-unverified-g8 can continue.
+            if (gates.get("G8") or {}).get("status") != "fail":
+                gates["G8"] = {"status": "fail",
+                               "detail": fc.get("reason") or
+                                         "a previous session wrote FAIL_CLOSED_G8.json"}
+        elif fc.get("gate") in ("G1_G9", "G1", "G9"):
+            if fc.get("suite_rev", 0) == SUITE_REV:
+                reason = fc.get("reason") or "a previous session wrote FAIL_CLOSED_G1_G9.json"
+                for g in ("G1", "G9"):
+                    if (gates.get(g) or {}).get("status") != "fail":
+                        gates[g] = {"status": "fail", "detail": reason}
+            else:
+                g1 = gates.get("G1") or {}
+                if g1.get("status") == "pass":
+                    g1["detail"] = (
+                        (g1.get("detail") or "") +
+                        " [a FAIL_CLOSED recorded by suite rev %s at %s was "
+                        "ignored: rev %s redefines G1]" %
+                        (fc.get("suite_rev", "legacy"), fc.get("at"), SUITE_REV))
+
+        return gates
+
+    def _measurement_gates(self, gates):
+        bench = self.bench_map()
 
         # ---- Bench-based gates ---------------------------------------
         def ok_bench(mode, depth):
@@ -3097,37 +3187,6 @@ class Suite(object):
                 "max_extra_io_pct": worst,
             }
 
-        # A fail-closed decision already written to disk is sticky, even when
-        # the underlying run record is missing (e.g. the eval binary was absent)
-        # — but only while the gate that produced it still means the same thing.
-        # Suite rev 3 redefined G1 (byte parity -> graph parity), so a decision
-        # recorded by an older revision must not re-fail the new G1/G9; the
-        # recorded rows are re-scored by the current evaluator instead.
-        fc = self.state.get("fail_closed") or {}
-        if fc.get("gate") == "G8":
-            if (gates.get("G8") or {}).get("status") != "fail":
-                gates["G8"] = {"status": "fail",
-                               "detail": fc.get("reason") or
-                                         "a previous session wrote FAIL_CLOSED_G8.json"}
-        elif fc.get("gate") in ("G1_G9", "G1", "G9"):
-            if fc.get("suite_rev", 0) == SUITE_REV:
-                reason = fc.get("reason") or "a previous session wrote FAIL_CLOSED_G1_G9.json"
-                for g in ("G1", "G9"):
-                    if (gates.get(g) or {}).get("status") != "fail":
-                        gates[g] = {"status": "fail", "detail": reason}
-            else:
-                g1 = gates.get("G1") or {}
-                if g1.get("status") == "pass":
-                    g1["detail"] = (
-                        (g1.get("detail") or "") +
-                        " [a FAIL_CLOSED recorded by suite rev %s at %s was "
-                        "ignored: rev %s redefines G1]" %
-                        (fc.get("suite_rev", "legacy"), fc.get("at"), SUITE_REV))
-
-        # Ensure every gate is present.
-        for g in GATE_NAMES:
-            gates.setdefault(g, {"status": "unknown", "detail": "not evaluated"})
-        return gates
 
     # ------------------------------------------------------------------
     # Output files
@@ -3411,8 +3470,10 @@ class Suite(object):
     # Summary
     # ------------------------------------------------------------------
     def build_summary(self):
-        gates = self.evaluate_gates()
-        self.state["gates"] = gates
+        # Q3: reuse the gates flush() just evaluated instead of a second pass.
+        gates = (self.state.get("gates")
+                 if self.state.get("gates_suite_rev") == SUITE_REV and
+                 self.state.get("gates") else self.evaluate_gates())
         counts = {}
         for g in gates.values():
             st = g.get("status", "unknown")
@@ -3526,16 +3587,16 @@ class Suite(object):
     # ------------------------------------------------------------------
     # Fail-closed artefacts
     # ------------------------------------------------------------------
-    def write_fail_closed(self, kind, gates, reason):
-        if kind == "G8":
-            name = "FAIL_CLOSED_G8.json"
-        else:
-            name = "FAIL_CLOSED_G1_G9.json"
+    def write_fail_closed(self, kind, gates, reason, gate_status="fail"):
+        name = {"G8": "FAIL_CLOSED_G8.json",
+                "EVAL_ERROR": "FAIL_CLOSED_EVAL_ERROR.json"}.get(
+                    kind, "FAIL_CLOSED_G1_G9.json")
         payload = {
             "schema": SCHEMA,
             "suite_rev": SUITE_REV,
             "status": "FAIL_CLOSED",
             "gate": kind,
+            "gate_status": gate_status,
             "reason": reason,
             # Rev 4 (M3): every caller passes gates from this revision's
             # evaluator (a recorded fail is honoured only when this rev wrote
@@ -3556,6 +3617,7 @@ class Suite(object):
         self.state["gates"] = gates
         self.state["gates_suite_rev"] = SUITE_REV
         self.state["fail_closed"] = {"gate": kind, "reason": reason,
+                                     "gate_status": gate_status,
                                      "suite_rev": SUITE_REV,
                                      "file": str(self.out / name),
                                      "at": iso_now()}
@@ -3753,6 +3815,10 @@ def parse_args(argv=None):
     parser.add_argument("--completion-bin",
                         default=env_default("COMPLETION_BIN"))
     parser.add_argument("--batched-bin", default=env_default("BATCHED_BIN"))
+    parser.add_argument("--allow-unverified-g8", action="store_true",
+                        help="continue past G8 when it is unmeasurable (the "
+                             "eval tool prints no stale-ID count); G8 stays "
+                             "'unmeasurable' and the waiver is recorded")
     parser.add_argument("--fresh", action="store_true",
                         help="archive any previous run state and start over")
     parser.add_argument("--dry-run", action="store_true",
