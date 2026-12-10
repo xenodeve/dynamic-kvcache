@@ -36,6 +36,7 @@ No third-party Python packages are required.
 """
 
 import argparse
+import collections
 import csv
 import datetime
 import hashlib
@@ -1036,6 +1037,38 @@ class VramMonitor(threading.Thread):
         return max(self.samples) if self.samples else None
 
 
+class CappedText(object):
+    """A stream kept for parsing, at most ~``cap`` characters (Q5).
+
+    Keeps the first half and the last half.  The old cap kept only the head,
+    dropping the tail where final metrics and errors are, with no note.
+    """
+
+    def __init__(self, cap):
+        self.half = max(1, int(cap) // 2)
+        self.head = []
+        self.head_len = 0
+        self.tail = collections.deque()
+        self.tail_len = 0
+        self.truncated = False
+
+    def add(self, line):
+        if self.head_len < self.half:
+            self.head.append(line)
+            self.head_len += len(line)
+            return
+        self.tail.append(line)
+        self.tail_len += len(line)
+        while self.tail_len > self.half and len(self.tail) > 1:
+            self.tail_len -= len(self.tail.popleft())
+            self.truncated = True
+
+    def text(self):
+        mid = "\n[... output truncated for parsing; full text in the log ...]\n" \
+            if self.truncated else ""
+        return "".join(self.head) + mid + "".join(self.tail)
+
+
 class CmdResult(object):
     def __init__(self):
         self.argv = []
@@ -1048,6 +1081,7 @@ class CmdResult(object):
         self.cut = False
         self.cut_reason = None
         self.timed_out = False
+        self.parse_truncated = False
         self.error = None
         self.vram_peak = None
         self.vram_baseline = None
@@ -1065,6 +1099,7 @@ class CmdResult(object):
             "cut": self.cut,
             "cut_reason": self.cut_reason,
             "timed_out": self.timed_out,
+            "parse_truncated": self.parse_truncated,
             "error": self.error,
             "vram_peak_mib": self.vram_peak,
             "vram_baseline_mib": self.vram_baseline,
@@ -1418,10 +1453,8 @@ class Suite(object):
                 monitor = VramMonitor()
                 monitor.start()
 
-            out_parts = []
-            err_parts = []
-            out_len = 0
-            err_len = 0
+            out_cap = CappedText(MAX_PARSE_CHARS)
+            err_cap = CappedText(MAX_PARSE_CHARS)
             out_eof = False
             err_eof = False
             cut = False
@@ -1464,14 +1497,10 @@ class Suite(object):
                 else:
                     if name == "out":
                         logf.write(line)
-                        if out_len < MAX_PARSE_CHARS:
-                            out_parts.append(line)
-                            out_len += len(line)
+                        out_cap.add(line)
                     else:
                         logf.write("[stderr] " + line)
-                        if err_len < MAX_PARSE_CHARS:
-                            err_parts.append(line)
-                            err_len += len(line)
+                        err_cap.add(line)
                     logf.flush()
 
                 if out_eof and err_eof and proc.poll() is not None:
@@ -1507,21 +1536,18 @@ class Suite(object):
                     continue
                 if name == "out":
                     logf.write(line)
-                    if out_len < MAX_PARSE_CHARS:
-                        out_parts.append(line)
-                        out_len += len(line)
+                    out_cap.add(line)
                 else:
                     logf.write("[stderr] " + line)
-                    if err_len < MAX_PARSE_CHARS:
-                        err_parts.append(line)
-                        err_len += len(line)
+                    err_cap.add(line)
 
             if monitor is not None:
                 monitor.stop()
                 res.vram_peak = monitor.peak()
 
-            res.stdout = "".join(out_parts)
-            res.stderr = "".join(err_parts)
+            res.stdout = out_cap.text()
+            res.stderr = err_cap.text()
+            res.parse_truncated = out_cap.truncated or err_cap.truncated
             res.duration_s = round(time.time() - start, 3)
             if timed_out:
                 res.timed_out = True
@@ -1937,6 +1963,7 @@ class Suite(object):
                 "label": case["label"],
                 "status": status,
                 "returncode": res.rc,
+                "parse_truncated": res.parse_truncated,
                 "duration_s": res.duration_s,
                 "sha": sha,
                 "sha_tool": sha_tool,
@@ -2025,6 +2052,7 @@ class Suite(object):
             "seq_rm_refused": bool(SEQ_RM_REFUSED_RE.search(clean_text(text))),
             "status": status,
             "returncode": res.rc,
+            "parse_truncated": res.parse_truncated,
             "duration_s": res.duration_s,
             "rollback_exact": rollback,
             "rollback_exact_bool": truthy(rollback) if rollback is not None else None,
@@ -2139,6 +2167,7 @@ class Suite(object):
                     "status": status,
                     "duration_s": res.duration_s,
                     "returncode": res.rc,
+                    "parse_truncated": res.parse_truncated,
                     "failed_to_create_context": ftcc,
                     **proof,
                     "parsed_rows": parsed_rows,
@@ -2239,6 +2268,7 @@ class Suite(object):
             "status": status,
             "arms_missing": arms_missing if rows else None,
             "returncode": res.rc,
+            "parse_truncated": res.parse_truncated,
             "duration_s": res.duration_s,
             "rows": rows,
             "peak_vram_mib": res.vram_peak,
@@ -2487,6 +2517,7 @@ class Suite(object):
                         "depth": depth,
                         "status": status,
                         "returncode": res.rc,
+                        "parse_truncated": res.parse_truncated,
                         "duration_s": res.duration_s,
                         "peak_vram_mib": res.vram_peak,
                         "baseline_vram_mib": res.vram_baseline,

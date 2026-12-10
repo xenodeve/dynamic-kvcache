@@ -920,3 +920,33 @@ def test_q2_ladder_and_curve_rows_share_one_shape(tmp_path):
     oom_l = [r for r in ladder if r["length"] == 65536][0]
     oom_c = [r for r in curve if r["length"] == 65536][0]
     assert oom_l["peak_vram_mib"] == oom_c["peak_vram_mib"] == 20000
+
+
+# Q5: the parse cap kept the head of stdout/stderr and dropped the tail, where the final metrics and errors are,
+# without a note.  Keep head and tail, and say it was truncated.
+def test_q5_capped_capture_keeps_the_tail_and_says_so():
+    cap = M.CappedText(100)
+    for i in range(50):
+        cap.add("line %02d\n" % i)
+    cap.add("ROLLBACK_EXACT=1\n")
+    text = cap.text()
+    assert cap.truncated is True
+    assert text.startswith("line 00") and text.rstrip().endswith("ROLLBACK_EXACT=1")
+    assert len(text) < 200
+
+
+def test_q5_small_capture_is_untouched():
+    cap = M.CappedText(100)
+    cap.add("a\n")
+    cap.add("b\n")
+    assert cap.text() == "a\nb\n" and cap.truncated is False
+
+
+def test_q5_run_cmd_still_captures_a_real_process(tmp_path):
+    import os
+    import sys
+    s = make_suite("B2", make_state(), tmp_path)
+    res = s.run_cmd("probe", [sys.executable, "-c", "import sys; print('OUT'); print('ERR', file=sys.stderr)"],
+                    dict(os.environ), {}, use_vram=False)
+    assert res.rc == 0 and res.stdout.strip() == "OUT" and res.stderr.strip() == "ERR"
+    assert res.parse_truncated is False
