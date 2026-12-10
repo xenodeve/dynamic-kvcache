@@ -22,7 +22,7 @@
 **Found on the way:** the Phase 4 tarball `c0b45a97…` matched no commit. It was engine `4954c77` plus uncommitted edits
 in six files, packed CRLF; `phase4-rev3-source` records it, equal file by file with CRs stripped. **Corrected after
 merge (#182, `docs/ERRATA.md` DKV-28):** the pin is the source of the L4 Wave 2/3 runs only, not of every Phase 4
-number. Wave 1 built from tarball `29bfb335…` and is unpinned, and the local rows are `201a347`.
+number. Wave 1 built from tarball `29bfb335…` (an earlier, superseded `p4b1` build used `2fed9f2e…`) and is unpinned, and the local rows are `201a347`.
 
 **Open (#182):** suite rev 4, the engine fixes in the fork (DKV-24 chunk-prefill fix, shift guard) and the moved pin,
 a binary/GGUF/pin id in every row, then the paper-grade re-measure.

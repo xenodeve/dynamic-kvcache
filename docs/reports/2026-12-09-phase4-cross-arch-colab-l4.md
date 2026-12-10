@@ -14,7 +14,7 @@
 
 **Date:** 2026-12-09 · **Plan:** [`2026-12-08-phase4-cross-arch-colab-l4.md`](../superpowers/plans/2026-12-08-phase4-cross-arch-colab-l4.md)
 **Measurement build:** tarball `c0b45a97…` (Wave 2/3, the pin in `third_party/llama.cpp-dkv/`; Wave 1 `29bfb335…`,
-unpinned, `ERRATA DKV-28`), operator-mapped to `afbd83d` — **no git commit is recorded in any pack**: every L4
+with an earlier superseded `p4b1` build on `2fed9f2e…`, unpinned, `ERRATA DKV-28`), operator-mapped to `afbd83d` — **no git commit is recorded in any pack**: every L4
 `setup.log` says `fatal: not a git repository` / `ggml commit: unknown`, every L4 bench log says
 `build_commit: "unknown"`, and **no pack contains `afbd83d`**. The local Blackwell rows are build **`201a347`**.
 **Suite:** `run_vm_suite.py` rev 3 (v2 for `p4b1r`, re-scored with rev 3 — recorded rows only, no new measurement).
@@ -319,7 +319,7 @@ Total spent **≈88.03 CU**, of which **≈19.8 CU** was a VM left idle on colab
 
 **วันที่:** 2026-12-09 · **Plan:** [`2026-12-08-phase4-cross-arch-colab-l4.md`](../superpowers/plans/2026-12-08-phase4-cross-arch-colab-l4.md)
 **Measurement build:** tarball `c0b45a97…` (Wave 2/3 คือ pin ใน `third_party/llama.cpp-dkv/`; Wave 1 เป็น `29bfb335…`
-ซึ่งไม่ได้ pin, `ERRATA DKV-28`) ซึ่ง operator map ว่าเป็น `afbd83d` — **ไม่มี git commit ถูกบันทึกใน pack ไหนเลย**:
+(build `p4b1` ก่อนหน้าที่ถูกแทนแล้วใช้ `2fed9f2e…`) ซึ่งไม่ได้ pin, `ERRATA DKV-28`) ซึ่ง operator map ว่าเป็น `afbd83d` — **ไม่มี git commit ถูกบันทึกใน pack ไหนเลย**:
 `setup.log` บน L4 ทุกไฟล์บอก `fatal: not a git repository` / `ggml commit: unknown`, bench log บน L4 ทุกไฟล์บอก
 `build_commit: "unknown"` และ **ไม่มี pack ไหนมี `afbd83d`** ส่วนแถว Blackwell บนเครื่อง local เป็น build **`201a347`**
 **Suite:** `run_vm_suite.py` rev 3 (v2 สำหรับ `p4b1r` แล้ว re-score ด้วย rev 3 — เฉพาะแถวที่บันทึกไว้ ไม่มีการวัดใหม่)

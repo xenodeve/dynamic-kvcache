@@ -7,10 +7,10 @@ its own directory here (#180).
 
 ## Pin: Phase 4 rev 3 (the source of the L4 Wave 2/3 numbers only, #173 #177 #178)
 
-This pin is the source of the Colab L4 **Wave 2 and Wave 3** runs only (`p4b3r`, `p4d3`, `p4b1q`, `p4b1r`, `p4b2r`
-record tarball `c0b45a97…` in their `setup.log`). It is **not** the source of every Phase 4 number: Wave 1
-(`p4b1`, `p4b2`, `p4b3`, `p4d1`) built from tarball `29bfb335…`, which is reconciled to no commit, so its numbers are unpinned;
-the local RTX 5060 Ti rows are build `201a347`; and no `setup.log` was found for `p4b1d` or `p4b2r2`. See
+This pin is the source of the Colab L4 **Wave 2 and Wave 3** runs only (`p4b3r`, `p4d3`, `p4b1q`, `p4b1r`, `p4b2r`,
+`p4b1d`, `p4b2r2` and `p4d2` record tarball `c0b45a97…` in their `setup.log`). It is **not** the source of every Phase 4 number: Wave 1
+(`p4b1`, `p4b2`, `p4b3`, `p4d1`) built from tarball `29bfb335…` (an earlier, superseded `p4b1` build used `2fed9f2e…`), reconciled to no commit, so its
+numbers are unpinned; and the local RTX 5060 Ti rows are build `201a347`. See
 [`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-28.
 
 | field | value |
