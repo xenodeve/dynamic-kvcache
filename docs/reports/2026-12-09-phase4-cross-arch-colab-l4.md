@@ -2,11 +2,21 @@
 
 <!-- lang:en -->
 
-> **DRAFT — numbers marked _(pending)_ are still in flight (Wave 3 sessions). Do not quote this file yet.**
+> **Superseded — history only (2026-12-11, #182).** Every rev-3 row in this report is superseded by the paper-grade
+> re-measure on the fixed engine (#182); quote none of them as a result. The Phase 4 "PPL" columns are a
+> **repetition-window score**: the eval tool scores a strictly periodic filler paragraph (`dkv-phase4-eval`
+> `main.cpp:327-334`, `:626`), so they detect catastrophic damage (they caught `ERRATA DKV-24`) but cannot rank arms
+> or certify a small regression, and every G7 verdict here inherits that limit. Corrections:
+> [`docs/ERRATA.md`](../ERRATA.md) DKV-24, DKV-27, DKV-28.
+>
+> **Status: all Wave 3 sessions are complete; no cell is _(pending)_.** Corrected 2026-12-10 from the audit
+> (`C:\Strata-exp\audit-2026-12-10\n9\REPORT-CORRECTIONS.md`).
 
 **Date:** 2026-12-09 · **Plan:** [`2026-12-08-phase4-cross-arch-colab-l4.md`](../superpowers/plans/2026-12-08-phase4-cross-arch-colab-l4.md)
-**Measurement build:** `afbd83d` on `feat/dkv-memfix` (worktree `C:\Strata-exp\wt-dkv-memfix`), tarball
-`c0b45a97…`; engine source **not committed** to this repo, integration lives in the fork worktree.
+**Measurement build:** tarball `c0b45a97…` (Wave 2/3, the pin in `third_party/llama.cpp-dkv/`; Wave 1 `29bfb335…`,
+unpinned, `ERRATA DKV-28`), operator-mapped to `afbd83d` — **no git commit is recorded in any pack**: every L4
+`setup.log` says `fatal: not a git repository` / `ggml commit: unknown`, every L4 bench log says
+`build_commit: "unknown"`, and **no pack contains `afbd83d`**. The local Blackwell rows are build **`201a347`**.
 **Suite:** `run_vm_suite.py` rev 3 (v2 for `p4b1r`, re-scored with rev 3 — recorded rows only, no new measurement).
 **Hardware:** Colab **L4** (`sm_89`, 22,563 MiB) for the cross-arch matrix; local **RTX 5060 Ti**
 (`sm_120`, 16,311 MiB, GPU 1) for the latency/memory matrix. Every run pinned
@@ -23,19 +33,21 @@ never touched.
 - **KL vs E2 `q8_0` — the project's actual worth-it bar — is not measured by this suite at all.** Everything
   qualitative here is engine PPL and multi-needle recall; the q8_0-level claim still rests on the Phase -1A
   offline replay.
-- Two cell groups are still running when this draft was written: `p4b1r`'s ladder (Qwen3-14B PPL/needles) and
-  `p4b2r2`'s dense arms + 262K. They are marked _(pending)_.
+- The two cell groups that were still running when the draft was written are complete: `p4b1r`'s ladder
+  (16K and 65K for all five arms; 131K not reached) and `p4b2r2`'s dense arms + 262K. Nothing here is `(pending)`.
 
 ## Part 1 — What ran, on which build, judged by which gates
 
 | Wave | Session | Model | Build | Outcome |
 |---|---|---|---|---|
-| 1 | `p4b1` `p4b2` `p4b3` | Qwen3-14B, Llama-3.1-8B, Gemma-3-12B | `e42685d` | bench decode rows measured the **dense path** (`ERRATA DKV-19`) → withdrawn; non-bench rows unconfirmed |
-| 2 | `p4b3r` | Gemma-3-12B | `afbd83d` | complete bench + ladder; G1/G1b/G9 pass, G3 pass, G5a pass, **G4/G5b/G7 fail** |
+| 1 | `p4b1` `p4b2` `p4b3` | Qwen3-14B, Llama-3.1-8B, Gemma-3-12B | `e42685d` | bench decode rows measured the **dense path** (`ERRATA DKV-19`) → withdrawn; non-bench rows unconfirmed; tarball `29bfb335…`, **unpinned** (`ERRATA DKV-28`) |
+| 2 | `p4b3r` | Gemma-3-12B | `afbd83d` | complete bench + ladder; G1/G1b/G9 pass, G3 pass, G5a pass, **G4/G7 fail**, G5b indeterminate at n = 1 |
 | 2 | `p4d3` | Qwen3.5-4B (YaRN 4x) | `afbd83d` | curves 16K–524K complete, 786K/1M cut → **G10 partial**; no dense arm in the curve (see Part 3) |
-| 3 | `p4b1r` | Qwen3-14B | `afbd83d` (suite v2, re-scored r3) | **bench complete, 4 modes × d0–131K**; 131K f16 OOM; ladder (sfa16 arms, 16K/65K/131K) running _(pending)_ |
+| 3 | `p4b1r` | Qwen3-14B | `afbd83d` (suite v2, re-scored r3) | **bench complete, 4 modes × d0–131K**; 131K f16 OOM; ladder final-cut: 16K and 65K complete for all five arms; 131K not reached |
 | 3 | `p4b2r2` | Llama-3.1-8B | `afbd83d` (suite r3) | G1 pass / G1b differ / G9 pass, rollback OK; **bench complete, 4 modes × d0–262K** (SFA16 beats both dense arms from ~65K; 262K 9.02 tok/s, 12,866 MiB); **G5a and G5b pass**; ladder cut during 65K prefill → 16K only |
-| — | `p4b1`(d1) `p4d1r` `p4d2` `p4b2r` | D1 1M, D2 35B | — | D1: driver stall, no data; D2: model load fails (no SHA-256) → deferred to Phase 4b; `p4b2r` stopped by the invalid G1 and re-run as `p4b2r2` |
+| 3 | `p4b1q` | Qwen3-14B | `afbd83d` | SFA16 ladder repeat only: 5 rows at 16K (PPL 1.05566–1.05618, 100 %), cut at 65K, **no dense rows** — not the dense control it was meant to be |
+| 3 | `p4b1d` | Qwen3-14B | `afbd83d` | dense control: `f16` 16K 1.051921 / 4-of-4, 65K 1.031535 / 4-of-4; `q4_0` 16K 1.045192 / 4-of-4, 65K 1.016014 / 4-of-4, 131K 6.994423 / 0-of-4; `q8_0` 16K 1.051673 / 4-of-4 |
+| — | `p4b1`(d1) `p4d1r` `p4d2` `p4b2r` | D1 1M, D2 35B | — | D1 (`p4d1`, Wave 1, unpinned) gave **21 dense bench rows** (`w1-pulled/p4d1/suite.tar.gz!suite_out/bench_sweep.csv`: `f16` 16K–262K OK then ERROR at 524K+; `q8_0` 16K–524K OK; `q4_0` 16K–262K OK; cut at 01:48:42Z inside `q4_0 d524288`; gates G1/G9/G8 pass, G5b fail) — only the rerun `p4d1r` stalled with no data; D2: model load fails (no SHA-256) → deferred to Phase 4b; `p4b2r` stopped by the invalid G1 and re-run as `p4b2r2` |
 
 **Gate semantics used in this report** (plan §6 + Amendment 2026-12-09):
 
@@ -80,7 +92,7 @@ q4_0 109.8 > q8_0 108.7 (f16 OOM).
 | 65K | 9,730 | 12,316 | 9,100 |
 | 131K | **10,578** | 16,412 | 10,828 |
 
-Decode at 131K: SFA16 **18.58** vs f16 14.57 (G5a pass) vs q4_0 18.89 (G5b fail, 1.7 % short).
+Decode at 131K: SFA16 **18.58** vs f16 14.57 (G5a pass) vs q4_0 18.89 (G5b **indeterminate**: 1.6 % short with n = 1 and no stddev, inside run-to-run noise; audit M14).
 
 **B2 Llama-3.1-8B Q4_K_M** (`p4b2r2`, suite rev 3) — complete 4-mode sweep
 
@@ -111,7 +123,7 @@ G6 still unknown (no depth where f16 *and* q4_0 both OOM).
   24.61 → 19.54 vs 15.84) and keeps winning to 131K (14.07 vs 9.39); B3 overtakes at 131K (18.58 vs 14.57);
   B1 never does while `f16` still fits (65K 9.78 vs 12.66 → **G5a fail on B1, pass on B2 and B3**).
 - **Decode vs `q4_0`**: B2 passes from ~65K (19.54 vs 16.40; 262K 9.02 vs 5.02 → **G5b pass**), B1 passes at
-  131K (6.70 vs 5.64), B3 misses by 1.7 % (18.58 vs 18.89). The G5b verdict is model-dependent, not a
+  131K (6.70 vs 5.64), B3 misses by 1.6 % (18.58 vs 18.89), a margin no n = 1 row can resolve, so B3's G5b is indeterminate. The G5b verdict is model-dependent, not a
   property of the arm.
 - **VRAM vs `q4_0`**: B2 drops below `q4_0` from 131K (9,328 vs 9,934; 262K 12,866 vs 15,182), B1 and B3 only
   at 131K — so the G4 bar ("below dense `q4_0` at the same context") is met at the long end and missed at
@@ -157,8 +169,18 @@ G6 still unknown (no depth where f16 *and* q4_0 both OOM).
 - **G10 partial**: 786K and 1M were cut by the session deadline.
 - The curve has **no dense arm**, so the 262K/524K needle loss cannot be attributed to DKV rather than the
   model's YaRN range. That is a gap in this wave, not a result — G3 stays unknown for D3.
-- Peak VRAM is flat at 10,602 MiB across all lengths: DKV's memory is context-independent, which is exactly
-  the property the design exists for.
+- **Not validated: this ladder ran with a failed rollback.** Only D3's ladder log contains the adapter's refusal —
+  `dkv-phase4-eval: seq_rm(0,16384,-1) returned false (recurrent suffix rollback)`, then
+  `dkv-adapter: seq_rm(16384, 16385) mid-sequence removal not supported in Phase 1`, **96,796 times** — and the tool
+  warned once per process and still wrote `OK` rows for 16K–524K
+  (`w2-pulled/p4d3-ext/suite_out/logs/ladder_run_sfa16_16384-1048576_nd4_ppl4096.log`). Every other ladder log
+  (B3 ×4, B1 ×3, B2 ×2, local probes) has zero. The curve is internally consistent (one process, one ctx, one list)
+  but the state rewind did not work, so these rows are **not validated**, and their absolutes carry ~0.7–1 %
+  order/ctx effects (audit M20). Re-measure with a failed rollback made fatal (or a per-arm re-prefill) before using
+  D3 as the prototype's evidence.
+- Peak VRAM is flat at 10,602 MiB across all lengths because the eval tool allocates the run's max ctx (1M) for the
+  whole `--lengths` list up front. **It is not evidence that DKV's memory is context-independent** (corrected
+  2026-12-10; audit `CONSOLIDATED-HUNT-2026-12-10.md` §27).
 
 **B1 Qwen3-14B ladder (`p4b1r`, cut before the dense arms)**
 
@@ -171,17 +193,19 @@ G6 still unknown (no depth where f16 *and* q4_0 both OOM).
 - The 65K loss is **uniform across `base`, `s1`, `s2`, `halo` and `full`** and comes with a PPL step from
   1.056 to 1.284. It **cannot be attributed to SFA16 or to ECC** yet: the pack has no dense arm at 65K
   (the session was cut before the dense ladder), and the same probe reads 100 % at 16K for this model and
-  100 % for Gemma-3-12B at 65K. It is therefore quoted as an **unattributed** observation, not a gate result.
+  100 % for Gemma-3-12B at 65K. It is therefore quoted as an **unattributed** observation, not a gate result — and the row itself is withdrawn by `ERRATA DKV-24`.
 - A dedicated control session (`p4b1q`, `--steps smoke,ladder`, colab-b, started 16:24 ICT) runs dense
   f16/`q4_0`/`q8_0` against SFA16 at 16K/65K/131K to fill exactly that cell; its result decides whether the
-  65K failure is a SFA16 regression or a property of the probe/model.
+  65K failure is a SFA16 regression or a property of the probe/model. (`p4b1q` was an SFA16 ladder repeat, 16K only — not the dense control; the control is `p4b1d`, which landed 2026-12-10.)
 - **The control landed (2026-12-10, `p4b1d`, same build/card): dense f16 at 16K = PPL 1.0519 / needles 4/4, at 65K = PPL 1.0315 / needles **4/4**; dense `q4_0` at 16K = 1.0452 / 4/4 and at 65K = 1.0160 / **4/4**. Dense `q8_0` at 16K = 1.0517 / 4/4 (65K cut by the stage budget), and dense `q4_0` at 131K collapsed for the reference itself (PPL 6.99, 0/4), so 131K is not a usable quality length for this model.
-- **Verdict: this is a SFA16 regression, not a probe artifact.** At 65K SFA16 keeps **0/4** needles and PPL 1.2883 where both dense arms keep 4/4 at PPL 1.03/1.02, and at 16K SFA16 already sits 1 % under `q4_0` (1.0560 vs 1.0452). B1 therefore **fails G3** (a needle is lost that dense `q4_0` keeps) and **fails G7** at both lengths. The failure is length-gated and model-specific: Gemma-3-12B keeps 4/4 at 65K (base arm) and the B2/D3 ladders never reached 65K.
-- **Candidate mechanism (unconfirmed):** the refine budget is fixed — SEL = 128 units/head × 16 tokens = 2,048 tokens per head per step, i.e. 12.5 % of a 16K context but 3.1 % of 65K — while K2b selects the top units from **3-bit** scores against 4× more competing units. The needle's unit can then fall outside the refined set and live only in the coarse shadow. Two falsification tests are queued: a needle placed inside the last 2K tokens (tail-exact) at 65K, and SEL = 512 at 65K under a pre-registered ladder (ADR 0004 allows raising SEL; it costs speed, not quality).
+- **This 65K pair is not a usable quality comparison, for two reasons.** (1) The SFA16 65K row (PPL 1.2837–1.2888, 0/4) is **withdrawn by `ERRATA DKV-24`**: Qwen3-14B is one of the `n_q ≥ 32` models whose multi-chunk prefill produced wrong hidden states on this build, so the row is a measurement artifact, not a result (`w3-b1r-final/suite_out/ladder.csv`). (2) The dense control `p4b1d` ran `--lengths 16384,65536` while the SFA16 ladder ran `16384,65536,131072`, and the eval tool's haystack and needle ids depend on the whole list (audit M15): the same length under two lists reads 2/4 vs 4/4 needles and shifts PPL ~0.66 %, so the pair is across different needle sets. The `p4b1d` numbers stand as a dense reference. **No B1 65K quality verdict (G3/G7) may be quoted** until the fixed build is re-measured with one frozen `--lengths` list and a passing rollback.
+- **Candidate mechanism, still to be tested:** the refine budget is fixed — SEL = 128 units/head × 16 = 2,048 tokens per head per step, 12.5 % of 16K but 3.1 % of 65K — while K2b selects top units from **3-bit** scores against 4× more competitors. Test only on the re-measured ladder: a needle in the last 2K tokens (tail-exact) at 65K, and SEL = 512 at 65K under a pre-registered ladder.
 
-**B1 / B2 dense-side quality**: _(pending — see above and Part 6)._
+**B1 / B2 dense-side quality**: B1's dense control `p4b1d` landed (numbers above); the SFA16 side at 65K is withdrawn and pending re-measure; B2 has no 65K quality row.
 
-## Part 4 — Local Blackwell matrix and the measured crossover (RTX 5060 Ti, `afbd83d`)
+**Update 2026-12-10 (corrected):** the dense control `p4b1d` stands as a dense reference, but the SFA16 65K row is withdrawn by `ERRATA DKV-24` and the control used a different `--lengths` list (M15). B1's G3/G7 are **pending re-measure**, not fail.
+
+## Part 4 — Local Blackwell matrix and the unmeasured crossover (RTX 5060 Ti, build `201a347`)
 
 Llama-3.1-8B Q4_K_M, **ms/token** (lower is better):
 
@@ -192,15 +216,18 @@ Llama-3.1-8B Q4_K_M, **ms/token** (lower is better):
 | 16K | 18.87 | 17.76 | 26.95 |
 | 32K | 25.06 | 25.38 | 31.15 |
 | 65K | 36.63 | 38.02 | 39.06 |
-| 131K | 59.38 | **OOM** | 55.25 |
+| 131K | 59.38 | ≈3,429 (0.292 tok/s; not OOM) | 55.25 |
 
 Peak VRAM on the same card: SFA16 **9,232 MiB**, f16 15,962, q4_0 9,850 (8B, d65K for the dense arms);
 Gemma-3-12B d65K: SFA16 **9,632**, f16 12,230, q4_0 9,014.
 
-**Crossover: ≈75K against `f16`, ≈91K against `q4_0`.** Below it, SFA16 pays a fixed ≈ +8 ms/token that does
-not shrink with context — that is what the design decision in Part 5 acts on. This is one measured row
-(one model, one card); the L4 crossovers are unmeasured because the bench rows there are per-depth, not a
-continuous curve.
+**No crossover is measured.** At 65K — the deepest valid `f16` row — SFA16 is 25.593 tok/s / 39.07 ms/token
+against `f16` 26.305 / 38.02 and `q4_0` 27.304 / 36.63, i.e. slower than both; the only `f16` row above 65K ran
+0.292 tok/s (≈3,429 ms/token) and is unusable, not an OOM. `≈75K` is an extrapolation and `≈91K` an interpolation
+(SFA16 beats `q4_0` at 131K, 18.106 vs 16.843). The SFA16 tax over `q4_0` is not a fixed +8 ms: it is
++2.0 / +8.0 / +8.1 / +6.1 / +2.4 ms/token at d0 / 4K / 16K / 32K / 65K (the cells above are rounded and differ from
+`1000/tg64` by ≤ 0.043 ms). This is one local row on build `201a347`; the dispatch default is **unconfirmed**
+(`ERRATA DKV-27`, `docs/adr/0004` Amendment 1), and the L4 crossovers are unmeasured.
 
 ## Part 5 — The decision this phase produced: quality first, dispatch second
 
@@ -210,10 +237,11 @@ Recorded as [`docs/adr/0004-quality-first-latency-and-dispatch.md`](../adr/0004-
 1. **Adaptive Top-K is rejected.** `pages_per_sel` stays 128 — cutting the refined-unit count is the only
    one of the four proposed latency knobs that changes what attention reads, i.e. it buys step time with the
    exact property this project is measured on. It is frozen, not hidden behind a flag.
-2. **Dispatch on the measured crossover.** Below it the engine runs the plain dense arm; at or above it,
+2. **Dispatch on the crossover (its measured basis is corrected below).** Below it the engine runs the plain dense arm; at or above it,
    SFA16. Decided at context creation, never mid-sequence (dense k/v of earlier tokens is elided for
    DKV-owned layers, so a mid-sequence switch would need a re-prefill). Threshold per (model, card), seeded
-   with the one measured row above.
+   with the one measured row above. **Corrected 2026-12-10:** that row measures no crossover (Part 4), so the
+   dispatch is unconfirmed and carries no default (`ERRATA DKV-27`, ADR-0004 Amendment 1).
 3. **Numerics-neutral work proceeds**: the refine store can now live in VRAM instead of mapped pinned host
    (`LLAMA_DKV_REFINE=vram`, byte-identical output, measured **+0 % at d0, +0.6 % at 4 K, +4.1 % at 16 K** —
    the win is depth-shaped because K3's 512-slot ring cache already absorbs the store read at short
@@ -243,28 +271,32 @@ advantage (≈ 6.7 GiB on the 8B card) in exchange for the short-context speed.
 | Gate / item | Status | Reason |
 |---|---|---|
 | G2 single-needle | unknown | the eval tool exports multi-needle hits/total only; the pre-registered single probe never ran (suite defect, unfixed) |
-| G3 | **fail** on B1 (65K: SFA16 0/4 vs dense 4/4); unknown on B2/B3/D3 | the B1 dense control (`p4b1d`) gives the same-length pair; B2/D3 ladders were cut before 65K, B3 passes |
+| G3 | **pending re-measure** on B1 (the withdrawn row read 0/4; the pair is across two `--lengths` lists, M15); unknown on B2/D3; B3 passes | B1 needs one frozen list on the fixed build; B2's ladder was cut before 65K; D3 reached 524K but has no dense arm |
 | G4 | **fail** | SFA16 peak stays above `q4_0` at every depth shorter than ~100K (B1 passes only at 131K: 14,214 vs 14,856; B3 only at 131K: 10,578 vs 10,828) |
 | G5a | **fail** on B1 (65K 9.78 vs 12.66), **pass** on B2 (131K 14.07 vs 9.39) and B3 (131K 18.58 vs 14.57) | the fixed tax is recovered only once the dense arm is itself slow enough — model- and GPU-specific, not a property of the arm |
-| G5b | **pass** on B2 (262K 9.02 vs 5.02) and B1 (131K 6.70 vs 5.64), **fail** on B3 (18.58 vs 18.89) | likewise; B3 misses by 1.7 % |
+| G5b | **pass** on B2 (262K 9.02 vs 5.02) and B1 (131K 6.70 vs 5.64), **indeterminate** on B3 (18.58 vs 18.89) | likewise; B3 misses by 1.6 % at n = 1 with no stddev, inside run noise (audit M14) |
 | G6 | partial | B1 has f16 OOM at 131K but q4_0 still runs there; a depth where both dense arms OOM was not reached |
-| G7 | **fail** on B1 (16K 1.0560 vs `q4_0` 1.0452; 65K 1.2883 vs 1.0160) and B3 (PPL above both dense arms); B2 unknown | B1 dense control `p4b1d`, B3 ladder |
+| G7 | **pending re-measure** on B1 (65K row withdrawn by DKV-24 and across two lists; only 16K is a valid pair); **fail** on B3 (PPL above both dense arms); B2 unknown. Every G7 reading is on a repetition-window PPL (banner) | B1 re-measure with one list; B3 ladder |
 | G8 | partial | `ROLLBACK_EXACT=1` but the tool exports no stale-ID count; the 0-stale half is unverified |
-| G10 | partial | D3 missing 786K/1M; D1 not run (driver stall); D2 deferred (`ERRATA`/`p4d2`) |
+| G10 | partial | D3 missing 786K/1M; D1 ran 21 dense bench rows but no 1M curve (cut inside `q4_0` 524K); D2 deferred (`ERRATA`/`p4d2`) |
 | G11 | unknown | no `extra_io_pct`/`wsh` metric is exported; the 65K needle loss in the ECC arms is a qualitative warning |
 | KL vs E2 `q8_0` | **not measured** | this suite has no KL harness; the worth-it bar is still the Phase -1A offline result |
 | C1 multi-slot | unsupported | `-np > 1` is refused by design (deferred to Phase 4b) |
-| Host RAM / `mem_total` | not measured | the memfix build reports VRAM only; `mem_total` needs a host-RAM probe |
+| Host RAM / `mem_total` | not measured | the memfix build reports VRAM only; `mem_total` needs a host-RAM probe. The 0.25/0.2525 quoted elsewhere is the Phase -1A **NVMe tier** (`mem_total_nvme`, 9 decision bins), not VRAM+RAM |
 
 ## Appendix A — CU ledger
 
-| account | start | end (2026-12-10 01:24 ICT) |
+| account | start (session opening) | end (2026-12-10 01:24 ICT) |
 |---|---|---|
-| a | 20.42 | 3.75 |
-| b | 98.13 | 68.09 |
-| c | 72.23 | 68.32 |
-| d | 11.16 | 2.59 |
+| a | 27.71 | 3.75 |
+| b | 105.30 | 68.09 |
+| c | 79.49 | 68.32 |
+| d | 18.28 | 2.59 |
 | **total** | **230.78** | **142.75** |
+
+The earlier start column mixed two baselines: the per-account start values were the Wave-1 **closing** balances
+(20.42/98.13/72.23/11.16 = 201.94) while the total 230.78 came from the driver-log **session openings**
+(27.71/105.30/79.49/18.28, sum 230.78); the 28.84 discrepancy is exactly Wave 1's spend.
 
 Total spent **≈88.03 CU**, of which **≈19.8 CU** was a VM left idle on colab-b for ~6.5 h after `p4b1q` was cut (the driver failed to stop it; the agent stopped it on return). All four accounts are back to `Active assignments = 0`.
 
@@ -275,11 +307,21 @@ Total spent **≈88.03 CU**, of which **≈19.8 CU** was a VM left idle on colab
 
 <!-- lang:th -->
 
-> **ฉบับร่าง — ตัวเลขที่กำกับ _(pending)_ ยังรันอยู่ (เซสชัน Wave 3) ยังไม่ต้องอ้างอิงไฟล์นี้**
+> **ถูกแทนที่แล้ว เก็บไว้เป็นประวัติเท่านั้น (2026-12-11, #182)** ทุกแถวของ rev 3 ในรายงานนี้ถูกแทนที่ด้วยการวัดใหม่
+> ระดับ paper บน engine ที่แก้แล้ว (#182) ห้ามอ้างแถวไหนเป็นผล · คอลัมน์ "PPL" ของ Phase 4 เป็น
+> **คะแนนแบบ repetition-window**: eval tool ให้คะแนนการทำนาย filler ย่อหน้าเดียวที่วนซ้ำเป็นคาบ (`dkv-phase4-eval`
+> `main.cpp:327-334`, `:626`) จึงจับความเสียหายรุนแรงได้ (จับ `ERRATA DKV-24` ได้) แต่ใช้จัดอันดับ arm หรือรับรอง
+> regression เล็ก ๆ ไม่ได้ และคำตัดสิน G7 ทุกข้อในรายงานนี้ติดข้อจำกัดเดียวกัน · การแก้:
+> [`docs/ERRATA.md`](../ERRATA.md) DKV-24, DKV-27, DKV-28
+>
+> **สถานะ: เซสชัน Wave 3 จบครบแล้ว ไม่มีเซลล์ไหน _(pending)_** แก้ตัวเลขเมื่อ 2026-12-10 ตาม audit
+> (`C:\Strata-exp\audit-2026-12-10\n9\REPORT-CORRECTIONS.md`)
 
 **วันที่:** 2026-12-09 · **Plan:** [`2026-12-08-phase4-cross-arch-colab-l4.md`](../superpowers/plans/2026-12-08-phase4-cross-arch-colab-l4.md)
-**Measurement build:** `afbd83d` บน `feat/dkv-memfix` (worktree `C:\Strata-exp\wt-dkv-memfix`), tarball
-`c0b45a97…`; source ของ engine **ยังไม่ commit** เข้า repo นี้ ตัว integration อยู่ใน worktree ของ fork
+**Measurement build:** tarball `c0b45a97…` (Wave 2/3 คือ pin ใน `third_party/llama.cpp-dkv/`; Wave 1 เป็น `29bfb335…`
+ซึ่งไม่ได้ pin, `ERRATA DKV-28`) ซึ่ง operator map ว่าเป็น `afbd83d` — **ไม่มี git commit ถูกบันทึกใน pack ไหนเลย**:
+`setup.log` บน L4 ทุกไฟล์บอก `fatal: not a git repository` / `ggml commit: unknown`, bench log บน L4 ทุกไฟล์บอก
+`build_commit: "unknown"` และ **ไม่มี pack ไหนมี `afbd83d`** ส่วนแถว Blackwell บนเครื่อง local เป็น build **`201a347`**
 **Suite:** `run_vm_suite.py` rev 3 (v2 สำหรับ `p4b1r` แล้ว re-score ด้วย rev 3 — เฉพาะแถวที่บันทึกไว้ ไม่มีการวัดใหม่)
 **Hardware:** Colab **L4** (`sm_89`, 22,563 MiB) สำหรับ matrix ข้ามสถาปัตยกรรม; เครื่อง local **RTX 5060 Ti**
 (`sm_120`, 16,311 MiB, GPU 1) สำหรับ matrix latency/memory ทุก run pin
@@ -295,19 +337,21 @@ Total spent **≈88.03 CU**, of which **≈19.8 CU** was a VM left idle on colab
 - **KL เทียบ E2 `q8_0` — เกณฑ์ความคุ้มค่าตัวจริงของโปรเจกต์ — suite นี้ไม่ได้วัดเลย** ทุกอย่างที่เป็น
   qualitative ในรายงานนี้คือ PPL ของ engine กับ multi-needle recall; คำกล่าวอ้างระดับ q8_0 ยังพึ่ง replay
   offline ของ Phase -1A อยู่
-- ตอนเขียนฉบับร่างนี้ยังมีสองกลุ่มเซลล์ที่รันอยู่: ladder ของ `p4b1r` (PPL/needles ของ Qwen3-14B) และ dense arms
-  + 262K ของ `p4b2r2` ทั้งคู่กำกับด้วย _(pending)_
+- สองกลุ่มเซลล์ที่ยังรันอยู่ตอนเขียนฉบับร่างจบแล้ว: ladder ของ `p4b1r` (16K กับ 65K ครบทั้งห้า arm; 131K ไม่ถึง) และ dense arms
+  + 262K ของ `p4b2r2`; ไม่มีเซลล์ไหน _(pending)_ แล้ว
 
 ## ส่วนที่ 1 — อะไรได้รัน บน build ไหน และตัดสินด้วย gate ตัวไหน
 
 | Wave | Session | Model | Build | ผลลัพธ์ |
 |---|---|---|---|---|
-| 1 | `p4b1` `p4b2` `p4b3` | Qwen3-14B, Llama-3.1-8B, Gemma-3-12B | `e42685d` | แถว decode ใน bench วัด **dense path** (`ERRATA DKV-19`) → ถอน claim; แถวที่ไม่ใช่ bench ยัง unconfirmed |
-| 2 | `p4b3r` | Gemma-3-12B | `afbd83d` | bench + ladder ครบ; G1/G1b/G9 pass, G3 pass, G5a pass, **G4/G5b/G7 fail** |
+| 1 | `p4b1` `p4b2` `p4b3` | Qwen3-14B, Llama-3.1-8B, Gemma-3-12B | `e42685d` | แถว decode ใน bench วัด **dense path** (`ERRATA DKV-19`) → ถอน claim; แถวที่ไม่ใช่ bench ยัง unconfirmed; tarball `29bfb335…` **ไม่ได้ pin** (`ERRATA DKV-28`) |
+| 2 | `p4b3r` | Gemma-3-12B | `afbd83d` | bench + ladder ครบ; G1/G1b/G9 pass, G3 pass, G5a pass, **G4/G7 fail**, G5b ตัดสินไม่ได้ที่ n = 1 |
 | 2 | `p4d3` | Qwen3.5-4B (YaRN 4x) | `afbd83d` | curves 16K–524K ครบ, 786K/1M ถูกตัด → **G10 partial**; curve ไม่มี dense arm (ดูส่วนที่ 3) |
-| 3 | `p4b1r` | Qwen3-14B | `afbd83d` (suite v2, re-score ด้วย r3) | **bench ครบ, 4 modes × d0–131K**; 131K f16 OOM; ladder (sfa16 arms, 16K/65K/131K) กำลังรัน _(pending)_ |
+| 3 | `p4b1r` | Qwen3-14B | `afbd83d` (suite v2, re-score ด้วย r3) | **bench ครบ, 4 modes × d0–131K**; 131K f16 OOM; ladder final-cut: 16K กับ 65K ครบทั้งห้า arm; 131K ไม่ถึง |
 | 3 | `p4b2r2` | Llama-3.1-8B | `afbd83d` (suite r3) | G1 pass / G1b differ / G9 pass, rollback OK; **bench ครบ, 4 modes × d0–262K** (SFA16 ชนะ dense ทั้งสอง arm ตั้งแต่ ~65K; 262K 9.02 tok/s, 12,866 MiB); **G5a กับ G5b pass**; ladder ถูกตัดระหว่าง prefill 65K → เหลือ 16K |
-| — | `p4b1`(d1) `p4d1r` `p4d2` `p4b2r` | D1 1M, D2 35B | — | D1: driver stall ไม่มีข้อมูล; D2: โหลด model พัง (ไม่มี SHA-256) → เลื่อนไป Phase 4b; `p4b2r` หยุดเพราะ G1 ที่นิยามผิด แล้วรันใหม่เป็น `p4b2r2` |
+| 3 | `p4b1q` | Qwen3-14B | `afbd83d` | เป็นแค่ SFA16 ladder ซ้ำ: 5 แถวที่ 16K (PPL 1.05566–1.05618, 100 %), ถูกตัดที่ 65K, **ไม่มี dense row** — ไม่ใช่ dense control อย่างที่ตั้งใจ |
+| 3 | `p4b1d` | Qwen3-14B | `afbd83d` | dense control: `f16` 16K 1.051921 / 4-of-4, 65K 1.031535 / 4-of-4; `q4_0` 16K 1.045192 / 4-of-4, 65K 1.016014 / 4-of-4, 131K 6.994423 / 0-of-4; `q8_0` 16K 1.051673 / 4-of-4 |
+| — | `p4b1`(d1) `p4d1r` `p4d2` `p4b2r` | D1 1M, D2 35B | — | D1 (`p4d1`, Wave 1 ไม่ได้ pin) ได้ **bench dense 21 แถว** (`w1-pulled/p4d1/suite.tar.gz!suite_out/bench_sweep.csv`: `f16` 16K–262K OK แล้ว ERROR ที่ 524K+; `q8_0` 16K–524K OK; `q4_0` 16K–262K OK; ถูกตัดที่ 01:48:42Z ระหว่าง `q4_0 d524288`; gate G1/G9/G8 pass, G5b fail) — มีแค่ rerun `p4d1r` ที่ stall ไม่มีข้อมูล; D2: โหลด model พัง (ไม่มี SHA-256) → เลื่อนไป Phase 4b; `p4b2r` หยุดเพราะ G1 ที่นิยามผิด แล้วรันใหม่เป็น `p4b2r2` |
 
 **ความหมายของ gate ที่ใช้ในรายงานนี้** (plan §6 + Amendment 2026-12-09):
 
@@ -352,7 +396,7 @@ q4_0 109.8 > q8_0 108.7 (f16 OOM)
 | 65K | 9,730 | 12,316 | 9,100 |
 | 131K | **10,578** | 16,412 | 10,828 |
 
-Decode ที่ 131K: SFA16 **18.58** เทียบ f16 14.57 (G5a pass) เทียบ q4_0 18.89 (G5b fail, ขาด 1.7 %)
+Decode ที่ 131K: SFA16 **18.58** เทียบ f16 14.57 (G5a pass) เทียบ q4_0 18.89 (G5b **ตัดสินไม่ได้**: ขาด 1.6 % ที่ n = 1 ไม่มี stddev อยู่ในช่วง noise ระหว่างรัน; audit M14)
 
 **B2 Llama-3.1-8B Q4_K_M** (`p4b2r2`, suite rev 3) — sweep ครบ 4 modes
 
@@ -383,7 +427,7 @@ Prefill (`pp512`) ที่ 131K: SFA16 **294.7** > f16 234.0 > q4_0 223.4 > q8_
   24.61 → 19.54 เทียบ 15.84) แล้วชนะต่อเนื่องถึง 131K (14.07 เทียบ 9.39); B3 แซงที่ 131K (18.58 เทียบ 14.57);
   B1 ไม่แซงเลยตราบที่ `f16` ยังอยู่ได้ (65K 9.78 เทียบ 12.66 → **G5a fail บน B1, pass บน B2 และ B3**)
 - **Decode เทียบ `q4_0`**: B2 pass ตั้งแต่ ~65K (19.54 เทียบ 16.40; 262K 9.02 เทียบ 5.02 → **G5b pass**), B1 pass
-  ที่ 131K (6.70 เทียบ 5.64), B3 พลาดไป 1.7 % (18.58 เทียบ 18.89) คำตัดสิน G5b เลยขึ้นกับ model ไม่ใช่คุณสมบัติ
+  ที่ 131K (6.70 เทียบ 5.64), B3 พลาดไป 1.6 % (18.58 เทียบ 18.89) ซึ่งแถว n = 1 ตัดสินไม่ได้ G5b ของ B3 จึงยังไม่มีคำตัดสิน · คำตัดสิน G5b เลยขึ้นกับ model ไม่ใช่คุณสมบัติ
   ของ arm
 - **VRAM เทียบ `q4_0`**: B2 ต่ำกว่า `q4_0` ตั้งแต่ 131K (9,328 เทียบ 9,934; 262K 12,866 เทียบ 15,182), B1 กับ B3
   ต่ำกว่าที่ 131K เท่านั้น — เกณฑ์ G4 ("ต่ำกว่า dense `q4_0` ที่ context เดียวกัน") เลยผ่านที่ปลายยาวและพลาดที่
@@ -427,8 +471,9 @@ Prefill (`pp512`) ที่ 131K: SFA16 **294.7** > f16 234.0 > q4_0 223.4 > q8_
 - **G10 partial**: 786K กับ 1M ถูกตัดเพราะหมดเวลาเซสชัน
 - curve นี้ **ไม่มี dense arm** เพราะฉะนั้น needle ที่หลุดที่ 262K/524K จะโทษ DKV แทนช่วง YaRN ของ model ไม่ได้
   นี่เป็นช่องว่างของ wave นี้ ไม่ใช่ผลลัพธ์ — G3 ยัง unknown สำหรับ D3
-- peak VRAM แบนอยู่ที่ 10,602 MiB ทุกความยาว: memory ของ DKV ไม่ขึ้นกับ context ซึ่งเป็นคุณสมบัติที่
-  ดีไซน์นี้มีไว้เพื่อมันพอดี
+- **ยังไม่ผ่านการ validate: ladder นี้รันด้วย rollback ที่ล้มเหลว** มีแค่ log ของ D3 ที่มีคำปฏิเสธของ adapter — `dkv-phase4-eval: seq_rm(0,16384,-1) returned false (recurrent suffix rollback)` แล้วตามด้วย `dkv-adapter: seq_rm(16384, 16385) mid-sequence removal not supported in Phase 1` **96,796 ครั้ง** — tool เตือนครั้งเดียวต่อ process แล้วยังเขียนแถว `OK` ที่ 16K–524K (`w2-pulled/p4d3-ext/suite_out/logs/ladder_run_sfa16_16384-1048576_nd4_ppl4096.log`) · log ของ ladder อื่น (B3 ×4, B1 ×3, B2 ×2, probe local) ไม่มีเลย · curve นี้สอดคล้องกันเองภายใน (process เดียว, ctx เดียว, list เดียว) แต่ state rewind ไม่ทำงาน ⇒ แถวเหล่านี้ **ยังไม่ผ่านการ validate** และค่าสัมบูรณ์มีผลจากลำดับ/ctx ประมาณ 0.7–1 % (audit M20) ต้องวัดใหม่โดยให้ rollback ที่ล้มเหลวเป็น fatal (หรือ re-prefill ต่อ arm) ก่อนใช้ D3 เป็นหลักฐานของ prototype
+- peak VRAM แบนอยู่ที่ 10,602 MiB ทุกความยาว เพราะ eval tool จอง ctx สูงสุดของรัน (1M) ให้ทั้ง `--lengths` list ไว้ตั้งแต่ต้น
+  **จึงไม่ใช่หลักฐานว่า memory ของ DKV ไม่ขึ้นกับ context** (แก้ไข 2026-12-10; audit `CONSOLIDATED-HUNT-2026-12-10.md` §27)
 
 **Ladder B1 Qwen3-14B (`p4b1r`, ถูกตัดก่อนถึง dense arms)**
 
@@ -444,12 +489,12 @@ Prefill (`pp512`) ที่ 131K: SFA16 **294.7** > f16 234.0 > q4_0 223.4 > q8_
   65K เพราะฉะนั้นจึงรายงานเป็นข้อสังเกตที่ **unattributed** ไม่ใช่ผลของ gate
 - เซสชัน control แยก (`p4b1q`, `--steps smoke,ladder`, colab-b เริ่ม 16:24 ICT) รัน dense
   f16/`q4_0`/`q8_0` เทียบ SFA16 ที่ 16K/65K/131K เพื่อเติมเซลล์นั้นพอดี; ผลของมันตัดสินว่าอาการพังที่ 65K เป็น
-  regression ของ SFA16 หรือเป็นคุณสมบัติของ probe/model
-- เพราะฉะนั้น G7/G3 ยัง **unknown** สำหรับ B1 จนกว่า control นั้นจะมาจบ
+  regression ของ SFA16 หรือเป็นคุณสมบัติของ probe/model (`p4b1q` กลายเป็นแค่ SFA16 ladder ซ้ำที่ 16K ไม่ใช่ dense control; control ตัวจริงคือ `p4b1d` ซึ่งมาถึง 2026-12-10)
+- **คู่นี้ยังใช้ตัดสินคุณภาพไม่ได้ สองเหตุผล:** (1) แถว SFA16 ที่ 65K (PPL 1.2837–1.2888, 0/4) ถูก **ถอนด้วย `ERRATA DKV-24`** เพราะ Qwen3-14B อยู่ในกลุ่ม `n_q ≥ 32` ที่ multi-chunk prefill ให้ hidden state ผิดบน build นี้; (2) dense control `p4b1d` รัน `--lengths 16384,65536` ขณะที่ ladder ของ SFA16 รัน `16384,65536,131072` และ haystack/needle id ขึ้นกับทั้ง list (audit M15) — ความยาวเดียวกันในสอง list อ่านได้ 2/4 กับ 4/4 needle และ PPL ต่าง ~0.66 % ตัวเลขของ `p4b1d` ยังใช้เป็น reference ของ dense ได้ แต่ **ห้ามอ้างผล G3/G7 ของ B1 ที่ 65K** จนกว่าจะวัดใหม่บน build ที่แก้แล้วด้วย list เดียวที่ freeze ไว้
 
-**คุณภาพฝั่ง dense ของ B1 / B2**: _(pending — ดูข้างบนและส่วนที่ 6)_
+**คุณภาพฝั่ง dense ของ B1 / B2**: dense control `p4b1d` ของ B1 มาถึงแล้ว (ตัวเลขข้างบนและในอัปเดต 2026-12-10); ฝั่ง SFA16 ที่ 65K ถูกถอนและรอวัดใหม่; B2 ไม่มีแถวคุณภาพที่ 65K
 
-## ส่วนที่ 4 — matrix บน Blackwell เครื่อง local กับ crossover ที่วัดได้ (RTX 5060 Ti, `afbd83d`)
+## ส่วนที่ 4 — matrix บน Blackwell เครื่อง local กับ crossover ที่ยังไม่ได้วัด (RTX 5060 Ti, build `201a347`)
 
 Llama-3.1-8B Q4_K_M, **ms/token** (ยิ่งน้อยยิ่งดี):
 
@@ -460,14 +505,18 @@ Llama-3.1-8B Q4_K_M, **ms/token** (ยิ่งน้อยยิ่งดี):
 | 16K | 18.87 | 17.76 | 26.95 |
 | 32K | 25.06 | 25.38 | 31.15 |
 | 65K | 36.63 | 38.02 | 39.06 |
-| 131K | 59.38 | **OOM** | 55.25 |
+| 131K | 59.38 | ≈3,429 (0.292 tok/s; not OOM) | 55.25 |
 
 Peak VRAM บนการ์ดเดียวกัน: SFA16 **9,232 MiB**, f16 15,962, q4_0 9,850 (8B, d65K สำหรับ dense arms);
 Gemma-3-12B d65K: SFA16 **9,632**, f16 12,230, q4_0 9,014
 
-**Crossover: ≈75K เทียบ `f16`, ≈91K เทียบ `q4_0`** ต่ำกว่านั้น SFA16 จ่ายค่าคงที่ ≈ +8 ms/token ที่ไม่ลดลงตาม
-context — นั่นคือสิ่งที่การตัดสินใจในส่วนที่ 5 ลงมือกับมัน นี่คือแถวที่วัดได้แถวเดียว (model เดียว การ์ดเดียว);
-crossover บน L4 ยังไม่ได้วัด เพราะแถว bench ที่นั่นเป็นราย depth ไม่ใช่ curve ต่อเนื่อง
+**ยังไม่มี crossover ที่วัดได้** ที่ 65K — แถว `f16` ที่ลึกที่สุดที่ยังใช้ได้ — SFA16 ได้ 25.593 tok/s / 39.07 ms/token
+เทียบ `f16` 26.305 / 38.02 และ `q4_0` 27.304 / 36.63 คือช้ากว่าทั้งคู่; แถว `f16` เดียวที่สูงกว่า 65K ได้ 0.292 tok/s
+(≈3,429 ms/token) ใช้ไม่ได้และไม่ใช่ OOM ⇒ `≈75K` เป็นการ extrapolate และ `≈91K` เป็นการ interpolate (SFA16 ชนะ
+`q4_0` ที่ 131K, 18.106 vs 16.843) ภาษีของ SFA16 เทียบ `q4_0` ไม่ได้คงที่ +8 ms: เป็น +2.0 / +8.0 / +8.1 / +6.1 / +2.4
+ms/token ที่ d0 / 4K / 16K / 32K / 65K (เซลล์ข้างบนถูกปัดเศษ ต่างจาก `1000/tg64` ไม่เกิน 0.043 ms) นี่คือแถว local
+เดียวบน build `201a347`; default ของ dispatch ยัง **unconfirmed** (`ERRATA DKV-27`, ADR-0004 Amendment 1) และ
+crossover บน L4 ยังไม่ได้วัด
 
 ## ส่วนที่ 5 — การตัดสินใจที่เฟสนี้ผลิตออกมา: quality มาก่อน dispatch ทีหลัง
 
@@ -477,10 +526,11 @@ crossover บน L4 ยังไม่ได้วัด เพราะแถ�
 1. **Adaptive Top-K ถูกปฏิเสธ** `pages_per_sel` คงไว้ที่ 128 — การลดจำนวน refined unit เป็น knob latency
    ตัวเดียวในสี่ตัวที่เสนอมาที่เปลี่ยนสิ่งที่ attention อ่าน — มันซื้อเวลา step ด้วยคุณสมบัติที่โปรเจกต์นี้
    ถูกวัดด้วยพอดี มันถูก freeze ไว้ ไม่ได้ซ่อนหลัง flag
-2. **Dispatch ตาม crossover ที่วัดได้** ต่ำกว่า crossover engine รัน dense arm เปล่า; ที่หรือสูงกว่าใช้ SFA16
+2. **Dispatch ตาม crossover (ฐานที่ว่าวัดได้ถูกแก้ไว้ข้างล่าง)** ต่ำกว่า crossover engine รัน dense arm เปล่า; ที่หรือสูงกว่าใช้ SFA16
    ตัดสินตอนสร้าง context ไม่ใช่กลาง sequence (k/v แบบ dense ของ token ก่อนหน้าถูก elide ไปแล้วสำหรับ layer
    ที่ DKV เป็นเจ้าของ การสลับกลาง sequence จึงต้อง re-prefill) ส่วน threshold แยกตาม (model, การ์ด) seed มาจากแถว
-   ที่วัดได้แถวเดียวข้างบน
+   ที่วัดได้แถวเดียวข้างบน **แก้ไข 2026-12-10:** แถวนั้นไม่ได้วัด crossover (ส่วนที่ 4) dispatch จึงยัง
+   unconfirmed และไม่มีค่า default (`ERRATA DKV-27`, ADR-0004 Amendment 1)
 3. **งานที่ไม่แตะ numerics เดินต่อ**: refine store ย้ายมาอยู่ใน VRAM ได้แทน mapped pinned host
    (`LLAMA_DKV_REFINE=vram`, output byte-identical, วัดได้ **+0 % ที่ d0, +0.6 % ที่ 4 K, +4.1 % ที่ 16 K** —
    กำไรเป็นรูปตาม depth เพราะ ring cache 512 slot ของ K3 ดูดการอ่าน store ไปแล้วที่ depth สั้น,
@@ -510,28 +560,30 @@ decline line บรรทัดเดียว, `DKV_ACTIVE=0`, stock dense cach
 | Gate / รายการ | สถานะ | เหตุผล |
 |---|---|---|
 | G2 single-needle | unknown | eval tool export แค่ hits/total ของ multi-needle; single probe ที่ pre-register ไว้ไม่เคยรัน (เป็น defect ของ suite ยังไม่แก้) |
-| G3 (B1/B2/D3) | unknown | ไม่มีคู่ dense ที่ความยาวเดียวกันใน pack พวกนั้น |
+| G3 (B1/B2/D3) | unknown / B1 รอวัดใหม่ | B1 มี dense control แล้วแต่คนละ `--lengths` list (M15) และแถว SFA16 ถูกถอนด้วย DKV-24; B2/D3 ไม่มีคู่ dense ที่ความยาวเดียวกัน |
 | G4 | **fail** | peak ของ SFA16 ยังสูงกว่า `q4_0` ที่ทุก depth ที่สั้นกว่า ~100K (B1 ผ่านแค่ที่ 131K: 14,214 เทียบ 14,856; B3 แค่ที่ 131K: 10,578 เทียบ 10,828) |
 | G5a | **fail** บน B1 (65K 9.78 เทียบ 12.66), **pass** บน B2 (131K 14.07 เทียบ 9.39) และ B3 (131K 18.58 เทียบ 14.57) | ภาษีคงที่ถูกคืนก็ต่อเมื่อ dense arm เองช้าพอ — ขึ้นกับ model และ GPU ไม่ใช่คุณสมบัติของ arm |
-| G5b | **pass** บน B2 (262K 9.02 เทียบ 5.02) และ B1 (131K 6.70 เทียบ 5.64), **fail** บน B3 (18.58 เทียบ 18.89) | เหมือนกัน; B3 พลาดไป 1.7 % |
+| G5b | **pass** บน B2 (262K 9.02 เทียบ 5.02) และ B1 (131K 6.70 เทียบ 5.64), **ตัดสินไม่ได้** บน B3 (18.58 เทียบ 18.89) | เหมือนกัน; B3 พลาดไป 1.6 % ที่ n = 1 ไม่มี stddev อยู่ในช่วง noise (audit M14) |
 | G6 | partial | B1 มี f16 OOM ที่ 131K แต่ q4_0 ยังรันได้ที่นั่น; depth ที่ dense ทั้งสอง arm OOM พร้อมกันยังไปไม่ถึง |
-| G7 (B1/B2) | _(pending)_ | ยังไปไม่ถึงขั้น quality |
+| G7 (B1/B2) | B1 รอวัดใหม่, B2 unknown | แถว 65K ของ B1 ถูกถอนด้วย DKV-24 และข้ามสอง list (M15); B2 ไม่มีแถวคุณภาพที่ 65K · G7 ทุกข้ออ่านจาก PPL แบบ repetition-window (ดู banner) |
 | G8 | partial | `ROLLBACK_EXACT=1` แต่ tool ไม่ได้ export จำนวน stale-ID; ครึ่งที่ว่า 0 stale ยัง unverified |
-| G10 | partial | D3 ขาด 786K/1M; D1 ไม่ได้รัน (driver stall); D2 เลื่อน (`ERRATA`/`p4d2`) |
+| G10 | partial | D3 ขาด 786K/1M; D1 ได้ bench dense 21 แถวแต่ไม่มี curve 1M (ถูกตัดระหว่าง `q4_0` 524K); D2 เลื่อน (`ERRATA`/`p4d2`) |
 | G11 | unknown | ไม่มี metric `extra_io_pct`/`wsh` ถูก export; needle ที่หลุดที่ 65K ใน ECC arms เป็น warning เชิง qualitative |
 | KL เทียบ E2 `q8_0` | **ไม่ได้วัด** | suite นี้ไม่มี KL harness; เกณฑ์ความคุ้มยังเป็นผล offline ของ Phase -1A |
 | C1 multi-slot | unsupported | `-np > 1` ถูกปฏิเสธโดยดีไซน์ (เลื่อนไป Phase 4b) |
-| Host RAM / `mem_total` | ไม่ได้วัด | build memfix รายงานแค่ VRAM; `mem_total` ต้องมี host-RAM probe |
+| Host RAM / `mem_total` | ไม่ได้วัด | build memfix รายงานแค่ VRAM; `mem_total` ต้องมี host-RAM probe · ตัวเลข 0.25/0.2525 ที่อ้างที่อื่นเป็น **NVMe tier** ของ Phase -1A (`mem_total_nvme`, 9 decision bin) ไม่ใช่ VRAM+RAM |
 
 ## ภาคผนวก A — บัญชี CU
 
-| account | เริ่ม | จบ (2026-12-10 01:24 ICT) |
+| account | เริ่ม (ตอนเปิดเซสชัน) | จบ (2026-12-10 01:24 ICT) |
 |---|---|---|
-| a | 20.42 | 3.75 |
-| b | 98.13 | 68.09 |
-| c | 72.23 | 68.32 |
-| d | 11.16 | 2.59 |
+| a | 27.71 | 3.75 |
+| b | 105.30 | 68.09 |
+| c | 79.49 | 68.32 |
+| d | 18.28 | 2.59 |
 | **รวม** | **230.78** | **142.75** |
+
+คอลัมน์เริ่มต้นเดิมผสมสองฐาน: ค่ารายบัญชีเป็นยอด **ปิด** ของ Wave 1 (20.42/98.13/72.23/11.16 = 201.94) ขณะที่ยอดรวม 230.78 มาจาก **ยอดเปิดเซสชัน** ใน driver log (27.71/105.30/79.49/18.28 รวม 230.78); ส่วนต่าง 28.84 คือค่าใช้จ่ายของ Wave 1 พอดี
 
 ใช้ไปทั้งหมด **≈88.03 CU** โดย **≈19.8 CU** เป็น VM ที่ค้าง idle บน colab-b ~6.5 ชม. หลัง `p4b1q` ถูกตัด (driver ไม่ยอม stop; agent สั่ง stop เองเมื่อกลับมา) — ตอนนี้ทุก account `Active assignments = 0`
 
@@ -543,9 +595,9 @@ decline line บรรทัดเดียว, `DKV_ACTIVE=0`, stock dense cach
 - dense **q8_0**: 16K = 1.0517 / **4/4** (65K ถูกตัดด้วย budget ของ stage)
 - dense **q4_0** ที่ 131K: PPL 6.99 / needle 0/4 ⇒ 131K ไม่ใช่ความยาวที่ใช้ตัดสินคุณภาพของโมเดลนี้ได้ แม้แต่ reference เองก็พัง
 
-**สรุป: เป็น regression ของ SFA16 จริง ไม่ใช่ปัญหาของ probe** — ที่ 65K SFA16 ได้ needle **0/4** และ PPL 1.2883 ขณะที่ dense ทั้งสองแขนได้ 4/4 ที่ PPL ~1.02–1.03; ที่ 16K SFA16 ก็ต่ำกว่า `q4_0` อยู่แล้ว (1.0560 vs 1.0452) ⇒ **B1 ตก G3** (เข็มที่ dense `q4_0` เก็บได้แต่ SFA16 เก็บไม่ได้) และ **ตก G7** ทั้งสองความยาว; ความล้มเหลวนี้ขึ้นกับความยาวและขึ้นกับโมเดล (Gemma-3-12B ยังได้ 4/4 ที่ 65K ส่วน B2/D3 ไม่ถึง 65K)
+**สรุป (แก้ไข 2026-12-10): คู่นี้ยังสรุปเป็น regression ไม่ได้** — ตัวเลข dense ของ `p4b1d` ใช้เป็น reference ของ dense ได้ แต่แถว SFA16 ที่ 65K ถูกถอนด้วย `ERRATA DKV-24` และ dense control รัน `--lengths 16384,65536` คนละ list กับ ladder (`16384,65536,131072`) จึงเทียบกันไม่ได้ (M15) ⇒ **G3/G7 ของ B1 ยังเป็น "รอวัดใหม่"** ไม่ใช่ fail; ต้องวัดใหม่บน build ที่แก้แล้วด้วย list เดียว (Gemma-3-12B ยังได้ 4/4 ที่ 65K; ladder ของ B2 ถูกตัดก่อน 65K; D3 ถึง 524K แต่ไม่มี dense arm)
 
-**กลไกที่ต้องสงสัยอันดับ 1 (ยังไม่ยืนยัน):** งบ refine คงที่ — SEL = 128 unit/head × 16 token = 2,048 token/head/step = 12.5 % ของ 16K แต่ 3.1 % ของ 65K — ขณะที่ K2b เลือก unit จากคะแนน **3-bit** ท่ามกลาง unit ที่แข่งขันมากกว่า 4 เท่า ⇒ unit ของเข็มอาจหลุดออกจากชุดที่ถูก refine และเหลืออยู่แค่ใน shadow หยาบ. การทดสอบที่ตั้งคิวไว้: วางเข็มใน 2K ท้ายที่ 65K (tail-exact) และทดลอง **SEL = 512** ที่ 65K ภายใต้ ladder ที่ลงทะเบียนก่อน (ADR 0004 อนุญาตให้ *เพิ่ม* SEL เพราะแลกความเร็ว ไม่ได้แลกคุณภาพ)
+**กลไกที่ต้องสงสัย (ยังต้องทดสอบ และทดสอบได้บน ladder ที่วัดใหม่เท่านั้น):** งบ refine คงที่ — SEL = 128 unit/head × 16 token = 2,048 token/head/step = 12.5 % ของ 16K แต่ 3.1 % ของ 65K — ขณะที่ K2b เลือก unit จากคะแนน **3-bit** ท่ามกลาง unit ที่แข่งขันมากกว่า 4 เท่า ⇒ unit ของเข็มอาจหลุดออกจากชุดที่ถูก refine และเหลืออยู่แค่ใน shadow หยาบ. การทดสอบที่ตั้งคิวไว้: วางเข็มใน 2K ท้ายที่ 65K (tail-exact) และทดลอง **SEL = 512** ที่ 65K ภายใต้ ladder ที่ลงทะเบียนก่อน (ADR 0004 อนุญาตให้ *เพิ่ม* SEL เพราะแลกความเร็ว ไม่ได้แลกคุณภาพ)
 
 
 
