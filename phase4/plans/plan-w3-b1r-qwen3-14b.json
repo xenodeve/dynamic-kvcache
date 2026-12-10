@@ -1,0 +1,42 @@
+{
+  "session": "p4b1r",
+  "gpu": "L4",
+  "max_minutes": 210,
+  "max_cu": 7.0,
+  "poll_s": 120,
+  "local": "C:/Strata-exp/phase4-runs/w3-b1r-qwen3-14b",
+  "uploads": [
+    [
+      "C:/Strata-exp/phase4-bundle/llamacpp-dkv-src.tar.gz",
+      "/content/llamacpp-dkv-src.tar.gz"
+    ],
+    [
+      "C:/Strata-exp/phase4-bundle/llamacpp-dkv-src.sha256",
+      "/content/llamacpp-dkv-src.sha256"
+    ],
+    [
+      "C:/Strata-exp/phase4-bundle/setup_and_build.sh",
+      "/content/setup_and_build.sh"
+    ],
+    [
+      "C:/Strata-exp/phase4-bundle/run_vm_suite.py",
+      "/content/run_vm_suite.py"
+    ]
+  ],
+  "stages": [
+    {
+      "name": "setup",
+      "cmd": "chmod +x /content/setup_and_build.sh && OUT=/content/setup_out HF_REPO='unsloth/Qwen3-14B-GGUF' HF_FILE='Qwen3-14B-Q4_K_M.gguf' bash /content/setup_and_build.sh",
+      "out": "/content/setup_out",
+      "setup": true,
+      "budget_min": 45
+    },
+    {
+      "name": "suite",
+      "cmd": "python3 /content/run_vm_suite.py --model-id B1 --gguf '/content/models/Qwen3-14B-Q4_K_M.gguf' --build-dir /content/build --out-dir /content/suite_out",
+      "out": "/content/suite_out",
+      "setup": false,
+      "budget_min": 160
+    }
+  ]
+}
