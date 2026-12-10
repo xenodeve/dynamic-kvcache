@@ -109,13 +109,14 @@ def test_m3_stale_fail_closed_is_not_honoured(tmp_path):
     assert s.gate_pass_recorded() is None
 
 
-def test_m3_fail_closed_record_names_the_rev_that_reproduced_it(tmp_path):
-    state = make_state(suite_rev=2)
-    state["gates"] = {"G1": {"status": "fail", "detail": "SHA-256 differs (rev 2 rule)"}}
+def test_m3_a_fail_from_this_rev_is_honoured_and_named(tmp_path):
+    state = make_state(suite_rev=2, gates_suite_rev=M.SUITE_REV)
+    state["gates"] = {"G1": {"status": "fail", "detail": "graph on != graph off"}}
     s = make_suite("B1", state, tmp_path)
+    assert s.gate_pass_recorded() == "G1"
     s.write_fail_closed("G1", state["gates"], "a previous session recorded a fail-closed gate")
     payload = json.loads((tmp_path / "FAIL_CLOSED_G1_G9.json").read_text(encoding="utf-8"))
-    assert payload.get("source_suite_rev") == 2, payload
+    assert payload.get("source_suite_rev") == M.SUITE_REV, payload
 
 
 # M9: a missing arm must not be filled with another arm's numbers.

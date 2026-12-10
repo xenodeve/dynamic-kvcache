@@ -41,6 +41,7 @@ import datetime
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -156,7 +157,12 @@ SCHEMA = "phase4-vm-suite/1"
 #                expected.  Its size is reported; quality is gated by
 #                G5a/G5b/G7 and the G2/G3 needles, not here.
 #                (Reason: ERRATA DKV-21, 2026-12-09.)
-SUITE_REV = 3
+# rev 4 (2026-12-10 bug hunt): G10 counts only OK stations with a finite PPL
+# (M1); a recorded fail-closed gate is honoured only when this rev evaluated it
+# (M3); a missing SFA16 arm is never filled with another arm (M9); a run that
+# fell back to dense is not published as SFA16 (M12).  Plans pass
+# --max-minutes (M2).
+SUITE_REV = 4
 SMOKE_PROMPT = ("Explain in one sentence why a compressed KV cache can make "
                 "a long-context decode faster than a dense f16 cache.")
 
@@ -601,6 +607,34 @@ def arm_from_key(key, mode):
     return None
 
 
+# Rev 4 (M12): the adapter's line when it refuses SFA16 and runs dense, e.g.
+# "dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback".
+DENSE_FALLBACK_RE = re.compile(r"dense fallback", re.I)
+
+
+def _dense_fallback_seen(rec):
+    """True when a record's run fell back to dense (flag, inline text or log file)."""
+    if rec.get("fallback") == "dense":
+        return True
+    log = rec.get("log")
+    if not log:
+        return False
+    if DENSE_FALLBACK_RE.search(str(log)):
+        return True
+    try:
+        with open(log, "r", encoding="utf-8", errors="replace") as f:
+            return bool(DENSE_FALLBACK_RE.search(f.read()))
+    except OSError:
+        return False
+
+
+def _finite(x):
+    """True for a real, finite number (not None, NaN, inf, bool or a string)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return False
+    return math.isfinite(x)
+
+
 def _deeper_rows(obj, inherited_length, inherited_arm, mode, default_length,
                  default_arm, out, depth=0):
     """Walk a decoded JSON value and emit one row per (length, arm) leaf."""
@@ -1034,6 +1068,11 @@ class Suite(object):
             self.log("new run state: %s" % self.state_path)
 
     def gate_pass_recorded(self):
+        # Rev 4 (M3): honour a recorded fail only when this revision's
+        # evaluator produced it.  A fail from an older rev is re-evaluated by
+        # the current rules instead of aborting the session.
+        if self.state.get("gates_suite_rev") != SUITE_REV:
+            return None
         gates = self.state.get("gates") or {}
         for name in ("G1", "G9", "G8"):
             if (gates.get(name) or {}).get("status") == "fail":
@@ -1060,6 +1099,7 @@ class Suite(object):
         self.state["deadline_epoch"] = self.deadline
         try:
             self.state["gates"] = self.evaluate_gates()
+            self.state["gates_suite_rev"] = SUITE_REV
         except Exception:
             pass
         atomic_write_json(self.state_path, self.state)
@@ -2210,6 +2250,10 @@ class Suite(object):
                         status = "REFUSED"
                     else:
                         status = "OK"
+                    fell_back = (kv == "sfa16"
+                                 and bool(DENSE_FALLBACK_RE.search(text)))
+                    if fell_back:
+                        status = "REFUSED"
                     rec = {
                         "step": "multislot",
                         "kv_type": kv,
@@ -2227,9 +2271,11 @@ class Suite(object):
                         "command": res.argv,
                         "env": diff,
                         "log": str(res.log_path) if res.log_path else None,
+                        "fallback": "dense" if fell_back else None,
                         "error": res.error or (
                             None if status == "OK" else
-                            ("no batched-bench data row" if status == "REFUSED"
+                            ("engine fell back to dense" if fell_back else
+                             "no batched-bench data row" if status == "REFUSED"
                              else None)),
                     }
                     self.record(key, rec)
@@ -2325,7 +2371,10 @@ class Suite(object):
             if arm and str(row.get("arm")) != str(arm):
                 continue
             rows.append(row)
-        if arm and not rows:
+        # Rev 4 (M9): never fill a missing SFA16 arm with another arm's rows
+        # (G7 read `full` when `base` was absent).  A dense mode has one arm,
+        # so its label may differ between tool versions; keep that fallback.
+        if arm and not rows and mode != "sfa16":
             return self._metric_rows(mode, length, None, needles)
         if mode == "sfa16" and not arm:
             base = [r for r in rows if str(r.get("arm")) == "base"]
@@ -3167,9 +3216,12 @@ class Suite(object):
             if rec.get("step") != "multislot":
                 continue
             row = rec.get("row") or {}
+            fell_back = _dense_fallback_seen(rec)
             rows.append({
                 "model_id": self.model_id,
-                "kv_type": rec.get("kv_type"),
+                # Rev 4 (M12): a run that fell back is not an SFA16 result.
+                "kv_type": ("%s->dense" % rec.get("kv_type")) if fell_back
+                           else rec.get("kv_type"),
                 "slots": rec.get("slots"),
                 "depth": rec.get("depth"),
                 "pp": row.get("pp"),
@@ -3181,7 +3233,7 @@ class Suite(object):
                 "total_tg": rec.get("total_tg"),
                 "total_speed": rec.get("total_speed"),
                 "peak_vram_mib": rec.get("peak_vram_mib"),
-                "status": rec.get("status"),
+                "status": "REFUSED" if fell_back else rec.get("status"),
                 "duration_s": rec.get("duration_s"),
                 "returncode": rec.get("returncode"),
                 "log": rec.get("log"),
@@ -3246,11 +3298,14 @@ class Suite(object):
                 })
         rows.sort(key=lambda r: (int(r.get("length") or 0), str(r.get("mode")),
                                  str(r.get("arm"))))
+        # Rev 4 (M1): a station is complete only when it measured something.
+        # OOM / ERROR / TIMEOUT stations used to count, so G10 passed on a
+        # curve of failures.
         complete_lengths = sorted({int(r["length"]) for r in rows
                                    if r.get("mode") == "sfa16"
                                    and r.get("arm") == "base"
-                                   and r.get("status") not in ("MISSING",
-                                                               "NO_DATA")})
+                                   and r.get("status") == "OK"
+                                   and _finite(r.get("ppl"))})
         complete = all(L in complete_lengths for L in target)
         l_break = None
         l_break_reason = "no degradation measured up to %d" % max(target)
@@ -3469,6 +3524,10 @@ class Suite(object):
             "status": "FAIL_CLOSED",
             "gate": kind,
             "reason": reason,
+            # Rev 4 (M3): every caller passes gates from this revision's
+            # evaluator (a recorded fail is honoured only when this rev wrote
+            # it), so the failure is this revision's.
+            "source_suite_rev": SUITE_REV,
             "model_id": self.model_id,
             "model_name": self.cfg.get("name"),
             "gguf": self.gguf,
@@ -3482,6 +3541,7 @@ class Suite(object):
         }
         atomic_write_json(self.out / name, payload)
         self.state["gates"] = gates
+        self.state["gates_suite_rev"] = SUITE_REV
         self.state["fail_closed"] = {"gate": kind, "reason": reason,
                                      "suite_rev": SUITE_REV,
                                      "file": str(self.out / name),

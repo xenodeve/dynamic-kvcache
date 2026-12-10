@@ -33,7 +33,7 @@
     },
     {
       "name": "suite",
-      "cmd": "python3 /content/run_vm_suite.py --model-id D3 --gguf '/content/models/Qwen3.5-4B-Q4_K_M.gguf' --build-dir /content/build --out-dir /content/suite_out",
+      "cmd": "python3 /content/run_vm_suite.py --max-minutes 145 --model-id D3 --gguf '/content/models/Qwen3.5-4B-Q4_K_M.gguf' --build-dir /content/build --out-dir /content/suite_out",
       "out": "/content/suite_out",
       "setup": false,
       "budget_min": 155
