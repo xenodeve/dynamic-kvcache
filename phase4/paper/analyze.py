@@ -1,0 +1,315 @@
+"""Pre-registered analysis of the paper rows, claim by claim (PROTOCOL §1 Q1-Q4, §3 A/A, §2 truncation control, §7).
+
+Unit and test (PROTOCOL §1): KL / NLL rows are per document, so every CI is a paired percentile bootstrap over
+documents (the same resampled documents for both arms of a difference); RULER rows are per sample, paired bootstrap
+over samples plus an exact McNemar test on fully-correct answers. Every bootstrap is seeded from ``config.seed`` and
+the comparison's label (sha256), so adding a comparison never shifts another's CI and a rerun is byte-identical.
+
+  Q1  KL(dense || arm): mean, p50, p90, p99 of the per-token KL (per document from the engine), top-1 agreement.
+      The engine reports p50/p90/p99/max, not p95 (the protocol names p95; see the report's notes).
+  Q2  paired difference SFA16 - q8_0 and SFA16 - q4_0 in nats of mean KL. "closer" when the CI upper bound < 0;
+      "comparable" only when the CI upper bound <= ``margin_nats`` (pre-registered in the config from the A/A
+      floor); with no margin in the config there is no "comparable" verdict.
+  Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
+  Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
+  A/A the dense-vs-dense arm's KL (the floor) and the SFA16 repeat (determinism).
+  Truncation control: window - SFA16 in mean KL; when its CI lower bound is not above the margin (0 without one),
+      the verdict is "tail_only": Q1-Q3 measure only the exact tail and the quality claim must rest on RULER.
+
+Only final rows (``phase == "final"``) with status OK enter a claim; pilot rows never do. Rows of one model are
+never pooled across GGUF, fork commit, binary or GPU (``PoolingError``). A document missing an arm is dropped from
+that comparison only, and listed.
+
+  python -m phase4.paper.analyze --rows out/final/rows.jsonl --config prereg.json --out report
+  -> report.json + report.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from phase4.paper import common
+
+KL_STATS = ("kl_mean", "kl_p50", "kl_p90", "kl_p99", "top1_agree")
+DEFAULTS = {"seed": 182, "n_boot": 10000, "alpha": 0.05, "reference_arm": "dense", "aa_arm": "dense_aa",
+            "sfa16_arm": "sfa16", "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"],
+            "window_arm": "window", "margin_nats": None, "ruler_reference": "dense",
+            "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"]}
+
+
+class PoolingError(Exception):
+    """Rows of one model come from more than one build (GGUF, fork commit, binary or GPU)."""
+
+
+def sub_seed(seed, label):
+    return int.from_bytes(hashlib.sha256(("%s|%s" % (seed, label)).encode()).digest()[:8], "little")
+
+
+def bootstrap_ci(x, seed, n_boot, alpha=0.05):
+    """Percentile CI of the mean of ``x`` (already paired differences when comparing two arms)."""
+    x = np.asarray(x, dtype=np.float64)
+    if x.size == 0:
+        return (None, None)
+    rng = np.random.Generator(np.random.PCG64(seed))
+    means = x[rng.integers(0, x.size, size=(n_boot, x.size))].mean(axis=1)
+    lo, hi = np.quantile(means, [alpha / 2, 1 - alpha / 2])
+    return (float(lo), float(hi))
+
+
+def mcnemar_exact(b, c):
+    """Two-sided exact McNemar p (binomial on the discordant pairs b, c)."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def summary(x, cfg, label):
+    x = [v for v in x if v is not None]
+    lo, hi = bootstrap_ci(x, sub_seed(cfg["seed"], label), cfg["n_boot"], cfg["alpha"])
+    return {"mean": float(np.mean(x)) if x else None, "ci": [lo, hi], "n": len(x)}
+
+
+def _build(r):
+    gpu = r.get("gpu") or {}
+    return (r.get("gguf_sha256"), r.get("fork_commit"), json.dumps(r.get("binary_sha256"), sort_keys=True),
+            gpu.get("name") if isinstance(gpu, dict) else gpu)
+
+
+def check_pooling(rows):
+    builds = collections.defaultdict(set)
+    for r in rows:
+        builds[r.get("model")].add(_build(r))
+    for model, b in builds.items():
+        if len(b) > 1:
+            raise PoolingError("model %s: rows from %d builds (gguf, fork, binary, gpu): %s"
+                               % (model, len(b), sorted(map(str, b))))
+
+
+def verdict_q2(ci_hi, margin):
+    if ci_hi is None:
+        return "no_data"
+    if ci_hi < 0:
+        return "closer"
+    if margin is None:
+        return "no_margin_preregistered"
+    return "comparable" if ci_hi <= margin else "not_comparable"
+
+
+def paired(by, a, b, docs_all, key, cfg, label):
+    common_docs = sorted(set(by.get(a, {})) & set(by.get(b, {})))
+    diffs = [by[a][d][key] - by[b][d][key] for d in common_docs]
+    s = summary(diffs, cfg, label)
+    s["dropped"] = sorted(set(docs_all) - set(common_docs))
+    return s
+
+
+def analyze_kl(rows, cfg):
+    out = {}
+    ref, sfa, rep, aa, win = (cfg["reference_arm"], cfg["sfa16_arm"], cfg["sfa16_repeat_arm"], cfg["aa_arm"],
+                              cfg["window_arm"])
+    margin = cfg.get("margin_nats")
+    for L in sorted({r["L"] for r in rows}):
+        by = collections.defaultdict(dict)
+        for r in rows:
+            if r["L"] == L:
+                by[r["arm"]][r["doc"]] = r
+        docs_all = sorted(by.get(ref, {}))
+        res = {"n_docs": len(docs_all), "q1": {}, "q2": {}, "q3": {}}
+        for arm in sorted(a for a in by if a != ref):
+            res["q1"][arm] = {k: summary([by[arm][d].get(k) for d in sorted(by[arm])], cfg, "q1|%s|%s|%s" % (L, arm, k))
+                              for k in KL_STATS}
+            dn = [by[arm][d]["nll_mean"] - by[arm][d]["ref_nll_mean"] for d in sorted(by[arm])
+                  if common.finite(by[arm][d].get("nll_mean")) and common.finite(by[arm][d].get("ref_nll_mean"))]
+            s = summary(dn, cfg, "q3|%s|%s" % (L, arm))
+            res["q3"][arm] = {"dnll": s, "ppl_ratio": {
+                "mean": math.exp(s["mean"]) if s["mean"] is not None else None,
+                "ci": [math.exp(v) if v is not None else None for v in s["ci"]]}}
+        for b in cfg["baselines"]:
+            label = "%s-%s" % (sfa, b)
+            s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
+            s["verdict"] = verdict_q2(s["ci"][1], margin)
+            res["q2"][label] = s
+        if aa in by:
+            vals = [by[aa][d]["kl_mean"] for d in sorted(by[aa])]
+            s = summary(vals, cfg, "aa|%s" % L)
+            res["aa"] = {"kl_mean": s, "bit_identical": all(v == 0 for v in vals),
+                         "floor": max(0.0, s["ci"][1]) if s["ci"][1] is not None else None, "max": max(vals)}
+            if margin is not None and res["aa"]["floor"] is not None and margin < res["aa"]["floor"]:
+                res["aa"]["warning"] = "margin_nats is below the A/A floor: a 'comparable' verdict is inside noise"
+        if rep in by and sfa in by:
+            ds = sorted(set(by[rep]) & set(by[sfa]))
+            diff = [max(abs((by[rep][d].get(k) or 0) - (by[sfa][d].get(k) or 0)) for k in ("kl_mean", "nll_mean",
+                                                                                          "top1_agree")) for d in ds]
+            res["sfa16_repeat"] = {"n": len(ds), "identical": all(x == 0 for x in diff),
+                                   "max_abs_diff": max(diff) if diff else None}
+        if win in by and sfa in by:
+            s = paired(by, win, sfa, docs_all, "kl_mean", cfg, "trunc|%s" % L)
+            m = margin if margin is not None else 0.0
+            s["verdict"] = "history_matters" if s["ci"][0] is not None and s["ci"][0] > m else "tail_only"
+            res["truncation"] = s
+        out[str(L)] = res
+    return out
+
+
+def stratified_mean(task_scores, cfg, label):
+    """Mean over tasks of the per-task mean; CI by resampling samples within each task."""
+    tasks = sorted(task_scores)
+    if not tasks:
+        return None
+    rng = np.random.Generator(np.random.PCG64(sub_seed(cfg["seed"], label)))
+    boots = np.zeros(cfg["n_boot"])
+    for t in tasks:
+        x = np.asarray(task_scores[t], dtype=np.float64)
+        boots += x[rng.integers(0, x.size, size=(cfg["n_boot"], x.size))].mean(axis=1)
+    boots /= len(tasks)
+    lo, hi = np.quantile(boots, [cfg["alpha"] / 2, 1 - cfg["alpha"] / 2])
+    return {"mean": float(np.mean([np.mean(task_scores[t]) for t in tasks])), "ci": [float(lo), float(hi)],
+            "tasks": tasks}
+
+
+def analyze_ruler(rows, cfg):
+    ref = cfg["ruler_reference"]
+    arms = cfg["ruler_arms"]
+    comparisons = [(a, ref) for a in arms if a != ref]
+    sfa = cfg["sfa16_arm"]
+    comparisons += [(sfa, b) for b in cfg["baselines"] if b in arms and sfa in arms]
+    out = {}
+    for L in sorted({r["L"] for r in rows}):
+        res = {"tasks": {}, "stops": {}, "mean_over_tasks": {}}
+        at_L = [r for r in rows if r["L"] == L]
+        per_arm_task = collections.defaultdict(dict)
+        for task in sorted({r["task"] for r in at_L}):
+            ok = collections.defaultdict(dict)
+            skipped = collections.Counter()
+            for r in at_L:
+                if r["task"] != task:
+                    continue
+                if r["status"] == "OK" and r.get("score") is not None:
+                    ok[r["arm"]][r["index"]] = float(r["score"])
+                else:
+                    skipped[r["arm"]] += 1   # missing, not wrong
+            t = {"arms": {}, "paired": {}, "skipped": dict(skipped)}
+            for a in sorted(ok):
+                xs = [ok[a][i] for i in sorted(ok[a])]
+                t["arms"][a] = summary(xs, cfg, "r|%s|%s|%s" % (L, task, a))
+                per_arm_task[a][task] = xs
+            for a, b in comparisons:
+                if a not in ok or b not in ok:
+                    continue
+                idx = sorted(set(ok[a]) & set(ok[b]))
+                s = summary([ok[a][i] - ok[b][i] for i in idx], cfg, "rp|%s|%s|%s-%s" % (L, task, a, b))
+                bb = sum(1 for i in idx if ok[b][i] == 1.0 and ok[a][i] != 1.0)
+                cc = sum(1 for i in idx if ok[a][i] == 1.0 and ok[b][i] != 1.0)
+                s.update(mcnemar_b=bb, mcnemar_c=cc, mcnemar_p=mcnemar_exact(bb, cc))
+                t["paired"]["%s-%s" % (a, b)] = s
+            res["tasks"][task] = t
+        for a in sorted({r["arm"] for r in at_L}):
+            res["stops"][a] = dict(sorted(collections.Counter(r.get("stop") for r in at_L
+                                                              if r["arm"] == a and r["status"] == "OK").items()))
+        for a, tasks in sorted(per_arm_task.items()):
+            res["mean_over_tasks"][a] = stratified_mean(tasks, cfg, "rm|%s|%s" % (L, a))
+        out[str(L)] = res
+    return out
+
+
+def analyze(rows, cfg, include_pilot=False):
+    cfg = dict(DEFAULTS, **cfg)
+    phases = ("final", "pilot") if include_pilot else ("final",)
+    use = [r for r in rows if r.get("phase", "final") in phases and r.get("status") == "OK"]
+    check_pooling(use)
+    models = {}
+    for model in sorted({r.get("model") for r in use}):
+        mr = [r for r in use if r.get("model") == model]
+        models[model] = {"build": dict(zip(("gguf_sha256", "fork_commit", "binary_sha256", "gpu"), _build(mr[0]), strict=False)),
+                         "kl": analyze_kl([r for r in mr if r.get("kind") == "kl"], cfg),
+                         "ruler": analyze_ruler([r for r in rows if r.get("kind") == "ruler"
+                                                 and r.get("model") == model
+                                                 and r.get("phase", "final") in phases], cfg)}
+    notes = ["KL percentiles are the engine's p50/p90/p99 per document; the protocol's p95 is not reported by "
+             "dkv-paper-eval and cannot be recomputed after the ref file is deleted."]
+    if include_pilot:
+        notes.append("PILOT ROWS INCLUDED: not a claim.")
+    return {"schema": "dkv-paper-analysis/1", "config": cfg, "include_pilot": include_pilot, "models": models,
+            "notes": notes}
+
+
+def _ci(s, fmt="%.4g"):
+    if not s or s.get("mean") is None:
+        return "-"
+    lo, hi = s["ci"]
+    return (fmt + " [" + fmt + ", " + fmt + "]") % (s["mean"], lo, hi)
+
+
+def markdown(res):
+    out = ["# DKV paper analysis (#182)", "", "Config: `%s`" % json.dumps(res["config"], sort_keys=True), ""]
+    for n in res["notes"]:
+        out.append("- " + n)
+    for model, m in res["models"].items():
+        out += ["", "## %s" % model, "", "Build: `%s`" % json.dumps(m["build"], sort_keys=True)]
+        for L, k in m["kl"].items():
+            out += ["", "### KL, L = %s (%d documents)" % (L, k["n_docs"]), "",
+                    "| arm | KL mean | KL p50 | KL p90 | KL p99 | top-1 | dNLL | PPL ratio |",
+                    "|---|---|---|---|---|---|---|---|"]
+            for arm, q in k["q1"].items():
+                q3 = k["q3"][arm]
+                out.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                    arm, _ci(q["kl_mean"]), _ci(q["kl_p50"]), _ci(q["kl_p90"]), _ci(q["kl_p99"]),
+                    _ci(q["top1_agree"]), _ci(q3["dnll"]), _ci(q3["ppl_ratio"])))
+            out += ["", "| Q2 paired difference (nats) | mean [95% CI] | n | dropped | verdict |", "|---|---|---|---|---|"]
+            for label, s in k["q2"].items():
+                out.append("| %s | %s | %d | %s | %s |" % (label, _ci(s), s["n"], ",".join(s["dropped"]) or "-",
+                                                          s["verdict"]))
+            if "aa" in k:
+                out.append("\nA/A floor: %s, bit-identical: %s%s" % (
+                    _ci(k["aa"]["kl_mean"]), k["aa"]["bit_identical"],
+                    ("; " + k["aa"]["warning"]) if k["aa"].get("warning") else ""))
+            if "sfa16_repeat" in k:
+                out.append("\nSFA16 repeat identical: %s (n=%d)" % (k["sfa16_repeat"]["identical"],
+                                                                   k["sfa16_repeat"]["n"]))
+            if "truncation" in k:
+                out.append("\nTruncation control (window - SFA16): %s -> **%s**" % (
+                    _ci(k["truncation"]), k["truncation"]["verdict"]))
+        for L, r in m["ruler"].items():
+            out += ["", "### RULER, L = %s" % L, "", "| task | arm | score [95% CI] | n | skipped |", "|---|---|---|---|---|"]
+            for task, t in r["tasks"].items():
+                for arm, s in t["arms"].items():
+                    out.append("| %s | %s | %s | %d | %d |" % (task, arm, _ci(s, "%.3f"), s["n"],
+                                                               t["skipped"].get(arm, 0)))
+            out += ["", "| task | paired | mean [95% CI] | McNemar b/c | p |", "|---|---|---|---|---|"]
+            for task, t in r["tasks"].items():
+                for label, s in t["paired"].items():
+                    out.append("| %s | %s | %s | %d/%d | %.3g |" % (task, label, _ci(s, "%.3f"), s["mcnemar_b"],
+                                                                   s["mcnemar_c"], s["mcnemar_p"]))
+            for arm, s in r["mean_over_tasks"].items():
+                out.append("\nMean over tasks, %s: %s; stops %s" % (arm, _ci(s, "%.3f"), r["stops"].get(arm)))
+    return "\n".join(out) + "\n"
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--rows", action="append", required=True)
+    p.add_argument("--config", required=True, help="pre-registered analysis config (JSON)")
+    p.add_argument("--out", required=True, help="output prefix: writes <out>.json and <out>.md")
+    p.add_argument("--include-pilot", action="store_true", help="pilot rows too (instrument checks; never a claim)")
+    a = p.parse_args(argv)
+    rows = [r for path in a.rows for r in common.read_jsonl(path)]
+    cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
+    res = analyze(rows, cfg, a.include_pilot)
+    common.atomic_write_text(a.out + ".json", json.dumps(res, indent=2, sort_keys=True) + "\n")
+    common.atomic_write_text(a.out + ".md", markdown(res))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,367 @@
+"""Paper-grade runner: drives ``dkv-paper-eval`` one process per arm, interleaved per document (PROTOCOL §2).
+
+KL rows (``--only kl``): for each document of the chosen set and each length L, the reference arm (the plan's first,
+dense) runs first with ``--ref-write`` (fp32 full-vocab log-softmax of the S scored positions), then every other arm
+with ``--ref-read`` on the same file, in plan order; the ref file (one per (doc, L), one-entry index) is deleted after
+that group's arms. A window arm (``"window": W`` or ``"tail"``) is the truncation control: dense KV,
+``--context-window W``; ``"tail"`` takes W from SFA16's ``DKV_STATUS tail=`` in this run.
+
+RULER rows (``--only ruler``): for each prompts file ``<task>-<L>.jsonl`` written by ``phase4.paper.ruler``, each
+RULER arm runs ``--mode generate`` over the pending prompts (token ids, so the measured length is what runs), and
+every answer is scored with RULER's string match.
+
+Every row records: fork commit (DKV_STATUS), sha256 of the binary and the DLLs beside it, GGUF sha256, GPU name +
+driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVICES, argv, the LLAMA_DKV_* env, the
+DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
+baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
+and the run stops at the first refusal (exit 3) instead of burning every document.
+
+Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is done and never re-run. A group whose
+reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
+reference row.
+
+  python -m phase4.paper.run --plan plan.json [--pilot] [--only kl|ruler]
+
+Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
+common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
+env}], ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (optional:
+research.md §6's engine_lock.py, acquired with --gpu for the run).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from phase4.paper import common, ruler
+
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
+DONE = ("OK", "SKIP")
+KL_METRICS = ("kl_mean", "kl_p50", "kl_p90", "kl_p99", "top1_agree", "nll_mean", "ref_nll_mean")
+RUNNER_SHA256 = common.sha256_file(__file__)
+safe_name = common.SUITE.safe_name
+
+
+class Refused(Exception):
+    pass
+
+
+def gpu_query():
+    """Every card: index, name, driver, used MiB (nvidia-smi, PCI bus order); None without nvidia-smi."""
+    exe = common.SUITE.nvidia_smi_path()
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=index,name,driver_version,memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return None
+    cards = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 4 and parts[0].isdigit():
+            cards.append({"index": int(parts[0]), "name": parts[1], "driver": parts[2],
+                          "used_mib": int(parts[3]) if parts[3].isdigit() else None})
+    return cards
+
+
+def binary_hashes(exe):
+    """sha256 of the engine and every DLL beside it (the SFA16 adapter lives in ggml-cuda.dll)."""
+    exe = Path(exe)
+    if not exe.exists() or exe.suffix == ".py":
+        return {exe.name: common.sha256_file(exe)} if exe.exists() else {}
+    out = {exe.name: common.sha256_file(exe)}
+    for p in sorted(exe.parent.glob("*.dll")):
+        out[p.name] = common.sha256_file(p)
+    return out
+
+
+def cached_sha256(path, cache_path):
+    """GGUF sha256, cached by (path, size, mtime) so a multi-GB file is hashed once."""
+    st = os.stat(path)
+    key = "%s|%d|%d" % (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    cache = json.loads(Path(cache_path).read_text(encoding="utf-8")) if Path(cache_path).exists() else {}
+    if key not in cache:
+        cache[key] = common.sha256_file(path)
+        common.atomic_write_json(cache_path, cache)
+    return cache[key]
+
+
+def arm_env(arm, cuda_visible_devices):
+    """Process env: inherited LLAMA_DKV_* / cache-type switches stripped, then the arm's own; returns (env, recorded)."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("LLAMA_DKV_") or k.startswith("LLAMA_ARG_CACHE_TYPE_") or k == "GGML_CUDA_DISABLE_GRAPHS")}
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    if cuda_visible_devices is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
+    if arm.get("sfa16"):
+        env["LLAMA_DKV_SFA16"] = "1"
+    for k, v in (arm.get("env") or {}).items():
+        if not k.startswith("LLAMA_DKV_"):
+            raise ValueError("arm %s: only LLAMA_DKV_* env is allowed, got %s" % (arm["name"], k))
+        env[k] = str(v)
+    recorded = {k: v for k, v in env.items() if k.startswith("LLAMA_DKV_") or k.startswith("CUDA_")}
+    return env, recorded
+
+
+def judge(arm, row, text):
+    """Apply the refusal rules to one engine row; returns (status, extra fields)."""
+    full = text + "\n" + (row.get("dkv_status") or "")
+    lines = common.parse_dkv_status(full)
+    fields = common.engine_fields(full)
+    fields["fork_commit"] = fields.get("engine_commit")
+    if not lines:
+        return "REFUSED", dict(fields, refusal="no_dkv_status")
+    if arm.get("sfa16"):
+        ok, why = common.sfa16_confirmed(full)
+        if not ok or row.get("dkv_active") != 1:
+            return "REFUSED", dict(fields, sfa16_confirmed=False, refusal="sfa16_not_confirmed:" + why)
+        fields["sfa16_confirmed"] = True
+    elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
+        return "REFUSED", dict(fields, refusal="baseline_dkv_active")
+    return row.get("status") or "ERROR", fields
+
+
+def status_tail(text):
+    for d in common.parse_dkv_status(text or ""):
+        if d.get("active") == 1 and isinstance(d.get("tail"), int):
+            return d["tail"]
+    return None
+
+
+class Runner:
+    def __init__(self, plan_path, pilot=False):
+        self.plan_path = Path(plan_path)
+        self.plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.pilot = pilot
+        self.phase = "pilot" if pilot else "final"
+        self.out = Path(self.plan["out_dir"]) / self.phase
+        self.work = self.out / "work"
+        self.logs = self.out / "logs"
+        for d in (self.out, self.work, self.logs):
+            d.mkdir(parents=True, exist_ok=True)
+        self.rows_path = self.out / "rows.jsonl"
+        self.arms = {a["name"]: a for a in self.plan["arms"]}
+        self.ref_arm = self.plan["arms"][0]["name"]
+        ref = self.arms[self.ref_arm]
+        if ref.get("sfa16") or ref.get("window"):
+            raise ValueError("the plan's first arm is the dense reference")
+        self.engine = list(self.plan["engine"])
+        self.done = {}
+        self.tail = None
+        for r in common.read_jsonl(self.rows_path):
+            if r.get("status") in DONE:
+                self.done[r["key"]] = r
+                if self.arms.get(r.get("arm"), {}).get("sfa16"):
+                    self.tail = status_tail(r.get("dkv_status_text")) or self.tail
+        self.prov = {
+            "model": self.plan["model"], "phase": self.phase, "plan_sha256": common.sha256_file(self.plan_path),
+            "runner_sha256": RUNNER_SHA256, "binary_sha256": binary_hashes(self.engine[-1]),
+            "gguf": self.plan["gguf"], "gguf_sha256": cached_sha256(self.plan["gguf"], self.out.parent / "sha-cache.json"),
+            "cuda_visible_devices": self.plan.get("cuda_visible_devices"),
+        }
+
+    def gpu_fields(self):
+        cards = gpu_query()
+        if not cards:
+            return {"gpu": None, "gpu_used_mib": None}
+        want = str(self.plan.get("cuda_visible_devices") or "0").split(",")[0]
+        sel = next((c for c in cards if str(c["index"]) == want), None)
+        return {"gpu": sel, "gpu_used_mib": {str(c["index"]): c["used_mib"] for c in cards}}
+
+    def call(self, arm, args, log_name):
+        env, recorded = arm_env(arm, self.plan.get("cuda_visible_devices"))
+        argv = self.engine + ["-m", self.plan["gguf"], "--arm", arm["name"]] + list(self.plan.get("common_args", [])) + args
+        if not arm.get("sfa16"):
+            argv += ["-ctk", arm.get("ctk", "f16"), "-ctv", arm.get("ctv", arm.get("ctk", "f16"))]
+        gpu = self.gpu_fields()
+        t0, started = time.time(), common.iso_now()
+        res = subprocess.run(argv, env=env, capture_output=True, timeout=self.plan.get("timeout_s"))
+        wall = time.time() - t0
+        text = res.stdout.decode("utf-8", "replace") + "\n" + res.stderr.decode("utf-8", "replace")
+        (self.logs / (safe_name(log_name) + ".log")).write_text(text, encoding="utf-8")
+        meta = dict(self.prov, **gpu, argv=argv, argv_str=common.shell_join(argv), env=recorded, started=started,
+                    wall_s=round(wall, 3), returncode=res.returncode, dkv_status=common.parse_dkv_status(text),
+                    dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x))
+        return res.returncode, text, meta
+
+    def emit(self, row):
+        common.append_jsonl(self.rows_path, row)
+        if row["status"] in DONE:
+            self.done[row["key"]] = row
+        if row["status"] == "REFUSED":
+            raise Refused("%s: %s" % (row["key"], row.get("refusal")))
+
+    def _engine_row(self, base, arm, eng, text):
+        status, fields = judge(arm, eng, text)
+        row = dict(base, **{k: v for k, v in eng.items() if k not in ("argv", "dkv_status", "arm", "id")})
+        row.update(fields, status=status, engine_argv=eng.get("argv"), engine_dkv_status=eng.get("dkv_status"))
+        return row
+
+    # -- KL ---------------------------------------------------------------
+    def kl_docs(self):
+        idx = json.loads(Path(self.plan["kl"]["index"]).read_text(encoding="utf-8"))
+        want = "pilot" if self.pilot else "heldout"
+        return [d for d in idx if d.get("set", "heldout") == want]
+
+    def kl_key(self, doc, L, arm):
+        return "kl|%s|%s|%d|%s" % (self.plan["model"], doc, L, arm)
+
+    def run_kl(self):
+        for d in self.kl_docs():
+            for L in self.plan["kl"]["lengths"]:
+                pending = [a for a in self.arms if self.kl_key(d["id"], L, a) not in self.done]
+                if pending:
+                    self.kl_group(d, L, pending)
+
+    def kl_group(self, d, L, pending):
+        kl = self.plan["kl"]
+        one = self.work / ("index-%s.json" % safe_name(d["id"]))
+        common.atomic_write_json(one, [{"id": d["id"], "offset": d["offset"], "length": d["length"]}])
+        ref = self.work / ("%s-%s-%d.ref" % (safe_name(self.plan["model"]), safe_name(d["id"]), L))
+        base = ["--mode", "kl", "--docs", kl["docs"], "--index", str(one), "--lengths", str(L),
+                "--score", str(kl.get("score", 512))]
+        try:
+            if self.ref_arm in pending:
+                ref_row = self.kl_call(self.ref_arm, d, L, base + ["--ref-write", str(ref)])
+                pending = pending[1:]
+            else:
+                ref_row = self.done[self.kl_key(d["id"], L, self.ref_arm)]
+            if ref_row["status"] == "SKIP":
+                for a in pending:   # nothing to score: the others are SKIP too, without a process each
+                    self.emit(dict(ref_row, arm=a, key=self.kl_key(d["id"], L, a), not_run=True,
+                                   reason="reference SKIP: %s" % ref_row.get("reason")))
+                return
+            if ref_row["status"] != "OK":
+                raise RuntimeError("reference %s: %s" % (ref_row["key"], ref_row.get("reason")))
+            if pending and not ref.exists():
+                regen = self.kl_call(self.ref_arm, d, L, base + ["--ref-write", str(ref)], record=False)
+                common.append_jsonl(self.out / "ref_regen.jsonl", regen)
+                if regen["status"] != "OK":
+                    raise RuntimeError("ref regeneration failed for %s L=%d" % (d["id"], L))
+            for a in pending:
+                arm = self.arms[a]
+                extra = ["--ref-read", str(ref)]
+                if arm.get("window"):
+                    w = self.tail if arm["window"] == "tail" else int(arm["window"])
+                    if w is None:
+                        raise RuntimeError("window arm 'tail' needs a confirmed SFA16 row earlier in the plan")
+                    extra += ["--context-window", str(w)]
+                row = self.kl_call(a, d, L, base + extra)
+                if row["status"] not in DONE:
+                    raise RuntimeError("%s: %s" % (row["key"], row.get("reason")))
+        finally:
+            if ref.exists():
+                ref.unlink()
+
+    def kl_call(self, a, d, L, args, record=True):
+        arm = self.arms[a]
+        out = self.work / ("out-%s.jsonl" % safe_name(a))
+        if out.exists():
+            out.unlink()
+        rc, text, meta = self.call(arm, args + ["--out", str(out)], "kl-%s-%d-%s" % (d["id"], L, a))
+        rows = common.read_jsonl(out)
+        base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L, set=d.get("set"))
+        if rc != 0 or len(rows) != 1:
+            row = dict(base, status="ERROR", reason="engine rc=%d, %d rows" % (rc, len(rows)))
+        else:
+            row = self._engine_row(base, arm, rows[0], text)
+            if row["status"] == "OK" and any(k in rows[0] and not common.finite(rows[0][k]) for k in KL_METRICS):
+                row.update(status="ERROR", reason="nonfinite_metric")
+            if row["status"] == "OK" and arm.get("sfa16"):
+                self.tail = status_tail(meta["dkv_status_text"]) or self.tail
+        if record:
+            self.emit(row)
+        return row
+
+    # -- RULER ------------------------------------------------------------
+    def run_ruler(self):
+        rc = self.plan.get("ruler")
+        if not rc:
+            return
+        pdir = Path(rc["pilot_prompts_dir"] if self.pilot else rc["prompts_dir"])
+        for f in sorted(pdir.glob("*.jsonl")):
+            samples = common.read_jsonl(f)
+            for a in rc.get("arms", list(self.arms)):
+                todo = [s for s in samples if self.ruler_key(s, a) not in self.done]
+                if todo:
+                    self.ruler_call(a, todo, rc)
+
+    def ruler_key(self, s, a):
+        return "ruler|%s|%s|%d|%d|%s" % (self.plan["model"], s["task"], s["L"], s["index"], a)
+
+    def ruler_call(self, a, samples, rc):
+        arm = self.arms[a]
+        L = max(s["L"] for s in samples)
+        prompts = self.work / ("prompts-%s.jsonl" % safe_name(a))
+        with open(prompts, "w", encoding="utf-8", newline="\n") as f:
+            for s in samples:
+                f.write(json.dumps({"id": s["id"], "tokens": s["tokens"], "max_new": s["max_new"]}) + "\n")
+        out = self.work / ("gen-%s.jsonl" % safe_name(a))
+        if out.exists():
+            out.unlink()
+        ctx = L + int(rc.get("ctx_margin", 64))
+        code, text, meta = self.call(arm, ["--mode", "generate", "--prompts", str(prompts), "-c", str(ctx),
+                                           "--out", str(out)], "ruler-%s-%d-%s" % (samples[0]["task"], L, a))
+        got = {str(r.get("id")): r for r in common.read_jsonl(out)}
+        for s in samples:
+            base = dict(meta, kind="ruler", key=self.ruler_key(s, a), arm=a, task=s["task"], L=s["L"],
+                        index=s["index"], sample_id=s["id"], set=self.phase, outputs=s["outputs"],
+                        n_prompt_expected=s["n_prompt"])
+            eng = got.get(str(s["id"]))
+            if code != 0 or eng is None:
+                self.emit(dict(base, status="ERROR", reason="engine rc=%d, no row" % code))
+                continue
+            row = self._engine_row(base, arm, eng, text)
+            if row["status"] == "OK":
+                if eng.get("n_prompt") != s["n_prompt"]:
+                    row.update(status="ERROR", reason="prompt_length_mismatch")
+                else:
+                    row["score"] = ruler.sample_score(s["task"], eng.get("output") or "", s["outputs"])
+            self.emit(row)
+
+    # -- lock -------------------------------------------------------------
+    def lock(self, action):
+        lk = self.plan.get("engine_lock")
+        if not lk:
+            return
+        argv = [lk.get("python", sys.executable), lk["script"], action, "--owner", lk.get("owner", "dkv-paper"),
+                "--gpu", str(lk["gpu"])]
+        if action == "acquire":
+            argv += ["--pid", str(os.getpid()), "--need-bytes-of", self.plan["gguf"]]
+        res = subprocess.run(argv, capture_output=True, text=True)
+        if res.returncode != 0 and action == "acquire":
+            raise RuntimeError("engine lock not acquired: " + (res.stderr or res.stdout)[-300:])
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--plan", required=True)
+    p.add_argument("--pilot", action="store_true", help="pilot documents / prompts; rows go to <out>/pilot/")
+    p.add_argument("--only", choices=("kl", "ruler"))
+    a = p.parse_args(argv)
+    r = Runner(a.plan, a.pilot)
+    r.lock("acquire")
+    try:
+        if a.only in (None, "kl"):
+            r.run_kl()
+        if a.only in (None, "ruler"):
+            r.run_ruler()
+    except Refused as e:
+        print("REFUSED, run stopped: %s" % e, file=sys.stderr)
+        return EXIT_REFUSED
+    except RuntimeError as e:
+        print("ERROR, run stopped: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        r.lock("release")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

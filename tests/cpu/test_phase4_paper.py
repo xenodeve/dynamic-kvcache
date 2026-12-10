@@ -1,0 +1,538 @@
+"""Paper-grade runner (#182, PROTOCOL.md §1-§7): corpus sets, RULER port, runner refusals/resume, analysis.
+
+No GPU, no download, no model: the engine is a small Python script (``FAKE_ENGINE``) that speaks
+``dkv-paper-eval``'s CLI and row format, so the runner's real subprocess, ref-file and resume paths run.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from phase4.paper import analyze, common, corpus, ruler, run
+
+# ---------------------------------------------------------------------------
+# fake engine
+# ---------------------------------------------------------------------------
+
+FAKE_ENGINE = r'''
+import json, os, sys
+a = sys.argv[1:]
+def opt(name, default=None):
+    return a[a.index(name) + 1] if name in a else default
+mode_cfg = json.loads(os.environ.get("FAKE_ENGINE_MODE", "{}"))
+arm = opt("--arm")
+sfa = os.environ.get("LLAMA_DKV_SFA16") == "1"
+active = 1 if (sfa and not mode_cfg.get("sfa16_inactive")) or (not sfa and mode_cfg.get("baseline_active")) else 0
+commit = mode_cfg.get("commit", "c314da1b8")
+status = "DKV_STATUS active=%d reason=%s hist_cap=0 n_ubatch=512 tail=256 commit=%s" % (
+    active, "ok" if active else "disabled", commit)
+if mode_cfg.get("no_status"):
+    status = ""
+else:
+    sys.stderr.write(status + "\n")
+print("PAPER_EVAL arm=%s mode=%s %s" % (arm, opt("--mode"), status))
+with open(os.environ["FAKE_CALLS"], "a") as f:
+    f.write(json.dumps({"arm": arm, "mode": opt("--mode"), "ref_write": opt("--ref-write"),
+                        "ref_read": opt("--ref-read"), "window": opt("--context-window"),
+                        "ref_exists": bool(opt("--ref-read")) and os.path.exists(opt("--ref-read")),
+                        "sfa16": sfa, "ctk": opt("-ctk"), "c": opt("-c")}) + "\n")
+if mode_cfg.get("crash_arm") == arm:
+    sys.exit(1)
+KL = {"dense": None, "dense_aa": 0.0, "q8_0": 0.010, "q4_0": 0.050, "sfa16": 0.011, "sfa16_rep": 0.011, "window": 0.2}
+out = open(opt("--out"), "w")
+if opt("--mode") == "kl":
+    idx = json.load(open(opt("--index")))
+    assert len(idx) == 1, "runner must pass a one-entry index"
+    if opt("--ref-read"):
+        assert os.path.exists(opt("--ref-read")), "ref missing"
+    for L in [int(x) for x in opt("--lengths").split(",")]:
+        row = {"arm": arm, "dkv_active": active, "dkv_status": status, "doc": idx[0]["id"], "L": L, "S": 4,
+               "argv": " ".join(sys.argv)}
+        if idx[0]["length"] < L:
+            row.update(status="SKIP", reason="document shorter than L")
+        else:
+            if opt("--ref-write"):
+                open(opt("--ref-write"), "wb").write(b"REF")
+            base = 2.0 + (hash(idx[0]["id"]) % 7) / 100.0
+            row.update(status="OK", nonfinite=0, nll_mean=base)
+            if opt("--ref-read"):
+                k = KL.get(arm, 0.0)
+                if mode_cfg.get("nan_arm") == arm:
+                    k = float("nan")
+                row.update(kl_mean=k, kl_p50=k / 2, kl_p90=k * 2, kl_p99=k * 4, kl_max=k * 8,
+                           top1_agree=1.0 - k, ref_nll_mean=base - k / 2, nll_mean=base + k / 2)
+        out.write(json.dumps(row) + "\n")
+else:
+    for line in open(opt("--prompts")):
+        p = json.loads(line)
+        n = len(p["tokens"]) + mode_cfg.get("n_prompt_shift", 0)
+        out.write(json.dumps({"arm": arm, "dkv_active": active, "dkv_status": status, "id": p["id"],
+                              "n_prompt": n, "max_new": p["max_new"], "status": "OK",
+                              "output": mode_cfg.get("answer", " 1234567."), "n_gen": 3, "stop": "eog",
+                              "argv": " ".join(sys.argv)}) + "\n")
+out.close()
+'''
+
+
+def make_engine(tmp_path, mode=None, monkeypatch=None):
+    eng = tmp_path / "fake_engine.py"
+    eng.write_text(FAKE_ENGINE, encoding="utf-8")
+    calls = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("FAKE_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_ENGINE_MODE", json.dumps(mode or {}))
+    monkeypatch.setenv("LLAMA_DKV_SFA16", "1")   # an inherited switch the runner must strip for baselines
+    return [sys.executable, str(eng)], calls
+
+
+def calls_of(path):
+    return [json.loads(x) for x in Path(path).read_text().splitlines()] if Path(path).exists() else []
+
+
+def make_docs(tmp_path, lengths=(40, 40, 10), sets=("pilot", "heldout", "heldout")):
+    entries = [({"id": "b%d" % i, "set": s, "title": "t", "url": "u"}, list(range(1, n + 1)))
+               for i, (n, s) in enumerate(zip(lengths, sets, strict=False))]
+    corpus.write_tokens(tmp_path / "tok", entries)
+    return tmp_path / "tok" / "pg19.bin", tmp_path / "tok" / "pg19.json"
+
+
+ARMS = [{"name": "dense", "ctk": "f16", "ctv": "f16"},
+        {"name": "dense_aa", "ctk": "f16", "ctv": "f16"},
+        {"name": "q8_0", "ctk": "q8_0", "ctv": "q8_0"},
+        {"name": "q4_0", "ctk": "q4_0", "ctv": "q4_0"},
+        {"name": "sfa16", "sfa16": True},
+        {"name": "window", "window": "tail"}]
+
+
+def make_plan(tmp_path, engine, arms=ARMS, lengths=(20, 30), ruler_dir=None):
+    bin_, idx = make_docs(tmp_path)
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF-fake")
+    plan = {"model": "m", "gguf": str(gguf), "engine": engine, "out_dir": str(tmp_path / "out"),
+            "cuda_visible_devices": "1",
+            "kl": {"docs": str(bin_), "index": str(idx), "lengths": list(lengths), "score": 4},
+            "arms": arms}
+    if ruler_dir:
+        plan["ruler"] = {"prompts_dir": str(ruler_dir), "pilot_prompts_dir": str(ruler_dir),
+                         "arms": ["dense", "q8_0", "sfa16"]}
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(plan), encoding="utf-8")
+    return p
+
+
+@pytest.fixture(autouse=True)
+def no_gpu(monkeypatch):
+    monkeypatch.setattr(run, "gpu_query", lambda: [{"index": 0, "name": "GPU0", "driver": "1", "used_mib": 900},
+                                                   {"index": 1, "name": "RTX 5060 Ti", "driver": "1", "used_mib": 300}])
+
+
+# ---------------------------------------------------------------------------
+# corpus
+# ---------------------------------------------------------------------------
+
+def test_pilot_and_heldout_never_overlap_and_depend_only_on_seed():
+    ids = ["pg19-%d" % i for i in range(100)]
+    p1, h1 = corpus.pools(ids, 182, 20)
+    p2, h2 = corpus.pools(list(reversed(ids)), 182, 20)
+    assert (p1, h1) == (p2, h2)          # input order does not matter
+    assert not set(p1) & set(h1) and set(p1) | set(h1) == set(ids)
+    counts_a = {"m1": {b: 200 for b in ids}}
+    counts_b = {"m1": {b: 200 for b in ids}, "m2": {b: (200 if i % 2 else 10) for i, b in enumerate(ids)}}
+    sa = corpus.select(ids, counts_a, 182, 3, 20, 100, 20)
+    sb = corpus.select(ids, counts_b, 182, 3, 20, 100, 20)
+    for s in (sa, sb):
+        assert not set(s["pilot"]) & set(s["heldout"])
+        assert set(s["pilot"]) <= set(p1) and set(s["heldout"]) <= set(h1)   # a new tokenizer never moves a book
+
+
+def test_select_refuses_rather_than_relaxing_min_tokens():
+    ids = ["b%d" % i for i in range(30)]
+    counts = {"m": {b: (200 if i < 5 else 50) for i, b in enumerate(ids)}}
+    with pytest.raises(ValueError, match="too few books"):
+        corpus.select(ids, counts, 1, 3, 20, 100, 10)
+
+
+def test_prepare_writes_tool_index_sets_and_manifest_hashes(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    texts = ["word " * (50 + 10 * i) for i in range(12)]
+    t = pa.table({"short_book_title": ["t%d" % i for i in range(12)], "publication_date": [1900] * 12,
+                  "url": ["http://www.gutenberg.org/ebooks/%d" % (100 + i) for i in range(12)], "text": texts})
+    pq.write_table(t, tmp_path / "pg.parquet")
+
+    def tok(text, add_bos=True, parse_special=True):
+        assert parse_special is False and add_bos is True
+        return [1] + [7] * len(text.split())
+
+    m = corpus.prepare(tmp_path / "pg.parquet", "sha", {"m": tok}, tmp_path / "o", seed=5, n_pilot=2, n_heldout=3,
+                       min_tokens=60, pilot_pool=4)
+    assert not set(m["sets"]["pilot"]) & set(m["sets"]["heldout"])
+    idx = json.loads((tmp_path / "o" / "m" / "pg19.json").read_text())
+    arr = np.fromfile(tmp_path / "o" / "m" / "pg19.bin", dtype="<i4")
+    assert [e["id"] for e in idx] == m["sets"]["pilot"] + m["sets"]["heldout"]
+    assert sum(e["length"] for e in idx) == arr.size and idx[1]["offset"] == idx[0]["length"]
+    assert arr[idx[1]["offset"]] == 1                                    # BOS kept at each document start
+    for rel, sha in m["files"].items():
+        assert common.sha256_file(tmp_path / "o" / rel) == sha
+
+
+def test_parse_ids_reads_llama_tokenize_output():
+    assert common.parse_ids("load...\n[1, 2, 3]\n") == [1, 2, 3]
+    assert common.parse_ids("[]\n") == []
+    with pytest.raises(ValueError):
+        common.parse_ids("no ids")
+
+
+def test_llama_tokenize_argv_is_file_based_and_verbatim(tmp_path):
+    exe = tmp_path / "llama-tokenize.exe"
+    exe.write_bytes(b"")
+    a = common.LlamaTokenize(exe, "m.gguf").argv("x.txt", add_bos=True, parse_special=False)
+    assert "-f" in a and "--ids" in a and "--no-escape" in a and "--no-parse-special" in a and "--no-bos" not in a
+    with pytest.raises(FileNotFoundError, match="llama-tokenize"):
+        common.LlamaTokenize(tmp_path / "missing.exe", "m.gguf")
+
+
+# ---------------------------------------------------------------------------
+# RULER
+# ---------------------------------------------------------------------------
+
+def test_ruler_scorer_matches_ruler_string_match_on_known_cases():
+    assert ruler.string_match_all(["The numbers are 123 and 456."], [["123", "456"]]) == 100.0
+    assert ruler.string_match_all(["only 123"], [["123", "456"]]) == 50.0
+    assert ruler.string_match_all(["ABC"], [["abc"]]) == 100.0                  # case-insensitive
+    assert ruler.string_match_part(["Paris, France"], [["London", "Paris"]]) == 100.0
+    assert ruler.string_match_part(["x", "Paris"], [["Paris"], ["Paris"]]) == 50.0
+    assert ruler.postprocess_pred("  a\x00b\tc ") == "a\nb\nc"
+    assert ruler.sample_score("niah_multivalue", " 1, 2 and 9", ["1", "2", "3", "4"]) == 0.5
+    assert ruler.sample_score("qa_2", "it is Paris", ["paris", "rome"]) == 1.0
+    assert ruler.task_score("vt", ["AAAAA BBBBB"], [["AAAAA", "BBBBB", "CCCCC", "DDDDD"]]) == 50.0
+
+
+class FakeAssets(ruler.Assets):
+    def __init__(self):
+        super().__init__(".")
+        rng = random.Random(0)
+        self._cache.update({
+            "nounlist.txt": ["noun%d" % i for i in range(60)],
+            "adjectivelist.txt": ["adj%d" % i for i in range(40)],
+            "verblist.txt": ["verb%d" % i for i in range(40)],
+            "haystack": " ".join("Sentence %d is here. It goes on." % i for i in range(4000)).split(" "),
+            "english": ["eng%d" % i for i in range(50000)],
+            "hotpot": ruler.read_hotpotqa([{"question": "Q%d?" % q, "answer": "ans%d" % q,
+                                            "context": [["T%d_%d" % (q, j), ["text %d" % rng.randint(0, 9)]]
+                                                        for j in range(3)]} for q in range(80)]),
+        })
+
+
+def count_words(text):
+    return len(text.split()) + 1   # "BOS" + whitespace words: a stand-in tokenizer
+
+
+@pytest.mark.parametrize("task", ruler.PAPER_TASKS)
+def test_ruler_generation_is_seeded_fits_length_and_contains_answer(task):
+    assets = FakeAssets()
+    L = 1500
+    a = ruler.generate(task, L, 2, count_words, assets, seed=42)
+    b = ruler.generate(task, L, 2, count_words, FakeAssets(), seed=42)
+    c = ruler.generate(task, L, 2, count_words, FakeAssets(), seed=43)
+    assert [r["prompt"] for r in a] == [r["prompt"] for r in b]
+    assert [r["prompt"] for r in a] != [r["prompt"] for r in c]
+    kind = ruler.SYNTHETIC[task][0]
+    for r in a:
+        assert r["length"] <= L and r["length"] == count_words(r["prompt"]) + r["max_new"]
+        assert r["max_new"] == ruler.TASKS[kind]["tokens_to_generate"]
+        assert r["prompt"].endswith(r["answer_prefix"]) and r["answer_prefix"].startswith(
+            ruler.TASKS[kind]["answer_prefix"][:10])
+        if kind in ("niah", "variable_tracking"):
+            assert all(x in r["input"] for x in r["outputs"]), task
+        if kind == "qa":   # the question's own (gold) documents are always in the context
+            assert all("T%d_%d\n" % (r["question_index"], j) in r["input"] for j in range(3))
+
+
+def test_ruler_niah_single_uses_singular_template_and_multivalue_keeps_plural():
+    s = ruler.generate("niah_single_2", 1500, 1, count_words, FakeAssets())[0]
+    assert s["input"].startswith("A special magic number is hidden") and len(s["outputs"]) == 1
+    m = ruler.generate("niah_multivalue", 1500, 1, count_words, FakeAssets())[0]
+    assert m["input"].startswith("Some special magic numbers are hidden") and len(m["outputs"]) == 4
+    q = ruler.generate("niah_multiquery", 1500, 1, count_words, FakeAssets())[0]
+    assert len(q["outputs"]) == 4 and ", and " in q["answer_prefix"]
+
+
+def test_ruler_cwe_answer_is_the_most_frequent_words():
+    r = ruler.generate("cwe", 3000, 1, count_words, FakeAssets())[0]
+    body = r["input"].split("\n")[-2]
+    words = [w for w in body.split() if not w.endswith(".")]
+    top = {w for w, _ in __import__("collections").Counter(words).most_common(10)}
+    assert top == set(r["outputs"])
+
+
+def test_ruler_essay_overflow_is_refused_not_padded():
+    assets = FakeAssets()
+    assets._cache["haystack"] = assets._cache["haystack"][:300]
+    with pytest.raises(ruler.EssayExhausted):
+        ruler.generate("niah_single_2", 3000, 1, count_words, assets)
+
+
+def test_ruler_pilot_and_final_draw_disjoint_samples():
+    assert ruler.seeds_for(False, 42, 30) == (42, 0)
+    seed, pre = ruler.seeds_for(True, 42, 30)
+    assert seed != 42 and pre == 30
+    final = ruler.generate("qa_2", 1500, 3, count_words, FakeAssets(), seed=42)
+    pilot = ruler.generate("qa_2", 1500, 3, count_words, FakeAssets(), seed=seed, pre_samples=pre)
+    assert {r["question_index"] for r in final}.isdisjoint({r["question_index"] for r in pilot})
+
+
+def test_sentence_split():
+    assert ruler.split_sentences("One. Two! three? Four.") == ["One.", "Two! three?", "Four."]
+
+
+# ---------------------------------------------------------------------------
+# runner
+# ---------------------------------------------------------------------------
+
+def rows_of(tmp_path, phase="final"):
+    return common.read_jsonl(tmp_path / "out" / phase / "rows.jsonl")
+
+
+def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    c = calls_of(calls)
+    # held-out docs b1 (40 tokens) and b2 (10 tokens); L = 20, 30; 6 arms per (doc, L)
+    first = c[:6]
+    assert [x["arm"] for x in first] == ["dense", "dense_aa", "q8_0", "q4_0", "sfa16", "window"]
+    assert first[0]["ref_write"] and not first[0]["ref_read"]
+    assert all(x["ref_read"] == first[0]["ref_write"] and x["ref_exists"] for x in first[1:])
+    refs = {x["ref_write"] for x in c if x["ref_write"]}
+    assert len(refs) == 4 and len({r for r in refs if "-b1-" in r}) == 2    # one ref per (doc, L)
+    assert len(c) == 6 * 2 + 2                                              # b2 SKIPs at the reference only
+    assert not list((tmp_path / "out").rglob("*.ref"))                      # deleted after the arms
+    assert [x["sfa16"] for x in first] == [False, False, False, False, True, False]   # inherited switch stripped
+    assert first[5]["window"] == "256"                                      # W = SFA16's exact tail
+    rows = rows_of(tmp_path)
+    ok = [r for r in rows if r["status"] == "OK"]
+    assert len(ok) == 12 and {r["doc"] for r in ok} == {"b1"}
+    skip = [r for r in rows if r["status"] == "SKIP"]
+    assert {r["doc"] for r in skip} == {"b2"}                                # too short: SKIP, not run per arm
+    r = next(x for x in ok if x["arm"] == "sfa16")
+    for k in ("fork_commit", "binary_sha256", "gguf_sha256", "gpu", "gpu_used_mib", "argv", "env", "dkv_status",
+              "wall_s", "set", "phase"):
+        assert k in r, k
+    assert r["fork_commit"] == "c314da1b8" and r["sfa16_confirmed"] is True
+    assert r["gpu"]["name"] == "RTX 5060 Ti" and r["gpu_used_mib"] == {"0": 900, "1": 300}
+    assert r["env"]["LLAMA_DKV_SFA16"] == "1" and r["gguf_sha256"] == common.sha256_file(tmp_path / "m.gguf")
+    assert "LLAMA_DKV_SFA16" not in next(x for x in ok if x["arm"] == "q8_0")["env"]
+
+
+def test_runner_refuses_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, {"sfa16_inactive": True}, monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
+    rows = rows_of(tmp_path)
+    bad = [r for r in rows if r["arm"] == "sfa16"]
+    assert len(bad) == 1 and bad[0]["status"] == "REFUSED" and bad[0]["sfa16_confirmed"] is False
+    assert not any(x["arm"] == "sfa16" for x in calls_of(calls)[6:])        # stopped, did not burn every document
+
+
+def test_runner_refuses_baseline_that_shows_dkv_active(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, {"baseline_active": True}, monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
+    rows = rows_of(tmp_path)
+    assert rows[0]["arm"] == "dense" and rows[0]["status"] == "REFUSED"
+    assert rows[0]["refusal"] == "baseline_dkv_active"
+
+
+def test_runner_refuses_rows_without_dkv_status(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, {"no_status": True}, monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
+    assert rows_of(tmp_path)[0]["refusal"] == "no_dkv_status"
+
+
+def test_runner_marks_nonfinite_metrics_as_error(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, {"nan_arm": "q4_0"}, monkeypatch)
+    run.main(["--plan", str(make_plan(tmp_path, engine))])
+    q4 = [r for r in rows_of(tmp_path) if r["arm"] == "q4_0"]
+    assert q4 and all(r["status"] == "ERROR" and r["reason"] == "nonfinite_metric" for r in q4)
+
+
+def test_runner_resume_skips_done_and_regenerates_a_lost_ref_without_a_second_dense_row(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, {"crash_arm": "q4_0"}, monkeypatch)
+    plan = make_plan(tmp_path, engine)
+    assert run.main(["--plan", str(plan)]) == run.EXIT_ERROR
+    before = rows_of(tmp_path)
+    assert [r["arm"] for r in before] == ["dense", "dense_aa", "q8_0", "q4_0"]
+    assert before[-1]["status"] == "ERROR"
+    assert not list((tmp_path / "out").rglob("*.ref"))
+    monkeypatch.setenv("FAKE_ENGINE_MODE", "{}")
+    calls.unlink()
+    assert run.main(["--plan", str(plan)]) == 0
+    c = calls_of(calls)
+    assert c[0]["arm"] == "dense" and c[0]["ref_write"]                     # ref regenerated...
+    assert [x["arm"] for x in c[1:4]] == ["q4_0", "sfa16", "window"]        # ...only pending arms re-run
+    rows = rows_of(tmp_path)
+    dense_rows = [r for r in rows if r["arm"] == "dense" and r["doc"] == "b1" and r["L"] == 20]
+    assert len(dense_rows) == 1                                             # no second dense measurement row
+    regen = common.read_jsonl(tmp_path / "out" / "final" / "ref_regen.jsonl")
+    assert len(regen) == 1 and regen[0]["doc"] == "b1"
+    calls.unlink()
+    assert run.main(["--plan", str(plan)]) == 0 and not calls.exists()       # all done: nothing runs
+
+
+def test_runner_pilot_uses_only_pilot_documents(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine)), "--pilot"]) == 0
+    rows = rows_of(tmp_path, "pilot")
+    assert rows and {r["doc"] for r in rows} == {"b0"} and all(r["phase"] == "pilot" for r in rows)
+    assert not (tmp_path / "out" / "final" / "rows.jsonl").exists()
+
+
+def write_prompts(d, task="niah_single_2", L=64, n=3):
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ("%s-%d.jsonl" % (task, L)), "w") as f:
+        for i in range(n):
+            f.write(json.dumps({"id": "%s/%d/%d" % (task, L, i), "task": task, "L": L, "index": i,
+                                "tokens": [1] * 20, "n_prompt": 20, "max_new": 8,
+                                "outputs": ["1234567"] if i else ["7654321"]}) + "\n")
+
+
+def test_runner_ruler_scores_with_ruler_scorer_and_checks_prompt_length(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    write_prompts(tmp_path / "ruler")
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
+    assert run.main(["--plan", str(plan), "--only", "ruler"]) == 0
+    rows = [r for r in rows_of(tmp_path) if r.get("kind") == "ruler"]
+    assert len(rows) == 9 and {r["arm"] for r in rows} == {"dense", "q8_0", "sfa16"}
+    assert sorted(r["score"] for r in rows if r["arm"] == "sfa16") == [0.0, 1.0, 1.0]
+    assert all(int(x["c"]) >= 64 for x in calls_of(calls))
+    monkeypatch.setenv("FAKE_ENGINE_MODE", json.dumps({"n_prompt_shift": 1}))
+    (tmp_path / "out" / "final" / "rows.jsonl").unlink()
+    run.main(["--plan", str(plan), "--only", "ruler"])
+    assert all(r["status"] == "ERROR" and r["reason"] == "prompt_length_mismatch" for r in rows_of(tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# analysis
+# ---------------------------------------------------------------------------
+
+def test_bootstrap_is_deterministic_and_seeded():
+    x = np.random.RandomState(0).normal(size=25)
+    a = analyze.bootstrap_ci(x, seed=7, n_boot=2000)
+    assert a == analyze.bootstrap_ci(x, seed=7, n_boot=2000)
+    assert a != analyze.bootstrap_ci(x, seed=8, n_boot=2000)
+    assert a[0] < x.mean() < a[1]
+    assert analyze.bootstrap_ci(np.full(10, 0.25), seed=1, n_boot=500) == (0.25, 0.25)
+
+
+def test_mcnemar_exact():
+    assert analyze.mcnemar_exact(0, 0) == 1.0
+    assert math.isclose(analyze.mcnemar_exact(0, 6), 2 * 0.5 ** 6)
+    assert math.isclose(analyze.mcnemar_exact(3, 3), 1.0)
+
+
+def kl_row(arm, doc, L, kl, nll=2.0, ref_nll=2.0, phase="final", commit="c314da1b8", top1=None):
+    r = {"kind": "kl", "model": "m", "arm": arm, "doc": doc, "L": L, "status": "OK", "phase": phase,
+         "nll_mean": nll, "fork_commit": commit, "gguf_sha256": "g",
+         "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
+    if kl is not None:   # the dense reference row (--ref-write) has no KL fields
+        r.update(kl_mean=kl, kl_p50=kl / 2, kl_p90=kl * 2, kl_p99=kl * 4, ref_nll_mean=ref_nll,
+                 top1_agree=1 - kl if top1 is None else top1)
+    return r
+
+
+def synthetic_rows(n_docs=12, window_kl=None):
+    rows = []
+    for d in range(n_docs):
+        doc = "d%d" % d
+        q8 = 0.010 + 0.001 * d
+        rows += [kl_row("dense", doc, 1024, None, nll=2.0, ref_nll=None),
+                 kl_row("dense_aa", doc, 1024, 0.0),
+                 kl_row("q8_0", doc, 1024, q8, nll=2.0 + q8),
+                 kl_row("q4_0", doc, 1024, q8 + 0.04, nll=2.0 + q8 + 0.04),
+                 kl_row("sfa16", doc, 1024, q8 + 0.001, nll=2.0 + q8 + 0.001),
+                 kl_row("sfa16_rep", doc, 1024, q8 + 0.001, nll=2.0 + q8 + 0.001),
+                 kl_row("window", doc, 1024, (q8 + 0.001) if window_kl is None else window_kl)]
+    rows.append(kl_row("sfa16", "pilotdoc", 1024, 9.0, phase="pilot"))   # never in a final claim
+    return rows
+
+
+CFG = {"seed": 182, "n_boot": 2000, "reference_arm": "dense", "aa_arm": "dense_aa", "sfa16_arm": "sfa16",
+       "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"], "window_arm": "window", "margin_nats": 0.002,
+       "ruler_reference": "dense", "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"]}
+
+
+def test_analysis_known_answer_q1_q2_q3_and_floor():
+    res = analyze.analyze(synthetic_rows(), CFG)
+    m = res["models"]["m"]["kl"]["1024"]
+    d8 = m["q2"]["sfa16-q8_0"]
+    assert math.isclose(d8["mean"], 0.001, abs_tol=1e-12) and math.isclose(d8["ci"][1], 0.001, abs_tol=1e-12)
+    assert d8["verdict"] == "comparable"                       # CI upper 0.001 <= margin 0.002
+    assert m["q2"]["sfa16-q4_0"]["verdict"] == "closer"         # CI upper < 0
+    assert m["q1"]["sfa16"]["kl_mean"]["mean"] == pytest.approx(0.0155 + 0.001)
+    assert m["q3"]["sfa16"]["dnll"]["mean"] == pytest.approx(0.0155 + 0.001)
+    assert m["aa"]["bit_identical"] is True and m["aa"]["floor"] == 0.0
+    assert m["sfa16_repeat"]["identical"] is True
+    assert m["n_docs"] == 12 and "pilotdoc" not in json.dumps(m)
+    assert m["truncation"]["verdict"] == "tail_only"            # window == sfa16: Q1-Q3 only measure the tail
+
+
+def test_analysis_without_margin_gives_no_comparable_verdict_and_window_separates():
+    cfg = dict(CFG, margin_nats=None)
+    m = analyze.analyze(synthetic_rows(window_kl=0.5), cfg)["models"]["m"]["kl"]["1024"]
+    assert m["q2"]["sfa16-q8_0"]["verdict"] == "no_margin_preregistered"
+    assert m["truncation"]["verdict"] == "history_matters"
+
+
+def test_analysis_refuses_to_pool_builds():
+    rows = synthetic_rows()
+    rows[3]["fork_commit"] = "other"
+    with pytest.raises(analyze.PoolingError):
+        analyze.analyze(rows, CFG)
+
+
+def test_analysis_drops_docs_missing_an_arm_and_reports_them():
+    rows = [r for r in synthetic_rows() if not (r["doc"] == "d3" and r["arm"] == "q4_0")]
+    m = analyze.analyze(rows, CFG)["models"]["m"]["kl"]["1024"]
+    assert m["q2"]["sfa16-q4_0"]["n"] == 11 and m["q2"]["sfa16-q4_0"]["dropped"] == ["d3"]
+    assert m["q2"]["sfa16-q8_0"]["n"] == 12
+
+
+def ruler_row(arm, task, L, idx, score, stop="eog", status="OK"):
+    return {"kind": "ruler", "model": "m", "arm": arm, "task": task, "L": L, "index": idx, "score": score,
+            "status": status, "stop": stop, "phase": "final", "fork_commit": "c314da1b8", "gguf_sha256": "g",
+            "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
+
+
+def test_analysis_ruler_paired_per_task_and_length():
+    rows = []
+    for i in range(20):
+        rows += [ruler_row("dense", "vt", 8192, i, 1.0), ruler_row("q8_0", "vt", 8192, i, 1.0),
+                 ruler_row("q4_0", "vt", 8192, i, 1.0 if i < 10 else 0.0), ruler_row("sfa16", "vt", 8192, i, 1.0)]
+    rows.append(ruler_row("sfa16", "vt", 8192, 99, None, status="SKIP"))
+    r = analyze.analyze(rows, CFG)["models"]["m"]["ruler"]["8192"]
+    assert r["tasks"]["vt"]["arms"]["q4_0"]["mean"] == 0.5
+    d = r["tasks"]["vt"]["paired"]["q4_0-dense"]
+    assert d["mean"] == -0.5 and d["ci"][1] < 0 and d["mcnemar_p"] < 0.01
+    assert r["tasks"]["vt"]["paired"]["sfa16-dense"]["mean"] == 0.0
+    assert r["tasks"]["vt"]["skipped"]["sfa16"] == 1 and r["stops"]["sfa16"] == {"eog": 20}
+    assert r["mean_over_tasks"]["sfa16"]["mean"] == 1.0
+
+
+def test_analysis_writes_markdown_and_json(tmp_path):
+    rows_path = tmp_path / "rows.jsonl"
+    for r in synthetic_rows():
+        common.append_jsonl(rows_path, r)
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(CFG))
+    assert analyze.main(["--rows", str(rows_path), "--config", str(cfg), "--out", str(tmp_path / "rep")]) == 0
+    j = json.loads((tmp_path / "rep.json").read_text())
+    md = (tmp_path / "rep.md").read_text(encoding="utf-8")
+    assert j["config"]["margin_nats"] == 0.002 and "sfa16-q8_0" in md and "comparable" in md
+    again = tmp_path / "rep2"
+    analyze.main(["--rows", str(rows_path), "--config", str(cfg), "--out", str(again)])
+    assert (tmp_path / "rep2.json").read_text() == (tmp_path / "rep.json").read_text()   # deterministic
