@@ -626,25 +626,38 @@ def arm_from_key(key, mode):
     return None
 
 
+# Rev 4 (S-12): only a refusal to build the context/model is REFUSED.  The old
+# pattern also matched "n_ctx"/"context", which every llama.cpp log prints, so
+# every crash read as REFUSED.
+MULTISLOT_REFUSED_RE = re.compile(
+    r"failed to create context|unable to load model", re.I)
+
 # Rev 4 (M12): the adapter's line when it refuses SFA16 and runs dense, e.g.
 # "dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback".
 DENSE_FALLBACK_RE = re.compile(r"dense fallback", re.I)
+
+
+FAILED_CONTEXT_RE = re.compile(r"failed to create context", re.I)
+
+
+def _log_matches(log, pattern):
+    """True when a record's ``log`` (inline text or a readable file) matches."""
+    if not log:
+        return False
+    if pattern.search(str(log)):
+        return True
+    try:
+        with open(log, "r", encoding="utf-8", errors="replace") as f:
+            return bool(pattern.search(f.read()))
+    except OSError:
+        return False
 
 
 def _dense_fallback_seen(rec):
     """True when a record's run fell back to dense (flag, inline text or log file)."""
     if rec.get("fallback") == "dense":
         return True
-    log = rec.get("log")
-    if not log:
-        return False
-    if DENSE_FALLBACK_RE.search(str(log)):
-        return True
-    try:
-        with open(log, "r", encoding="utf-8", errors="replace") as f:
-            return bool(DENSE_FALLBACK_RE.search(f.read()))
-    except OSError:
-        return False
+    return _log_matches(rec.get("log"), DENSE_FALLBACK_RE)
 
 
 def _finite(x):
@@ -1869,19 +1882,13 @@ class Suite(object):
                 text = res.combined()
                 pp512, tg64, parsed_rows, parse_note = parse_bench_output(
                     res.stdout, res.stderr)
-                def _context_oom(t, mode=mode, depth=depth, pp512=pp512, tg64=tg64):
-                    # llama-bench reports an allocation failure as
-                    # "llama_bench: error: failed to create context ..." at a
-                    # depth where the same mode already built a context.
-                    if (depth > 0 and pp512 is None and tg64 is None and
-                            "failed to create context" in clean_text(t) and
-                            self._prior_bench_ok(mode, depth)):
-                        return "OOM"
-                    return None
-
+                # Rev 4 (S-13): the raw "failed to create context" signal is
+                # stored and bench_records() decides OOM at evaluation time,
+                # so the verdict does not depend on depth order or history.
                 status = classify_status(
-                    res, not (pp512 is None and tg64 is None), text,
-                    nonzero=_context_oom)
+                    res, not (pp512 is None and tg64 is None), text)
+                ftcc = (res.rc != 0 and pp512 is None and tg64 is None and
+                        bool(FAILED_CONTEXT_RE.search(clean_text(text))))
                 rec = {
                     "step": "bench",
                     "mode": mode,
@@ -1895,6 +1902,7 @@ class Suite(object):
                     "status": status,
                     "duration_s": res.duration_s,
                     "returncode": res.rc,
+                    "failed_to_create_context": ftcc,
                     "parsed_rows": parsed_rows,
                     "parse_note": parse_note,
                     "command": res.argv,
@@ -1914,11 +1922,7 @@ class Suite(object):
         return "ladder:%s:L%d:nd%d" % (mode, length, needles)
 
     def bench_status(self, mode, depth):
-        for rec in (self.state["results"].values()):
-            if rec.get("step") == "bench" and rec.get("mode") == mode and \
-                    int(rec.get("depth", -1)) == int(depth):
-                return rec.get("status")
-        return None
+        return (self.bench_map().get((mode, int(depth))) or {}).get("status")
 
     def build_ladder_argv(self, mode, lengths, needles, ppl_tokens, json_out,
                           csv_out=None):
@@ -1963,21 +1967,25 @@ class Suite(object):
         key = self.ladder_key(mode, length, needles)
         if key in self.state["results"]:
             return
-        if rows and cut:
-            # A cut may land mid-station.  Only a station with every requested
-            # arm is complete; otherwise leave it missing so the next session
-            # replays it from the same prefill path.
-            expected = ({"base", "s1", "s2", "halo", "full"}
-                        if mode == "sfa16" else {mode})
-            present = {str(r.get("arm")) for r in rows}
-            if not expected.issubset(present):
-                return
-        if rows:
+        # Rev 4 (S-3): only a station with every requested arm is complete,
+        # whatever the exit code.  One process measures a whole group of
+        # lengths, so a crash at the largest station must not demote the
+        # complete ones before it, and the partial one must not read as OK.
+        expected = ({"base", "s1", "s2", "halo", "full"}
+                    if mode == "sfa16" else {mode})
+        arms_missing = sorted(expected - {str(r.get("arm")) for r in rows})
+        if rows and not arms_missing:
             status = "OK"
         elif cut:
-            return  # not reached: leave missing so it is retried
+            # A cut may land mid-station: leave it missing so the next session
+            # replays it from the same prefill path.
+            return
         else:
-            status = classify_status(res, False, unparsed="NO_DATA")
+            # A clean exit that left arms out is PARTIAL; a crash/timeout keeps
+            # its OOM/ERROR/TIMEOUT.  Neither is retried on resume (a
+            # deterministic OOM would burn CU every session); --fresh retries.
+            status = classify_status(res, False,
+                                     unparsed="PARTIAL" if rows else "NO_DATA")
         rec = {
             "step": "ladder",
             "mode": mode,
@@ -1988,6 +1996,7 @@ class Suite(object):
                 "sfa16" if mode == "sfa16" else
                 (mode if self.eval_ctk else "f16 (eval tool default)")),
             "status": status,
+            "arms_missing": arms_missing if rows else None,
             "returncode": res.rc,
             "duration_s": res.duration_s,
             "rows": rows,
@@ -2227,9 +2236,8 @@ class Suite(object):
                                                  depth)
                     status = classify_status(
                         res, row is not None, text, unparsed="REFUSED",
-                        nonzero=lambda t: "REFUSED" if re.search(
-                            r"(failed to create|unable to load|n_ctx|context)",
-                            t, re.I) else None)
+                        nonzero=lambda t: "REFUSED" if MULTISLOT_REFUSED_RE.search(
+                            t) else None)
                     fell_back = (kv == "sfa16"
                                  and bool(DENSE_FALLBACK_RE.search(text)))
                     if fell_back:
@@ -2297,8 +2305,39 @@ class Suite(object):
         return {k: self.state["results"].get(k) for k in SMOKE_KEYS}
 
     def bench_records(self):
-        return [r for r in self.state["results"].values()
+        """Bench records with the status decided now (S-13), not when recorded.
+
+        llama-bench reports an allocation failure as "failed to create
+        context".  It is an OOM when the same mode built a context at a smaller
+        depth; the record keeps the raw signal and the status it was stored
+        with (``status_recorded``).
+        """
+        recs = [r for r in self.state["results"].values()
                 if r.get("step") == "bench"]
+        ok_depths = {}
+        for r in recs:
+            if r.get("status") == "OK":
+                try:
+                    d = int(r.get("depth"))
+                except (TypeError, ValueError):
+                    continue
+                m = r.get("mode")
+                ok_depths[m] = min(d, ok_depths.get(m, d))
+        out = []
+        for r in recs:
+            ftcc = r.get("failed_to_create_context")
+            if ftcc is None and r.get("status") == "ERROR":
+                # A record from before rev 4 has no flag: read its log.
+                ftcc = _log_matches(r.get("log"), FAILED_CONTEXT_RE)
+            if r.get("status") == "ERROR" and ftcc:
+                try:
+                    prior = int(r.get("depth")) > ok_depths.get(r.get("mode"), 1 << 62)
+                except (TypeError, ValueError):
+                    prior = False
+                if prior:
+                    r = dict(r, status="OOM", status_recorded="ERROR")
+            out.append(r)
+        return out
 
     def bench_map(self):
         out = {}
@@ -2309,24 +2348,18 @@ class Suite(object):
                 pass
         return out
 
-    def _prior_bench_ok(self, mode, depth):
-        """True when this mode already built a context at a smaller depth."""
-        for r in self.bench_records():
-            try:
-                if (r.get("mode") == mode and int(r.get("depth")) < int(depth)
-                        and r.get("status") == "OK"):
-                    return True
-            except Exception:
-                continue
-        return False
-
     def ladder_records(self):
         return [r for r in self.state["results"].values()
                 if r.get("step") == "ladder"]
 
     def ladder_rows_flat(self):
+        # Rev 4 (S-3): rows of a station that did not complete (PARTIAL, or
+        # an OOM/ERROR/TIMEOUT with some arms parsed) feed no gate; the CSV
+        # still lists them under their status.
         out = []
         for rec in self.ladder_records():
+            if rec.get("status") != "OK":
+                continue
             for row in rec.get("rows") or []:
                 if not isinstance(row, dict):
                     continue

@@ -212,3 +212,99 @@ def test_every_plan_uploads_only_files_the_bundle_packs():
 ])
 def test_q1_one_status_classifier(kw, parsed, extra, want):
     assert M.classify_status(make_res(**kw), parsed, **extra) == want
+
+
+FIVE = ("base", "s1", "s2", "halo", "full")
+
+
+def ladder_text(length, arms):
+    return "".join("ARM=%s L=%d ppl=1.06 needles=4/4\n" % (a, length) for a in arms)
+
+
+# S-3: a crashed station with missing arms is not OK, and its rows feed no gate.
+def test_s3_partial_station_after_crash_not_ok(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    res = make_res(rc=1, stdout=ladder_text(131072, ("base", "s1")), stderr="CUDA error: out of memory")
+    rows = M.parse_ladder_rows(res.combined(), "sfa16", None, "base")
+    s.store_ladder_result("sfa16", 131072, 4, 4096, res, rows, "inv", cut=False)
+    rec = s.state["results"].get("ladder:sfa16:L131072:nd4")
+    assert rec is not None and rec["status"] != "OK", rec
+    assert rec.get("arms_missing") == ["full", "halo", "s2"], rec
+    assert s.ppl_for("sfa16", 131072, arm="base", needles=4) is None
+
+
+def test_s3_group_crash_keeps_the_complete_stations(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    res = make_res(rc=1, stdout=ladder_text(16384, FIVE) + ladder_text(65536, ("base",)),
+                   stderr="CUDA error: out of memory")
+    rows = M.parse_ladder_rows(res.combined(), "sfa16", None, "base")
+    for L in (16384, 65536):
+        s.store_ladder_result("sfa16", L, 4, 4096, res, [r for r in rows if r["length"] == L], "inv")
+    assert s.state["results"]["ladder:sfa16:L16384:nd4"]["status"] == "OK"
+    assert s.state["results"]["ladder:sfa16:L65536:nd4"]["status"] == "OOM"
+
+
+def test_s3_timeout_with_missing_arms_not_ok(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    res = make_res(rc=-15, timed_out=True, stdout=ladder_text(131072, ("base", "s1")))
+    rows = M.parse_ladder_rows(res.combined(), "sfa16", None, "base")
+    s.store_ladder_result("sfa16", 131072, 4, 4096, res, rows, "inv")
+    assert s.state["results"]["ladder:sfa16:L131072:nd4"]["status"] == "TIMEOUT"
+
+
+def test_s3_clean_exit_with_missing_arms_is_partial(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    res = make_res(rc=0, stdout=ladder_text(131072, ("base", "s1")))
+    rows = M.parse_ladder_rows(res.combined(), "sfa16", None, "base")
+    s.store_ladder_result("sfa16", 131072, 4, 4096, res, rows, "inv")
+    assert s.state["results"]["ladder:sfa16:L131072:nd4"]["status"] == "PARTIAL"
+
+
+# S-12: a crash whose log mentions n_ctx (every llama.cpp log does) is an ERROR, not a REFUSED.
+def test_s12_multislot_crash_is_error_not_refused(tmp_path):
+    s = make_suite("B1", make_state(), tmp_path)
+    s.bins["batched"] = "batched"
+    s.help["batched"] = "-ngl -fa -ctk -ctv"
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        rc=139, stderr="llama_context: n_ctx = 131328\nSegmentation fault\n")
+    s.step_multislot()
+    recs = [r for r in s.state["results"].values() if r.get("step") == "multislot"]
+    assert recs and {r["status"] for r in recs} == {"ERROR"}, {r["status"] for r in recs}
+
+
+def test_s12_context_refusal_stays_refused(tmp_path):
+    s = make_suite("B1", make_state(), tmp_path)
+    s.bins["batched"] = "batched"
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        rc=1, stderr="llama_init_from_model: failed to create context\n")
+    s.step_multislot()
+    recs = [r for r in s.state["results"].values() if r.get("step") == "multislot"]
+    assert {r["status"] for r in recs} == {"REFUSED"}
+
+
+# S-13: "failed to create context" after the same mode fit a smaller depth is a dense OOM, decided at
+# evaluation time from the raw signal, whatever order the rows were recorded in.
+def _bench(mode, depth, status, ftcc=False, tg=20.0):
+    return {"step": "bench", "mode": mode, "depth": depth, "status": status,
+            "tg64": tg if status == "OK" else None, "pp512": None,
+            "failed_to_create_context": ftcc}
+
+
+def test_s13_failed_context_after_prior_ok_counts_as_dense_oom(tmp_path):
+    state = make_state()
+    r = state["results"]
+    for m in ("f16", "q4_0"):
+        r["bench:%s:d262144" % m] = _bench(m, 262144, "OK")
+        r["bench:%s:d524288" % m] = _bench(m, 524288, "ERROR", ftcc=True)
+    r["bench:sfa16:d524288"] = _bench("sfa16", 524288, "OK")
+    s = make_suite("D1", state, tmp_path)
+    g6 = s.evaluate_gates()["G6"]
+    assert g6["status"] == "pass", g6
+    assert s.bench_map()[("f16", 524288)]["status"] == "OOM"
+
+
+def test_s13_failed_context_with_no_prior_ok_stays_error(tmp_path):
+    state = make_state()
+    state["results"]["bench:f16:d524288"] = _bench("f16", 524288, "ERROR", ftcc=True)
+    s = make_suite("D1", state, tmp_path)
+    assert s.bench_map()[("f16", 524288)]["status"] == "ERROR"
