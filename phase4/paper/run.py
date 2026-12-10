@@ -29,7 +29,7 @@ Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is 
 reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
 reference row.
 
-  python -m phase4.paper.run --plan plan.json [--pilot] [--only kl|ruler]
+  python -m phase4.paper.run --plan plan.json (--prereg-config prereg.json | --pilot) [--only kl|ruler]
 
 Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
 common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
@@ -225,7 +225,7 @@ def status_tail(text):
 
 
 class Runner:
-    def __init__(self, plan_path, pilot=False):
+    def __init__(self, plan_path, pilot=False, prereg_config=None):
         self.plan_path = Path(plan_path)
         self.plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
         self.pilot = pilot
@@ -238,6 +238,8 @@ class Runner:
         self.rows_path = self.out / "rows.jsonl"
         for a in self.plan["arms"]:
             check_arm(a)
+        if not pilot and not prereg_config:
+            raise ValueError("a final run needs --prereg-config: the analysis config whose margin it is run under")
         self.arms = {a["name"]: a for a in self.plan["arms"]}
         self.ref_arm = self.plan["arms"][0]["name"]
         ref = self.arms[self.ref_arm]
@@ -256,6 +258,8 @@ class Runner:
             "runner_sha256": RUNNER_SHA256, "binary_sha256": binary_hashes(self.engine[-1]),
             "gguf": self.plan["gguf"], "gguf_sha256": cached_sha256(self.plan["gguf"], self.out.parent / "sha-cache.json"),
             "cuda_visible_devices": self.plan.get("cuda_visible_devices"),
+            "prereg_config": str(prereg_config) if prereg_config else None,
+            "prereg_sha256": common.sha256_file(prereg_config) if prereg_config else None,
         }
 
     # -- bindings: the corpus and the prompts belong to this GGUF, these files and (RULER) this phase ------------
@@ -529,8 +533,12 @@ def main(argv=None):
     p.add_argument("--plan", required=True)
     p.add_argument("--pilot", action="store_true", help="pilot documents / prompts; rows go to <out>/pilot/")
     p.add_argument("--only", choices=("kl", "ruler"))
+    p.add_argument("--prereg-config", help="pre-registered analysis config (JSON); its sha256 goes on every row. "
+                   "Required for a final run; analyze refuses rows run under another config")
     a = p.parse_args(argv)
-    r = Runner(a.plan, a.pilot)
+    if not a.pilot and not a.prereg_config:
+        p.error("a final run needs --prereg-config")
+    r = Runner(a.plan, a.pilot, a.prereg_config)
     r.lock("acquire")
     try:
         if a.only in (None, "kl"):

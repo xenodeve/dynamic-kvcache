@@ -24,6 +24,7 @@ never pooled across GGUF, fork commit, binary or GPU (``PoolingError``). A docum
 that comparison only, and listed.
 
   python -m phase4.paper.analyze --rows out/final/rows.jsonl --config prereg.json --out report
+  (refused, exit 4, unless every final row carries prereg_sha256 == sha256 of --config: run.py --prereg-config)
   -> report.json + report.md
 """
 
@@ -53,6 +54,22 @@ DEFAULTS = {"seed": 182, "n_boot": 10000, "alpha": 0.05, "reference_arm": "dense
             "sfa16_arm": "sfa16", "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"],
             "window_arm": "window", "margin_nats": None, "aa_floor_nats": None, "ruler_reference": "dense",
             "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"]}
+
+
+EXIT_PREREG = 4
+
+
+class PreregError(Exception):
+    """Final rows were not run under the pre-registration config given to the analysis."""
+
+
+def check_prereg(rows, config_sha256):
+    """Every final row must carry ``prereg_sha256`` equal to the sha256 of the --config file (run.py records it)."""
+    final = [r for r in rows if r.get("phase", "final") == "final"]
+    seen = collections.Counter(r.get("prereg_sha256") for r in final)
+    if final and set(seen) != {config_sha256}:
+        raise PreregError("prereg: --config sha256 is %s, the final rows carry %s"
+                          % (config_sha256, dict(seen)))
 
 
 class PoolingError(Exception):
@@ -350,6 +367,11 @@ def main(argv=None):
     p.add_argument("--include-pilot", action="store_true", help="pilot rows too (instrument checks; never a claim)")
     a = p.parse_args(argv)
     rows = [r for path in a.rows for r in common.read_jsonl(path)]
+    try:
+        check_prereg(rows, common.sha256_file(a.config))
+    except PreregError as e:
+        print("REFUSED: %s" % e, file=sys.stderr)
+        return EXIT_PREREG
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     res = analyze(rows, cfg, a.include_pilot)
     common.atomic_write_text(a.out + ".json", json.dumps(res, indent=2, sort_keys=True) + "\n")

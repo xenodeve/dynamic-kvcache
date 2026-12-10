@@ -164,7 +164,16 @@ def write_ruler_manifest(d, pilot=False, gguf_bytes=FAKE_GGUF):
                                                          "files": files})
 
 
+def run_main(argv):
+    """``run.main`` with the plan's pre-registration config on every final run (required there, finding 6)."""
+    plan = argv[argv.index("--plan") + 1]
+    if "--pilot" not in argv and "--prereg-config" not in argv:
+        argv = argv + ["--prereg-config", str(Path(plan).parent / "prereg.json")]
+    return run.main(argv)
+
+
 def make_plan(tmp_path, engine, arms=ARMS, lengths=(20, 30), ruler_dir=None):
+    (tmp_path / "prereg.json").write_text(json.dumps({"seed": 182, "margin_nats": 0.002}), encoding="utf-8")
     bin_, idx = make_docs(tmp_path)
     write_corpus_manifest(tmp_path)
     gguf = tmp_path / "m.gguf"
@@ -375,7 +384,7 @@ def rows_of(tmp_path, phase="final"):
 
 def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tmp_path, monkeypatch):
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == 0
     c = calls_of(calls)
     # held-out docs b1 (40 tokens) and b2 (10 tokens); L = 20, 30; 6 arms per (doc, L)
     first = c[:6]
@@ -406,7 +415,7 @@ def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tm
 # A KL row the runner's own check rejects is ERROR (task B, #182) and stops the run; RULER keeps REFUSED (exit 3).
 def test_runner_rejects_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
     engine, calls = make_engine(tmp_path, {"sfa16_inactive": True, "ignore_expect": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     rows = rows_of(tmp_path)
     bad = [r for r in rows if r["arm"] == "sfa16"]
     assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["sfa16_confirmed"] is False
@@ -416,7 +425,7 @@ def test_runner_rejects_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
 
 def test_runner_rejects_baseline_that_shows_dkv_active(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"baseline_active": True, "ignore_expect": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     rows = rows_of(tmp_path)
     assert rows[0]["arm"] == "dense" and rows[0]["status"] == "ERROR"
     assert rows[0]["refusal"] == rows[0]["reason"] == "baseline_dkv_active"
@@ -426,20 +435,20 @@ def test_runner_ruler_row_that_shows_the_wrong_arm_is_still_refused(tmp_path, mo
     engine, _ = make_engine(tmp_path, {"baseline_active": True, "ignore_expect": True}, monkeypatch)
     write_prompts(tmp_path / "prompts")
     plan = make_plan(tmp_path, engine, ruler_dir=tmp_path / "prompts")
-    assert run.main(["--plan", str(plan), "--only", "ruler"]) == run.EXIT_REFUSED
+    assert run_main(["--plan", str(plan), "--only", "ruler"]) == run.EXIT_REFUSED
     assert rows_of(tmp_path)[0]["status"] == "REFUSED"
 
 
 def test_runner_rejects_rows_without_dkv_status(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"no_status": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     row = rows_of(tmp_path)[0]
     assert row["status"] == "ERROR" and row["reason"] == "no_dkv_status"
 
 
 def test_runner_marks_nonfinite_metrics_as_error(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"nan_arm": "q4_0"}, monkeypatch)
-    run.main(["--plan", str(make_plan(tmp_path, engine))])
+    run_main(["--plan", str(make_plan(tmp_path, engine))])
     q4 = [r for r in rows_of(tmp_path) if r["arm"] == "q4_0"]
     assert q4 and all(r["status"] == "ERROR" and r["reason"] == "nonfinite_metric" for r in q4)
 
@@ -447,14 +456,14 @@ def test_runner_marks_nonfinite_metrics_as_error(tmp_path, monkeypatch):
 def test_runner_resume_skips_done_and_regenerates_a_lost_ref_without_a_second_dense_row(tmp_path, monkeypatch):
     engine, calls = make_engine(tmp_path, {"crash_arm": "q4_0"}, monkeypatch)
     plan = make_plan(tmp_path, engine)
-    assert run.main(["--plan", str(plan)]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(plan)]) == run.EXIT_ERROR
     before = rows_of(tmp_path)
     assert [r["arm"] for r in before] == ["dense", "dense_aa", "q8_0", "q4_0"]
     assert before[-1]["status"] == "ERROR"
     assert not list((tmp_path / "out").rglob("*.ref"))
     monkeypatch.setenv("FAKE_ENGINE_MODE", "{}")
     calls.unlink()
-    assert run.main(["--plan", str(plan)]) == 0
+    assert run_main(["--plan", str(plan)]) == 0
     c = calls_of(calls)
     assert c[0]["arm"] == "dense" and c[0]["ref_write"]                     # ref regenerated...
     assert [x["arm"] for x in c[1:4]] == ["q4_0", "sfa16", "window"]        # ...only pending arms re-run
@@ -464,12 +473,12 @@ def test_runner_resume_skips_done_and_regenerates_a_lost_ref_without_a_second_de
     regen = common.read_jsonl(tmp_path / "out" / "final" / "ref_regen.jsonl")
     assert len(regen) == 1 and regen[0]["doc"] == "b1"
     calls.unlink()
-    assert run.main(["--plan", str(plan)]) == 0 and not calls.exists()       # all done: nothing runs
+    assert run_main(["--plan", str(plan)]) == 0 and not calls.exists()       # all done: nothing runs
 
 
 def test_runner_pilot_uses_only_pilot_documents(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine)), "--pilot"]) == 0
+    assert run_main(["--plan", str(make_plan(tmp_path, engine)), "--pilot"]) == 0
     rows = rows_of(tmp_path, "pilot")
     assert rows and {r["doc"] for r in rows} == {"b0"} and all(r["phase"] == "pilot" for r in rows)
     assert not (tmp_path / "out" / "final" / "rows.jsonl").exists()
@@ -488,14 +497,14 @@ def test_runner_ruler_scores_with_ruler_scorer_and_checks_prompt_length(tmp_path
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
     write_prompts(tmp_path / "ruler")
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
-    assert run.main(["--plan", str(plan), "--only", "ruler"]) == 0
+    assert run_main(["--plan", str(plan), "--only", "ruler"]) == 0
     rows = [r for r in rows_of(tmp_path) if r.get("kind") == "ruler"]
     assert len(rows) == 9 and {r["arm"] for r in rows} == {"dense", "q8_0", "sfa16"}
     assert sorted(r["score"] for r in rows if r["arm"] == "sfa16") == [0.0, 1.0, 1.0]
     assert all(int(x["c"]) >= 64 for x in calls_of(calls))
     monkeypatch.setenv("FAKE_ENGINE_MODE", json.dumps({"n_prompt_shift": 1}))
     (tmp_path / "out" / "final" / "rows.jsonl").unlink()
-    run.main(["--plan", str(plan), "--only", "ruler"])
+    run_main(["--plan", str(plan), "--only", "ruler"])
     assert all(r["status"] == "ERROR" and r["reason"] == "prompt_length_mismatch" for r in rows_of(tmp_path))
 
 
@@ -608,10 +617,10 @@ def test_analysis_ruler_paired_per_task_and_length():
 
 def test_analysis_writes_markdown_and_json(tmp_path):
     rows_path = tmp_path / "rows.jsonl"
-    for r in synthetic_rows():
-        common.append_jsonl(rows_path, r)
     cfg = tmp_path / "cfg.json"
     cfg.write_text(json.dumps(CFG))
+    for r in synthetic_rows():
+        common.append_jsonl(rows_path, dict(r, prereg_sha256=common.sha256_file(cfg)))
     assert analyze.main(["--rows", str(rows_path), "--config", str(cfg), "--out", str(tmp_path / "rep")]) == 0
     j = json.loads((tmp_path / "rep.json").read_text())
     md = (tmp_path / "rep.md").read_text(encoding="utf-8")
@@ -630,7 +639,7 @@ def test_runner_ruler_stops_on_engine_crash_with_stderr_in_reason(tmp_path, monk
     write_prompts(tmp_path / "ruler")
     write_prompts(tmp_path / "ruler", task="vt")
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
-    assert run.main(["--plan", str(plan), "--only", "ruler"]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(plan), "--only", "ruler"]) == run.EXIT_ERROR
     assert [x["arm"] for x in calls_of(calls)] == ["dense", "q8_0"]          # stopped, no further arm or file
     err = [r for r in rows_of(tmp_path) if r["status"] == "ERROR"]
     assert err and "DKV_STATUS" in err[0]["reason"]                          # the engine's stderr tail
@@ -667,7 +676,7 @@ def test_runner_uses_the_long_set_above_the_threshold_and_the_main_set_below(tmp
     p = json.loads(plan.read_text())
     p["kl"]["long_threshold"] = 30
     plan.write_text(json.dumps(p))
-    assert run.main(["--plan", str(plan)]) == 0
+    assert run_main(["--plan", str(plan)]) == 0
     seen = {(r["doc"], r["L"]) for r in rows_of(tmp_path)}
     assert seen == {("b1", 20), ("b2", 20), ("b3", 60)}
 
@@ -678,13 +687,13 @@ def test_runner_per_token_dump_lands_in_the_row_and_a_short_dump_is_an_error(tmp
     p = json.loads(plan.read_text())
     p["kl"]["per_token"] = True
     plan.write_text(json.dumps(p))
-    assert run.main(["--plan", str(plan)]) == 0
+    assert run_main(["--plan", str(plan)]) == 0
     q8 = next(r for r in rows_of(tmp_path) if r["arm"] == "q8_0")
     assert q8["tok_kl"] == pytest.approx([0.01 * (0.5 + i / 3.0) for i in range(4)])
     assert q8["tok_top1"] == [0, 1, 1, 1] and len(q8["tok_nll"]) == 4
     (tmp_path / "out" / "final" / "rows.jsonl").unlink()
     monkeypatch.setenv("FAKE_ENGINE_MODE", json.dumps({"per_token_short": True}))
-    assert run.main(["--plan", str(plan)]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(plan)]) == run.EXIT_ERROR
     assert rows_of(tmp_path)[0]["reason"].startswith("per_token")
 
 
@@ -769,7 +778,7 @@ def test_runner_retries_a_launch_that_never_started_and_records_it(tmp_path, mon
     monkeypatch.setattr(run.subprocess, "run", flaky)
     monkeypatch.setattr(run, "LAUNCH_BACKOFF_S", 0.0)
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
-    assert run.main(["--plan", str(plan)]) == 0
+    assert run_main(["--plan", str(plan)]) == 0
     rows = rows_of(tmp_path)
     assert rows[0]["arm"] == "dense" and rows[0]["status"] == "OK" and rows[0]["launch_retries"] == 2
     assert rows[1]["launch_retries"] == 0
@@ -780,7 +789,7 @@ def test_runner_gives_up_after_bounded_launch_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(run.subprocess, "run",
                         lambda argv, **kw: run.subprocess.CompletedProcess(argv, 0xC0000142, b"", b""))
     monkeypatch.setattr(run, "LAUNCH_BACKOFF_S", 0.0)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     r = rows_of(tmp_path)[0]
     assert r["status"] == "ERROR" and "STATUS_DLL_INIT_FAILED" in r["reason"] and r["launch_retries"] == run.LAUNCH_RETRIES
 
@@ -792,7 +801,7 @@ def test_runner_gives_up_after_bounded_launch_retries(tmp_path, monkeypatch):
 def test_runner_states_the_expected_arm_on_every_call(tmp_path, monkeypatch):
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
     monkeypatch.setenv("LLAMA_DKV_REQUIRE", "1")   # inherited: the runner must strip it for baselines
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == 0
     c = calls_of(calls)
     want = {"dense": "0", "dense_aa": "0", "q8_0": "0", "q4_0": "0", "sfa16": "1", "window": "0"}
     assert {x["arm"]: x["expect"] for x in c} == want
@@ -804,14 +813,14 @@ def test_runner_states_the_expected_arm_on_every_call(tmp_path, monkeypatch):
 
 def test_runner_engine_enforced_mismatch_is_an_error_row_with_its_commit(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"sfa16_inactive": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     bad = [r for r in rows_of(tmp_path) if r["arm"] == "sfa16"]
     assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["fork_commit"] == "c314da1b8", bad
 
 
 def test_runner_rejects_a_kl_row_with_a_dense_fallback(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"fallback_arm": "sfa16"}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     bad = [r for r in rows_of(tmp_path) if r["arm"] == "sfa16"]
     assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["reason"].startswith("dense_fallbacks"), bad
 
@@ -820,7 +829,7 @@ def test_runner_rejects_a_kl_row_with_a_dense_fallback(tmp_path, monkeypatch):
                                       ({"ref_status_missing": True}, "ref_dkv_status")])
 def test_runner_rejects_a_kl_row_whose_reference_was_not_dense(tmp_path, monkeypatch, mode, why):
     engine, _ = make_engine(tmp_path, mode, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     rows = rows_of(tmp_path)
     assert rows[0]["arm"] == "dense" and rows[0]["status"] == "OK"
     assert rows[1]["arm"] == "dense_aa" and rows[1]["status"] == "ERROR" and why in rows[1]["reason"], rows[1]
@@ -834,7 +843,7 @@ def test_runner_rejects_a_kl_row_whose_reference_was_not_dense(tmp_path, monkeyp
 # must read only this context's own status, or every SFA16 KL row is refused as active=0.
 def test_runner_judges_only_the_runs_own_status_not_the_reference_writers(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == 0
     s = next(r for r in rows_of(tmp_path) if r["arm"] == "sfa16" and r["status"] == "OK")
     assert s["sfa16_confirmed"] is True
     assert all(d["active"] == 1 for d in s["dkv_status"]), s["dkv_status"]
@@ -854,7 +863,7 @@ def test_runner_refuses_an_arm_whose_name_is_not_its_kv_type(tmp_path, monkeypat
 
 def test_runner_records_the_kv_types_it_passed_on_every_row(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == 0
     by = {r["arm"]: r for r in rows_of(tmp_path) if r["doc"] == "b1" and r["L"] == 20}
     assert (by["q4_0"]["ctk"], by["q4_0"]["ctv"]) == ("q4_0", "q4_0")
     assert (by["dense"]["ctk"], by["dense"]["ctv"]) == ("f16", "f16")
@@ -877,7 +886,7 @@ def test_runner_refuses_a_corpus_not_built_for_this_model_or_these_files(tmp_pat
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
     plan = make_plan(tmp_path, engine)
     _edit_json(tmp_path / "manifest.json", breakit)
-    assert run.main(["--plan", str(plan)]) == run.EXIT_ERROR
+    assert run_main(["--plan", str(plan)]) == run.EXIT_ERROR
     assert not calls_of(calls) and why in capsys.readouterr().err
 
 
@@ -893,7 +902,7 @@ def test_runner_refuses_ruler_prompts_not_built_for_this_model_phase_or_files(tm
     write_prompts(tmp_path / "ruler")
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
     _edit_json(tmp_path / "ruler" / "manifest.json", breakit)
-    assert run.main(["--plan", str(plan), "--only", "ruler"] + (["--pilot"] if pilot else [])) == run.EXIT_ERROR
+    assert run_main(["--plan", str(plan), "--only", "ruler"] + (["--pilot"] if pilot else [])) == run.EXIT_ERROR
     assert not calls_of(calls) and why in capsys.readouterr().err
 
 
@@ -901,7 +910,7 @@ def test_runner_records_corpus_and_prompt_hashes_on_every_row(tmp_path, monkeypa
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
     write_prompts(tmp_path / "ruler")
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
-    assert run.main(["--plan", str(plan)]) == 0
+    assert run_main(["--plan", str(plan)]) == 0
     rows = rows_of(tmp_path)
     kl = [r for r in rows if r["kind"] == "kl"]
     ru = [r for r in rows if r["kind"] == "ruler"]
@@ -926,3 +935,45 @@ def test_analysis_without_aa_rows_needs_a_preregistered_floor():
     assert m["aa_floor"] == {"nats": 0.0, "source": "config:aa_floor_nats"}
     m = analyze.analyze(rows, dict(CFG, aa_floor_nats=0.05))["models"]["m"]["kl"]["1024"]
     assert m["q2"]["sfa16-q4_0"]["verdict"] == "tie_within_aa_floor"
+
+
+# Finding 6: the margin is bound to pre-registration: final rows carry the config's sha256 and analyze checks it.
+def test_runner_final_needs_the_prereg_config_and_records_its_sha(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    with pytest.raises(SystemExit):
+        run.main(["--plan", str(plan)])
+    assert not calls_of(calls)
+    with pytest.raises(ValueError, match="prereg"):
+        run.Runner(plan)
+    assert run_main(["--plan", str(plan)]) == 0
+    want = common.sha256_file(tmp_path / "prereg.json")
+    assert {r["prereg_sha256"] for r in rows_of(tmp_path)} == {want}
+    assert run.main(["--plan", str(plan), "--pilot"]) == 0          # the pilot is not a claim: optional there
+
+
+def _analyze_files(tmp_path, rows):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(CFG))
+    rows_path = tmp_path / "rows.jsonl"
+    for r in rows:
+        common.append_jsonl(rows_path, r)
+    return ["--rows", str(rows_path), "--config", str(cfg), "--out", str(tmp_path / "rep")], cfg
+
+
+@pytest.mark.parametrize("stamp", ["other", "missing", "mixed"])
+def test_analysis_refuses_rows_not_run_under_this_prereg_config(tmp_path, capsys, stamp):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(CFG))
+    good = common.sha256_file(cfg)
+    rows = synthetic_rows()
+    for i, r in enumerate(rows):
+        if stamp == "other":
+            r["prereg_sha256"] = "0" * 64
+        elif stamp == "mixed":
+            r["prereg_sha256"] = good if i % 2 else "0" * 64
+        elif r["phase"] == "final" and i:
+            r["prereg_sha256"] = good   # "missing": the first row has none
+    argv, _ = _analyze_files(tmp_path, rows)
+    assert analyze.main(argv) == analyze.EXIT_PREREG
+    assert "prereg" in capsys.readouterr().err and not (tmp_path / "rep.json").exists()
