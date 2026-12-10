@@ -130,13 +130,14 @@ This amends the record; the text above is kept as written on 2026-12-09. Decisio
   `H-*.stdout`, and no pack records `afbd83d`. At 65K, the deepest depth with a valid `f16` row, SFA16 is
   **25.593 tok/s / 39.07 ms/token** against `f16` 26.305 / 38.02 and `q4_0` 27.304 / 36.63: **slower than both**. The
   table's `f16` 131K cell is not an OOM: that row ran **0.292 tok/s (≈3,429 ms/token)** with rc 0 and is unusable. So
-  `≈75K` vs `f16` is an extrapolation and `≈91K` vs `q4_0` an interpolation (SFA16 does beat `q4_0` at 131K, 18.106 vs
-  16.843). **No crossover is measured on this card** (`ERRATA DKV-27`; the `ERRATA DKV-18` 2026-12-09 update is
+  `≈75K` vs `f16` is an extrapolation: **the `f16` crossover is unmeasured on this card**. SFA16 does beat `q4_0` at
+  131K (18.106 vs 16.843), so the `q4_0` crossover is measured to lie between 65K and 131K, and `≈91K` is an
+  interpolation inside that bracket (`ERRATA DKV-27`; the `ERRATA DKV-18` 2026-12-09 update is
   corrected to match).
-- **The fixed tax is not a flat +8 ms.** Over `q4_0` it is +2.0 / +8.0 / +8.1 / +6.1 / +2.4 ms/token at
+- **The fixed tax is not a flat +8 ms.** Over `q4_0` it is +2.0 / +8.0 / +8.1 / +6.0 / +2.4 ms/token at
   d0 / 4K / 16K / 32K / 65K. Read Context's "≈ +8 ms/token at short context" as 4K–16K only.
 - **Decision 2 is amended:** the dispatch stays implemented and default-off, but is **unconfirmed**. The per-card table
-  holds one row that measures no crossover, so it is labelled *unmeasured*, not "measured here", until one measured
+  holds one row that measures no `f16` crossover and only brackets the `q4_0` one, so it is labelled *unmeasured*, not "measured here", until one measured
   row per (model, card) exists.
 - **No default threshold.** `LLAMA_DKV_AUTO` must not carry a default: the knob may activate only when
   `LLAMA_DKV_MIN_CTX` is set explicitly. The `min_ctx = 75000` default named in Measured outcome is **withdrawn**;
