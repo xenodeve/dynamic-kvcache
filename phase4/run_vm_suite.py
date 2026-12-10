@@ -753,7 +753,9 @@ def dkv_arm_check(status, text, want_active, rows=()):
     (each row's ``dense_fallbacks``, else the process DENSE_FALLBACKS=).  Any
     other result makes the row ERROR, except a run that already failed
     (OOM/TIMEOUT/...) with no line at all: the line is printed only once the
-    context is built, so a crash before it says nothing about the arm.
+    context is built, so a crash before it says nothing about the arm.  That
+    row keeps its status and reads "not_reached" (a real crash/OOM for S-13
+    and G4-G6), unlike "no_status" (output that should have proven the arm).
     """
     lines = parse_dkv_status(text)
     for r in rows:
@@ -771,7 +773,9 @@ def dkv_arm_check(status, text, want_active, rows=()):
     else:
         check = "ok"
     kept = check == "no_status" and status != "OK"
-    if check != "ok" and not kept:
+    if kept:
+        check = "not_reached"
+    elif check != "ok":
         status = "ERROR"
     fields = engine_fields(text)
     if lines and not fields["dkv_status"]:
@@ -782,7 +786,7 @@ def dkv_arm_check(status, text, want_active, rows=()):
         ok = check == "ok"
         why = "ok" if ok else next(
             (str(d.get("reason") or "inactive") for d in lines if d.get("active") != 1),
-            "no_dkv_status" if check == "no_status" else check)
+            "no_dkv_status" if check in ("no_status", "not_reached") else check)
         fields.update(sfa16_confirmed=ok, sfa16_reason=why,
                       fallback=None if ok or kept else why)
     return status, fields
@@ -2743,7 +2747,7 @@ class Suite(object):
             # A row that failed the DKV arm check (LLAMA_DKV_REQUIRE=1 turns a
             # declined context into "failed to create context") is no OOM.
             if r.get("status") == "ERROR" and ftcc and \
-                    r.get("dkv_check") in (None, "ok"):
+                    r.get("dkv_check") in (None, "ok", "not_reached"):
                 try:
                     prior = int(r.get("depth")) > ok_depths.get(r.get("mode"), 1 << 62)
                 except (TypeError, ValueError):

@@ -1201,3 +1201,18 @@ def test_dirty_commit_on_a_bench_row_is_provisional_not_error(tmp_path):
     s, r = _bench_suite(tmp_path, lambda key: dirty if "sfa16" in key else ST0)
     rec = r["bench:sfa16:d0"]
     assert rec["status"] == "OK" and rec["provisional"] is True and rec["engine_commit"] == "341adb009-dirty"
+
+
+# A run that dies before its context exists prints no DKV_STATUS line: that is a real crash/OOM, not an unproven
+# arm.  It keeps its own dkv_check ("not_reached"), so S-13's OOM reading and the G4 failure still apply to it.
+@pytest.mark.parametrize("mode", ["f16", "sfa16"])
+def test_bench_crash_before_any_context_keeps_its_oom_reading(tmp_path, mode):
+    crash = "main: error: failed to create context with model 'm'\n"
+    s, r = _bench_suite(tmp_path, lambda key: crash if key == "bench:%s:d4096" % mode else
+                        (ST1 if "sfa16" in key else ST0),
+                        rc_for=lambda key: 1 if key == "bench:%s:d4096" % mode else 0, depths=(0, 4096))
+    assert r["bench:%s:d4096" % mode]["dkv_check"] == "not_reached"
+    assert s.bench_map()[(mode, 4096)]["status"] == "OOM"
+    if mode == "sfa16":
+        g4 = s.evaluate_gates()["G4"]
+        assert g4["status"] == "fail", g4
