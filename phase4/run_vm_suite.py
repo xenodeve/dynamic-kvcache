@@ -1833,9 +1833,11 @@ class Suite(object):
         self.log("%s: %s" % (what, ", ".join(
             "%s=%s" % (g, gates[g].get("status")) for g in names)))
         if not bad:
+            self.clear_fail_closed(kind)
             return gates
         if bad == {"G8": "unmeasurable"} and getattr(
                 self.args, "allow_unverified_g8", False):
+            self.clear_fail_closed(kind)
             if not self.state.get("g8_waiver"):
                 self.state["g8_waiver"] = {
                     "flag": "--allow-unverified-g8", "at": iso_now(),
@@ -1858,6 +1860,29 @@ class Suite(object):
         self.write_fail_closed(kind, gates, reason,
                                gate_status=next(iter(bad.values())))
         raise GateFailure(3, "%s fail-closed" % kind)
+
+    def clear_fail_closed(self, kind):
+        """A stop from an earlier session that this checkpoint now clears.
+
+        The stop for ``kind`` (or an evaluator-error stop) no longer holds once
+        the same checkpoint passes or is waived: drop state["fail_closed"] and
+        rename the FAIL_CLOSED file to CLEARED_*, so neither the summary nor
+        the aggregator reports the run fail-closed.  History is kept.
+        """
+        fc = self.state.get("fail_closed") or {}
+        if fc.get("gate") not in (kind, "EVAL_ERROR"):
+            return
+        fc = dict(fc, cleared_at=iso_now(), cleared_by=kind)
+        self.state.setdefault("fail_closed_history", []).append(fc)
+        self.state["fail_closed"] = None
+        path = Path(fc.get("file") or "")
+        if path.name.startswith("FAIL_CLOSED_") and path.exists():
+            try:
+                path.replace(path.with_name("CLEARED_" + path.name))
+            except OSError as exc:
+                self.log("could not rename %s: %s" % (path, exc), "WARN")
+        self.log("cleared the earlier %s stop (%s)" % (fc.get("gate"), kind))
+        self.flush()
 
     # ------------------------------------------------------------------
     # Step 1: G1 + G9 smoke parity (FAIL-CLOSED)
@@ -2921,11 +2946,15 @@ class Suite(object):
                                    "dense": dense_active},
                 }
             elif gates["G1"]["status"] != "pass":
+                # Only a G1 fail fails G9; a G1 that could not be judged
+                # (unknown/error) leaves G9 unknown, so a rescore of an older
+                # state cannot record a fail-closed fail it never measured.
                 gates["G9"] = {
-                    "status": "fail",
+                    "status": ("fail" if gates["G1"]["status"] == "fail"
+                               else "unknown"),
                     "detail": "SWA_INTERCEPTS is 0, but graph parity (G1) "
-                              "did not pass, so the DKV path is not proven to "
-                              "have run",
+                              "is %s, so the DKV path is not proven to "
+                              "have run" % gates["G1"]["status"],
                     "swa_intercepts": {"sfa16_on": swa[0],
                                        "sfa16_off": swa[1],
                                        "dense": dense_swa},
@@ -3040,7 +3069,12 @@ class Suite(object):
         return gates
 
     def _measurement_gates(self, gates):
-        bench = self.bench_map()
+        # An SFA16 row REFUSED only because the output carried no DKV_STATUS
+        # line is unproven, not measured: it is left out of G4/G5/G6 (as an
+        # absent row).  An explicit engine decline (active=0) still counts.
+        bench = {k: r for k, r in self.bench_map().items()
+                 if not (r.get("status") == "REFUSED" and
+                         r.get("sfa16_reason") == "no_dkv_status")}
 
         # ---- Bench-based gates ---------------------------------------
         def ok_bench(mode, depth):
@@ -3460,9 +3494,11 @@ class Suite(object):
             }
         elif gates["G1"]["status"] != "pass":
             gates["G11"] = {
-                "status": "fail",
-                "detail": "all five arms ran, but the flags-OFF path did not "
-                          "pass G1 (zero-regression condition)",
+                "status": ("fail" if gates["G1"]["status"] == "fail"
+                           else "unknown"),
+                "detail": "all five arms ran, but G1 on the flags-OFF path is "
+                          "%s (zero-regression condition)" %
+                          gates["G1"]["status"],
                 "arms": sorted(arms),
             }
         elif not extra_io:

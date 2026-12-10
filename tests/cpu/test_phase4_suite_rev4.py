@@ -950,3 +950,51 @@ def test_q5_run_cmd_still_captures_a_real_process(tmp_path):
                     dict(os.environ), {}, use_vram=False)
     assert res.rc == 0 and res.stdout.strip() == "OUT" and res.stderr.strip() == "ERR"
     assert res.parse_truncated is False
+
+
+# Advisor review: a stop that a later session clears (G8 unmeasurable + flag, an evaluator error) must not leave
+# the run reported fail-closed forever.
+def test_a_cleared_fail_closed_stop_is_not_reported_fail_closed(tmp_path, monkeypatch):
+    state = passing_smoke(make_state(model_id="B2"))
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec(rollback_kv_type="f16")
+    s = make_suite("B2", state, tmp_path / "runs" / "w9-x" / "suite_out")
+    with pytest.raises(M.GateFailure):
+        s.step_rollback()
+    s.args.allow_unverified_g8 = True
+    s.step_rollback()
+    s.state["terminal"] = True
+    s.flush()
+    assert s.state.get("fail_closed") is None
+    assert not list(s.out.glob("FAIL_CLOSED_*.json"))
+    monkeypatch.setitem(A.SESSION_DIR, "p4x", "w9-x")
+    out = A.summarize_session("p4x", runs=str(tmp_path / "runs"), backups=str(tmp_path / "none"))
+    assert out["status"] == "final", out
+    assert out["gates"]["G8"] == "unmeasurable"
+
+
+# Advisor review: G1 "unknown" (e.g. a rev-3 f32 SFA16 smoke rescored under S-4) must not become a G9/G11 fail,
+# which flush() would record and the next session would honour as a fail-closed abort.
+def test_g1_unknown_does_not_fail_g9_or_g11(tmp_path):
+    state = passing_smoke(make_state())
+    for k in ("smoke:sfa16_graph_on", "smoke:sfa16_graph_off"):
+        state["results"][k]["smoke_kv_type"] = "f32"
+    _station(state, 16384, FIVE, extra_io=1.0)
+    s = make_suite("B2", state, tmp_path)
+    s.flush()
+    g = s.state["gates"]
+    assert g["G1"]["status"] == "unknown"
+    assert g["G9"]["status"] == "unknown" and g["G11"]["status"] == "unknown", (g["G9"], g["G11"])
+    assert s.gate_pass_recorded() is None
+
+
+# Advisor review: an SFA16 bench row REFUSED only because the binary printed no DKV_STATUS line is unproven, not
+# a design failure: G6 must not fail on it.  An explicit engine decline (active=0) still counts against SFA16.
+@pytest.mark.parametrize("reason,want", [("no_dkv_status", "unknown"), ("scratch_alloc", "fail")])
+def test_unproven_sfa16_bench_row_is_not_measured(tmp_path, reason, want):
+    state = make_state()
+    r = state["results"]
+    for m in ("f16", "q4_0"):
+        r["bench:%s:d524288" % m] = _bench(m, 524288, "OOM")
+    r["bench:sfa16:d524288"] = dict(_bench("sfa16", 524288, "REFUSED"), sfa16_confirmed=False,
+                                    sfa16_reason=reason, fallback=reason)
+    assert make_suite("D1", state, tmp_path).evaluate_gates()["G6"]["status"] == want
