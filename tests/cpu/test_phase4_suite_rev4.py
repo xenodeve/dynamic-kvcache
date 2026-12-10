@@ -51,7 +51,8 @@ def make_suite(model_id: str, state: dict, out: Path):
     obj.gguf = state.get("gguf") or "X:/unused.gguf"
     obj.ladder_ppl_tokens = None
     obj.args = types.SimpleNamespace(seed=1, bench_repeats=1, max_depth=None, eval_bin=None, bench_bin=None,
-                                     completion_bin=None, batched_bin=None, steps="")
+                                     completion_bin=None, batched_bin=None, steps="", fresh=False,
+                                     cmd_timeout_s=0.0, dry_run=False, allow_unverified_g8=False)
     obj.start_time = time.time()
     obj.deadline = obj.start_time + 3600.0
     obj._log_lock = threading.Lock()
@@ -61,7 +62,31 @@ def make_suite(model_id: str, state: dict, out: Path):
     obj.smoke_method = None
     obj.help = {}
     obj.bins = {"eval": None, "bench": None, "completion": None, "batched": None, "server": None}
+    obj.eval_ctk = False
+    obj.eval_ctk_flag = None
+    obj.eval_ctv_flag = None
     return obj
+
+
+def make_res(rc=0, stdout="", stderr="", error=None, timed_out=False, cut=False):
+    res = M.CmdResult()
+    res.rc, res.stdout, res.stderr, res.error, res.timed_out, res.cut = rc, stdout, stderr, error, timed_out, cut
+    res.argv = ["x"]
+    return res
+
+
+def smoke_rec(sha="a" * 64, active=1, swa=0, status="OK", kv=None):
+    return {"step": "smoke", "status": status, "sha": sha, "swa_intercepts": swa, "dkv_active": active,
+            "smoke_kv_type": kv, "smoke_text": "t"}
+
+
+def passing_smoke(state):
+    for k in M.SMOKE_KEYS:
+        dense = k.startswith("smoke:dense")
+        state["results"][k] = smoke_rec(active=0 if dense else 1,
+                                        kv=("f32" if k.endswith("f32") else M.SFA16_KV_TYPE)
+                                        if hasattr(M, "SFA16_KV_TYPE") else None)
+    return state
 
 
 # M1: G10 ("1M curve complete") must not pass on stations that failed.
@@ -172,3 +197,18 @@ def test_every_plan_uploads_only_files_the_bundle_packs():
         for local, _remote in json.loads(p.read_text(encoding="utf-8"))["uploads"]:
             assert local.startswith(B.DEFAULT_OUT + "/"), (p.name, local)
             assert local.rsplit("/", 1)[1] in B.PACKED, (p.name, local)
+
+
+# Q1: one status rule for every step.  The table pins the rule the five steps shared in rev 3.
+@pytest.mark.parametrize("kw,parsed,extra,want", [
+    (dict(error="spawn failed"), True, {}, "ERROR"),
+    (dict(timed_out=True, rc=-15), True, {}, "TIMEOUT"),
+    (dict(rc=1, stderr="CUDA error: out of memory"), False, {}, "OOM"),
+    (dict(rc=1, stderr="Segmentation fault"), False, {}, "ERROR"),
+    (dict(rc=1, stderr="x"), False, {"nonzero": lambda t: "REFUSED"}, "REFUSED"),
+    (dict(rc=0), False, {}, "ERROR"),
+    (dict(rc=0), False, {"unparsed": "NO_DATA"}, "NO_DATA"),
+    (dict(rc=0), True, {}, "OK"),
+])
+def test_q1_one_status_classifier(kw, parsed, extra, want):
+    assert M.classify_status(make_res(**kw), parsed, **extra) == want

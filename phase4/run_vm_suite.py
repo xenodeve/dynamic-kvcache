@@ -453,6 +453,25 @@ def looks_like_oom(text):
     return bool(OOM_RE.search(clean_text(text)))
 
 
+def classify_status(res, parsed, text=None, nonzero=None, unparsed="ERROR"):
+    """The one status rule every step uses (Q1).
+
+    spawn error -> ERROR; per-command timeout -> TIMEOUT; non-zero exit -> OOM when the output says
+    so, else ``nonzero(text)`` (a step-specific refinement) or ERROR; nothing parsed -> ``unparsed``;
+    otherwise OK.
+    """
+    text = res.combined() if text is None else text
+    if res.error:
+        return "ERROR"
+    if res.timed_out:
+        return "TIMEOUT"
+    if res.rc != 0:
+        if looks_like_oom(text):
+            return "OOM"
+        return (nonzero(text) if nonzero else None) or "ERROR"
+    return "OK" if parsed else unparsed
+
+
 def recall_percent(value):
     x = num(value)
     if x is None:
@@ -1651,16 +1670,7 @@ class Suite(object):
             sha_source = "tool" if sha_tool else ("stdout_sha256"
                                                   if sha_stdout else None)
             swa = pick_int(metrics, *SWA_ALIASES)
-            if res.error:
-                status = "ERROR"
-            elif res.timed_out:
-                status = "TIMEOUT"
-            elif res.rc != 0:
-                status = "OOM" if looks_like_oom(text) else "ERROR"
-            elif not sha:
-                status = "ERROR"
-            else:
-                status = "OK"
+            status = classify_status(res, bool(sha), text)
             kv = case.get("kv") or env_default("SMOKE_KV_TYPE", "f32")
             rec = {
                 "step": "smoke",
@@ -1753,18 +1763,8 @@ class Suite(object):
         metrics = collect_metrics(text)
         rollback = pick(metrics, *ROLLBACK_ALIASES)
         stale = pick_int(metrics, *STALE_ALIASES)
-        if res.error:
-            status = "ERROR"
-        elif res.timed_out:
-            status = "TIMEOUT"
-        elif res.rc != 0:
-            status = "OOM" if looks_like_oom(text) else "ERROR"
-        elif not truthy(rollback):
-            status = "ERROR"
-        elif stale is not None and stale != 0:
-            status = "ERROR"
-        else:
-            status = "OK"
+        status = classify_status(
+            res, truthy(rollback) and (stale is None or stale == 0), text)
         rec = {
             "step": "rollback",
             "prompt_len": 2048,
@@ -1869,24 +1869,19 @@ class Suite(object):
                 text = res.combined()
                 pp512, tg64, parsed_rows, parse_note = parse_bench_output(
                     res.stdout, res.stderr)
-                if res.error:
-                    status = "ERROR"
-                elif res.timed_out:
-                    status = "TIMEOUT"
-                elif res.rc != 0:
-                    oom = looks_like_oom(text)
-                    if not oom and depth > 0 and pp512 is None and tg64 is None:
-                        # llama-bench reports an allocation failure as
-                        # "llama_bench: error: failed to create context ..." at a
-                        # depth where the same mode already built a context.
-                        if ("failed to create context" in clean_text(text) and
-                                self._prior_bench_ok(mode, depth)):
-                            oom = True
-                    status = "OOM" if oom else "ERROR"
-                elif pp512 is None and tg64 is None:
-                    status = "ERROR"
-                else:
-                    status = "OK"
+                def _context_oom(t, mode=mode, depth=depth, pp512=pp512, tg64=tg64):
+                    # llama-bench reports an allocation failure as
+                    # "llama_bench: error: failed to create context ..." at a
+                    # depth where the same mode already built a context.
+                    if (depth > 0 and pp512 is None and tg64 is None and
+                            "failed to create context" in clean_text(t) and
+                            self._prior_bench_ok(mode, depth)):
+                        return "OOM"
+                    return None
+
+                status = classify_status(
+                    res, not (pp512 is None and tg64 is None), text,
+                    nonzero=_context_oom)
                 rec = {
                     "step": "bench",
                     "mode": mode,
@@ -1981,12 +1976,8 @@ class Suite(object):
             status = "OK"
         elif cut:
             return  # not reached: leave missing so it is retried
-        elif res.timed_out:
-            status = "TIMEOUT"
-        elif res.rc != 0:
-            status = "OOM" if looks_like_oom(res.combined()) else "ERROR"
         else:
-            status = "NO_DATA"
+            status = classify_status(res, False, unparsed="NO_DATA")
         rec = {
             "step": "ladder",
             "mode": mode,
@@ -2234,22 +2225,11 @@ class Suite(object):
                     text = res.combined()
                     row = parse_multislot_output(res.stdout, res.stderr, slots,
                                                  depth)
-                    if res.error:
-                        status = "ERROR"
-                    elif res.timed_out:
-                        status = "TIMEOUT"
-                    elif res.rc != 0:
-                        if looks_like_oom(text):
-                            status = "OOM"
-                        elif re.search(r"(failed to create|unable to load|"
-                                       r"n_ctx|context)", text, re.I):
-                            status = "REFUSED"
-                        else:
-                            status = "ERROR"
-                    elif row is None:
-                        status = "REFUSED"
-                    else:
-                        status = "OK"
+                    status = classify_status(
+                        res, row is not None, text, unparsed="REFUSED",
+                        nonzero=lambda t: "REFUSED" if re.search(
+                            r"(failed to create|unable to load|n_ctx|context)",
+                            t, re.I) else None)
                     fell_back = (kv == "sfa16"
                                  and bool(DENSE_FALLBACK_RE.search(text)))
                     if fell_back:
