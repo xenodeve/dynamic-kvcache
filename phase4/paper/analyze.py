@@ -96,14 +96,18 @@ def check_pooling(rows):
                                % (model, len(b), sorted(map(str, b))))
 
 
-def verdict_q2(ci_hi, margin):
-    if ci_hi is None:
+def verdict_q2(ci, margin, floor):
+    """§7: a difference inside the A/A floor is a tie, so "closer" needs the whole CI below -floor."""
+    hi = ci[1]
+    if hi is None:
         return "no_data"
-    if ci_hi < 0:
+    if hi < -(floor or 0.0):
         return "closer"
+    if hi < 0:
+        return "tie_within_aa_floor"
     if margin is None:
         return "no_margin_preregistered"
-    return "comparable" if ci_hi <= margin else "not_comparable"
+    return "comparable" if hi <= margin else "not_comparable"
 
 
 def paired(by, a, b, docs_all, key, cfg, label):
@@ -135,11 +139,6 @@ def analyze_kl(rows, cfg):
             res["q3"][arm] = {"dnll": s, "ppl_ratio": {
                 "mean": math.exp(s["mean"]) if s["mean"] is not None else None,
                 "ci": [math.exp(v) if v is not None else None for v in s["ci"]]}}
-        for b in cfg["baselines"]:
-            label = "%s-%s" % (sfa, b)
-            s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
-            s["verdict"] = verdict_q2(s["ci"][1], margin)
-            res["q2"][label] = s
         if aa in by:
             vals = [by[aa][d]["kl_mean"] for d in sorted(by[aa])]
             s = summary(vals, cfg, "aa|%s" % L)
@@ -147,6 +146,12 @@ def analyze_kl(rows, cfg):
                          "floor": max(0.0, s["ci"][1]) if s["ci"][1] is not None else None, "max": max(vals)}
             if margin is not None and res["aa"]["floor"] is not None and margin < res["aa"]["floor"]:
                 res["aa"]["warning"] = "margin_nats is below the A/A floor: a 'comparable' verdict is inside noise"
+        floor = res.get("aa", {}).get("floor") or 0.0
+        for b in cfg["baselines"]:
+            label = "%s-%s" % (sfa, b)
+            s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
+            s["verdict"] = verdict_q2(s["ci"], margin, floor)
+            res["q2"][label] = s
         if rep in by and sfa in by:
             ds = sorted(set(by[rep]) & set(by[sfa]))
             diff = [max(abs((by[rep][d].get(k) or 0) - (by[sfa][d].get(k) or 0)) for k in ("kl_mean", "nll_mean",
@@ -155,7 +160,7 @@ def analyze_kl(rows, cfg):
                                    "max_abs_diff": max(diff) if diff else None}
         if win in by and sfa in by:
             s = paired(by, win, sfa, docs_all, "kl_mean", cfg, "trunc|%s" % L)
-            m = margin if margin is not None else 0.0
+            m = max(margin if margin is not None else 0.0, floor)
             s["verdict"] = "history_matters" if s["ci"][0] is not None and s["ci"][0] > m else "tail_only"
             res["truncation"] = s
         out[str(L)] = res
@@ -227,6 +232,9 @@ def analyze(rows, cfg, include_pilot=False):
     cfg = dict(DEFAULTS, **cfg)
     phases = ("final", "pilot") if include_pilot else ("final",)
     use = [r for r in rows if r.get("phase", "final") in phases and r.get("status") == "OK"]
+    provisional = [r for r in use if r.get("provisional")]
+    use = [r for r in use if not r.get("provisional")]   # a dirty engine build cannot be traced to source
+    rows = [r for r in rows if not r.get("provisional")]
     check_pooling(use)
     models = {}
     for model in sorted({r.get("model") for r in use}):
@@ -240,8 +248,10 @@ def analyze(rows, cfg, include_pilot=False):
              "dkv-paper-eval and cannot be recomputed after the ref file is deleted."]
     if include_pilot:
         notes.append("PILOT ROWS INCLUDED: not a claim.")
+    if provisional:
+        notes.append("%d provisional rows (dirty engine build) excluded from every claim." % len(provisional))
     return {"schema": "dkv-paper-analysis/1", "config": cfg, "include_pilot": include_pilot, "models": models,
-            "notes": notes}
+            "excluded_provisional": len(provisional), "notes": notes}
 
 
 def _ci(s, fmt="%.4g"):

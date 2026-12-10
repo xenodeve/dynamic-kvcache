@@ -536,3 +536,37 @@ def test_analysis_writes_markdown_and_json(tmp_path):
     again = tmp_path / "rep2"
     analyze.main(["--rows", str(rows_path), "--config", str(cfg), "--out", str(again)])
     assert (tmp_path / "rep2.json").read_text() == (tmp_path / "rep.json").read_text()   # deterministic
+
+
+# ---------------------------------------------------------------------------
+# review fixes (second commit)
+# ---------------------------------------------------------------------------
+
+def test_runner_ruler_stops_on_engine_crash_with_stderr_in_reason(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, {"crash_arm": "q8_0"}, monkeypatch)
+    write_prompts(tmp_path / "ruler")
+    write_prompts(tmp_path / "ruler", task="vt")
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3] + ARMS[4:5], ruler_dir=tmp_path / "ruler")
+    assert run.main(["--plan", str(plan), "--only", "ruler"]) == run.EXIT_ERROR
+    assert [x["arm"] for x in calls_of(calls)] == ["dense", "q8_0"]          # stopped, no further arm or file
+    err = [r for r in rows_of(tmp_path) if r["status"] == "ERROR"]
+    assert err and "DKV_STATUS" in err[0]["reason"]                          # the engine's stderr tail
+
+
+def test_analysis_excludes_provisional_dirty_build_rows():
+    rows = synthetic_rows()
+    for r in rows:
+        if r["doc"] == "d0":
+            r.update(provisional=True, provisional_reason="dirty_engine_build")
+    res = analyze.analyze(rows, CFG)
+    m = res["models"]["m"]["kl"]["1024"]
+    assert m["n_docs"] == 11 and res["excluded_provisional"] == 7
+
+
+def test_analysis_differences_inside_the_aa_floor_are_ties():
+    rows = synthetic_rows()
+    for r in rows:
+        if r["arm"] == "dense_aa":
+            r["kl_mean"] = 0.05   # a noisy floor, wider than SFA16 - q4_0 = -0.04
+    m = analyze.analyze(rows, dict(CFG, margin_nats=0.06))["models"]["m"]["kl"]["1024"]
+    assert m["q2"]["sfa16-q4_0"]["verdict"] == "tie_within_aa_floor"

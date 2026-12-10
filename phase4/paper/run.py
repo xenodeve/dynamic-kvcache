@@ -185,8 +185,10 @@ class Runner:
         wall = time.time() - t0
         text = res.stdout.decode("utf-8", "replace") + "\n" + res.stderr.decode("utf-8", "replace")
         (self.logs / (safe_name(log_name) + ".log")).write_text(text, encoding="utf-8")
-        meta = dict(self.prov, **gpu, argv=argv, argv_str=common.shell_join(argv), env=recorded, started=started,
-                    wall_s=round(wall, 3), returncode=res.returncode, dkv_status=common.parse_dkv_status(text),
+        tail = res.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        meta = dict(self.prov, **gpu, stderr_tail=" | ".join(tail), argv=argv, argv_str=common.shell_join(argv),
+                    env=recorded, started=started, wall_s=round(wall, 3), returncode=res.returncode,
+                    dkv_status=common.parse_dkv_status(text),
                     dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x))
         return res.returncode, text, meta
 
@@ -268,7 +270,8 @@ class Runner:
         rows = common.read_jsonl(out)
         base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L, set=d.get("set"))
         if rc != 0 or len(rows) != 1:
-            row = dict(base, status="ERROR", reason="engine rc=%d, %d rows" % (rc, len(rows)))
+            why = "engine rc=%d, %d rows: %s" % (rc, len(rows), meta["stderr_tail"])
+            row = dict(base, status="ERROR", reason=why)
         else:
             row = self._engine_row(base, arm, rows[0], text)
             if row["status"] == "OK" and any(k in rows[0] and not common.finite(rows[0][k]) for k in KL_METRICS):
@@ -315,7 +318,7 @@ class Runner:
                         n_prompt_expected=s["n_prompt"])
             eng = got.get(str(s["id"]))
             if code != 0 or eng is None:
-                self.emit(dict(base, status="ERROR", reason="engine rc=%d, no row" % code))
+                self.emit(dict(base, status="ERROR", reason="engine rc=%d, no row: %s" % (code, meta["stderr_tail"])))
                 continue
             row = self._engine_row(base, arm, eng, text)
             if row["status"] == "OK":
@@ -324,6 +327,8 @@ class Runner:
                 else:
                     row["score"] = ruler.sample_score(s["task"], eng.get("output") or "", s["outputs"])
             self.emit(row)
+        if code != 0:
+            raise RuntimeError("engine rc=%d on %s %s: %s" % (code, a, samples[0]["id"], meta["stderr_tail"]))
 
     # -- lock -------------------------------------------------------------
     def lock(self, action):

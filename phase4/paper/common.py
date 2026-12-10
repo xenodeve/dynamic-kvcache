@@ -43,7 +43,7 @@ atomic_write_json = SUITE.atomic_write_json
 atomic_write_text = SUITE.atomic_write_text
 jsonable = SUITE.jsonable
 
-USER_AGENT = "dkv-paper-runner/1"
+USER_AGENT = "python-urllib"
 
 
 def append_jsonl(path, row):

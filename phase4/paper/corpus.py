@@ -120,7 +120,7 @@ def prepare(parquet_path, parquet_sha, tokenizers, out, seed, n_pilot, n_heldout
     toks = {tag: {} for tag in tokenizers}
     for tag, tok in tokenizers.items():
         for b in books:
-            toks[tag][b["id"]] = tok(b["text"], add_bos=True, parse_special=False)
+            toks[tag][b["id"]] = np.asarray(tok(b["text"], add_bos=True, parse_special=False), dtype="<i4")
     counts = {tag: {k: len(v) for k, v in d.items()} for tag, d in toks.items()}
     sets = select(list(by_id), counts, seed, n_pilot, n_heldout, min_tokens, pilot_pool)
     files = {}
