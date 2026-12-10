@@ -53,6 +53,8 @@ docs/superpowers/         design specs and implementation plans
 scripts/check-docs.sh     the docs gate (local verify + CI `docs` job)
 phase1a/                  the Phase -1A trace-replay harness (Python 3.12, uv; plan in docs/superpowers/plans/)
 tests/cpu/                its CPU tests (tiny random-weight Qwen3.5; no GPU, no download)
+phase4/                   the Phase 4 Colab L4 suite (rev 3 imported verbatim, #180), plans in phase4/plans/
+third_party/llama.cpp-dkv/ the DKV engine pin: fork xenodeve/llama.cpp-dkv, pin.json, patch vs upstream (#180)
 pyproject.toml, uv.lock   the harness's dependencies
 .claude/                  T4 hooks (t4.json marker, settings.json, hooks/)
 .githooks/                pre-push guards (enable per clone, below)
@@ -62,9 +64,9 @@ pyproject.toml, uv.lock   the harness's dependencies
 
 | What | Command |
 |---|---|
-| Fast verify (same as `.claude/t4.json` `"verify"`) | `sh scripts/check-docs.sh && uv run ruff check phase0 phase1a tests && uv run pytest -q tests/cpu` |
+| Fast verify (same as `.claude/t4.json` `"verify"`) | `sh scripts/check-docs.sh && uv run ruff check phase0 phase1a phase4 tests && uv run pytest -q tests/cpu` |
 | Docs only (CI `docs`) | `sh scripts/check-docs.sh` |
-| Lint (CI `test`) | `uv run ruff check phase0 phase1a tests` |
+| Lint (CI `test`) | `uv run ruff check phase0 phase1a phase4 tests` |
 | CPU tests (CI `test`) | `uv run pytest -q tests/cpu` |
 | Enable the pre-push guards in this clone | `git config core.hooksPath .githooks` |
 | Read an issue | `gh issue view <n> --comments` |

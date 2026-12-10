@@ -1,6 +1,6 @@
 {
   "t4": true,
-  "verify": "sh scripts/check-docs.sh && uv run ruff check phase0 phase1a tests && uv run pytest -q tests/cpu",
+  "verify": "sh scripts/check-docs.sh && uv run ruff check phase0 phase1a phase4 tests && uv run pytest -q tests/cpu",
   "autoMerge": true,
   "autoMergeEnforcementPaths": true,
   "requireGreenCI": false,
