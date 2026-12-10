@@ -16,7 +16,7 @@ exists: Phase 0–3 kernels run in standalone `dkv_core/` and in `llama.cpp` (fo
   design-selection result: median KL **1.064× plain q8_0 (E2)**, the convention papers use, and 1.126× E2S (q8_0 with
   sink and tail bf16). Lead with the common convention, then the stricter bar: `docs/measurement-strictness.md`.
   `vram_frac` 0.244 is computed. Its q8_0 copy sat on NVMe; counted on the bar's VRAM + RAM tier (copy in RAM) A16 is
-  ≈ 0.78 and fails the third clause, and the 0.25 once quoted for it counts the NVMe tier, which the bar text does not
+  ≈ 0.77 and fails the third clause, and the 0.25 once quoted for it counts the NVMe tier, which the bar text does not
   state. Phase 0 replay (#126, #127): A16's NVMe p95 is 9.54 ms per token with an 80-Page Hot RAM cache, against an
   assumed 12.2 ms step.
 - The closest prior art is StrataFlux (arXiv 2611.08363); #132 measured its configuration as the baseline to beat.
