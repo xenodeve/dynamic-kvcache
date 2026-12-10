@@ -41,13 +41,23 @@ def test_readme_states_the_pinned_commits():
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
     assert pin["fork_commit"] in readme
     assert pin["upstream_commit"] in readme
-    assert pin["source_tarball_sha256"] in readme
+    for key in ("fork_branch", "source_tarball_sha256", "tree_after_apply"):
+        assert pin[key] in readme, key
+    assert "cannot reproduce" in readme
 
 
-def test_every_plan_parses_and_ships_the_suite():
+def test_every_plan_parses_and_uploads_the_suite_and_the_pinned_source():
+    # 13 = the rev 3 plans imported in #180; a new plan is a deliberate change to this count.
     plans = sorted(PLANS.glob("plan-*.json"))
-    assert len(plans) == 13
+    assert len(plans) == 13, [p.name for p in plans]
     for p in plans:
         text = p.read_text(encoding="utf-8")
         json.loads(text)
         assert "run_vm_suite.py" in text, p.name
+        assert "llamacpp-dkv-src.tar.gz" in text, p.name
+
+
+def test_phase4_readme_gives_rerun_steps():
+    readme = (ROOT / "phase4" / "README.md").read_text(encoding="utf-8")
+    assert "## Re-run" in readme
+    assert "aggregate_phase4.py" in readme

@@ -4,5 +4,7 @@
 .githooks/** text eol=lf
 scripts/*.sh text eol=lf
 phase4/*.sh text eol=lf
+# Byte-identity, not line endings: the imported rev 3 plans are CRLF and the engine patch's
+# sha256 is pinned in third_party/llama.cpp-dkv/pin.json, so neither may be normalised.
 phase4/plans/*.json -text
 third_party/**/*.patch -text

@@ -13,13 +13,26 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 
 ## Engine
 
-The suite builds the engine from `llamacpp-dkv-src.tar.gz`. That tarball is pinned in
-[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) as fork commit `phase4-rev3-source`. To
-rebuild it, check out that commit and pack it as `llamacpp-dkv-src.tar.gz` with its `.sha256`. The tarball itself is not
-committed (38 MB).
+The suite builds the engine from `llamacpp-dkv-src.tar.gz`, and the source it ran is pinned in
+[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) as fork commit `phase4-rev3-source`. A
+tarball re-packed from that commit has the same files but a new sha256: the original was packed with CRLF line
+endings, so its hash `c0b45a97...` cannot be regenerated. The pin README says how the two were proved equal. The tarball
+itself is not committed (38 MB).
 
-## Known rev 3 defects (fixed in rev 4, not here)
+## Re-run
 
-The plans and `aggregate_phase4.py` hard-code `C:/Strata-exp/...` paths. The gate and aggregation defects M1, M2, M3,
-M9 and M12 are listed in the 2026-12-10 bug hunt report. Read Phase 4's PPL column as a repetition-window PPL, not as
-language quality.
+1. Build the source tarball from the pin: check out `phase4-rev3-source` (LF), `tar czf llamacpp-dkv-src.tar.gz`
+   from the tree root, and write `llamacpp-dkv-src.sha256` with `sha256sum`. `setup_and_build.sh` checks the
+   tarball against that file.
+2. Put the tarball, the `.sha256`, `setup_and_build.sh` and `run_vm_suite.py` where the plan's `uploads` expect them.
+   Rev 3 plans hard-code `C:/Strata-exp/phase4-bundle/`; edit the local side of each upload pair, or copy the
+   files there.
+3. Run the plan with mip-research's driver, with `USERPROFILE` set to a Colab account folder, as
+   [`colab/`](../colab/README.md) does: `python D:/Github/mip-research/scripts/colab/session_driver.py
+   phase4/plans/plan-w1-b2-llama31-8b.json`. It runs the `setup` stage, then the `suite` stage, and pulls
+   `suite_out`. Stop the VM by hand afterwards and confirm `Active assignments = 0`, because the driver has failed
+   to stop VMs in the past.
+4. Merge the pulled run directories: `python phase4/aggregate_phase4.py`. Rev 3 reads `C:/Strata-exp/phase4-runs`
+   and writes `phase4-aggregate.{json,md}` there.
+
+Rev 3 is kept as it ran. Its known defects are tracked in the open-work ledger and fixed in rev 4.

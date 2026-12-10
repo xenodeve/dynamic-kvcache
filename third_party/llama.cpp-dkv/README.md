@@ -19,7 +19,9 @@ its own directory here (#180).
 `4954c77` plus uncommitted edits in six files: `dkv_kernels.cu`, `llama-graph.cpp`, `llama-kv-cache.cpp`,
 `llama-kv-cache.h`, `llama-model.cpp` and `tools/dkv-phase4-eval/main.cpp`. It was packed with CRLF line endings.
 `phase4-rev3-source` is that commit plus those edits with the CRs stripped. Every tarball file, with its CRs
-stripped, equals the branch tree, and neither side has a file the other lacks.
+stripped, equals the branch tree, and neither side has a file the other lacks. A tarball re-packed from the branch
+therefore holds the same source, but it cannot reproduce the sha256 `c0b45a97...`, because that hash covers the CRLF bytes.
+The hash identifies the upload the runs used; equality with the pin rests on the file-by-file comparison.
 
 ## Rebuild
 
