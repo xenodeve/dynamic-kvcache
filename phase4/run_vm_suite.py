@@ -633,9 +633,66 @@ def arm_from_key(key, mode):
 MULTISLOT_REFUSED_RE = re.compile(
     r"failed to create context|unable to load model", re.I)
 
-# Rev 4 (M12): the adapter's line when it refuses SFA16 and runs dense, e.g.
-# "dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback".
+# Rev 4 (M12): the rev-3 adapter's line when it refused SFA16 and ran dense,
+# e.g. "dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback".  LEGACY
+# ONLY: the shipping engine words it differently ("...; running dense"), so it
+# is read only for records from before DKV_STATUS (no "sfa16_confirmed" key).
 DENSE_FALLBACK_RE = re.compile(r"dense fallback", re.I)
+
+# The engine's machine-readable line, one per context (seam, 2026-12-10):
+#   DKV_STATUS active=<0|1> reason=<token> hist_cap=<int> n_ubatch=<int>
+#              tail=<int> commit=<string>
+DKV_STATUS_RE = re.compile(r"\bDKV_STATUS((?:[ \t]+[A-Za-z_]+=\S*)+)")
+DKV_ACTIVE_RE = re.compile(r"\bDKV_ACTIVE\s*=\s*(\d+)")
+
+
+def parse_dkv_status(text):
+    """Every DKV_STATUS line in ``text``, in order, as a dict (ints as int)."""
+    out = []
+    for m in DKV_STATUS_RE.finditer(clean_text(text or "")):
+        d = {}
+        for tok in m.group(1).split():
+            k, _, v = tok.partition("=")
+            d[k] = int(v) if re.fullmatch(r"-?\d+", v) else v
+        out.append(d)
+    return out
+
+
+def sfa16_confirmed(text, eval_tool=False):
+    """(True, reason) only when the output proves the SFA16 path ran.
+
+    At least one DKV_STATUS line and every line active=1.  With no line at all,
+    dkv-phase4-eval's DKV_ACTIVE=1 is accepted as a secondary signal
+    (``eval_tool``); anything else is not an SFA16 run.
+    """
+    lines = parse_dkv_status(text)
+    if lines:
+        for d in lines:
+            if d.get("active") != 1:
+                return False, str(d.get("reason") or "inactive")
+        return True, "ok"
+    if eval_tool:
+        vals = [int(v) for v in DKV_ACTIVE_RE.findall(clean_text(text or ""))]
+        if vals:
+            return (True, "dkv_active") if all(v == 1 for v in vals) else (
+                False, "dkv_active=0")
+    return False, "no_dkv_status"
+
+
+def sfa16_check(status, text, eval_tool=False):
+    """Apply the SFA16 proof to a requested-SFA16 run: (status, record fields).
+
+    An unconfirmed run is never an SFA16 OK: it becomes REFUSED.  A crash with
+    no DKV_STATUS line keeps its OOM/ERROR (nothing says it ran dense); one
+    whose line says active=0 is REFUSED, since what it measured was dense.
+    """
+    ok, why = sfa16_confirmed(text, eval_tool)
+    explicit_dense = any(d.get("active") != 1 for d in parse_dkv_status(text))
+    if not ok and (status == "OK" or explicit_dense):
+        status = "REFUSED"
+    return status, {"dkv_status": parse_dkv_status(text),
+                    "sfa16_confirmed": ok, "sfa16_reason": why,
+                    "fallback": None if ok or status != "REFUSED" else why}
 
 
 FAILED_CONTEXT_RE = re.compile(r"failed to create context", re.I)
@@ -655,10 +712,26 @@ def _log_matches(log, pattern):
 
 
 def _dense_fallback_seen(rec):
-    """True when a record's run fell back to dense (flag, inline text or log file)."""
+    """True when a requested-SFA16 record did not run SFA16.
+
+    Rev 4 records carry the DKV_STATUS verdict; older ones fall back to the
+    legacy "dense fallback" text (flag, inline text or log file).
+    """
+    if "sfa16_confirmed" in rec:
+        return bool(rec.get("fallback"))
     if rec.get("fallback") == "dense":
         return True
     return _log_matches(rec.get("log"), DENSE_FALLBACK_RE)
+
+
+def _sfa16_proven(rec):
+    """A requested-SFA16 record shows DKV ran (rev 4 proof, else DKV_ACTIVE=1)."""
+    if "sfa16_confirmed" in rec:
+        return rec.get("sfa16_confirmed") is True
+    try:
+        return int(rec.get("dkv_active")) == 1
+    except (TypeError, ValueError):
+        return False
 
 
 def _finite(x):
@@ -1725,6 +1798,10 @@ class Suite(object):
                                                   if sha_stdout else None)
             swa = pick_int(metrics, *SWA_ALIASES)
             status = classify_status(res, bool(sha), text)
+            proof = {"dkv_status": parse_dkv_status(text)}
+            if case["sfa16"]:
+                status, proof = sfa16_check(status, text,
+                                            eval_tool=self.smoke_method == "eval")
             kv = case.get("kv") or env_default("SMOKE_KV_TYPE", "f32")
             rec = {
                 "step": "smoke",
@@ -1746,6 +1823,7 @@ class Suite(object):
                 "decode_tok_s": pick_float(metrics, "decode_tok_s"),
                 "dkv_active": pick_int(metrics, "dkv_active"),
                 "dkv_wanted": pick_int(metrics, "dkv_wanted"),
+                **proof,
                 "peak_vram_mib": res.vram_peak,
                 "baseline_vram_mib": res.vram_baseline,
                 "metrics": {k: v for k, v in metrics.items()
@@ -1805,6 +1883,7 @@ class Suite(object):
         stale = pick_int(metrics, *STALE_ALIASES)
         status = classify_status(
             res, truthy(rollback) and (stale is None or stale == 0), text)
+        status, proof = sfa16_check(status, text, eval_tool=True)
         rec = {
             "step": "rollback",
             "prompt_len": 2048,
@@ -1819,6 +1898,7 @@ class Suite(object):
             "rollback_tokens_match": pick_int(metrics, "rollback_tokens_match"),
             "max_logit_diff": pick_float(metrics, "max_logit_diff"),
             "stale_ids": stale,
+            **proof,
             "peak_vram_mib": res.vram_peak,
             "baseline_vram_mib": res.vram_baseline,
             "metrics": {k: v for k, v in metrics.items() if len(str(k)) < 64},
@@ -1908,6 +1988,9 @@ class Suite(object):
                 # so the verdict does not depend on depth order or history.
                 status = classify_status(
                     res, not (pp512 is None and tg64 is None), text)
+                proof = {}
+                if spec["sfa16"]:
+                    status, proof = sfa16_check(status, text)
                 ftcc = (res.rc != 0 and pp512 is None and tg64 is None and
                         bool(FAILED_CONTEXT_RE.search(clean_text(text))))
                 rec = {
@@ -1924,6 +2007,7 @@ class Suite(object):
                     "duration_s": res.duration_s,
                     "returncode": res.rc,
                     "failed_to_create_context": ftcc,
+                    **proof,
                     "parsed_rows": parsed_rows,
                     "parse_note": parse_note,
                     "command": res.argv,
@@ -2007,6 +2091,9 @@ class Suite(object):
             # deterministic OOM would burn CU every session); --fresh retries.
             status = classify_status(res, False,
                                      unparsed="PARTIAL" if rows else "NO_DATA")
+        proof = {}
+        if mode == "sfa16":
+            status, proof = sfa16_check(status, res.combined(), eval_tool=True)
         rec = {
             "step": "ladder",
             "mode": mode,
@@ -2025,6 +2112,7 @@ class Suite(object):
             "baseline_vram_mib": res.vram_baseline,
             "invocation": invocation,
             "invocation_cut": bool(cut),
+            **proof,
             "command": res.argv,
             "env": res.env_diff,
             "log": str(res.log_path) if res.log_path else None,
@@ -2259,10 +2347,10 @@ class Suite(object):
                         res, row is not None, text, unparsed="REFUSED",
                         nonzero=lambda t: "REFUSED" if MULTISLOT_REFUSED_RE.search(
                             t) else None)
-                    fell_back = (kv == "sfa16"
-                                 and bool(DENSE_FALLBACK_RE.search(text)))
-                    if fell_back:
-                        status = "REFUSED"
+                    proof = {}
+                    if kv == "sfa16":
+                        status, proof = sfa16_check(status, text)
+                    fell_back = bool(proof.get("fallback"))
                     rec = {
                         "step": "multislot",
                         "kv_type": kv,
@@ -2280,7 +2368,10 @@ class Suite(object):
                         "command": res.argv,
                         "env": diff,
                         "log": str(res.log_path) if res.log_path else None,
-                        "fallback": "dense" if fell_back else None,
+                        "fallback": proof.get("fallback"),
+                        "dkv_status": proof.get("dkv_status"),
+                        "sfa16_confirmed": proof.get("sfa16_confirmed"),
+                        "sfa16_reason": proof.get("sfa16_reason"),
                         "error": res.error or (
                             None if status == "OK" else
                             ("engine fell back to dense" if fell_back else
@@ -2622,8 +2713,14 @@ class Suite(object):
             dense_swa = dense_run.get("swa_intercepts") if dense_run else None
             active = [r.get("dkv_active") for r in sfa_runs]
             dense_active = dense_run.get("dkv_active") if dense_run else None
-            active_bad = [x for x in active if x is not None and int(x) != 1]
-            dense_active_bad = (dense_active is not None and int(dense_active) != 0)
+            # Rev 4 (S-5): DKV must be shown to have run on both SFA16 runs
+            # (DKV_STATUS, or DKV_ACTIVE=1 on older records); a missing signal
+            # is not a pass.  The dense run must not show DKV active.
+            active_bad = [r for r in sfa_runs if not _sfa16_proven(r)]
+            dense_active_bad = (
+                (dense_active is not None and int(dense_active) != 0) or
+                any(d.get("active") == 1 for d in
+                    (dense_run or {}).get("dkv_status") or []))
             if any(int(x) != 0 for x in swa) or (dense_swa is not None and
                                                  int(dense_swa) != 0):
                 gates["G9"] = {
@@ -3222,7 +3319,8 @@ class Suite(object):
                                        int(x.get("depth") or 0))):
             rows.append({
                 "model_id": self.model_id,
-                "mode": r.get("mode"),
+                "mode": ("sfa16->dense" if r.get("mode") == "sfa16" and
+                         _dense_fallback_seen(r) else r.get("mode")),
                 "kv_type": r.get("kv_type"),
                 "depth": r.get("depth"),
                 "pp512": r.get("pp512"),
@@ -3244,7 +3342,8 @@ class Suite(object):
                 "model_id": self.model_id,
                 "length": rec.get("length"),
                 "needles": rec.get("needles"),
-                "mode": rec.get("mode"),
+                "mode": ("sfa16->dense" if rec.get("mode") == "sfa16" and
+                         rec.get("fallback") else rec.get("mode")),
                 "ppl_tokens": rec.get("ppl_tokens"),
                 "status": rec.get("status"),
                 "source_key": rec.get("key"),

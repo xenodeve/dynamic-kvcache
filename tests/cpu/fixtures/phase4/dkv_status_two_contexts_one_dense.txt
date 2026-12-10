@@ -1,0 +1,4 @@
+llama_context: n_ctx = 16448
+DKV_STATUS active=1 reason=ok hist_cap=4096 n_ubatch=512 tail=256 commit=a626cbb
+llama_context: n_ctx = 65600
+DKV_STATUS active=0 reason=scratch_alloc hist_cap=0 n_ubatch=512 tail=0 commit=a626cbb

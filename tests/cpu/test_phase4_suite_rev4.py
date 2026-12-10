@@ -236,7 +236,7 @@ def test_s3_partial_station_after_crash_not_ok(tmp_path):
 def test_s3_group_crash_keeps_the_complete_stations(tmp_path):
     s = make_suite("B2", make_state(), tmp_path)
     res = make_res(rc=1, stdout=ladder_text(16384, FIVE) + ladder_text(65536, ("base",)),
-                   stderr="CUDA error: out of memory")
+                   stderr="DKV_ACTIVE=1\nCUDA error: out of memory")
     rows = M.parse_ladder_rows(res.combined(), "sfa16", None, "base")
     for L in (16384, 65536):
         s.store_ladder_result("sfa16", L, 4, 4096, res, [r for r in rows if r["length"] == L], "inv")
@@ -409,3 +409,119 @@ def test_s1_smoke_not_yet_run_is_not_a_recorded_fail(tmp_path):
     s.flush()
     assert s.state["gates"]["G1"]["status"] == "unknown"
     assert s.gate_pass_recorded() is None
+
+
+# Seam (orchestrator, 2026-12-10): the engine prints one machine-readable line per context,
+#   DKV_STATUS active=<0|1> reason=<token> hist_cap=<int> n_ubatch=<int> tail=<int> commit=<string>
+# A run is SFA16 only if at least one line is present and every line says active=1.  The fixtures are
+# synthetic stand-ins, to be replaced with output captured from the new binary;
+# legacy_rev3_dense_fallback.txt is the rev-3 adapter text, kept for records with no DKV_STATUS line.
+FIX = Path(__file__).resolve().parent / "fixtures" / "phase4"
+
+
+def fixture(name):
+    return (FIX / name).read_text(encoding="utf-8")
+
+
+def test_parse_dkv_status_reads_every_line():
+    lines = M.parse_dkv_status(fixture("dkv_status_two_contexts_one_dense.txt"))
+    assert [(x["active"], x["reason"]) for x in lines] == [(1, "ok"), (0, "scratch_alloc")]
+    assert lines[0]["hist_cap"] == 4096 and lines[0]["commit"] == "a626cbb"
+
+
+@pytest.mark.parametrize("name,eval_tool,want", [
+    ("dkv_status_active.txt", False, (True, "ok")),
+    ("dkv_status_two_contexts_one_dense.txt", False, (False, "scratch_alloc")),
+    ("dkv_status_multislot_running_dense.txt", False, (False, "n_seq_max")),
+    ("no_dkv_status.txt", False, (False, "no_dkv_status")),
+])
+def test_sfa16_confirmed(name, eval_tool, want):
+    assert M.sfa16_confirmed(fixture(name), eval_tool=eval_tool) == want
+
+
+def test_sfa16_confirmed_accepts_dkv_active_from_the_eval_tool_only():
+    assert M.sfa16_confirmed("DKV_ACTIVE=1\n", eval_tool=True) == (True, "dkv_active")
+    assert M.sfa16_confirmed("DKV_ACTIVE=1\n", eval_tool=False)[0] is False
+    assert M.sfa16_confirmed("DKV_ACTIVE=0\n", eval_tool=True)[0] is False
+
+
+def _multislot(tmp_path, text, rc=0):
+    s = make_suite("B1", make_state(), tmp_path)
+    s.bins["batched"] = "batched"
+    s.cfg = dict(s.cfg, multislot=[32768])
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(rc=rc, stderr=text)
+    s.step_multislot()
+    return s, s.state["results"]["multislot:sfa16:np4:d32768"]
+
+
+# M12 under the new engine text ("running dense", not "dense fallback").
+def test_m12_multislot_running_dense_is_refused(tmp_path):
+    s, rec = _multislot(tmp_path, fixture("dkv_status_multislot_running_dense.txt"))
+    assert rec["status"] == "REFUSED" and rec["sfa16_reason"] == "n_seq_max", rec
+    row = [r for r in s.multislot_output_rows() if r["slots"] == 4 and r["kv_type"] != "q4_0"][0]
+    assert row["kv_type"] == "sfa16->dense", row
+
+
+def test_m12_multislot_without_dkv_status_is_not_sfa16(tmp_path):
+    _, rec = _multislot(tmp_path, fixture("no_dkv_status.txt"))
+    assert rec["status"] == "REFUSED", rec
+
+
+def test_m12_multislot_confirmed_is_sfa16_ok(tmp_path):
+    s, rec = _multislot(tmp_path, fixture("dkv_status_multislot_active.txt"))
+    assert rec["status"] == "OK", rec
+    row = [r for r in s.multislot_output_rows() if r["slots"] == 4 and r["kv_type"] != "q4_0"][0]
+    assert row["kv_type"] == "sfa16"
+
+
+def test_m12_legacy_record_still_uses_the_text_fallback(tmp_path):
+    state = make_state()
+    state["results"]["multislot:sfa16:np4:d32768"] = {
+        "step": "multislot", "kv_type": "sfa16", "slots": 4, "depth": 32768, "status": "OK",
+        "log": fixture("legacy_rev3_dense_fallback.txt")}
+    rows = make_suite("B1", state, tmp_path).multislot_output_rows()
+    assert rows[0]["kv_type"] == "sfa16->dense"
+
+
+def test_bench_sfa16_unconfirmed_is_refused(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.bins["bench"] = "bench"
+    s.cfg = dict(s.cfg, bench_depths=[0])
+    out = '[{"n_prompt": 512, "n_gen": 0, "avg_ts": 900.0}, {"n_prompt": 0, "n_gen": 64, "avg_ts": 30.0}]'
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        stdout=out, stderr=fixture("no_dkv_status.txt") if "sfa16" in key else "")
+    s.step_bench()
+    assert s.state["results"]["bench:sfa16:d0"]["status"] == "REFUSED"
+    assert s.state["results"]["bench:f16:d0"]["status"] == "OK"
+
+
+def test_ladder_sfa16_station_from_a_dense_run_is_refused(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.bins["eval"] = "eval"
+    s.ladder_ppl_tokens = 4096
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        stdout=ladder_text(16384, FIVE),
+        stderr="DKV_STATUS active=0 reason=no_flash_attn hist_cap=0 n_ubatch=512 tail=0 commit=x\n")
+    s.run_ladder_group("sfa16", [16384], 4)
+    rec = s.state["results"]["ladder:sfa16:L16384:nd4"]
+    assert rec["status"] == "REFUSED" and rec["sfa16_reason"] == "no_flash_attn", rec
+
+
+# S-5: G9 must not pass when nothing shows DKV ran on the SFA16 smoke runs.
+def test_s5_g9_requires_dkv_active_on_sfa16(tmp_path):
+    state = passing_smoke(make_state())
+    for k in M.SMOKE_KEYS:
+        state["results"][k]["dkv_active"] = None
+    assert make_suite("B2", state, tmp_path).evaluate_gates()["G9"]["status"] != "pass"
+
+
+def test_s5_smoke_run_without_dkv_evidence_is_refused(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.bins["eval"] = "eval"
+    s.smoke_method = "eval"
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        stdout="SMOKE_SHA256=%s\nSWA_INTERCEPTS=0\n" % ("a" * 64))
+    with pytest.raises(M.GateFailure):
+        s.step_smoke()
+    assert s.state["results"]["smoke:sfa16_graph_on"]["status"] == "REFUSED"
+    assert s.state["results"]["smoke:dense_f32"]["status"] == "OK"
