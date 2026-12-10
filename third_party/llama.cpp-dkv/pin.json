@@ -1,0 +1,11 @@
+{
+  "fork_repo": "xenodeve/llama.cpp-dkv",
+  "fork_branch": "phase4-rev3-source",
+  "fork_commit": "4069ba2a899f3ff9e11192152fa2c77a2c4fe373",
+  "upstream_repo": "agentionai/llama.cpp",
+  "upstream_commit": "dc255f2a4b6e4211b555b0c05260b2523281f314",
+  "patch": "phase4-rev3.patch",
+  "patch_sha256": "945fc4199df55edd48382df299e18fa78ea66a65f68ea1dfef0a439f44ec1624",
+  "source_tarball_sha256": "c0b45a97c469bc0f4c4383fd3de19bbf4eb5973083aecca632c9abc754d96970",
+  "tree_after_apply": "4c332ff35a9f4aaaac95dfabe2ae71f66629db13"
+}

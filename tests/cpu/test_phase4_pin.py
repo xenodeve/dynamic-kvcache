@@ -1,0 +1,63 @@
+"""#180: the Phase 4 suite is versioned here and the DKV engine is pinned by a patch.
+
+A clone of this repo alone must rebuild the engine source that produced the Phase 4 numbers:
+upstream llama.cpp at ``pin.json["upstream_commit"]`` plus ``phase4-rev3.patch`` equals fork commit
+``pin.json["fork_commit"]``. These tests guard the pin's internal consistency; the apply-and-compare
+check needs the upstream tree and is recorded in the PR instead.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PIN_DIR = ROOT / "third_party" / "llama.cpp-dkv"
+PLANS = ROOT / "phase4" / "plans"
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _pin() -> dict:
+    return json.loads((PIN_DIR / "pin.json").read_text(encoding="utf-8"))
+
+
+def test_pin_names_full_commits_and_the_fork():
+    pin = _pin()
+    assert SHA.match(pin["upstream_commit"])
+    assert SHA.match(pin["fork_commit"])
+    assert pin["fork_repo"] == "xenodeve/llama.cpp-dkv"
+
+
+def test_patch_hash_matches_pin():
+    pin = _pin()
+    data = (PIN_DIR / pin["patch"]).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == pin["patch_sha256"]
+
+
+def test_readme_states_the_pinned_commits():
+    pin = _pin()
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert pin["fork_commit"] in readme
+    assert pin["upstream_commit"] in readme
+    for key in ("fork_branch", "source_tarball_sha256", "tree_after_apply"):
+        assert pin[key] in readme, key
+    assert "cannot reproduce" in readme
+
+
+def test_every_plan_parses_and_uploads_the_suite_and_the_pinned_source():
+    # 13 = the rev 3 plans imported in #180; a new plan is a deliberate change to this count.
+    plans = sorted(PLANS.glob("plan-*.json"))
+    assert len(plans) == 13, [p.name for p in plans]
+    for p in plans:
+        text = p.read_text(encoding="utf-8")
+        json.loads(text)
+        assert "run_vm_suite.py" in text, p.name
+        assert "llamacpp-dkv-src.tar.gz" in text, p.name
+
+
+def test_phase4_readme_gives_rerun_steps():
+    readme = (ROOT / "phase4" / "README.md").read_text(encoding="utf-8")
+    assert "## Re-run" in readme
+    assert "aggregate_phase4.py" in readme

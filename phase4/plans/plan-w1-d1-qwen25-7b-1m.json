@@ -1,0 +1,42 @@
+{
+  "session": "p4d1",
+  "gpu": "L4",
+  "max_minutes": 210,
+  "max_cu": 7.0,
+  "poll_s": 120,
+  "local": "C:/Strata-exp/phase4-runs/w1-d1-qwen25-7b-1m",
+  "uploads": [
+    [
+      "C:/Strata-exp/phase4-bundle/llamacpp-dkv-src.tar.gz",
+      "/content/llamacpp-dkv-src.tar.gz"
+    ],
+    [
+      "C:/Strata-exp/phase4-bundle/llamacpp-dkv-src.sha256",
+      "/content/llamacpp-dkv-src.sha256"
+    ],
+    [
+      "C:/Strata-exp/phase4-bundle/setup_and_build.sh",
+      "/content/setup_and_build.sh"
+    ],
+    [
+      "C:/Strata-exp/phase4-bundle/run_vm_suite.py",
+      "/content/run_vm_suite.py"
+    ]
+  ],
+  "stages": [
+    {
+      "name": "setup",
+      "cmd": "chmod +x /content/setup_and_build.sh && OUT=/content/setup_out HF_REPO='bartowski/Qwen2.5-7B-Instruct-1M-GGUF' HF_FILE='Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf' bash /content/setup_and_build.sh",
+      "out": "/content/setup_out",
+      "setup": true,
+      "budget_min": 45
+    },
+    {
+      "name": "suite",
+      "cmd": "python3 /content/run_vm_suite.py --model-id D1 --gguf '/content/models/Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf' --build-dir /content/build --out-dir /content/suite_out",
+      "out": "/content/suite_out",
+      "setup": false,
+      "budget_min": 160
+    }
+  ]
+}

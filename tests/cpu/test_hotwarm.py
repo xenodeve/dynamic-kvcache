@@ -542,8 +542,8 @@ def test_the_reader_reads_requests_of_their_own_lengths_and_shares_the_file(tmp_
     io.remove(path)
 
 
-def test_the_merge_gate_lints_phase0():
+def test_the_merge_gate_lints_phase0_and_phase4():
     t4 = json.loads((ROOT / '.claude' / 't4.json').read_text(encoding='utf-8'))
-    assert 'uv run ruff check phase0 phase1a tests' in t4['verify']
-    assert 'uv run ruff check phase0 phase1a tests' in (ROOT / '.github' / 'workflows' / 't4-verify.yml').read_text()
-    assert 'ruff check phase1a tests' not in (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+    assert 'uv run ruff check phase0 phase1a phase4 tests' in t4['verify']
+    assert 'uv run ruff check phase0 phase1a phase4 tests' in (ROOT / '.github' / 'workflows' / 't4-verify.yml').read_text()
+    assert 'uv run ruff check phase0 phase1a phase4 tests' in (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
