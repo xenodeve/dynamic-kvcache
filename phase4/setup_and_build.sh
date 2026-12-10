@@ -269,72 +269,9 @@ json.dump({"state": "native", "file": src,
           open(path, "w"), indent=2)
 PY
   else
-    log "patching dkv-phase4-eval to accept -ctk/-ctv (dense baselines)"
-    if python3 - "$EVAL_MAIN" "$PATCH_JSON" <<'PY'
-import hashlib, json, os, shutil, sys
-
-src, out = sys.argv[1], sys.argv[2]
-text = open(src, "r", encoding="utf-8").read()
-if "--cache-type-k" in text or "-ctk" in text or "cache_type_k" in text:
-    json.dump({"state": "native", "file": src,
-               "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()},
-              open(out, "w"), indent=2)
-    sys.exit(0)
-
-anchor_struct = "    std::string out_csv;\n};"
-anchor_parse = '        else if (a == "--out-csv") o.out_csv = need("--out-csv");'
-anchor_params = "    params.n_gpu_layers = o.ngl;"
-
-for name, anchor in (("struct", anchor_struct), ("parse", anchor_parse),
-                     ("params", anchor_params)):
-    if text.count(anchor) != 1:
-        print("patch anchor %s not found exactly once" % name, file=sys.stderr)
-        sys.exit(1)
-
-text = text.replace(anchor_struct,
-    "    std::string out_csv;\n"
-    "    std::string ctk;\n"
-    "    std::string ctv;\n};", 1)
-text = text.replace(anchor_parse,
-    anchor_parse + "\n"
-    '        else if (a == "-ctk" || a == "--cache-type-k") o.ctk = need("-ctk");\n'
-    '        else if (a == "-ctv" || a == "--cache-type-v") o.ctv = need("-ctv");', 1)
-text = text.replace(anchor_params,
-    anchor_params + "\n"
-    "    auto cache_type_from_name = [](const std::string & s) -> ggml_type {\n"
-    '        if (s == "f32")  return GGML_TYPE_F32;\n'
-    '        if (s == "f16")  return GGML_TYPE_F16;\n'
-    '        if (s == "bf16") return GGML_TYPE_BF16;\n'
-    '        if (s == "q8_0") return GGML_TYPE_Q8_0;\n'
-    '        if (s == "q4_0") return GGML_TYPE_Q4_0;\n'
-    '        fail("unsupported cache type: " + s);\n'
-    '        return GGML_TYPE_F16;\n'
-    "    };\n"
-    "    if (!o.ctk.empty()) params.cache_type_k = cache_type_from_name(o.ctk);\n"
-    "    if (!o.ctv.empty()) params.cache_type_v = cache_type_from_name(o.ctv);", 1)
-
-backup = src + ".pre-ctk-patch"
-if not os.path.exists(backup):
-    shutil.copy2(src, backup)
-with open(src, "w", encoding="utf-8", newline="\n") as f:
-    f.write(text)
-    f.flush()
-    os.fsync(f.fileno())
-json.dump({"state": "patched", "file": src, "backup": backup,
-           "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()},
-          open(out, "w"), indent=2)
-print("patched", src)
-PY
-    then
-      log "dkv-phase4-eval cache-type patch: applied"
-    else
-      warn "could not patch dkv-phase4-eval; dense q8_0/q4_0 baselines will be skipped"
-      python3 - "$PATCH_JSON" "$EVAL_MAIN" <<'PY'
-import json, sys
-json.dump({"state": "no", "file": sys.argv[2]},
-          open(sys.argv[1], "w"), indent=2)
-PY
-    fi
+    # Patching would make the build differ from the archived commit its
+    # <12 hex>-archive stamp names (llama.cpp-dkv#1 review M-a).
+    die "the pinned dkv-phase4-eval does not accept -ctk/-ctv; pin an engine that does (no source edits after extraction)"
   fi
 
   log "configuring (one cmake configure, sm_89)"

@@ -1371,3 +1371,12 @@ def test_setup_passes_the_commit_to_the_build_and_the_suite():
     assert '-DGGML_SOURCE_COMMIT="$SRC_COMMIT"' in text
     assert '"$BUILD/ENGINE_COMMIT"' in text
     assert "MANIFEST_SOURCE_COMMIT" in text
+
+
+# Engine review round 4 (M-a): an "-archive" stamp says the build is exactly the archived commit, so setup must not
+# edit the extracted source; an engine whose eval tool lacks -ctk/-ctv stops the setup instead of being patched.
+def test_setup_never_patches_the_extracted_engine_source():
+    text = (PHASE4 / "setup_and_build.sh").read_text(encoding="utf-8")
+    assert "patching dkv-phase4-eval" not in text
+    assert "text.replace(anchor" not in text
+    assert 'die "the pinned dkv-phase4-eval does not accept -ctk/-ctv' in text
