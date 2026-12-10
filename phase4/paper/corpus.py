@@ -41,6 +41,9 @@ from phase4.paper import common
 DATASET = "emozilla/pg19-test"
 DATASET_REVISION = "c5e39bf32e33f9111323aa68d7d9000d22722035"   # HF dataset commit, resolved 2026-12-11
 PARQUET = "data/test-00000-of-00001-29a571947c0b5ccc.parquet"
+# sha256 of PARQUET at DATASET_REVISION: hashed from the local cache 2026-12-11 and equal to HF's X-Linked-ETag (LFS
+# oid) for that URL; size 24874679 bytes. A cached or downloaded file that differs is refused.
+PARQUET_SHA256 = "9aae5ddf035760257458cff08d2575d78a15f84eff867af7a87eff0681b01bfc"
 DEFAULT_CACHE = Path("C:/Strata-exp/paper-data/pg19")
 
 
@@ -49,6 +52,9 @@ def parquet_url(revision=DATASET_REVISION):
 
 
 def download(cache=DEFAULT_CACHE, revision=DATASET_REVISION, expect_sha256=None):
+    """The parquet at ``revision``; at the pinned revision its sha256 must be PARQUET_SHA256."""
+    if expect_sha256 is None and revision == DATASET_REVISION:
+        expect_sha256 = PARQUET_SHA256
     dest = Path(cache) / revision / Path(PARQUET).name
     sha = common.fetch(parquet_url(revision), dest, expect_sha256)
     return dest, sha

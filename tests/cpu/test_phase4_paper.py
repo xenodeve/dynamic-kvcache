@@ -995,3 +995,17 @@ def test_analysis_ruler_per_arm_scores_use_the_paired_intersection():
     rows = [x for x in rows if x["arm"] != "q8_0"]   # a configured arm with no row at all is named, not ignored
     t = analyze.analyze(rows, CFG)["models"]["m"]["ruler"]["8192"]["tasks"]["vt"]
     assert t["missing_arms"] == ["q8_0"] and t["arms"] == {}
+
+
+# Finding 8: the PG19 parquet is pinned by sha256 at the pinned dataset revision; a cached file that differs is refused.
+def test_pg19_parquet_is_pinned_by_sha256(tmp_path, monkeypatch):
+    assert corpus.PARQUET_SHA256 == "9aae5ddf035760257458cff08d2575d78a15f84eff867af7a87eff0681b01bfc"
+    bad = tmp_path / corpus.DATASET_REVISION / Path(corpus.PARQUET).name
+    bad.parent.mkdir(parents=True)
+    bad.write_bytes(b"not the PG19 parquet")
+    with pytest.raises(RuntimeError, match="expected"):
+        corpus.download(tmp_path)
+    seen = []
+    monkeypatch.setattr(common, "fetch", lambda url, dest, expect=None: seen.append(expect) or "x")
+    corpus.download(tmp_path, revision="other-revision")   # another revision has no pin of ours
+    assert seen == [None]
