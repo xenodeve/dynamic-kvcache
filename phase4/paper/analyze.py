@@ -13,6 +13,7 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
       floor); with no margin in the config there is no "comparable" verdict.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
+      Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm).
   A/A the dense-vs-dense arm's KL (the floor) and the SFA16 repeat (determinism). Final rows without an A/A arm
       take the floor from the pre-registered ``aa_floor_nats`` (the pilot's A/A); with neither, Q2 and the
       truncation control are "refused_no_aa_floor" (never a floor of 0).
@@ -256,11 +257,17 @@ def analyze_ruler(rows, cfg):
                     ok[r["arm"]][r["index"]] = float(r["score"])
                 else:
                     skipped[r["arm"]] += 1   # missing, not wrong
-            t = {"arms": {}, "paired": {}, "skipped": dict(skipped)}
-            for a in sorted(ok):
-                xs = [ok[a][i] for i in sorted(ok[a])]
-                t["arms"][a] = summary(xs, cfg, "r|%s|%s|%s" % (L, task, a))
-                per_arm_task[a][task] = xs
+            # per-arm scores on the paired intersection: the samples OK in every configured arm, so arms compare
+            # the same samples; a configured arm with no OK sample leaves the task without per-arm scores (named).
+            missing = [a for a in arms if a not in ok]
+            both = set.intersection(*(set(ok[a]) for a in arms)) if arms and not missing else set()
+            t = {"arms": {}, "paired": {}, "skipped": dict(skipped), "missing_arms": missing,
+                 "dropped": {a: len(ok[a]) - len(both) for a in arms if a in ok}}
+            if both:
+                for a in arms:
+                    xs = [ok[a][i] for i in sorted(both)]
+                    t["arms"][a] = summary(xs, cfg, "r|%s|%s|%s" % (L, task, a))
+                    per_arm_task[a][task] = xs
             for a, b in comparisons:
                 if a not in ok or b not in ok:
                     continue
@@ -344,11 +351,14 @@ def markdown(res):
                 out.append("\nTruncation control (window - SFA16): %s -> **%s**" % (
                     _ci(k["truncation"]), k["truncation"]["verdict"]))
         for L, r in m["ruler"].items():
-            out += ["", "### RULER, L = %s" % L, "", "| task | arm | score [95% CI] | n | skipped |", "|---|---|---|---|---|"]
+            out += ["", "### RULER, L = %s" % L, "", "| task | arm | score [95% CI] | n | skipped | dropped (unpaired) |",
+                    "|---|---|---|---|---|---|"]
             for task, t in r["tasks"].items():
                 for arm, s in t["arms"].items():
-                    out.append("| %s | %s | %s | %d | %d |" % (task, arm, _ci(s, "%.3f"), s["n"],
-                                                               t["skipped"].get(arm, 0)))
+                    out.append("| %s | %s | %s | %d | %d | %d |" % (task, arm, _ci(s, "%.3f"), s["n"],
+                                                                    t["skipped"].get(arm, 0), t["dropped"].get(arm, 0)))
+                if t["missing_arms"]:
+                    out.append("| %s | no OK sample: %s | - | 0 | - | - |" % (task, ",".join(t["missing_arms"])))
             out += ["", "| task | paired | mean [95% CI] | McNemar b/c | p |", "|---|---|---|---|---|"]
             for task, t in r["tasks"].items():
                 for label, s in t["paired"].items():

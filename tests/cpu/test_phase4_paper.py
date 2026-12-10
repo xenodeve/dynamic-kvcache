@@ -977,3 +977,21 @@ def test_analysis_refuses_rows_not_run_under_this_prereg_config(tmp_path, capsys
     argv, _ = _analyze_files(tmp_path, rows)
     assert analyze.main(argv) == analyze.EXIT_PREREG
     assert "prereg" in capsys.readouterr().err and not (tmp_path / "rep.json").exists()
+
+
+# Finding 7: RULER per-arm scores and means are on the paired intersection (samples OK in every configured arm).
+def test_analysis_ruler_per_arm_scores_use_the_paired_intersection():
+    rows = []
+    for i in range(20):
+        rows += [ruler_row("dense", "vt", 8192, i, 1.0), ruler_row("q8_0", "vt", 8192, i, 1.0),
+                 ruler_row("sfa16", "vt", 8192, i, 0.0 if i < 5 else 1.0),
+                 ruler_row("q4_0", "vt", 8192, i, None if i < 5 else 1.0, status="ERROR" if i < 5 else "OK")]
+    rows += [ruler_row("window", "vt", 8192, i, 1.0) for i in range(2)]   # not a RULER arm: must not shrink n
+    r = analyze.analyze(rows, CFG)["models"]["m"]["ruler"]["8192"]
+    t = r["tasks"]["vt"]
+    assert t["arms"]["sfa16"]["mean"] == 1.0 and t["arms"]["sfa16"]["n"] == 15   # not 0.75 over unpaired samples
+    assert t["dropped"] == {"dense": 5, "q8_0": 5, "q4_0": 0, "sfa16": 5}
+    assert r["mean_over_tasks"]["sfa16"]["mean"] == 1.0
+    rows = [x for x in rows if x["arm"] != "q8_0"]   # a configured arm with no row at all is named, not ignored
+    t = analyze.analyze(rows, CFG)["models"]["m"]["ruler"]["8192"]["tasks"]["vt"]
+    assert t["missing_arms"] == ["q8_0"] and t["arms"] == {}
