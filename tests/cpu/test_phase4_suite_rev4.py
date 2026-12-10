@@ -180,7 +180,7 @@ def test_bundle_pack_copies_the_repo_suite_and_records_hashes(tmp_path):
     tgz = tmp_path / "src.tar.gz"
     tgz.write_bytes(b"engine source")
     out = tmp_path / "bundle"
-    B.pack(out, tgz)
+    B.pack(out, engine_tarball=tgz)
     for name in ("run_vm_suite.py", "setup_and_build.sh"):
         assert (out / name).read_bytes() == (PHASE4 / name).read_bytes(), name
     assert (out / "llamacpp-dkv-src.tar.gz").read_bytes() == b"engine source"
@@ -189,6 +189,50 @@ def test_bundle_pack_copies_the_repo_suite_and_records_hashes(tmp_path):
     manifest = json.loads((out / "MANIFEST.json").read_text(encoding="utf-8"))
     assert manifest["suite_rev"] == M.SUITE_REV
     assert manifest["files"]["llamacpp-dkv-src.tar.gz"] == digest
+    # Reviewer gap: a tarball handed in by path is not the pin, and the manifest must say so.
+    assert manifest["pinned"] is False and manifest["fork_commit"] is None, manifest
+
+
+def _git(cwd, *args):
+    import subprocess
+    return subprocess.run(["git", "-c", "core.autocrlf=false", *args], cwd=cwd, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _tiny_fork(tmp_path):
+    repo = tmp_path / "fork"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "dkv.cpp").write_bytes(b"int dkv = 1;\n")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "pin")
+    commit = _git(repo, "rev-parse", "HEAD")
+    (repo / "dkv.cpp").write_bytes(b"int dkv = 2;\n")  # a later, unpinned edit
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "later")
+    pin = tmp_path / "pin.json"
+    pin.write_text(json.dumps({"fork_commit": commit}), encoding="utf-8")
+    return repo, commit, pin
+
+
+def test_bundle_pack_builds_the_engine_tarball_from_the_pin(tmp_path):
+    import tarfile
+    B = _load("phase4_bundle", PHASE4 / "bundle.py")
+    repo, commit, pin = _tiny_fork(tmp_path)
+    out = tmp_path / "bundle"
+    manifest = B.pack(out, fork=repo, pin_path=pin)
+    assert manifest["pinned"] is True and manifest["fork_commit"] == commit, manifest
+    with tarfile.open(out / "llamacpp-dkv-src.tar.gz") as tf:
+        names = tf.getnames()
+        member = [n for n in names if n.endswith("dkv.cpp")][0]
+        assert tf.extractfile(member).read() == b"int dkv = 1;\n"  # the pinned commit, not HEAD
+
+
+def test_bundle_pack_refuses_a_fork_without_the_pinned_commit(tmp_path):
+    B = _load("phase4_bundle", PHASE4 / "bundle.py")
+    repo, _commit, pin = _tiny_fork(tmp_path)
+    pin.write_text(json.dumps({"fork_commit": "0" * 40}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="pinned commit"):
+        B.pack(tmp_path / "bundle", fork=repo, pin_path=pin)
 
 
 def test_every_plan_uploads_only_files_the_bundle_packs():

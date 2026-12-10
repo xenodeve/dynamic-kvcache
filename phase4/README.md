@@ -22,21 +22,20 @@ itself is not committed (38 MB).
 
 ## Re-run
 
-1. Build the source tarball from the pin. In a clone of the fork, run
-   `git archive --format=tar.gz -o llamacpp-dkv-src.tar.gz phase4-rev3-source`, then
-   `sha256sum llamacpp-dkv-src.tar.gz > llamacpp-dkv-src.sha256`. `git archive` packs tracked files only, as the
-   original did, and leaves out `.git`. `setup_and_build.sh` checks the tarball against the `.sha256` and handles a
-   tarball with or without one top-level directory.
-2. Pack the upload folder from this repo:
-   `python phase4/bundle.py pack --engine-tarball llamacpp-dkv-src.tar.gz`. Every plan uploads from
-   `C:/Strata-exp/phase4-bundle/`, and packing it from the repo is what stops a re-run from shipping an older suite.
-   `MANIFEST.json` records the sha256 of each packed file and the suite revision.
+1. Have a clone of the fork that holds the pinned commit (`third_party/llama.cpp-dkv/pin.json` `fork_commit`).
+2. Pack the upload folder from this repo: `python phase4/bundle.py pack --fork <fork clone>`. It builds
+   `llamacpp-dkv-src.tar.gz` itself by `git archive` of the pinned commit (with `core.autocrlf=false`), writes its
+   `.sha256`, and copies the suite. Every plan uploads from `C:/Strata-exp/phase4-bundle/`, and packing it from the
+   repo is what stops a re-run from shipping an older suite or engine. `MANIFEST.json` records the sha256 of each
+   packed file, the suite revision and `fork_commit`. `--engine-tarball <file>` still takes a ready tarball, and
+   the manifest then records `"pinned": false`.
 3. Run the plan with mip-research's driver, with `USERPROFILE` set to a Colab account folder, as
    [`colab/`](../colab/README.md) does: `python D:/Github/mip-research/scripts/colab/session_driver.py
    phase4/plans/plan-w1-b2-llama31-8b.json`. It runs the `setup` stage, then the `suite` stage, and pulls
    `suite_out`. Stop the VM by hand afterwards and confirm `Active assignments = 0`, because the driver has failed
    to stop VMs in the past.
-4. Merge the pulled run directories: `python phase4/aggregate_phase4.py`. Rev 3 reads `C:/Strata-exp/phase4-runs`
-   and writes `phase4-aggregate.{json,md}` there.
+4. Merge the pulled run directories: `python phase4/aggregate_phase4.py`. By default it reads
+   `C:/Strata-exp/phase4-runs` and `C:/Strata-exp/phase4-backups` and writes `phase4-aggregate.{json,md}` into the
+   runs folder; `--runs`, `--backups`, `--out-json` and `--out-md` override each.
 
 Rev 3 is kept as it ran. Its known defects are tracked in the open-work ledger and fixed in rev 4.
