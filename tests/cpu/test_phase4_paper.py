@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -164,6 +165,21 @@ def write_ruler_manifest(d, pilot=False, gguf_bytes=FAKE_GGUF):
                                                          "files": files})
 
 
+LOCK_STUB = """
+import json, os, sys
+with open(os.environ["FAKE_LOCK_LOG"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+"""
+
+
+def make_lock(tmp_path):
+    """A stand-in for research.md §6's engine_lock.py: logs every acquire/release, always grants."""
+    stub = tmp_path / "lock_stub.py"
+    stub.write_text(LOCK_STUB, encoding="utf-8")
+    os.environ["FAKE_LOCK_LOG"] = str(tmp_path / "lock.log")
+    return {"python": sys.executable, "script": str(stub), "gpu": 1, "owner": "dkv-paper-test"}
+
+
 def run_main(argv):
     """``run.main`` with the plan's pre-registration config on every final run (required there, finding 6)."""
     plan = argv[argv.index("--plan") + 1]
@@ -181,7 +197,7 @@ def make_plan(tmp_path, engine, arms=ARMS, lengths=(20, 30), ruler_dir=None):
     plan = {"model": "m", "gguf": str(gguf), "engine": engine, "out_dir": str(tmp_path / "out"),
             "cuda_visible_devices": "1",
             "kl": {"docs": str(bin_), "index": str(idx), "lengths": list(lengths), "score": 4},
-            "arms": arms}
+            "arms": arms, "engine_lock": make_lock(tmp_path)}
     if ruler_dir:
         write_ruler_manifest(ruler_dir)
         plan["ruler"] = {"prompts_dir": str(ruler_dir), "pilot_prompts_dir": str(ruler_dir),
@@ -786,8 +802,14 @@ def test_runner_retries_a_launch_that_never_started_and_records_it(tmp_path, mon
 
 def test_runner_gives_up_after_bounded_launch_retries(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    monkeypatch.setattr(run.subprocess, "run",
-                        lambda argv, **kw: run.subprocess.CompletedProcess(argv, 0xC0000142, b"", b""))
+    real = run.subprocess.run   # only the engine never starts; the lock script still runs
+
+    def never(argv, **kw):
+        if argv[:len(engine)] == engine:
+            return run.subprocess.CompletedProcess(argv, 0xC0000142, b"", b"")
+        return real(argv, **kw)
+
+    monkeypatch.setattr(run.subprocess, "run", never)
     monkeypatch.setattr(run, "LAUNCH_BACKOFF_S", 0.0)
     assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     r = rows_of(tmp_path)[0]
@@ -1009,3 +1031,26 @@ def test_pg19_parquet_is_pinned_by_sha256(tmp_path, monkeypatch):
     monkeypatch.setattr(common, "fetch", lambda url, dest, expect=None: seen.append(expect) or "x")
     corpus.download(tmp_path, revision="other-revision")   # another revision has no pin of ours
     assert seen == [None]
+
+
+# Finding 11: the GPU lock is not optional: a plan without engine_lock {script, gpu} is refused at load.
+@pytest.mark.parametrize("lock", [None, {"gpu": 1}, {"script": "x.py"}])
+def test_runner_refuses_a_plan_without_the_engine_lock(tmp_path, monkeypatch, lock):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine)
+    p = json.loads(plan.read_text())
+    p.pop("engine_lock")
+    if lock is not None:
+        p["engine_lock"] = lock
+    plan.write_text(json.dumps(p))
+    with pytest.raises(ValueError, match="engine_lock"):
+        run_main(["--plan", str(plan)])
+    assert not calls_of(calls)
+
+
+def test_runner_holds_the_engine_lock_around_the_run(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    log = [json.loads(x) for x in (tmp_path / "lock.log").read_text().splitlines()]
+    assert [x[0] for x in log] == ["acquire", "release"]
+    assert log[0][log[0].index("--gpu") + 1] == "1"

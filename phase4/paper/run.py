@@ -34,8 +34,8 @@ reference row.
 Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
 common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
 env}] (a KV-type name, f16/q8_0/q4_0 or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
-ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (optional:
-research.md §6's engine_lock.py, acquired with --gpu for the run).
+ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (required:
+research.md §6's engine_lock.py, acquired with --gpu for the run; there is no dry-run mode, so every run holds it).
 """
 
 from __future__ import annotations
@@ -238,6 +238,9 @@ class Runner:
         self.rows_path = self.out / "rows.jsonl"
         for a in self.plan["arms"]:
             check_arm(a)
+        lk = self.plan.get("engine_lock")
+        if not isinstance(lk, dict) or not lk.get("script") or lk.get("gpu") is None:
+            raise ValueError("the plan needs engine_lock {script, gpu} (research.md §6): every run holds the GPU lock")
         if not pilot and not prereg_config:
             raise ValueError("a final run needs --prereg-config: the analysis config whose margin it is run under")
         self.arms = {a["name"]: a for a in self.plan["arms"]}
@@ -516,9 +519,7 @@ class Runner:
 
     # -- lock -------------------------------------------------------------
     def lock(self, action):
-        lk = self.plan.get("engine_lock")
-        if not lk:
-            return
+        lk = self.plan["engine_lock"]
         argv = [lk.get("python", sys.executable), lk["script"], action, "--owner", lk.get("owner", "dkv-paper"),
                 "--gpu", str(lk["gpu"])]
         if action == "acquire":
