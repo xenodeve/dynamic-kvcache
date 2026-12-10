@@ -712,7 +712,18 @@ def sfa16_confirmed(text, eval_tool=False):
     return False, "no_dkv_status"
 
 
-def sfa16_check(status, text, eval_tool=False):
+def build_check(lines, want_commit=None):
+    """None when every DKV_STATUS line comes from one consistent build of the
+    expected commit; else "stamp_mismatch" (binaries from different builds) or
+    "commit_mismatch" (not ``want_commit``, when one is given)."""
+    if any(d.get("stamp_mismatch") == 1 for d in lines):
+        return "stamp_mismatch"
+    if want_commit and not all(commit_matches(d.get("commit"), want_commit) for d in lines):
+        return "commit_mismatch"
+    return None
+
+
+def sfa16_check(status, text, eval_tool=False, want_commit=None):
     """Apply the SFA16 proof to a requested-SFA16 run: (status, record fields).
 
     An unconfirmed run is never an SFA16 OK: it becomes REFUSED.  A crash with
@@ -726,6 +737,9 @@ def sfa16_check(status, text, eval_tool=False):
     fields = engine_fields(text)
     fields.update(sfa16_confirmed=ok, sfa16_reason=why,
                   fallback=None if ok or status != "REFUSED" else why)
+    bad = build_check(parse_dkv_status(text), want_commit)
+    if bad:
+        status, fields["dkv_check"] = "ERROR", bad
     return status, fields
 
 
@@ -744,7 +758,20 @@ def engine_fields(text):
             "provisional_reason": "dirty_engine_build" if dirty else None}
 
 
-def dkv_arm_check(status, text, want_active, rows=()):
+def commit_matches(stamp, want):
+    """True when an engine stamp names the expected commit ``want`` (full or short hex).
+
+    A plain short id, or ``<id>-archive`` (a build from ``git archive``, no .git),
+    matches when ``want`` starts with it; a dirty or git-less stamp never does.
+    """
+    stamp = str(stamp or "")
+    if stamp.endswith("-archive"):
+        stamp = stamp[:-len("-archive")]
+    return (re.fullmatch(r"[0-9a-f]{7,40}", stamp) is not None
+            and str(want or "").lower().startswith(stamp))
+
+
+def dkv_arm_check(status, text, want_active, rows=(), want_commit=None):
     """Fail closed unless the output proves the arm ran as labelled: (status, fields).
 
     ``want_active`` is 1 for an SFA16 arm, 0 for a dense one.  ``dkv_check`` is
@@ -771,7 +798,7 @@ def dkv_arm_check(status, text, want_active, rows=()):
     elif any(d.get("active") != want_active for d in lines):
         check = "mismatch"
     else:
-        check = "ok"
+        check = build_check(lines, want_commit) or "ok"
     kept = check == "no_status" and status != "OK"
     if kept:
         check = "not_reached"
@@ -1261,6 +1288,11 @@ class Suite(object):
     # ------------------------------------------------------------------
     # Logging and time
     # ------------------------------------------------------------------
+
+    def want_commit(self):
+        """The engine commit rows must name (--engine-commit), or None."""
+        return getattr(self.args, "engine_commit", None) or None
+
     def log(self, message, level="INFO"):
         line = "[%s] [%s] %s" % (iso_now(), level, message)
         with self._log_lock:
@@ -2095,10 +2127,13 @@ class Suite(object):
                                                   if sha_stdout else None)
             swa = pick_int(metrics, *SWA_ALIASES)
             status = classify_status(res, bool(sha), text)
-            proof = engine_fields(text)
             if case["sfa16"]:
                 status, proof = sfa16_check(status, text,
-                                            eval_tool=self.smoke_method == "eval")
+                                            eval_tool=self.smoke_method == "eval",
+                                            want_commit=self.want_commit())
+            else:
+                status, proof = dkv_arm_check(status, text, 0,
+                                              want_commit=self.want_commit())
             rec = {
                 "step": "smoke",
                 "label": case["label"],
@@ -2292,7 +2327,8 @@ class Suite(object):
                 status = classify_status(
                     res, not (pp512 is None and tg64 is None), text)
                 status, proof = dkv_arm_check(status, text,
-                                              1 if spec["sfa16"] else 0)
+                                              1 if spec["sfa16"] else 0,
+                                              want_commit=self.want_commit())
                 ftcc = (res.rc != 0 and pp512 is None and tg64 is None and
                         bool(FAILED_CONTEXT_RE.search(clean_text(text))))
                 rec = {
@@ -2396,7 +2432,8 @@ class Suite(object):
             status = classify_status(res, False,
                                      unparsed="PARTIAL" if rows else "NO_DATA")
         status, proof = dkv_arm_check(status, res.combined(),
-                                      1 if mode == "sfa16" else 0, rows)
+                                      1 if mode == "sfa16" else 0, rows,
+                                      want_commit=self.want_commit())
         commit = proof.get("engine_commit")
         rows = [dict(r, engine_commit=(
             (parse_dkv_status(r["dkv_status"]) or [{}])[0].get("commit")
@@ -2652,9 +2689,12 @@ class Suite(object):
                         res, row is not None, text, unparsed="REFUSED",
                         nonzero=lambda t: "REFUSED" if MULTISLOT_REFUSED_RE.search(
                             t) else None)
-                    proof = engine_fields(text)
                     if kv == "sfa16":
-                        status, proof = sfa16_check(status, text)
+                        status, proof = sfa16_check(status, text,
+                                                    want_commit=self.want_commit())
+                    else:
+                        status, proof = dkv_arm_check(status, text, 0,
+                                                      want_commit=self.want_commit())
                     fell_back = bool(proof.get("fallback"))
                     rec = {
                         "step": "multislot",
@@ -4259,6 +4299,10 @@ def parse_args(argv=None):
     parser.add_argument("--completion-bin",
                         default=env_default("COMPLETION_BIN"))
     parser.add_argument("--batched-bin", default=env_default("BATCHED_BIN"))
+    parser.add_argument("--engine-commit", default=env_default("ENGINE_COMMIT"),
+                        help="the engine commit every DKV_STATUS line must name "
+                             "(the pin's fork_commit); a row from any other "
+                             "build is ERROR (dkv_check=commit_mismatch)")
     parser.add_argument("--allow-unverified-g8", action="store_true",
                         help="continue past G8 when it is unmeasurable (the "
                              "eval tool prints no stale-ID count); G8 stays "

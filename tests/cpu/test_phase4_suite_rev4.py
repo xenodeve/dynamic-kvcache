@@ -605,7 +605,9 @@ def test_s5_smoke_run_without_dkv_evidence_is_refused(tmp_path):
     with pytest.raises(M.GateFailure):
         s.step_smoke()
     assert s.state["results"]["smoke:sfa16_graph_on"]["status"] == "REFUSED"
-    assert s.state["results"]["smoke:dense_f32"]["status"] == "OK"
+    # rev4 review #14: a dense smoke row with no DKV_STATUS line proves nothing either
+    assert s.state["results"]["smoke:dense_f32"]["status"] == "ERROR"
+    assert s.state["results"]["smoke:dense_f32"]["dkv_check"] == "no_status"
 
 
 # S-4: the fail-closed gates must certify SFA16 at the KV type the measured SFA16 rows use (f16).
@@ -1216,3 +1218,77 @@ def test_bench_crash_before_any_context_keeps_its_oom_reading(tmp_path, mode):
     if mode == "sfa16":
         g4 = s.evaluate_gates()["G4"]
         assert g4["status"] == "fail", g4
+
+
+# llama-bench and llama-completion only print stamp_mismatch=1 (binaries from different builds) and exit 0; the
+# suite must refuse such a row itself (llama.cpp-dkv#1 round 3, M2).
+@pytest.mark.parametrize("want", [0, 1])
+def test_arm_check_refuses_a_stamp_mismatch(want):
+    line = (ST1 if want else ST0).strip() + " stamp_mismatch=1 ggml=341adb009 llama=0ld000000\n"
+    status, f = M.dkv_arm_check("OK", line, want)
+    assert status == "ERROR" and f["dkv_check"] == "stamp_mismatch", f
+
+
+# With the expected engine commit given (--engine-commit, the pin's fork_commit), a row from any other build is
+# ERROR; an "-archive" stamp (a git-archive build, no .git) matches its commit, a dirty or git-less stamp never does.
+@pytest.mark.parametrize("stamp,ok", [
+    ("341adb009", True), ("341adb009abc-archive", True), ("341adb009-dirty.1234abcd", False),
+    ("unknown-nogit", False), ("0ld000000", False), ("341a", False)])
+def test_arm_check_refuses_a_row_from_another_engine_commit(stamp, ok):
+    want = "341adb009abc" + "0" * 28
+    status, f = M.dkv_arm_check("OK", ST1.replace("341adb009", stamp), 1, want_commit=want)
+    assert (status, f["dkv_check"]) == (("OK", "ok") if ok else ("ERROR", "commit_mismatch")), f
+
+
+def test_arm_check_without_an_expected_commit_does_not_check_it():
+    status, f = M.dkv_arm_check("OK", ST1.replace("341adb009", "0ld000000"), 1)
+    assert status == "OK" and f["dkv_check"] == "ok", f
+
+
+def test_bench_passes_the_expected_commit(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.args.engine_commit = "0" * 40
+    s.bins["bench"] = "bench"
+    s.cfg = dict(s.cfg, bench_depths=[0])
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(stdout=BENCH_OUT, stderr=ST1 if "sfa16" in key else ST0)
+    s.step_bench()
+    assert s.state["results"]["bench:f16:d0"]["dkv_check"] == "commit_mismatch"
+
+
+def test_ladder_passes_the_expected_commit(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.args.engine_commit = "0" * 40
+    s.bins["eval"] = "eval"
+    s.ladder_ppl_tokens = 4096
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(stdout=ladder_text(16384, FIVE), stderr=ST1)
+    s.run_ladder_group("sfa16", [16384], 4)
+    assert s.state["results"][s.ladder_key("sfa16", 16384, 4)]["dkv_check"] == "commit_mismatch"
+
+
+# Review of rev4 (#14): multislot's dense arm took only engine_fields, so a q4_0 row from a DKV-active context, or
+# from a build with a stamp mismatch, stayed OK; and neither arm checked --engine-commit.
+@pytest.mark.parametrize("err,check", [
+    (ST1, "mismatch"), ("", "no_status"),
+    (ST0.strip() + " stamp_mismatch=1 ggml=341adb009 llama=0ld000000\n", "stamp_mismatch")])
+def test_multislot_dense_arm_must_prove_it_ran_dense(tmp_path, err, check):
+    s, _ = _multislot(tmp_path, err)
+    rec = s.state["results"]["multislot:q4_0:np4:d32768"]
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == check, rec
+
+
+def test_multislot_rows_from_another_engine_commit_are_error(tmp_path):
+    s = make_suite("B1", make_state(), tmp_path)
+    s.args.engine_commit = "0" * 40
+    s.bins["batched"] = "batched"
+    s.cfg = dict(s.cfg, multislot=[32768])
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        stdout=BATCHED_ROW, stderr=ST1 if "sfa16" in key else ST0)
+    s.step_multislot()
+    for kv in ("q4_0", "sfa16"):
+        rec = s.state["results"]["multislot:%s:np4:d32768" % kv]
+        assert rec["status"] == "ERROR" and rec["dkv_check"] == "commit_mismatch", rec
+
+
+def test_sfa16_check_refuses_a_stamp_mismatch():
+    status, f = M.sfa16_check("OK", ST1.strip() + " stamp_mismatch=1 ggml=a llama=b\n")
+    assert status == "ERROR" and f["dkv_check"] == "stamp_mismatch", f
