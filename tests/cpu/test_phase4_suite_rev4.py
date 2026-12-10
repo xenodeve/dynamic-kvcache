@@ -902,3 +902,21 @@ def test_aggregator_paths_come_from_the_command_line(tmp_path, monkeypatch):
     assert A.main(["--runs", str(runs), "--backups", str(backups), "--out-json", str(oj), "--out-md", str(om)]) == 0
     assert json.loads(oj.read_text(encoding="utf-8"))["sessions"][0]["status"] == "final"
     assert "G8" in om.read_text(encoding="utf-8")  # a non-pass fail-closed gate is shown
+
+
+# Q2: one metric-key list and one row builder for the ladder and curve rows (they had drifted: MISSING curve
+# rows had no peak_vram_mib/swa_intercepts key, empty ladder rows dropped the station's peak).
+def test_q2_ladder_and_curve_rows_share_one_shape(tmp_path):
+    state = make_state()
+    _station(state, 16384, FIVE)
+    state["results"]["ladder:sfa16:L65536:nd4"] = {
+        "step": "ladder", "mode": "sfa16", "length": 65536, "needles": 4, "status": "OOM", "rows": [],
+        "key": "ladder:sfa16:L65536:nd4", "ppl_tokens": 4096, "peak_vram_mib": 20000}
+    s = make_suite("D3", state, tmp_path)
+    curve, _ = s.curve_rows_and_info()
+    ladder = s.ladder_output_rows()
+    for row in curve + ladder:
+        assert set(M.METRIC_KEYS) <= set(row), row
+    oom_l = [r for r in ladder if r["length"] == 65536][0]
+    oom_c = [r for r in curve if r["length"] == 65536][0]
+    assert oom_l["peak_vram_mib"] == oom_c["peak_vram_mib"] == 20000

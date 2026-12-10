@@ -138,7 +138,7 @@ BENCH_MODES = [
 # configuration the measurements use; f32 stays for the dense reference only.
 SFA16_KV_TYPE = "f16"
 EVAL_DEFAULT_KV = "f16 (eval tool default; -ctk unavailable)"
-MODE_ORDER = {"sfa16": 0, "f16": 1, "q4_0": 2, "q8_0": 3}
+MODE_ORDER = {m["mode"]: i for i, m in enumerate(BENCH_MODES)}
 
 SMOKE_KEYS = [
     "smoke:dense_f32",
@@ -778,6 +778,32 @@ def _is_sfa16_kv(kv):
     return kv is None or kv == SFA16_KV_TYPE or kv == EVAL_DEFAULT_KV
 
 
+# Q2: the one list of per-arm metric columns (ladder.csv, curves-1m.csv).
+METRIC_KEYS = ("ppl", "needle_recall", "needle_recall_single",
+               "needle_recall_multi", "wsh", "trigger_rate_pct", "extra_io_pct",
+               "tok_s", "decode_tok_s", "peak_vram_mib", "swa_intercepts")
+
+
+def _station_rows(rec):
+    """One output row per arm of a ladder station; one empty row when it has none.
+
+    An empty station keeps its process peak VRAM (both outputs, Q2).
+    """
+    rows = rec.get("rows") or []
+    if not rows:
+        empty = dict.fromkeys(METRIC_KEYS)
+        empty.update(arm="base" if rec.get("mode") == "sfa16" else rec.get("mode"),
+                     peak_vram_mib=rec.get("peak_vram_mib"))
+        return [empty]
+    out = []
+    for r in rows:
+        row = {k: r.get(k) for k in METRIC_KEYS}
+        row["decode_tok_s"] = r.get("tok_s")
+        row["arm"] = r.get("arm")
+        out.append(row)
+    return out
+
+
 def _finite(x):
     """True for a real, finite number (not None, NaN, inf, bool or a string)."""
     if isinstance(x, bool) or not isinstance(x, (int, float)):
@@ -1088,7 +1114,7 @@ class Suite(object):
         self._shutdown_reason = None
         self._log_lock = threading.Lock()
         self.bins = {"eval": None, "bench": None, "completion": None,
-                     "batched": None, "server": None}
+                     "batched": None}
         self.help = {}
         self.state = None
         self.smoke_method = None
@@ -1533,7 +1559,6 @@ class Suite(object):
             "batched": (self.args.batched_bin, ("llama-batched-bench",
                                                 "batched-bench",
                                                 "llama_batched_bench")),
-            "server": (None, ("llama-server", "server")),
         }
         if self.args.dry_run and not self.build_dir.exists():
             return
@@ -2241,10 +2266,6 @@ class Suite(object):
             raise CutInterrupt("less than 6 minutes left before ladder %s" % mode)
 
         ppl_tokens = int(self.ladder_ppl_tokens or self.cfg["ppl_tokens"])
-        if ppl_tokens <= 0:
-            ppl_tokens = int(self.cfg["ppl_tokens"])
-            if self.remaining_s() < 40 * 60:
-                ppl_tokens = min(ppl_tokens, 1024)
 
         invocation = "ladder_run:%s:%d-%d:nd%d:ppl%d" % (
             mode, min(lengths), max(lengths), needles, ppl_tokens)
@@ -3499,34 +3520,8 @@ class Suite(object):
                 "status": rec.get("status"),
                 "source_key": rec.get("key"),
             }
-            rec_rows = rec.get("rows") or []
-            if not rec_rows:
-                row = dict(base)
-                row.update({"arm": "base", "ppl": None,
-                            "needle_recall": None, "needle_recall_single": None,
-                            "needle_recall_multi": None, "wsh": None,
-                            "trigger_rate_pct": None, "extra_io_pct": None,
-                            "tok_s": None, "decode_tok_s": None,
-                            "peak_vram_mib": None, "swa_intercepts": None})
-                rows.append(row)
-                continue
-            for r in rec_rows:
-                row = dict(base)
-                row.update({
-                    "arm": r.get("arm"),
-                    "ppl": r.get("ppl"),
-                    "needle_recall": r.get("needle_recall"),
-                    "needle_recall_single": r.get("needle_recall_single"),
-                    "needle_recall_multi": r.get("needle_recall_multi"),
-                    "wsh": r.get("wsh"),
-                    "trigger_rate_pct": r.get("trigger_rate_pct"),
-                    "extra_io_pct": r.get("extra_io_pct"),
-                    "tok_s": r.get("tok_s"),
-                    "decode_tok_s": r.get("tok_s"),
-                    "peak_vram_mib": r.get("peak_vram_mib"),
-                    "swa_intercepts": r.get("swa_intercepts"),
-                })
-                rows.append(row)
+            for r in _station_rows(rec):
+                rows.append(dict(base, **r))
         rows.sort(key=lambda r: (int(r.get("length") or 0),
                                  str(r.get("mode") or ""),
                                  str(r.get("arm") or "")))
@@ -3572,52 +3567,20 @@ class Suite(object):
             mode = rec.get("mode")
             if mode not in ("sfa16", "f16", "q8_0", "q4_0"):
                 continue
-            rec_rows = rec.get("rows") or []
-            if not rec_rows:
-                arm = "base" if mode == "sfa16" else mode
-                rows.append({
-                    "model_id": self.model_id, "length": rec.get("length"),
-                    "mode": mode, "arm": arm, "status": rec.get("status"),
-                    "ppl": None, "needle_recall": None,
-                    "needle_recall_single": None, "needle_recall_multi": None,
-                    "wsh": None, "trigger_rate_pct": None, "extra_io_pct": None,
-                    "tok_s": None, "decode_tok_s": None,
-                    "peak_vram_mib": rec.get("peak_vram_mib"),
-                    "swa_intercepts": None,
-                    "source_key": rec.get("key"),
-                })
-                continue
-            for r in rec_rows:
-                rows.append({
-                    "model_id": self.model_id, "length": rec.get("length"),
-                    "mode": mode, "arm": r.get("arm"),
-                    "status": rec.get("status"),
-                    "ppl": r.get("ppl"),
-                    "needle_recall": r.get("needle_recall"),
-                    "needle_recall_single": r.get("needle_recall_single"),
-                    "needle_recall_multi": r.get("needle_recall_multi"),
-                    "wsh": r.get("wsh"),
-                    "trigger_rate_pct": r.get("trigger_rate_pct"),
-                    "extra_io_pct": r.get("extra_io_pct"),
-                    "tok_s": r.get("tok_s"),
-                    "decode_tok_s": r.get("tok_s"),
-                    "peak_vram_mib": r.get("peak_vram_mib"),
-                    "swa_intercepts": r.get("swa_intercepts"),
-                    "source_key": rec.get("key"),
-                })
+            for r in _station_rows(rec):
+                rows.append(dict({"model_id": self.model_id,
+                                  "length": rec.get("length"), "mode": mode,
+                                  "status": rec.get("status"),
+                                  "source_key": rec.get("key")}, **r))
         # Make a hole visible rather than silently missing.
         have_base = {int(r.get("length")) for r in rows
                      if r.get("mode") == "sfa16" and r.get("arm") == "base"}
         for L in target:
             if L not in have_base:
-                rows.append({
-                    "model_id": self.model_id, "length": L, "mode": "sfa16",
-                    "arm": "base", "status": "MISSING", "ppl": None,
-                    "needle_recall": None, "needle_recall_single": None,
-                    "needle_recall_multi": None, "wsh": None,
-                    "trigger_rate_pct": None, "extra_io_pct": None,
-                    "tok_s": None, "decode_tok_s": None, "source_key": None,
-                })
+                rows.append(dict({"model_id": self.model_id, "length": L,
+                                  "mode": "sfa16", "arm": "base",
+                                  "status": "MISSING", "source_key": None},
+                                 **dict.fromkeys(METRIC_KEYS)))
         rows.sort(key=lambda r: (int(r.get("length") or 0), str(r.get("mode")),
                                  str(r.get("arm"))))
         # Rev 4 (M1): a station is complete only when it measured something.
@@ -3687,9 +3650,7 @@ class Suite(object):
         })
         write_csv(self.out / "ladder.csv",
                   ["model_id", "length", "needles", "mode", "arm", "ppl_tokens",
-                   "status", "ppl", "needle_recall", "needle_recall_single",
-                   "needle_recall_multi", "wsh", "trigger_rate_pct",
-                   "extra_io_pct", "tok_s", "decode_tok_s", "peak_vram_mib", "swa_intercepts", "source_key"],
+                   "status", *METRIC_KEYS, "source_key"],
                   ladder_rows)
 
         multi_rows = self.multislot_output_rows()
@@ -3710,10 +3671,8 @@ class Suite(object):
                 "rows": curves,
             })
             write_csv(self.out / "curves-1m.csv",
-                      ["model_id", "length", "mode", "arm", "status", "ppl",
-                       "needle_recall", "needle_recall_single",
-                       "needle_recall_multi", "wsh", "trigger_rate_pct",
-                       "extra_io_pct", "tok_s", "decode_tok_s", "peak_vram_mib", "swa_intercepts", "source_key"],
+                      ["model_id", "length", "mode", "arm", "status",
+                       *METRIC_KEYS, "source_key"],
                       curves)
 
     # ------------------------------------------------------------------
