@@ -758,6 +758,15 @@ def engine_fields(text):
             "provisional_reason": "dirty_engine_build" if dirty else None}
 
 
+def read_engine_commit(build_dir):
+    """The commit setup_and_build.sh wrote to <build_dir>/ENGINE_COMMIT, or None."""
+    try:
+        text = (Path(build_dir) / "ENGINE_COMMIT").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text if re.fullmatch(r"[0-9a-f]{40}", text) else None
+
+
 def commit_matches(stamp, want):
     """True when an engine stamp names the expected commit ``want`` (full or short hex).
 
@@ -1263,6 +1272,7 @@ class Suite(object):
         self.gguf = (str(Path(args.gguf).expanduser().resolve())
                      if args.gguf else "")
         self.build_dir = Path(args.build_dir)
+        self.engine_commit = args.engine_commit or read_engine_commit(self.build_dir)
         self.out = Path(args.out_dir)
         self.logs = self.out / "logs"
         self.state_path = self.out / "run_state.json"
@@ -1290,8 +1300,10 @@ class Suite(object):
     # ------------------------------------------------------------------
 
     def want_commit(self):
-        """The engine commit rows must name (--engine-commit), or None."""
-        return getattr(self.args, "engine_commit", None) or None
+        """The engine commit rows must name (--engine-commit, else the build dir's
+        ENGINE_COMMIT), or None."""
+        return (getattr(self, "engine_commit", None)
+                or getattr(self.args, "engine_commit", None) or None)
 
     def log(self, message, level="INFO"):
         line = "[%s] [%s] %s" % (iso_now(), level, message)
@@ -1853,6 +1865,11 @@ class Suite(object):
         if not self.args.dry_run and (not self.gguf or
                                       not Path(self.gguf).is_file()):
             raise RuntimeError("--gguf does not exist: %r" % self.gguf)
+        if not self.args.dry_run and not self.want_commit():
+            raise RuntimeError(
+                "no engine commit: pass --engine-commit (the pin's fork_commit) "
+                "or build with setup_and_build.sh, which writes %s"
+                % (self.build_dir / "ENGINE_COMMIT"))
         self.discover_bins()
         if not self.args.dry_run:
             self.record_provenance()

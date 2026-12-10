@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import tarfile
 import threading
 import time
 import types
@@ -1292,3 +1294,80 @@ def test_multislot_rows_from_another_engine_commit_are_error(tmp_path):
 def test_sfa16_check_refuses_a_stamp_mismatch():
     status, f = M.sfa16_check("OK", ST1.strip() + " stamp_mismatch=1 ggml=a llama=b\n")
     assert status == "ERROR" and f["dkv_check"] == "stamp_mismatch", f
+
+
+# The engine commit check is mandatory on a real run: --engine-commit, else <build-dir>/ENGINE_COMMIT, which
+# setup_and_build.sh writes from the tarball's git-archive commit id.
+def _real_suite(tmp_path, *extra):
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"x")
+    (tmp_path / "build").mkdir(exist_ok=True)
+    args = M.parse_args(["--model-id", "B2", "--gguf", str(gguf), "--build-dir", str(tmp_path / "build"),
+                         "--out-dir", str(tmp_path / "out"), *extra])
+    return M.Suite(args)
+
+
+def test_engine_commit_is_read_from_the_build_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "ENGINE_COMMIT").write_text("a" * 40 + "\n", encoding="utf-8")
+    assert _real_suite(tmp_path).want_commit() == "a" * 40
+    assert _real_suite(tmp_path, "--engine-commit", "b" * 40).want_commit() == "b" * 40
+
+
+def test_a_real_run_without_an_engine_commit_refuses(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    s = _real_suite(tmp_path)
+    with pytest.raises(RuntimeError, match="engine commit"):
+        s.run()
+
+
+# setup_and_build.sh reads the commit from the tarball bundle.py makes (git archive of the pin's fork_commit) and
+# passes it as -DGGML_SOURCE_COMMIT, so an L4 build stamps <12 hex>-archive instead of unknown-nogit.
+def _bash():
+    """A POSIX bash with git: Git for Windows' own on Windows (bare "bash" there may be WSL's), else PATH's."""
+    import os
+    import shutil
+    git = shutil.which("git")
+    if os.name == "nt":
+        cand = [Path(git).resolve().parents[i] / "bin" / "bash.exe" for i in (1, 2)] if git else []
+        found = [c for c in cand if c.is_file()]
+        return str(found[0]) if found else None
+    return shutil.which("bash") if git else None
+
+
+def _tarball_commit(tgz):
+    bash = _bash()
+    if not bash:
+        pytest.skip("no bash with git")
+    script = (PHASE4 / "setup_and_build.sh").as_posix()
+    snippet = 'eval "$(sed -n \'/^tarball_commit() {/,/^}/p\' "$1")"; tarball_commit "$2"'
+    return subprocess.run([bash, "-c", snippet, "x", script, Path(tgz).as_posix()],
+                          capture_output=True, text=True)
+
+
+def test_setup_reads_the_commit_of_a_git_archive(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+    subprocess.run(git + ["init", "-q"], check=True)
+    (repo / "f.txt").write_text("x", encoding="utf-8")
+    subprocess.run(git + ["add", "f.txt"], check=True)
+    subprocess.run(git + ["commit", "-q", "-m", "c"], check=True)
+    sha = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    tgz = tmp_path / "a.tar.gz"
+    subprocess.run(git + ["archive", "--format=tar.gz", "-o", str(tgz), sha], check=True)
+    res = _tarball_commit(tgz)
+    assert res.returncode == 0 and res.stdout.strip() == sha, res
+    plain = tmp_path / "plain.tar.gz"
+    with tarfile.open(plain, "w:gz") as t:
+        t.add(repo / "f.txt", arcname="f.txt")
+    res = _tarball_commit(plain)
+    assert res.returncode != 0 and res.stdout.strip() == "", res
+
+
+def test_setup_passes_the_commit_to_the_build_and_the_suite():
+    text = (PHASE4 / "setup_and_build.sh").read_text(encoding="utf-8")
+    assert '-DGGML_SOURCE_COMMIT="$SRC_COMMIT"' in text
+    assert '"$BUILD/ENGINE_COMMIT"' in text
+    assert "MANIFEST_SOURCE_COMMIT" in text

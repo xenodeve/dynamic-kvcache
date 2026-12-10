@@ -163,6 +163,20 @@ fi
 log "source SHA-256: MATCH ($ACTUAL_SHA)"
 printf '%s\n' "$ACTUAL_SHA" > "$OUT/source.sha256"
 
+# The engine commit: bundle.py builds the tarball by `git archive` of the pin's
+# fork_commit, which stores the commit id in the tar's pax header.  The build
+# stamps it (<12 hex>-archive) instead of unknown-nogit, and the suite refuses
+# any row whose DKV_STATUS names another commit.
+tarball_commit() {
+  local c
+  c=$(gzip -dc "$1" | git get-tar-commit-id 2>/dev/null) || return 1
+  printf '%s' "$c" | grep -qxE '[0-9a-f]{40}' || return 1
+  printf '%s\n' "$c"
+}
+command -v git >/dev/null 2>&1 || die "git is required to read the engine commit from $SRC_TGZ"
+SRC_COMMIT=$(tarball_commit "$SRC_TGZ") || die "$SRC_TGZ names no commit (not a git archive of a commit): the build could not be traced to the pin"
+log "engine commit (from the tarball): $SRC_COMMIT"
+
 # ---------------------------------------------------------------------------
 # 5. Reuse a matching build, or extract + configure + build ONCE
 # ---------------------------------------------------------------------------
@@ -176,6 +190,9 @@ try:
 except Exception:
     sys.exit(1)
 if (m.get("source") or {}).get("sha256") != sha:
+    sys.exit(1)
+if not (m.get("source") or {}).get("fork_commit"):
+    # built before the engine commit was stamped (-DGGML_SOURCE_COMMIT)
     sys.exit(1)
 patch_state = ((m.get("build") or {}).get("eval_cache_type_patch") or {}).get("state")
 if patch_state not in ("native", "patched", "no", "missing"):
@@ -331,6 +348,7 @@ PY
     -DLLAMA_BUILD_TESTS=OFF
     -DLLAMA_BUILD_EXAMPLES=OFF
     -DLLAMA_BUILD_SERVER=ON
+    -DGGML_SOURCE_COMMIT="$SRC_COMMIT"
   )
   printf '%s\n' "cmake ${CMAKE_ARGS[*]}" > "$OUT/cmake_configure.cmd"
   if ! cmake "${CMAKE_ARGS[@]}" 2>&1 | tee "$OUT/cmake_configure.log"; then
@@ -442,6 +460,9 @@ export MANIFEST_GPU_NAME="$GPU_NAME"
 export MANIFEST_VRAM_MIB="$VRAM_MIB"
 export MANIFEST_DRIVER="$DRIVER"
 export MANIFEST_SOURCE_SHA="$ACTUAL_SHA"
+export MANIFEST_SOURCE_COMMIT="$SRC_COMMIT"
+# run_vm_suite.py reads this when --engine-commit is not given
+printf '%s\n' "$SRC_COMMIT" > "$BUILD/ENGINE_COMMIT"
 export MANIFEST_SOURCE_TGZ="$SRC_TGZ"
 export MANIFEST_SRC="$SRC"
 export MANIFEST_BUILD="$BUILD"
@@ -509,6 +530,7 @@ manifest = {
     "source": {
         "tarball": env("MANIFEST_SOURCE_TGZ"),
         "sha256": env("MANIFEST_SOURCE_SHA"),
+        "fork_commit": env("MANIFEST_SOURCE_COMMIT"),
         "extracted_to": env("MANIFEST_SRC"),
     },
     "build": {
