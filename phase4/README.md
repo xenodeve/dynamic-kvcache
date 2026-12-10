@@ -21,9 +21,11 @@ itself is not committed (38 MB).
 
 ## Re-run
 
-1. Build the source tarball from the pin: check out `phase4-rev3-source` (LF), `tar czf llamacpp-dkv-src.tar.gz`
-   from the tree root, and write `llamacpp-dkv-src.sha256` with `sha256sum`. `setup_and_build.sh` checks the
-   tarball against that file.
+1. Build the source tarball from the pin. In a clone of the fork, run
+   `git archive --format=tar.gz -o llamacpp-dkv-src.tar.gz phase4-rev3-source`, then
+   `sha256sum llamacpp-dkv-src.tar.gz > llamacpp-dkv-src.sha256`. `git archive` packs tracked files only, as the
+   original did, and leaves out `.git`. `setup_and_build.sh` checks the tarball against the `.sha256` and handles a
+   tarball with or without one top-level directory.
 2. Put the tarball, the `.sha256`, `setup_and_build.sh` and `run_vm_suite.py` where the plan's `uploads` expect them.
    Rev 3 plans hard-code `C:/Strata-exp/phase4-bundle/`; edit the local side of each upload pair, or copy the
    files there.
