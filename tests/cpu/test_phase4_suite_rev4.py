@@ -432,6 +432,9 @@ def test_s1_evaluator_exception_in_a_fail_closed_gate_stops_and_says_why(tmp_pat
 
 
 # M3 guard (reviewer): dropping the early abort for an older-rev fail must not let a real failure through.
+# Mutation-checked (2026-12-10): it goes red when gate_pass_recorded() honours a stale rev's fail ('G1' is not
+# None), when check_fail_closed() lets a G1/G9 failure through (DID NOT RAISE GateFailure), and when
+# write_fail_closed() writes no file (FileNotFoundError on FAIL_CLOSED_G1_G9.json).
 def test_m3_an_older_rev_fail_that_still_fails_ends_fail_closed(tmp_path):
     state = passing_smoke(make_state(suite_rev=2))
     state["results"]["smoke:sfa16_graph_off"]["sha"] = "b" * 64
