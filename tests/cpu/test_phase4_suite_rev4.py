@@ -641,3 +641,62 @@ def test_s7_binaries_and_gguf_are_hashed_once(tmp_path):
     s.record_provenance()
     assert s.state["gguf_provenance"]["sha256"] == "cached"
     assert s.build_summary()["gguf_provenance"]["sha256"] == "cached"
+
+
+def _station(state, length, arms, ppl=4.0, needles=4, extra_io=None):
+    key = "ladder:sfa16:L%d:nd%d" % (length, needles)
+    rows = []
+    for a in arms:
+        r = {"arm": a, "ppl": ppl, "needle_recall_multi": 100.0}
+        if extra_io is not None:
+            r["extra_io_pct"] = extra_io
+        rows.append(r)
+    state["results"][key] = {"step": "ladder", "mode": "sfa16", "length": length, "needles": needles,
+                             "status": "OK", "rows": rows, "key": key, "ppl_tokens": 4096}
+
+
+# S-8: G11's "all five arms ran" must hold at each length, not as a union over lengths.
+def test_s8_g11_needs_all_arms_at_each_length(tmp_path):
+    state = passing_smoke(make_state())
+    _station(state, 16384, ("base", "s1"), extra_io=1.0)
+    _station(state, 65536, ("s2", "halo", "full"), extra_io=1.0)
+    g11 = make_suite("B2", state, tmp_path).evaluate_gates()["G11"]
+    assert g11["status"] != "pass", g11
+
+
+def test_s8_g11_passes_when_every_length_has_five_arms(tmp_path):
+    state = passing_smoke(make_state())
+    _station(state, 16384, FIVE, extra_io=1.0)
+    _station(state, 65536, FIVE, extra_io=1.0)
+    assert make_suite("B2", state, tmp_path).evaluate_gates()["G11"]["status"] == "pass"
+
+
+# S-9: G10 is "curve complete + K2b global fallback"; with K2b unverified it is not a plain pass.
+def test_s9_g10_not_plain_pass_without_k2b(tmp_path):
+    state = make_state()
+    for L in M.MODEL_CONFIGS["D3"]["ladder_lengths"]:
+        _station(state, int(L), FIVE)
+    g10 = make_suite("D3", state, tmp_path).evaluate_gates()["G10"]
+    assert g10["status"] != "pass", g10
+    assert g10.get("curve_complete") is True, g10
+
+
+# S-14: a stored recall is already a percent; reading it must not multiply it by 100 again.
+def test_s14_recall_is_not_renormalised(tmp_path):
+    state = make_state()
+    _station(state, 16384, FIVE)
+    for r in state["results"]["ladder:sfa16:L16384:nd4"]["rows"]:
+        r["needle_recall_multi"] = 1.0  # 1 %
+    s = make_suite("B2", state, tmp_path)
+    assert s.recall_for("sfa16", 16384, "multi") == [1.0]
+
+
+# S-11: a plan stage must not hide a failed command behind ';' (its rc would be the last command's).
+def test_s11_no_plan_stage_chains_commands_with_semicolons():
+    bad = []
+    for p in sorted((PHASE4 / "plans").glob("plan-*.json")):
+        for st in json.loads(p.read_text(encoding="utf-8")).get("stages") or []:
+            cmd = st.get("cmd") or ""
+            if " ; " in cmd and "set -e" not in cmd:
+                bad.append((p.name, st.get("name")))
+    assert bad == [], bad

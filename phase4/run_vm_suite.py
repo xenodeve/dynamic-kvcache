@@ -2643,7 +2643,9 @@ class Suite(object):
         values = []
         for row in self._metric_rows(mode, length, None, needles):
             for k in keys:
-                v = recall_percent(row.get(k))
+                # S-14: rows store percents already (metrics_from_mapping);
+                # recall_percent() again would turn 1 % into 100 %.
+                v = num(row.get(k))
                 if v is not None:
                     values.append(float(v))
                     break
@@ -3335,11 +3337,15 @@ class Suite(object):
                     "k2b_global_fallback": k2b_state,
                 }
             else:
+                # S-9: G10 is the curve AND the K2b global fallback.  With K2b
+                # unverified the curve half alone is not a pass (as G8/G11
+                # treat a half they cannot measure).
                 gates["G10"] = {
-                    "status": "pass",
+                    "status": "pass" if truthy(k2b) else "unknown",
                     "detail": "all %d lengths exported with OK SFA16 base rows; "
                               "k2b=%s" % (len(target), k2b_state),
                     "present": sorted(complete_lengths),
+                    "curve_complete": True,
                     "k2b_global_fallback": k2b_state,
                 }
 
@@ -3365,6 +3371,13 @@ class Suite(object):
                     "tok_s": num(row.get("tok_s")),
                 }
         required = {"base", "s1", "s2", "halo", "full"}
+        # S-8: all five arms must have run at each length, not as a union
+        # over lengths (base+s1 at 16K and s2/halo/full at 65K passed).
+        arms_at = {}
+        for (L, arm) in arm_res:
+            arms_at.setdefault(L, set()).add(arm)
+        short = {L: sorted(required - a) for L, a in sorted(arms_at.items())
+                 if not required.issubset(a)}
         deltas = []
         for (L, arm) in sorted(arm_res):
             if arm == "base":
@@ -3385,12 +3398,13 @@ class Suite(object):
         if not arms:
             gates["G11"] = {"status": "unknown",
                             "detail": "no SFA16 ladder arms were reported"}
-        elif not required.issubset(arms):
+        elif short:
             gates["G11"] = {
                 "status": "unknown",
-                "detail": "missing SFA16 arm(s): %s" %
-                          ",".join(sorted(required - arms)),
+                "detail": "missing SFA16 arm(s) at length(s): %s" % "; ".join(
+                    "%d: %s" % (L, ",".join(m)) for L, m in short.items()),
                 "arms": sorted(arms),
+                "arms_missing_by_length": {str(L): m for L, m in short.items()},
             }
         elif gates["G1"]["status"] != "pass":
             gates["G11"] = {
