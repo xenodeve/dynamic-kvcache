@@ -373,27 +373,38 @@ def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tm
     assert "LLAMA_DKV_SFA16" not in next(x for x in ok if x["arm"] == "q8_0")["env"]
 
 
-def test_runner_refuses_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
+# A KL row the runner's own check rejects is ERROR (task B, #182) and stops the run; RULER keeps REFUSED (exit 3).
+def test_runner_rejects_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
     engine, calls = make_engine(tmp_path, {"sfa16_inactive": True, "ignore_expect": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     rows = rows_of(tmp_path)
     bad = [r for r in rows if r["arm"] == "sfa16"]
-    assert len(bad) == 1 and bad[0]["status"] == "REFUSED" and bad[0]["sfa16_confirmed"] is False
+    assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["sfa16_confirmed"] is False
+    assert bad[0]["reason"].startswith("sfa16_not_confirmed"), bad
     assert not any(x["arm"] == "sfa16" for x in calls_of(calls)[6:])        # stopped, did not burn every document
 
 
-def test_runner_refuses_baseline_that_shows_dkv_active(tmp_path, monkeypatch):
+def test_runner_rejects_baseline_that_shows_dkv_active(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"baseline_active": True, "ignore_expect": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     rows = rows_of(tmp_path)
-    assert rows[0]["arm"] == "dense" and rows[0]["status"] == "REFUSED"
-    assert rows[0]["refusal"] == "baseline_dkv_active"
+    assert rows[0]["arm"] == "dense" and rows[0]["status"] == "ERROR"
+    assert rows[0]["refusal"] == rows[0]["reason"] == "baseline_dkv_active"
 
 
-def test_runner_refuses_rows_without_dkv_status(tmp_path, monkeypatch):
+def test_runner_ruler_row_that_shows_the_wrong_arm_is_still_refused(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, {"baseline_active": True, "ignore_expect": True}, monkeypatch)
+    write_prompts(tmp_path / "prompts")
+    plan = make_plan(tmp_path, engine, ruler_dir=tmp_path / "prompts")
+    assert run.main(["--plan", str(plan), "--only", "ruler"]) == run.EXIT_REFUSED
+    assert rows_of(tmp_path)[0]["status"] == "REFUSED"
+
+
+def test_runner_rejects_rows_without_dkv_status(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"no_status": True}, monkeypatch)
-    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
-    assert rows_of(tmp_path)[0]["refusal"] == "no_dkv_status"
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    row = rows_of(tmp_path)[0]
+    assert row["status"] == "ERROR" and row["reason"] == "no_dkv_status"
 
 
 def test_runner_marks_nonfinite_metrics_as_error(tmp_path, monkeypatch):

@@ -14,7 +14,8 @@ Every row records: fork commit (DKV_STATUS), sha256 of the binary and the DLLs b
 driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVICES, argv, the LLAMA_DKV_* env, the
 DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
 baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
-and the run stops at the first refusal (exit 3) instead of burning every document. That is the backstop: every call
+and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
+a RULER one stays REFUSED, exit 3). That is the backstop: every call
 passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
 1 on a mismatch and the row is ERROR. A KL row is also ERROR when it counted a dense fallback (``dense_fallbacks`` > 0
 or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
@@ -352,6 +353,8 @@ class Runner:
             row = dict(base, status="ERROR", reason=why)
         else:
             row = self._engine_row(base, arm, rows[0], text)
+            if row["status"] == "REFUSED":   # a KL row that is not its arm is ERROR (#182); RULER keeps REFUSED
+                row.update(status="ERROR", reason=row.get("refusal"))
             if row["status"] == "OK" and any(k in rows[0] and not common.finite(rows[0][k]) for k in KL_METRICS):
                 row.update(status="ERROR", reason="nonfinite_metric")
             if row["status"] == "OK" and self.plan["kl"].get("per_token"):
