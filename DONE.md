@@ -58,6 +58,12 @@ gate amendment in the Phase 4 plan §6; new ERRATA rows DKV-21/22/23.
 **Open:** B1/B2 dense-control ladder (`p4b1q` running), D1 1M curves (driver stall), D2 Qwen4-35B (model load
 fails), C1 multi-slot (refused by design), `docs/benchmarks.md` + ledger sync for Phase 4.
 
+**Corrected (#182, 2026-12-10):** the ≈75K/≈91K crossover is withdrawn: no `f16` crossover is measured and the `q4_0`
+one lies between 65K and 131K (`docs/ERRATA.md` DKV-27); B3's G5b is indeterminate at n = 1, not a fail; the B1/B2
+65K needle loss is the adapter bug of DKV-24, not a property of SFA16; `p4b1q` finished as an SFA16 ladder repeat,
+and the dense control is `p4b1d`; Wave 1 is unpinned and the local rows are `201a347` (DKV-28). Every rev-3 row
+is superseded by the #182 re-measure.
+
 ---
 
 
