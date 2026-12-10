@@ -29,7 +29,8 @@ reference row.
 
 Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
 common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
-env}], ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (optional:
+env}] (a KV-type name, f16/q8_0/q4_0 or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
+ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (optional:
 research.md §6's engine_lock.py, acquired with --gpu for the run).
 """
 
@@ -60,6 +61,37 @@ safe_name = common.SUITE.safe_name
 
 class Refused(Exception):
     pass
+
+
+KV_TYPES = ("f16", "q8_0", "q4_0")
+
+
+def kv_types(arm):
+    """(ctk, ctv) passed to the engine; (None, None) for an SFA16 arm, whose K/V are the DKV state, not -ctk/-ctv."""
+    if arm.get("sfa16"):
+        return None, None
+    ctk = arm.get("ctk", "f16")
+    return ctk, arm.get("ctv", ctk)
+
+
+def check_arm(arm):
+    """An arm's name is bound to what it runs: a name that is a KV type (or ``<type>_...``) must carry exactly that
+    ``ctk`` and ``ctv``; an SFA16 arm says ``"sfa16": true`` and passes no -ctk/-ctv; a name with ``sfa16`` in it
+    is not run as a dense arm."""
+    name = arm["name"]
+    if arm.get("sfa16") not in (None, False, True):
+        raise ValueError("arm %s: sfa16 must be true or false, got %r" % (name, arm.get("sfa16")))
+    if arm.get("sfa16"):
+        if "ctk" in arm or "ctv" in arm or arm.get("window"):
+            raise ValueError("arm %s: an SFA16 arm takes no ctk/ctv/window" % name)
+        return
+    if "sfa16" in name.lower():
+        raise ValueError("arm %s: named sfa16 but not \"sfa16\": true" % name)
+    for t in KV_TYPES:
+        if name == t or name.startswith(t + "_"):
+            if arm.get("ctk") != t or arm.get("ctv") != t:
+                raise ValueError("arm %s: ctk/ctv must both be %s, got %r/%r" % (name, t, arm.get("ctk"),
+                                                                                  arm.get("ctv")))
 
 
 def gpu_query():
@@ -200,6 +232,8 @@ class Runner:
         for d in (self.out, self.work, self.logs):
             d.mkdir(parents=True, exist_ok=True)
         self.rows_path = self.out / "rows.jsonl"
+        for a in self.plan["arms"]:
+            check_arm(a)
         self.arms = {a["name"]: a for a in self.plan["arms"]}
         self.ref_arm = self.plan["arms"][0]["name"]
         ref = self.arms[self.ref_arm]
@@ -231,8 +265,9 @@ class Runner:
     def call(self, arm, args, log_name):
         env, recorded = arm_env(arm, self.plan.get("cuda_visible_devices"))
         argv = self.engine + ["-m", self.plan["gguf"], "--arm", arm["name"]] + list(self.plan.get("common_args", [])) + args
-        if not arm.get("sfa16"):
-            argv += ["-ctk", arm.get("ctk", "f16"), "-ctv", arm.get("ctv", arm.get("ctk", "f16"))]
+        ctk, ctv = kv_types(arm)
+        if ctk is not None:
+            argv += ["-ctk", ctk, "-ctv", ctv]
         argv += ["--expect-dkv", "1" if arm.get("sfa16") else "0"]   # the engine exits 1 on a mismatch
         gpu = self.gpu_fields()
         retries = 0
@@ -253,7 +288,7 @@ class Runner:
         tail = res.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         if never:
             tail = ["STATUS_DLL_INIT_FAILED (0xC0000142): the process never started, %d relaunches" % retries]
-        meta = dict(self.prov, **gpu, launch_retries=retries, stderr_tail=" | ".join(tail), argv=argv,
+        meta = dict(self.prov, **gpu, ctk=ctk, ctv=ctv, launch_retries=retries, stderr_tail=" | ".join(tail), argv=argv,
                     argv_str=common.shell_join(argv), env=recorded, started=started, wall_s=round(wall, 3),
                     returncode=res.returncode,
                     dkv_status=common.parse_dkv_status(text), fork_commit=commit_of(text),

@@ -816,3 +816,23 @@ def test_runner_judges_only_the_runs_own_status_not_the_reference_writers(tmp_pa
     assert s["sfa16_confirmed"] is True
     assert all(d["active"] == 1 for d in s["dkv_status"]), s["dkv_status"]
     assert "REF_STATUS" not in s["dkv_status_text"] and "reference written by" not in s["dkv_status_text"]
+
+
+# Finding 2: an arm's name is bound to its KV type; an arm named q4_0 with no ctk must not run f16.
+@pytest.mark.parametrize("arm", [{"name": "q4_0"}, {"name": "q4_0", "ctk": "q4_0"},
+                                 {"name": "q8_0", "ctk": "q8_0", "ctv": "f16"}, {"name": "f16", "ctk": "q8_0"},
+                                 {"name": "sfa16_rep"}, {"name": "sfa16", "sfa16": True, "ctk": "q8_0"}])
+def test_runner_refuses_an_arm_whose_name_is_not_its_kv_type(tmp_path, monkeypatch, arm):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [arm])
+    with pytest.raises(ValueError, match="arm"):
+        run.Runner(plan)
+
+
+def test_runner_records_the_kv_types_it_passed_on_every_row(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    by = {r["arm"]: r for r in rows_of(tmp_path) if r["doc"] == "b1" and r["L"] == 20}
+    assert (by["q4_0"]["ctk"], by["q4_0"]["ctv"]) == ("q4_0", "q4_0")
+    assert (by["dense"]["ctk"], by["dense"]["ctv"]) == ("f16", "f16")
+    assert (by["sfa16"]["ctk"], by["sfa16"]["ctv"]) == (None, None)
