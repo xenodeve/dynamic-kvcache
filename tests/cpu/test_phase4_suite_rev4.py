@@ -700,3 +700,161 @@ def test_s11_no_plan_stage_chains_commands_with_semicolons():
             if " ; " in cmd and "set -e" not in cmd:
                 bad.append((p.name, st.get("name")))
     assert bad == [], bad
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Aggregator (M9 aggregate half, §16.5, S-6, Q6).  Every test passes tmp paths: the defaults point at the real
+# C:\Strata-exp\phase4-runs, which is audit evidence.
+A = _load("phase4_aggregate", PHASE4 / "aggregate_phase4.py")
+
+
+def make_pack(path: Path, members: dict, mtime: float | None = None):
+    import io
+    import os
+    import tarfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tf:
+        for name, obj in members.items():
+            data = (obj if isinstance(obj, str) else json.dumps(obj)).encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+
+
+def _agg(tmp_path, monkeypatch, session="p4x", sdir="w9-x"):
+    runs, backups = tmp_path / "runs", tmp_path / "backups"
+    monkeypatch.setitem(A.SESSION_DIR, session, sdir)
+    return runs / sdir, runs, backups
+
+
+def _summ(**kw):
+    d = {"model_id": "B1", "cut": False, "provisional": False, "gates": {"G1": {"status": "pass"}}}
+    d.update(kw)
+    return d
+
+
+def test_s6_aggregator_reads_the_session_dir_pack(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ()})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["status"] == "final", out
+    assert "suite.tar.gz" in out["sources"]["summary"]
+
+
+def test_s6_speed_ratios_come_from_the_bench_block(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(
+        bench={"speed_ratios": [{"depth": 0, "reference": "f16", "ratio": 0.9}]})})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["speed_ratios"] == [{"depth": 0, "reference": "f16", "ratio": 0.9}]
+
+
+def test_s6_packs_rank_by_the_run_not_the_download_time(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    newer_run = {"suite_out/run_state.json": {"model_id": "B1", "updated_at": "2026-12-09T08:00:00Z",
+                                              "results": {"a": {}, "b": {}}},
+                 "suite_out/summary.json": _summ(results_count=2)}
+    older_run = {"suite_out/run_state.json": {"model_id": "B1", "updated_at": "2026-12-09T04:00:00Z",
+                                              "results": {"a": {}}},
+                 "suite_out/summary.json": _summ(results_count=1)}
+    make_pack(sess / "a.tar.gz", newer_run, mtime=1_000_000)
+    make_pack(sess / "b.tar.gz", older_run, mtime=2_000_000)  # pulled later
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["sources"]["state"].split("::")[0].endswith("a.tar.gz"), out["sources"]
+
+
+def test_m9_fail_closed_in_a_pack_is_its_own_status(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(),
+                                      "suite_out/FAIL_CLOSED_G8.json": {"gate": "G8", "suite_rev": 4}})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["status"] == "fail-closed" and out["fail_closed"] == ["G8"], out
+
+
+def test_m9_provisional_is_reported_as_such(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(provisional=True)})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["status"] == "provisional", out
+
+
+def _rev3_dir(sess, gates_v3):
+    d = sess / "suite_out"
+    d.mkdir(parents=True)
+    (d / "run_state.json").write_text(json.dumps({"model_id": "B1", "updated_at": "x", "results": {}}))
+    (d / "summary.json").write_text(json.dumps(_summ(
+        gates={"G1": {"status": "fail"}, "G9": {"status": "fail"}}, gate_summary={"fail": 2})))
+    (d / "gates-v3.json").write_text(json.dumps(gates_v3))
+    return d
+
+
+def test_m9_gates_v3_of_another_model_is_rejected(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    _rev3_dir(sess, {"model_id": "B3", "gates": {"G1": {"status": "pass"}}})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["gates"]["G1"] == "fail" and "rejected" in out["gates_source"], out
+
+
+def test_m9_gates_v3_of_another_state_is_rejected(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "gates-v3.json").write_text(json.dumps({"model_id": "B1", "state_file": "C:/other/run_state.json",
+                                                     "gates": {"G1": {"status": "pass"}}}))
+    monkeypatch.setitem(A.SESSION_DIR, "p4x", "w9-x")
+    d = _rev3_dir(sess, {"model_id": "B1", "state_file": str(tmp_path / "nope" / "run_state.json"),
+                         "gates": {"G1": {"status": "pass"}}})
+    (d / "gates-v3.json").unlink()
+    (sess / "gates-v3.json").write_text((other / "gates-v3.json").read_text())
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["gates"]["G1"] == "fail", out
+
+
+def test_m9_matching_gates_v3_is_used_with_its_own_counts(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    d = sess / "suite_out"
+    _rev3_dir(sess, {"model_id": "B1", "state_file": str(d / "run_state.json"),
+                     "gates": {"G1": {"status": "pass"}, "G9": {"status": "pass"}}})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["gates"] == {"G1": "pass", "G9": "pass"}
+    assert out["gate_summary"] == {"pass": 2}, out  # never the summary's {"fail": 2} beside it (§16.5)
+
+
+def test_m9_gates_v3_never_overrides_a_rev4_state(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    d = _rev3_dir(sess, {"model_id": "B1", "gates": {"G1": {"status": "pass"}}})
+    st = json.loads((d / "run_state.json").read_text())
+    st["gates_suite_rev"] = 4
+    (d / "run_state.json").write_text(json.dumps(st))
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["gates"]["G1"] == "fail", out
+
+
+def test_aggregator_skips_archived_outputs(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {
+        "suite_out/summary.json": _summ(provisional=True, generated_at="2026-12-09T01:00:00Z"),
+        "suite_out/archive-20261210-000000/summary.json": _summ(generated_at="2026-12-10T00:00:00Z")})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert "archive-" not in out["sources"]["summary"], out["sources"]
+
+
+def test_q6_missing_bench_depth_is_not_zero(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(),
+                                      "suite_out/bench_sweep.csv": "mode,depth,tg64,status\nf16,,30,OK\n"})
+    out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
+    assert out["bench_rows"][0]["depth"] is None
+
+
+def test_aggregator_paths_come_from_the_command_line(tmp_path, monkeypatch):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(
+        gates={"G1": {"status": "pass"}, "G8": {"status": "unmeasurable"}})})
+    monkeypatch.setattr(A, "SESSION_DIR", {"p4x": "w9-x"})
+    oj, om = tmp_path / "agg.json", tmp_path / "agg.md"
+    assert A.main(["--runs", str(runs), "--backups", str(backups), "--out-json", str(oj), "--out-md", str(om)]) == 0
+    assert json.loads(oj.read_text(encoding="utf-8"))["sessions"][0]["status"] == "final"
+    assert "G8" in om.read_text(encoding="utf-8")  # a non-pass fail-closed gate is shown
