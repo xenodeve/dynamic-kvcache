@@ -1,0 +1,145 @@
+"""Phase 4 suite rev 4: must-fail tests for the measurement-stack bugs of the 2026-12-10 hunt.
+
+Each test pins the behaviour the fix must produce; against the rev 3 import (#180) every one is red.
+The suite is imported from ``phase4/run_vm_suite.py`` and driven on CPU with synthetic run states, the
+way ``rescore_phase4.py`` drives it. Ported from the hunt's ``n4/test_gates.py``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+PHASE4 = ROOT / "phase4"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+M = _load("phase4_run_vm_suite", PHASE4 / "run_vm_suite.py")
+
+
+def make_state(**extra):
+    state = {"schema": M.SCHEMA, "suite_rev": M.SUITE_REV, "cut": False, "cut_reason": None,
+             "notes": [], "results": {}, "gates": {}}
+    state.update(extra)
+    return state
+
+
+def make_suite(model_id: str, state: dict, out: Path):
+    """A Suite with the attributes ``__init__`` would set, without touching a GPU or a binary."""
+    obj = M.Suite.__new__(M.Suite)
+    obj.model_id = model_id
+    obj.cfg = M.MODEL_CONFIGS[model_id]
+    obj.state = state
+    obj.out = out
+    out.mkdir(parents=True, exist_ok=True)
+    obj.logs = out / "logs"
+    obj.state_path = out / "run_state.json"
+    obj.build_dir = Path("X:/unused")
+    obj.gguf = state.get("gguf") or "X:/unused.gguf"
+    obj.ladder_ppl_tokens = None
+    obj.args = types.SimpleNamespace(seed=1, bench_repeats=1, max_depth=None, eval_bin=None, bench_bin=None,
+                                     completion_bin=None, batched_bin=None, steps="")
+    obj.start_time = time.time()
+    obj.deadline = obj.start_time + 3600.0
+    obj._log_lock = threading.Lock()
+    obj._shutdown = False
+    obj._shutdown_reason = None
+    obj.exit_code = 0
+    obj.smoke_method = None
+    obj.help = {}
+    obj.bins = {"eval": None, "bench": None, "completion": None, "batched": None, "server": None}
+    return obj
+
+
+# M1: G10 ("1M curve complete") must not pass on stations that failed.
+@pytest.mark.parametrize("status", ["OOM", "ERROR", "TIMEOUT"])
+def test_m1_g10_does_not_count_failed_stations(tmp_path, status):
+    lengths = [int(x) for x in M.MODEL_CONFIGS["D3"]["ladder_lengths"]]
+    state = make_state()
+    for L in lengths:
+        key = "ladder:sfa16:%d" % L
+        state["results"][key] = {"step": "ladder", "mode": "sfa16", "length": L, "status": status, "rows": [],
+                                 "key": key, "needles": 4, "ppl_tokens": 4096, "peak_vram_mib": None}
+    s = make_suite("D3", state, tmp_path)
+    g10 = s.evaluate_gates()["G10"]
+    assert "gate evaluation error" not in (g10.get("detail") or "")
+    assert g10.get("status") != "pass", g10
+    complete = s.curve_rows_and_info()[1].get("complete_lengths") or []
+    assert complete == [], complete
+
+
+# M2: every plan must hand the suite its own deadline, shorter than the stage budget.
+def test_m2_every_plan_passes_the_suite_its_budget():
+    plans = sorted((PHASE4 / "plans").glob("plan-*.json"))
+    assert plans
+    missing = []
+    for p in plans:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        # plan-w3-b1d (dense control) runs llama-bench directly and has no suite stage.
+        suite = [st for st in data.get("stages") or [] if "run_vm_suite.py" in (st.get("cmd") or "")]
+        for st in suite:
+            if "--max-minutes" not in st["cmd"]:
+                missing.append(p.name)
+                continue
+            mm = float(st["cmd"].split("--max-minutes", 1)[1].split()[0])
+            assert mm < float(st["budget_min"]), (p.name, mm, st["budget_min"])
+    assert missing == [], missing
+
+
+# M3: a FAIL_CLOSED recorded by an older suite revision must not abort this one or be re-stamped as current.
+def test_m3_stale_fail_closed_is_not_honoured(tmp_path):
+    assert M.SUITE_REV > 2
+    state = make_state(suite_rev=2)
+    state["gates"] = {"G1": {"status": "fail", "detail": "SHA-256 differs (rev 2 rule)"},
+                      "G9": {"status": "pass"}, "G8": {"status": "pass"}}
+    s = make_suite("B1", state, tmp_path)
+    assert s.gate_pass_recorded() is None
+
+
+def test_m3_fail_closed_record_names_the_rev_that_reproduced_it(tmp_path):
+    state = make_state(suite_rev=2)
+    state["gates"] = {"G1": {"status": "fail", "detail": "SHA-256 differs (rev 2 rule)"}}
+    s = make_suite("B1", state, tmp_path)
+    s.write_fail_closed("G1", state["gates"], "a previous session recorded a fail-closed gate")
+    payload = json.loads((tmp_path / "FAIL_CLOSED_G1_G9.json").read_text(encoding="utf-8"))
+    assert payload.get("source_suite_rev") == 2, payload
+
+
+# M9: a missing arm must not be filled with another arm's numbers.
+def test_m9_metric_rows_never_substitutes_another_arm(tmp_path):
+    L = int(M.MODEL_CONFIGS["D3"]["ladder_lengths"][0])
+    key = "ladder:sfa16:%d" % L
+    state = make_state()
+    state["results"][key] = {"step": "ladder", "mode": "sfa16", "length": L, "status": "OK",
+                             "rows": [{"arm": "full", "ppl": 4.0, "needle_recall_multi": 99.0},
+                                      {"arm": "s1", "ppl": 4.1, "needle_recall_multi": 98.0}],
+                             "key": key, "needles": 4, "ppl_tokens": 4096, "peak_vram_mib": None}
+    s = make_suite("D3", state, tmp_path)
+    assert s._metric_rows("sfa16", L, arm="base") == []
+
+
+# M12: a run whose log says the engine fell back to dense must not be published as an SFA16 row.
+def test_m12_dense_fallback_is_not_labelled_sfa16(tmp_path):
+    key = "multislot:sfa16:np4:d32768"
+    state = make_state()
+    state["results"][key] = {"step": "multislot", "kv_type": "sfa16", "slots": 4, "depth": 32768,
+                             "status": "OK", "returncode": 0, "row": {"pp": 32768, "pl": 64},
+                             "per_slot_tg": 20.0, "total_tg": 80.0,
+                             "log": "dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback"}
+    s = make_suite("B1", state, tmp_path)
+    rows = s.multislot_output_rows()
+    assert len(rows) == 1
+    assert rows[0].get("kv_type") != "sfa16", rows[0]
