@@ -280,7 +280,7 @@ def test_s3_partial_station_after_crash_not_ok(tmp_path):
 def test_s3_group_crash_keeps_the_complete_stations(tmp_path):
     s = make_suite("B2", make_state(), tmp_path)
     res = make_res(rc=1, stdout=ladder_text(16384, FIVE) + ladder_text(65536, ("base",)),
-                   stderr="DKV_ACTIVE=1\nCUDA error: out of memory")
+                   stderr=ST1 + "DKV_ACTIVE=1\nCUDA error: out of memory")
     rows = M.parse_ladder_rows(res.combined(), "sfa16", None, "base")
     for L in (16384, 65536):
         s.store_ladder_result("sfa16", L, 4, 4096, res, [r for r in rows if r["length"] == L], "inv")
@@ -566,21 +566,7 @@ def test_dirty_engine_commit_makes_the_row_provisional(tmp_path):
     assert summ["provisional"] is True and "dirty_engine_build" in summ["provisional_reasons"], summ
 
 
-def test_bench_sfa16_unconfirmed_is_refused(tmp_path):
-    s = make_suite("B2", make_state(), tmp_path)
-    s.bins["bench"] = "bench"
-    s.cfg = dict(s.cfg, bench_depths=[0])
-    out = '[{"n_prompt": 512, "n_gen": 0, "avg_ts": 900.0}, {"n_prompt": 0, "n_gen": 64, "avg_ts": 30.0}]'
-    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
-        stdout=out, stderr=fixture("i6_ubatch_align.err") if "sfa16" in key else "")
-    s.step_bench()
-    assert s.state["results"]["bench:sfa16:d0"]["status"] == "REFUSED"
-    assert s.state["results"]["bench:f16:d0"]["status"] == "OK"
-    modes = {r["mode"] for r in s.bench_output_rows()}
-    assert "sfa16->dense(ubatch_align)" in modes, modes
-
-
-def test_ladder_sfa16_station_from_a_dense_run_is_refused(tmp_path):
+def test_ladder_sfa16_station_from_a_dense_run_is_error(tmp_path):
     s = make_suite("B2", make_state(), tmp_path)
     s.bins["eval"] = "eval"
     s.ladder_ppl_tokens = 4096
@@ -588,7 +574,7 @@ def test_ladder_sfa16_station_from_a_dense_run_is_refused(tmp_path):
         stdout=ladder_text(16384, FIVE), stderr=fixture("i11_placement.err"))
     s.run_ladder_group("sfa16", [16384], 4)
     rec = s.state["results"]["ladder:sfa16:L16384:nd4"]
-    assert rec["status"] == "REFUSED" and rec["sfa16_reason"] == "placement", rec
+    assert rec["status"] == "ERROR" and rec["sfa16_reason"] == "placement", rec
     assert {r["mode"] for r in s.ladder_output_rows()} == {"sfa16->dense(placement)"}
 
 
@@ -1080,3 +1066,138 @@ def test_steps_without_rollback_record_g8_not_run(tmp_path):
     assert g8["status"] == "not_run" and "smoke,ladder" in g8["detail"], g8
     summ = s.build_summary()
     assert summ["provisional"] is True and summ["provisional_reason"] == "g8_not_run", summ
+
+
+# Engine provenance (xenodeve/llama.cpp-dkv#1, head 341adb009): LLAMA_DKV_REQUIRE=1 makes a declined DKV context
+# fatal; --expect-dkv 0|1 makes dkv-phase4-eval exit 1 on a mismatch; every context prints one DKV_STATUS line and
+# the eval tool writes dense_fallbacks (must be 0) and dkv_status into each row.  The suite fails closed on its own
+# side too: a bench or ladder row whose DKV_STATUS does not match its arm, that has no DKV_STATUS line, or that
+# counted a dense fallback is ERROR, never kept.  The status lines below are SYNTHETIC (the real engine's format,
+# tests/test-dkv-paper-eval.cpp in the fork), not captured output.
+ST1 = "DKV_STATUS active=1 reason=ok hist_cap=17152 n_ubatch=512 tail=1664 commit=341adb009\n"
+ST0 = "DKV_STATUS active=0 reason=not_wanted hist_cap=0 n_ubatch=512 tail=0 commit=341adb009\n"
+BENCH_OUT = '[{"n_prompt": 512, "n_gen": 0, "avg_ts": 900.0}, {"n_prompt": 0, "n_gen": 64, "avg_ts": 30.0}]'
+
+
+def test_make_env_requires_dkv_on_the_dkv_arm_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLAMA_DKV_REQUIRE", "1")
+    s = make_suite("B2", make_state(), tmp_path)
+    env, diff = s.make_env(sfa16=True)
+    assert env["LLAMA_DKV_REQUIRE"] == "1" and diff["LLAMA_DKV_REQUIRE"] == "1"
+    env, diff = s.make_env(sfa16=False)
+    assert "LLAMA_DKV_REQUIRE" not in env and "LLAMA_DKV_REQUIRE" not in diff
+
+
+def _after(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+def test_every_eval_invocation_states_the_arm_it_expects(tmp_path):
+    s = _eval_suite(tmp_path)
+    assert _after(s.build_ladder_argv("sfa16", [16384], 4, 4096, None), "--expect-dkv") == "1"
+    assert _after(s.build_ladder_argv("q4_0", [16384], 4, 4096, None), "--expect-dkv") == "0"
+    assert _after(s.build_smoke_argv({"sfa16": True, "graphs_off": False}), "--expect-dkv") == "1"
+    assert _after(s.build_smoke_argv({"sfa16": False, "graphs_off": False, "kv": "f32"}), "--expect-dkv") == "0"
+    seen = []
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: seen.append((argv, env)) or make_res(
+        stdout="ROLLBACK_EXACT=1\nSTALE_IDS=0\n", stderr=ST1)
+    s.step_rollback()
+    argv, env = seen[0]
+    assert _after(argv, "--expect-dkv") == "1" and env["LLAMA_DKV_REQUIRE"] == "1"
+
+
+def _bench_suite(tmp_path, stderr_for, rc_for=lambda key: 0, depths=(0,)):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.bins["bench"] = "bench"
+    s.cfg = dict(s.cfg, bench_depths=list(depths))
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        rc=rc_for(key), stdout=BENCH_OUT if rc_for(key) == 0 else "", stderr=stderr_for(key))
+    s.step_bench()
+    return s, s.state["results"]
+
+
+@pytest.mark.parametrize("dense_err,check", [("", "no_status"), (ST1, "mismatch")])
+def test_bench_dense_row_that_is_not_proven_dense_is_error(tmp_path, dense_err, check):
+    s, r = _bench_suite(tmp_path, lambda key: ST1 if "sfa16" in key else dense_err)
+    assert r["bench:sfa16:d0"]["status"] == "OK" and r["bench:sfa16:d0"]["dkv_check"] == "ok"
+    rec = r["bench:f16:d0"]
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == check, rec
+
+
+def test_bench_rows_carry_the_status_and_commit(tmp_path):
+    s, r = _bench_suite(tmp_path, lambda key: ST1 if "sfa16" in key else ST0)
+    for key in ("bench:sfa16:d0", "bench:f16:d0"):
+        assert r[key]["status"] == "OK" and r[key]["engine_commit"] == "341adb009", r[key]
+        assert r[key]["dkv_status"][0]["commit"] == "341adb009"
+    row = [x for x in s.bench_output_rows() if x["mode"] == "f16"][0]
+    assert row["engine_commit"] == "341adb009" and row["dkv_check"] == "ok", row
+
+
+def test_bench_sfa16_unconfirmed_is_error(tmp_path):
+    s, r = _bench_suite(tmp_path, lambda key: fixture("i6_ubatch_align.err") if "sfa16" in key else ST0)
+    rec = r["bench:sfa16:d0"]
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "mismatch" and rec["sfa16_reason"] == "ubatch_align"
+    assert "sfa16->dense(ubatch_align)" in {x["mode"] for x in s.bench_output_rows()}
+
+
+# Under LLAMA_DKV_REQUIRE=1 a declined SFA16 context dies at creation ("failed to create context"); after a smaller
+# depth fit, S-13 would read that as an SFA16 OOM.  It is a mislabelled arm, not a capacity limit.
+def test_bench_sfa16_declined_under_require_is_not_an_oom(tmp_path):
+    decline = ST0.replace("not_wanted", "scratch_alloc") + "main: error: failed to create context with model 'm'\n"
+    s, r = _bench_suite(tmp_path, lambda key: (decline if key.endswith("d4096") else ST1) if "sfa16" in key else ST0,
+                        rc_for=lambda key: 1 if key == "bench:sfa16:d4096" else 0, depths=(0, 4096))
+    rec = s.bench_map()[("sfa16", 4096)]
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "mismatch", rec
+
+
+def _ladder_suite(tmp_path, stdout, stderr="", rc=0, mode="sfa16"):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.bins["eval"] = "eval"
+    s.ladder_ppl_tokens = 4096
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(rc=rc, stdout=stdout, stderr=stderr)
+    s.run_ladder_group(mode, [16384], 4)
+    return s, s.state["results"][s.ladder_key(mode, 16384, 4)]
+
+
+def test_ladder_station_with_a_dense_fallback_is_error(tmp_path):
+    text = "".join("ARM=%s L=16384 ppl=1.06 needles=4/4 fallbacks=2\n" % a for a in FIVE)
+    s, rec = _ladder_suite(tmp_path, text + "DENSE_FALLBACKS=2\n", stderr=ST1, rc=1)
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "dense_fallbacks", rec
+
+
+def test_ladder_dense_station_from_a_dkv_context_is_error(tmp_path):
+    s, rec = _ladder_suite(tmp_path, "ARM=q4_0 L=16384 ppl=1.06 needles=4/4\n", stderr=ST1, mode="q4_0")
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "mismatch", rec
+
+
+def test_ladder_station_without_dkv_status_is_error(tmp_path):
+    s, rec = _ladder_suite(tmp_path, ladder_text(16384, FIVE) + "DKV_ACTIVE=1\n")
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "no_status", rec
+
+
+# The eval tool's JSON rows carry their own dkv_status and dense_fallbacks; each ladder row keeps them, and the
+# commit, so a row read alone still says which build measured it.
+def test_ladder_rows_carry_the_status_fallbacks_and_commit(tmp_path):
+    rows = [{"arm": a, "L": 16384, "status": "OK", "ppl": 1.06, "needle_hits": 4, "needle_total": 4,
+             "dense_fallbacks": 0, "dkv_status": ST1.strip()} for a in FIVE]
+    s, rec = _ladder_suite(tmp_path, json.dumps(rows) + "\n", stderr=ST1)
+    assert rec["status"] == "OK" and rec["dkv_check"] == "ok" and rec["engine_commit"] == "341adb009", rec
+    for row in rec["rows"]:
+        assert row["dense_fallbacks"] == 0 and row["engine_commit"] == "341adb009", row
+    out = s.ladder_output_rows()
+    assert {r["engine_commit"] for r in out} == {"341adb009"} and {r["dkv_check"] for r in out} == {"ok"}
+
+
+def test_ladder_json_row_with_a_dense_fallback_is_error(tmp_path):
+    rows = [{"arm": a, "L": 16384, "status": "OK", "ppl": 1.06, "needle_hits": 4, "needle_total": 4,
+             "dense_fallbacks": 1 if a == "halo" else 0, "dkv_status": ST1.strip()} for a in FIVE]
+    s, rec = _ladder_suite(tmp_path, json.dumps(rows) + "\n", stderr=ST1, rc=1)
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "dense_fallbacks", rec
+
+
+# A dirty engine build keeps the existing rule: the row stands, provisional.
+def test_dirty_commit_on_a_bench_row_is_provisional_not_error(tmp_path):
+    dirty = ST1.replace("341adb009", "341adb009-dirty")
+    s, r = _bench_suite(tmp_path, lambda key: dirty if "sfa16" in key else ST0)
+    rec = r["bench:sfa16:d0"]
+    assert rec["status"] == "OK" and rec["provisional"] is True and rec["engine_commit"] == "341adb009-dirty"

@@ -668,7 +668,11 @@ DENSE_FALLBACK_RE = re.compile(r"dense fallback", re.I)
 # The engine's machine-readable line, one per context (seam, 2026-12-10):
 #   DKV_STATUS active=<0|1> reason=<token> hist_cap=<int> n_ubatch=<int>
 #              tail=<int> commit=<string>
-DKV_STATUS_RE = re.compile(r"\bDKV_STATUS((?:[ \t]+[A-Za-z_]+=\S*)+)")
+# A value stops at a quote, comma or bracket, so a line quoted inside a JSON row
+# ("dkv_status": "DKV_STATUS ... commit=abc") parses to the same commit.
+DKV_STATUS_RE = re.compile(r"\bDKV_STATUS((?:[ \t]+[A-Za-z_]+=[^\s\"',{}\[\]]*)+)")
+# dkv-phase4-eval's process-wide count, printed once at exit (must be 0).
+DENSE_FALLBACKS_RE = re.compile(r"\bDENSE_FALLBACKS=(\d+)")
 # Rev 4 (S-15): on a hybrid model the eval tool cannot remove the recurrent
 # suffix and restores a full state snapshot instead.
 SEQ_RM_REFUSED_RE = re.compile(r"seq_rm\([^)]*\) returned false", re.I)
@@ -738,6 +742,50 @@ def engine_fields(text):
             "engine_commit": ",".join(commits) or None,
             "provisional": True if dirty else None,
             "provisional_reason": "dirty_engine_build" if dirty else None}
+
+
+def dkv_arm_check(status, text, want_active, rows=()):
+    """Fail closed unless the output proves the arm ran as labelled: (status, fields).
+
+    ``want_active`` is 1 for an SFA16 arm, 0 for a dense one.  ``dkv_check`` is
+    "ok" only with at least one DKV_STATUS line (process output, or a row's own
+    ``dkv_status``), every line active=<want_active>, and no dense fallback
+    (each row's ``dense_fallbacks``, else the process DENSE_FALLBACKS=).  Any
+    other result makes the row ERROR, except a run that already failed
+    (OOM/TIMEOUT/...) with no line at all: the line is printed only once the
+    context is built, so a crash before it says nothing about the arm.
+    """
+    lines = parse_dkv_status(text)
+    for r in rows:
+        if isinstance(r.get("dkv_status"), str):
+            lines += parse_dkv_status(r["dkv_status"])
+    counts = [r["dense_fallbacks"] for r in rows if r.get("dense_fallbacks") is not None]
+    if not counts:
+        counts = [int(x) for x in DENSE_FALLBACKS_RE.findall(clean_text(text or ""))]
+    if any(int(c) > 0 for c in counts):
+        check = "dense_fallbacks"
+    elif not lines:
+        check = "no_status"
+    elif any(d.get("active") != want_active for d in lines):
+        check = "mismatch"
+    else:
+        check = "ok"
+    kept = check == "no_status" and status != "OK"
+    if check != "ok" and not kept:
+        status = "ERROR"
+    fields = engine_fields(text)
+    if lines and not fields["dkv_status"]:
+        fields = engine_fields("\n".join(r["dkv_status"] for r in rows
+                                         if isinstance(r.get("dkv_status"), str)))
+    fields["dkv_check"] = check
+    if want_active == 1:
+        ok = check == "ok"
+        why = "ok" if ok else next(
+            (str(d.get("reason") or "inactive") for d in lines if d.get("active") != 1),
+            "no_dkv_status" if check == "no_status" else check)
+        fields.update(sfa16_confirmed=ok, sfa16_reason=why,
+                      fallback=None if ok or kept else why)
+    return status, fields
 
 
 FAILED_CONTEXT_RE = re.compile(r"failed to create context", re.I)
@@ -844,6 +892,17 @@ def _finite(x):
     return math.isfinite(x)
 
 
+def _row_provenance(obj):
+    """A dkv-phase4-eval row's own dkv_status line and dense-fallback count."""
+    out = {}
+    if isinstance(obj.get("dkv_status"), str):
+        out["dkv_status"] = obj["dkv_status"]
+    n = num(obj.get("dense_fallbacks"))
+    if n is not None:
+        out["dense_fallbacks"] = int(n)
+    return out
+
+
 def _deeper_rows(obj, inherited_length, inherited_arm, mode, default_length,
                  default_arm, out, depth=0):
     """Walk a decoded JSON value and emit one row per (length, arm) leaf."""
@@ -872,6 +931,7 @@ def _deeper_rows(obj, inherited_length, inherited_arm, mode, default_length,
         if not child_nodes or explicit_arm or explicit_length:
             row = {"length": int(local_length), "arm": local_arm}
             row.update(metrics)
+            row.update(_row_provenance(obj))
             row["_score"] = (2 if explicit_arm else 0) + (1 if explicit_length else 0)
             out.append(row)
 
@@ -948,6 +1008,9 @@ def _parse_ladder_text(text, mode, default_length, default_arm):
             continue
         row = {"length": int(cur_length), "arm": arm}
         row.update(metrics)
+        fm = re.search(r"\bfallbacks=(\d+)", line) if am else None
+        if fm:
+            row["dense_fallbacks"] = int(fm.group(1))
         row["_score"] = 1
         rows.append(row)
     return rows
@@ -1827,8 +1890,11 @@ class Suite(object):
         env.setdefault("CUDA_VISIBLE_DEVICES", "0")
         diff = {}
         if sfa16:
-            env["LLAMA_DKV_SFA16"] = "1"
-            diff["LLAMA_DKV_SFA16"] = "1"
+            # A declined DKV context is a context-creation error, not a dense
+            # run under an SFA16 label (engine seam, llama.cpp-dkv#1).
+            for k in ("LLAMA_DKV_SFA16", "LLAMA_DKV_REQUIRE"):
+                env[k] = "1"
+                diff[k] = "1"
         if graphs_off:
             env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
             diff["GGML_CUDA_DISABLE_GRAPHS"] = "1"
@@ -1840,6 +1906,15 @@ class Suite(object):
         for k in ("CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES"):
             diff[k] = env.get(k, "")
         return env, diff
+
+    @staticmethod
+    def expect_dkv_args(sfa16):
+        """dkv-phase4-eval exits 1 unless its DKV_STATUS says active=<this>.
+
+        Passed unconditionally (not gated on --help): an eval tool that cannot
+        state the arm it ran must not produce rows.
+        """
+        return ["--expect-dkv", "1" if sfa16 else "0"]
 
     def common_llama_args(self, key):
         argv = []
@@ -1937,6 +2012,7 @@ class Suite(object):
         kv = self.smoke_kv(case)
         if method == "eval":
             argv = [self.bins["eval"], "--mode", "smoke"]
+            argv += self.expect_dkv_args(case["sfa16"])
             argv += self.model_args("eval")
             argv += self.common_llama_args("eval")
             if self.eval_ctk:
@@ -2084,6 +2160,7 @@ class Suite(object):
 
         env, diff = self.make_env(sfa16=True, graphs_off=False)
         argv = [self.bins["eval"], "--mode", "rollback"]
+        argv += self.expect_dkv_args(True)
         argv += self.model_args("eval")
         if self.supports("eval", "--prompt-len"):
             argv += ["--prompt-len", "2048"]
@@ -2210,9 +2287,8 @@ class Suite(object):
                 # so the verdict does not depend on depth order or history.
                 status = classify_status(
                     res, not (pp512 is None and tg64 is None), text)
-                proof = engine_fields(text)
-                if spec["sfa16"]:
-                    status, proof = sfa16_check(status, text)
+                status, proof = dkv_arm_check(status, text,
+                                              1 if spec["sfa16"] else 0)
                 ftcc = (res.rc != 0 and pp512 is None and tg64 is None and
                         bool(FAILED_CONTEXT_RE.search(clean_text(text))))
                 rec = {
@@ -2255,6 +2331,7 @@ class Suite(object):
     def build_ladder_argv(self, mode, lengths, needles, ppl_tokens, json_out,
                           csv_out=None):
         argv = [self.bins["eval"], "--mode", "ladder"]
+        argv += self.expect_dkv_args(mode == "sfa16")
         argv += self.model_args("eval")
         argv += self.common_llama_args("eval")
         if mode != "sfa16" and self.eval_ctk:
@@ -2314,9 +2391,13 @@ class Suite(object):
             # deterministic OOM would burn CU every session); --fresh retries.
             status = classify_status(res, False,
                                      unparsed="PARTIAL" if rows else "NO_DATA")
-        proof = engine_fields(res.combined())
-        if mode == "sfa16":
-            status, proof = sfa16_check(status, res.combined(), eval_tool=True)
+        status, proof = dkv_arm_check(status, res.combined(),
+                                      1 if mode == "sfa16" else 0, rows)
+        commit = proof.get("engine_commit")
+        rows = [dict(r, engine_commit=(
+            (parse_dkv_status(r["dkv_status"]) or [{}])[0].get("commit")
+            if isinstance(r.get("dkv_status"), str) else None) or commit)
+            for r in rows]
         rec = {
             "step": "ladder",
             "mode": mode,
@@ -2659,7 +2740,10 @@ class Suite(object):
             if ftcc is None and r.get("status") == "ERROR":
                 # A record from before rev 4 has no flag: read its log.
                 ftcc = _log_matches(r.get("log"), FAILED_CONTEXT_RE)
-            if r.get("status") == "ERROR" and ftcc:
+            # A row that failed the DKV arm check (LLAMA_DKV_REQUIRE=1 turns a
+            # declined context into "failed to create context") is no OOM.
+            if r.get("status") == "ERROR" and ftcc and \
+                    r.get("dkv_check") in (None, "ok"):
                 try:
                     prior = int(r.get("depth")) > ok_depths.get(r.get("mode"), 1 << 62)
                 except (TypeError, ValueError):
@@ -3112,7 +3196,8 @@ class Suite(object):
         # absent row).  An explicit engine decline (active=0) still counts.
         bench = {k: r for k, r in self.bench_map().items()
                  if not (r.get("status") == "REFUSED" and
-                         r.get("sfa16_reason") == "no_dkv_status")}
+                         r.get("sfa16_reason") == "no_dkv_status")
+                 and r.get("dkv_check") != "no_status"}
 
         # ---- Bench-based gates ---------------------------------------
         def ok_bench(mode, depth):
@@ -3599,6 +3684,8 @@ class Suite(object):
                 "mode": (_dense_label(r) if r.get("mode") == "sfa16"
                          else r.get("mode")),
                 **_provisional_fields(r),
+                "engine_commit": r.get("engine_commit"),
+                "dkv_check": r.get("dkv_check"),
                 "kv_type": r.get("kv_type"),
                 "depth": r.get("depth"),
                 "pp512": r.get("pp512"),
@@ -3623,6 +3710,8 @@ class Suite(object):
                 "mode": (_dense_label(rec) if rec.get("mode") == "sfa16"
                          else rec.get("mode")),
                 **_provisional_fields(rec),
+                "engine_commit": rec.get("engine_commit"),
+                "dkv_check": rec.get("dkv_check"),
                 "ppl_tokens": rec.get("ppl_tokens"),
                 "status": rec.get("status"),
                 "source_key": rec.get("key"),
@@ -3746,7 +3835,8 @@ class Suite(object):
         write_csv(self.out / "bench_sweep.csv",
                   ["model_id", "mode", "kv_type", "depth", "pp512", "tg64",
                    "peak_vram_mib", "baseline_vram_mib", "status", "duration_s",
-                   "returncode", "provisional", "provisional_reason", "log", "ts"],
+                   "returncode", "provisional", "provisional_reason",
+                   "engine_commit", "dkv_check", "log", "ts"],
                   bench_rows)
 
         ladder_rows = self.ladder_output_rows()
@@ -3759,7 +3849,7 @@ class Suite(object):
         write_csv(self.out / "ladder.csv",
                   ["model_id", "length", "needles", "mode", "arm", "ppl_tokens",
                    "status", *METRIC_KEYS, "provisional", "provisional_reason",
-                   "source_key"],
+                   "engine_commit", "dkv_check", "source_key"],
                   ladder_rows)
 
         multi_rows = self.multislot_output_rows()
