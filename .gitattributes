@@ -5,3 +5,4 @@
 scripts/*.sh text eol=lf
 phase4/*.sh text eol=lf
 phase4/plans/*.json -text
+third_party/**/*.patch -text
