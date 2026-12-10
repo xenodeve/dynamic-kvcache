@@ -132,6 +132,12 @@ BENCH_MODES = [
     {"mode": "q4_0", "kv": "q4_0", "sfa16": False},
     {"mode": "q8_0", "kv": "q8_0", "sfa16": False},
 ]
+# Rev 4 (S-4): the KV type every measured SFA16 row uses (bench -ctk f16,
+# multislot -ctk f16, the eval tool's default for the ladder).  The fail-closed
+# smoke (G1/G9) and rollback (G8) runs use it too, so the gates certify the
+# configuration the measurements use; f32 stays for the dense reference only.
+SFA16_KV_TYPE = "f16"
+EVAL_DEFAULT_KV = "f16 (eval tool default; -ctk unavailable)"
 MODE_ORDER = {"sfa16": 0, "f16": 1, "q4_0": 2, "q8_0": 3}
 
 SMOKE_KEYS = [
@@ -643,6 +649,9 @@ DENSE_FALLBACK_RE = re.compile(r"dense fallback", re.I)
 #   DKV_STATUS active=<0|1> reason=<token> hist_cap=<int> n_ubatch=<int>
 #              tail=<int> commit=<string>
 DKV_STATUS_RE = re.compile(r"\bDKV_STATUS((?:[ \t]+[A-Za-z_]+=\S*)+)")
+# Rev 4 (S-15): on a hybrid model the eval tool cannot remove the recurrent
+# suffix and restores a full state snapshot instead.
+SEQ_RM_REFUSED_RE = re.compile(r"seq_rm\([^)]*\) returned false", re.I)
 DKV_ACTIVE_RE = re.compile(r"\bDKV_ACTIVE\s*=\s*(\d+)")
 
 
@@ -732,6 +741,22 @@ def _sfa16_proven(rec):
         return int(rec.get("dkv_active")) == 1
     except (TypeError, ValueError):
         return False
+
+
+def _rollback_path(rb):
+    """"state_restore" when the rollback run restored a snapshot, else "dkv_rollback"."""
+    restored = rb.get("state_restore")
+    if restored is None:
+        restored = (rb.get("metrics") or {}).get("state_restore")
+    refused = rb.get("seq_rm_refused")
+    if refused is None:
+        refused = bool(SEQ_RM_REFUSED_RE.search(rb.get("stderr_tail") or ""))
+    return "state_restore" if truthy(restored) or refused else "dkv_rollback"
+
+
+def _is_sfa16_kv(kv):
+    """True for SFA16's measured KV type (or the eval tool's f16 default)."""
+    return kv is None or kv == SFA16_KV_TYPE or kv == EVAL_DEFAULT_KV
 
 
 def _finite(x):
@@ -1724,9 +1749,18 @@ class Suite(object):
     # ------------------------------------------------------------------
     # Step 1: G1 + G9 smoke parity (FAIL-CLOSED)
     # ------------------------------------------------------------------
+    def smoke_kv(self, case):
+        return case.get("kv") or (SFA16_KV_TYPE if case.get("sfa16") else "f32")
+
+    def recorded_kv(self, kv):
+        """The KV type a run really used: the eval tool ignores it without -ctk."""
+        if self.smoke_method == "eval" and not self.eval_ctk:
+            return EVAL_DEFAULT_KV
+        return kv
+
     def build_smoke_argv(self, case):
         method = self.smoke_method
-        kv = case.get("kv") or env_default("SMOKE_KV_TYPE", "f32")
+        kv = self.smoke_kv(case)
         if method == "eval":
             argv = [self.bins["eval"], "--mode", "smoke"]
             argv += self.model_args("eval")
@@ -1768,6 +1802,15 @@ class Suite(object):
             ("smoke:sfa16_graph_off", dict(sfa16=True, graphs_off=True,
                                            label="SFA16 graph OFF")),
         ]
+        for key in ("smoke:sfa16_graph_on", "smoke:sfa16_graph_off"):
+            old = self.state["results"].get(key)
+            if old and not _is_sfa16_kv(old.get("smoke_kv_type")):
+                # S-4: an SFA16 smoke recorded at another KV type certifies
+                # nothing that is measured; run it again at SFA16_KV_TYPE.
+                self.state["results"].pop(key)
+                self.state.setdefault("notes", []).append(
+                    "%s re-run: recorded at KV %s, SFA16 is measured at %s" %
+                    (key, old.get("smoke_kv_type"), SFA16_KV_TYPE))
         existing = [self.state["results"].get(k) for k in SMOKE_KEYS]
         if all(existing):
             self.check_fail_closed(("G1", "G9"), "G1_G9",
@@ -1802,7 +1845,6 @@ class Suite(object):
             if case["sfa16"]:
                 status, proof = sfa16_check(status, text,
                                             eval_tool=self.smoke_method == "eval")
-            kv = case.get("kv") or env_default("SMOKE_KV_TYPE", "f32")
             rec = {
                 "step": "smoke",
                 "label": case["label"],
@@ -1814,10 +1856,7 @@ class Suite(object):
                 "sha_stdout": sha_stdout,
                 "sha_source": sha_source,
                 "swa_intercepts": swa,
-                "smoke_kv_type": (
-                    kv if self.eval_ctk else
-                    "f16 (eval tool default; -ctk unavailable)"
-                    if self.smoke_method == "eval" else kv),
+                "smoke_kv_type": self.recorded_kv(self.smoke_kv(case)),
                 "smoke_tokens": pick_int(metrics, "smoke_tokens"),
                 "smoke_text": pick(metrics, "smoke_text"),
                 "decode_tok_s": pick_float(metrics, "decode_tok_s"),
@@ -1845,6 +1884,12 @@ class Suite(object):
     # Step 2: G8 / C4 rollback parity (FAIL-CLOSED)
     # ------------------------------------------------------------------
     def step_rollback(self):
+        old = self.state["results"].get(ROLLBACK_KEY)
+        if old and not _is_sfa16_kv(old.get("rollback_kv_type")):
+            self.state["results"].pop(ROLLBACK_KEY)
+            self.state.setdefault("notes", []).append(
+                "rollback re-run: recorded at KV %s, SFA16 is measured at %s" %
+                (old.get("rollback_kv_type"), SFA16_KV_TYPE))
         if ROLLBACK_KEY in self.state["results"]:
             self.check_fail_closed(("G8",), "G8", "recorded rollback parity")
             self.log("G8 rollback: already completed; skipping")
@@ -1870,8 +1915,8 @@ class Suite(object):
         elif self.supports("eval", "--prompt-length"):
             argv += ["--prompt-length", "2048"]
         if self.eval_ctk:
-            kv = env_default("ROLLBACK_KV_TYPE", "f32")
-            argv += [self.eval_ctk_flag, kv, self.eval_ctv_flag, kv]
+            argv += [self.eval_ctk_flag, SFA16_KV_TYPE,
+                     self.eval_ctv_flag, SFA16_KV_TYPE]
         argv += self.common_llama_args("eval")
 
         res = self.run_cmd(ROLLBACK_KEY, argv, env, diff, use_vram=True)
@@ -1887,9 +1932,10 @@ class Suite(object):
         rec = {
             "step": "rollback",
             "prompt_len": 2048,
-            "rollback_kv_type": (
-                env_default("ROLLBACK_KV_TYPE", "f32") if self.eval_ctk else
-                ("f16 (eval tool default; -ctk unavailable)")),
+            "rollback_kv_type": (SFA16_KV_TYPE if self.eval_ctk
+                                 else EVAL_DEFAULT_KV),
+            "state_restore": pick_int(metrics, "state_restore"),
+            "seq_rm_refused": bool(SEQ_RM_REFUSED_RE.search(clean_text(text))),
             "status": status,
             "returncode": res.rc,
             "duration_s": res.duration_s,
@@ -1967,7 +2013,7 @@ class Suite(object):
                 if spec["sfa16"]:
                     if self.supports("bench", "-ctk", default_if_empty=True) and \
                             self.supports("bench", "-ctv", default_if_empty=True):
-                        argv += ["-ctk", "f16", "-ctv", "f16"]
+                        argv += ["-ctk", SFA16_KV_TYPE, "-ctv", SFA16_KV_TYPE]
                 else:
                     if self.supports("bench", "-ctk", default_if_empty=True) and \
                             self.supports("bench", "-ctv", default_if_empty=True):
@@ -2328,7 +2374,7 @@ class Suite(object):
                         if self.supports("batched", "-ctk", default_if_empty=True) \
                                 and self.supports("batched", "-ctv",
                                                   default_if_empty=True):
-                            argv += ["-ctk", "f16", "-ctv", "f16"]
+                            argv += ["-ctk", SFA16_KV_TYPE, "-ctv", SFA16_KV_TYPE]
                     else:
                         if self.supports("batched", "-ctk", default_if_empty=True) \
                                 and self.supports("batched", "-ctv",
@@ -2609,6 +2655,17 @@ class Suite(object):
                            "shas": shas}
             gates["G1b"] = {"status": "unknown",
                             "detail": "SFA16 smoke run(s) missing"}
+        elif not all(_is_sfa16_kv(r.get("smoke_kv_type"))
+                     for r in (on_run, off_run)):
+            gates["G1"] = {
+                "status": "unknown",
+                "detail": "the SFA16 smoke runs used KV %s/%s, but SFA16 is "
+                          "measured at %s; G1 does not certify it (S-4)" %
+                          (on_run.get("smoke_kv_type"),
+                           off_run.get("smoke_kv_type"), SFA16_KV_TYPE),
+                "shas": shas}
+            gates["G1b"] = {"status": "unknown",
+                            "detail": "SFA16 smoke KV type mismatch"}
         elif sfa_bad:
             gates["G1"] = {
                 "status": "fail",
@@ -2775,6 +2832,12 @@ class Suite(object):
         if rb is None:
             gates["G8"] = {"status": "unknown",
                            "detail": "rollback run not completed"}
+        elif not _is_sfa16_kv(rb.get("rollback_kv_type")):
+            gates["G8"] = {"status": "unknown",
+                           "detail": "the rollback ran SFA16 at KV %s, but SFA16 "
+                                     "is measured at %s; G8 does not certify it "
+                                     "(S-4)" % (rb.get("rollback_kv_type"),
+                                                SFA16_KV_TYPE)}
         elif rb.get("status") == "OK" and rb.get("rollback_exact_bool") is True:
             stale = rb.get("stale_ids")
             if stale is None:
@@ -2815,6 +2878,18 @@ class Suite(object):
                 "rollback_exact": rb.get("rollback_exact"),
                 "stale_ids": rb.get("stale_ids"),
             }
+
+        # Rev 4 (S-15): say which mechanism produced ROLLBACK_EXACT.  On a
+        # hybrid model the tool's seq_rm is refused and it restores a full
+        # state snapshot: that is not DKV's O(1) rollback, and a reader must
+        # be able to tell.  The gate is not failed for it.
+        if rb is not None:
+            path = _rollback_path(rb)
+            gates["G8"]["path"] = path
+            if path == "state_restore":
+                gates["G8"]["detail"] = (
+                    "[via full state restore after seq_rm was refused, not "
+                    "DKV rollback] " + (gates["G8"].get("detail") or ""))
 
         # A fail-closed decision already written to disk is sticky, even when
         # the underlying run record is missing (e.g. the eval binary was absent)

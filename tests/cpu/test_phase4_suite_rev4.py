@@ -525,3 +525,63 @@ def test_s5_smoke_run_without_dkv_evidence_is_refused(tmp_path):
         s.step_smoke()
     assert s.state["results"]["smoke:sfa16_graph_on"]["status"] == "REFUSED"
     assert s.state["results"]["smoke:dense_f32"]["status"] == "OK"
+
+
+# S-4: the fail-closed gates must certify SFA16 at the KV type the measured SFA16 rows use (f16).
+def _eval_suite(tmp_path, state=None):
+    s = make_suite("B2", state or make_state(), tmp_path)
+    s.bins["eval"] = "eval"
+    s.smoke_method = "eval"
+    s.help["eval"] = "--mode --cache-type-k -n --temp --seed -p --prompt-len"
+    s.eval_ctk = True
+    s.eval_ctk_flag, s.eval_ctv_flag = "--cache-type-k", "--cache-type-v"
+    return s
+
+
+def _kv_of(argv):
+    return argv[argv.index("--cache-type-k") + 1]
+
+
+def test_s4_sfa16_smoke_uses_measured_kv_type(tmp_path):
+    s = _eval_suite(tmp_path)
+    assert _kv_of(s.build_smoke_argv(dict(sfa16=True, graphs_off=False, label="SFA16 graph ON"))) == "f16"
+    assert _kv_of(s.build_smoke_argv(dict(sfa16=False, graphs_off=False, kv="f32", label="dense"))) == "f32"
+
+
+def test_s4_rollback_uses_measured_kv_type(tmp_path):
+    s = _eval_suite(tmp_path)
+    seen = {}
+
+    def run(key, argv, env, diff, use_vram=True):
+        seen["argv"] = argv
+        return make_res(stdout="ROLLBACK_EXACT=1\nSTALE_IDS=0\nDKV_ACTIVE=1\n")
+    s.run_cmd = run
+    s.step_rollback()
+    assert _kv_of(seen["argv"]) == "f16"
+    assert s.state["results"][M.ROLLBACK_KEY]["rollback_kv_type"] == "f16"
+
+
+def test_s4_g1_does_not_certify_a_recorded_f32_sfa16_smoke(tmp_path):
+    state = passing_smoke(make_state())
+    for k in ("smoke:sfa16_graph_on", "smoke:sfa16_graph_off"):
+        state["results"][k]["smoke_kv_type"] = "f32"
+    g1 = make_suite("B2", state, tmp_path).evaluate_gates()["G1"]
+    assert g1["status"] != "pass" and "f32" in g1["detail"], g1
+
+
+# S-15: G8 must say which path restored the state, so a full state restore is not read as DKV rollback.
+def test_s15_g8_names_the_state_restore_path(tmp_path):
+    state = passing_smoke(make_state())
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec(
+        stale=0, rollback_kv_type="f16", metrics={"state_restore": 1, "recurrent_state_bytes": 52691548},
+        stderr_tail="dkv-phase4-eval: seq_rm(0,2048,-1) returned false (recurrent suffix rollback)\n")
+    g8 = make_suite("D3", state, tmp_path).evaluate_gates()["G8"]
+    assert g8["status"] == "pass"
+    assert g8["path"] == "state_restore" and "state restore" in g8["detail"], g8
+
+
+def test_s15_g8_names_the_dkv_rollback_path(tmp_path):
+    state = passing_smoke(make_state())
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec(stale=0, rollback_kv_type="f16")
+    g8 = make_suite("B2", state, tmp_path).evaluate_gates()["G8"]
+    assert g8["status"] == "pass" and g8["path"] == "dkv_rollback", g8
