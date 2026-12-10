@@ -239,6 +239,7 @@ def summarize_session(session, runs=None, backups=None):
         "cut": run.get("cut"),
         "cut_reason": run.get("cut_reason"),
         "provisional": (summary or {}).get("provisional"),
+        "provisional_reason": (summary or state or {}).get("provisional_reason"),
         "suite_rev": run.get("suite_rev"),
         "gates": statuses,
         "gates_source": gates_source,

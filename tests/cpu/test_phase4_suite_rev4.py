@@ -1019,7 +1019,8 @@ def test_a_cleared_fail_closed_stop_is_not_reported_fail_closed(tmp_path, monkey
     assert not list(s.out.glob("FAIL_CLOSED_*.json"))
     monkeypatch.setitem(A.SESSION_DIR, "p4x", "w9-x")
     out = A.summarize_session("p4x", runs=str(tmp_path / "runs"), backups=str(tmp_path / "none"))
-    assert out["status"] == "final", out
+    # Not fail-closed; provisional because the run continued under the G8 waiver.
+    assert out["status"] == "provisional" and out["provisional_reason"] == "g8_unverified", out
     assert out["gates"]["G8"] == "unmeasurable"
 
 
@@ -1049,3 +1050,33 @@ def test_unproven_sfa16_bench_row_is_not_measured(tmp_path, reason, want):
     r["bench:sfa16:d524288"] = dict(_bench("sfa16", 524288, "REFUSED"), sfa16_confirmed=False,
                                     sfa16_reason=reason, fallback=reason)
     assert make_suite("D1", state, tmp_path).evaluate_gates()["G6"]["status"] == want
+
+
+# A run that continued under --allow-unverified-g8 is not final: state, summary and aggregate say why.
+def test_g8_waiver_makes_the_run_provisional_everywhere(tmp_path, monkeypatch):
+    state = passing_smoke(make_state(model_id="B2"))
+    state["results"][M.ROLLBACK_KEY] = _rollback_rec(rollback_kv_type="f16")
+    s = make_suite("B2", state, tmp_path / "runs" / "w9-x" / "suite_out")
+    s.args.allow_unverified_g8 = True
+    s.step_rollback()
+    s.state["terminal"] = True
+    s.flush()
+    assert s.state["provisional"] is True and s.state["provisional_reason"] == "g8_unverified"
+    summ = json.loads((s.out / "summary.json").read_text(encoding="utf-8"))
+    assert summ["provisional"] is True and summ["provisional_reason"] == "g8_unverified", summ
+    monkeypatch.setitem(A.SESSION_DIR, "p4x", "w9-x")
+    out = A.summarize_session("p4x", runs=str(tmp_path / "runs"), backups=str(tmp_path / "none"))
+    assert out["status"] == "provisional" and out["provisional_reason"] == "g8_unverified", out
+
+
+# A plan whose --steps leave out rollback (b1q: smoke,ladder) records G8 as not_run, and the run is provisional.
+def test_steps_without_rollback_record_g8_not_run(tmp_path):
+    s = make_suite("B1", passing_smoke(make_state(model_id="B1")), tmp_path)
+    s.args.steps = "smoke,ladder"
+    s.note_skipped_steps()
+    s.state["terminal"] = True
+    s.flush()
+    g8 = s.state["gates"]["G8"]
+    assert g8["status"] == "not_run" and "smoke,ladder" in g8["detail"], g8
+    summ = s.build_summary()
+    assert summ["provisional"] is True and summ["provisional_reason"] == "g8_not_run", summ

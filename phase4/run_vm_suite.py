@@ -1385,6 +1385,9 @@ class Suite(object):
         # Q3: flush() owns state["gates"]; everything else reads them from here.
         self.state["gates"] = self.evaluate_gates()
         self.state["gates_suite_rev"] = SUITE_REV
+        reasons = self.provisional_reasons()
+        self.state["provisional"] = bool(reasons)
+        self.state["provisional_reason"] = reasons[0] if reasons else None
         atomic_write_json(self.state_path, self.state)
         try:
             self.write_result_files()
@@ -1767,6 +1770,7 @@ class Suite(object):
                 % self.build_dir)
         self.log("smoke method: %s" % self.smoke_method)
 
+        self.note_skipped_steps()
         try:
             def _want(name):
                 steps = [s.strip() for s in (self.args.steps or "").split(",")
@@ -3003,7 +3007,12 @@ class Suite(object):
 
         # ---- G8: rollback / fork -------------------------------------
         rb = self.state["results"].get(ROLLBACK_KEY)
-        if rb is None:
+        skipped = self.state.get("rollback_not_requested")
+        if rb is None and skipped:
+            gates["G8"] = {"status": "not_run",
+                           "detail": "rollback was not requested (--steps %s); "
+                                     "G8 was not measured" % skipped.get("steps")}
+        elif rb is None:
             gates["G8"] = {"status": "unknown",
                            "detail": "rollback run not completed"}
         elif not _is_sfa16_kv(rb.get("rollback_kv_type")):
@@ -3845,6 +3854,7 @@ class Suite(object):
             "remaining_s": round(self.remaining_s(), 1),
             # S-2: a cut run is incomplete too; see provisional_reasons.
             "provisional": bool(self.provisional_reasons()),
+            "provisional_reason": (self.provisional_reasons() or [None])[0],
             "provisional_reasons": self.provisional_reasons(),
             "cut": bool(self.state.get("cut")),
             "cut_reason": self.state.get("cut_reason"),
@@ -3883,16 +3893,27 @@ class Suite(object):
         return summary
 
     def provisional_reasons(self):
-        """Why this run's results are not final ([] when they are)."""
+        """Why this run's results are not final ([] when they are), most substantive first."""
         reasons = []
-        if not self.state.get("terminal"):
-            reasons.append("not_finished")
-        if self.state.get("cut"):
-            reasons.append("cut")
+        if self.state.get("g8_waiver"):
+            reasons.append("g8_unverified")
+        if ((self.state.get("gates") or {}).get("G8") or {}).get("status") == "not_run":
+            reasons.append("g8_not_run")
         if any(r.get("provisional_reason") == "dirty_engine_build"
                for r in (self.state.get("results") or {}).values()):
             reasons.append("dirty_engine_build")
+        if self.state.get("cut"):
+            reasons.append("cut")
+        if not self.state.get("terminal"):
+            reasons.append("not_finished")
         return reasons
+
+    def note_skipped_steps(self):
+        """Record that this session's --steps leave out rollback, so G8 reads not_run."""
+        steps = [x.strip() for x in (self.args.steps or "").split(",") if x.strip()]
+        if steps and "rollback" not in steps:
+            self.state["rollback_not_requested"] = {"steps": ",".join(steps),
+                                                    "at": iso_now()}
 
     def write_summary(self):
         summary = self.build_summary()
