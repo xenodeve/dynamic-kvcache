@@ -62,6 +62,14 @@ if opt("--mode") == "kl":
     assert len(idx) == 1, "runner must pass a one-entry index"
     if opt("--ref-read"):
         assert os.path.exists(opt("--ref-read")), "ref missing"
+        # what dkv-paper-eval prints for --ref-read (tools/dkv-paper-eval/main.cpp): the WRITER's status line
+        ref_line = open(opt("--ref-read")).read()
+        ref_commit = ref_line.rsplit("commit=", 1)[-1] if "commit=" in ref_line else ""
+        print("REF_STATUS %s" % ref_line)
+        print("REF_COMMIT writer=%s reader=%s" % (ref_commit, commit))
+        print("REF_MODEL fake-model-id")
+        print("REF_KV ctk=f16 ctv=f16 n_ubatch=512")
+        sys.stderr.write("dkv-paper-eval: reference written by: %s\n" % ref_line)
     for L in [int(x) for x in opt("--lengths").split(",")]:
         row = {"arm": arm, "dkv_active": active, "dkv_status": status, "doc": idx[0]["id"], "L": L, "S": 4,
                "argv": " ".join(sys.argv), "dense_fallbacks": fallbacks}
@@ -793,3 +801,18 @@ def test_runner_rejects_a_kl_row_whose_reference_was_not_dense(tmp_path, monkeyp
     rows = rows_of(tmp_path)
     assert rows[0]["arm"] == "dense" and rows[0]["status"] == "OK"
     assert rows[1]["arm"] == "dense_aa" and rows[1]["status"] == "ERROR" and why in rows[1]["reason"], rows[1]
+
+
+# ---------------------------------------------------------------------------
+# review round 3 (#182)
+# ---------------------------------------------------------------------------
+
+# Finding 1: --ref-read prints the dense WRITER's DKV_STATUS (REF_STATUS ..., "reference written by: ..."); the judge
+# must read only this context's own status, or every SFA16 KL row is refused as active=0.
+def test_runner_judges_only_the_runs_own_status_not_the_reference_writers(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    s = next(r for r in rows_of(tmp_path) if r["arm"] == "sfa16" and r["status"] == "OK")
+    assert s["sfa16_confirmed"] is True
+    assert all(d["active"] == 1 for d in s["dkv_status"]), s["dkv_status"]
+    assert "REF_STATUS" not in s["dkv_status_text"] and "reference written by" not in s["dkv_status_text"]

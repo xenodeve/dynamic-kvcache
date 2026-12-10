@@ -122,9 +122,17 @@ def arm_env(arm, cuda_visible_devices):
     return env, recorded
 
 
+def own_output(text):
+    """The run's own output: ``--ref-read`` also prints the reference WRITER's DKV_STATUS (``REF_STATUS ...`` on stdout,
+    ``dkv-paper-eval: reference written by: ...`` on stderr, tools/dkv-paper-eval/main.cpp), which is a dense line by
+    construction and must never be judged as this context's status."""
+    return "\n".join(x for x in (text or "").splitlines()
+                     if not x.lstrip().startswith("REF_") and "reference written by:" not in x)
+
+
 def judge(arm, row, text):
     """Apply the refusal rules to one engine row; returns (status, extra fields)."""
-    full = text + "\n" + (row.get("dkv_status") or "")
+    full = own_output(text) + "\n" + (row.get("dkv_status") or "")
     lines = common.parse_dkv_status(full)
     fields = common.engine_fields(full)
     fields["fork_commit"] = fields.get("engine_commit")
@@ -240,7 +248,8 @@ class Runner:
             print("relaunch %d/%d after STATUS_DLL_INIT_FAILED: %s" % (retries, LAUNCH_RETRIES, log_name), file=sys.stderr)
             time.sleep(LAUNCH_BACKOFF_S * retries)
         text = res.stdout.decode("utf-8", "replace") + "\n" + res.stderr.decode("utf-8", "replace")
-        (self.logs / (safe_name(log_name) + ".log")).write_text(text, encoding="utf-8")
+        (self.logs / (safe_name(log_name) + ".log")).write_text(text, encoding="utf-8")   # raw, REF_* lines kept
+        text = own_output(text)
         tail = res.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         if never:
             tail = ["STATUS_DLL_INIT_FAILED (0xC0000142): the process never started, %d relaunches" % retries]
