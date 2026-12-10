@@ -1,0 +1,12 @@
+0.00.421.665 W load: control-looking token:    212 '</s>' was not control-type; this is probably a bug in the model. its type will be overridden
+dkv-adapter: core ready: 8 layers, max_ctx 17152, tail_rows 1664, staging_rows 1536, hist_nkv 17152, logit_softcap=0.0, refine=host bytes=281018368
+DKV_STATUS active=1 reason=ok hist_cap=17152 n_ubatch=512 tail=1664 commit=f07290a66
+0.03.528.265 I cmn          init: llama threadpool init, n_threads = 14
+MODEL=gemma3 12B Q4_K - Medium
+CTX=17152 N_BATCH=2048 N_UBATCH=512 NGL=99
+DKV_ACTIVE=1 DKV_WANTED=1
+ARM=base L=16384 prefill_tok_s=1904.16 decode_tok_s=37.19 ms_tok=26.89 ppl=1.187785 needles=4/4 s2=0.000 swa=0 vram=9864
+ARM=full L=16384 prefill_tok_s=1904.16 decode_tok_s=32.45 ms_tok=30.81 ppl=1.187067 needles=4/4 s2=0.021 swa=0 vram=9864
+STATION L=16384 DONE (flushed)
+0.29.383.592 W ~llama_context:  CUDA_Host compute buffer size of  32.5215 MiB, does not match expectation of  17.0237 MiB
+dkv-adapter: released: dkv_swa_intercepts=0 dense_fallbacks=0

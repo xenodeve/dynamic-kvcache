@@ -1,0 +1,4 @@
+dkv-adapter: core ready: 32 layers, max_ctx 4096, tail_rows 1664, staging_rows 1536, hist_nkv 4096, logit_softcap=0.0, refine=host bytes=134217728
+DKV_STATUS active=1 reason=ok hist_cap=4096 n_ubatch=512 tail=1664 commit=4d5252a7a-dirty
+0.02.261.826 I cmn          init: llama threadpool init, n_threads = 14
+dkv-adapter: released: dkv_swa_intercepts=0 dense_fallbacks=0

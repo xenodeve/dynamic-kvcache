@@ -457,9 +457,12 @@ def test_s1_smoke_not_yet_run_is_not_a_recorded_fail(tmp_path):
 
 # Seam (orchestrator, 2026-12-10): the engine prints one machine-readable line per context,
 #   DKV_STATUS active=<0|1> reason=<token> hist_cap=<int> n_ubatch=<int> tail=<int> commit=<string>
-# A run is SFA16 only if at least one line is present and every line says active=1.  The fixtures are
-# synthetic stand-ins, to be replaced with output captured from the new binary;
-# legacy_rev3_dense_fallback.txt is the rev-3 adapter text, kept for records with no DKV_STATUS line.
+# A run is SFA16 only if at least one line is present and every line says active=1.  Every fixture is real
+# captured output (excerpts kept small):
+#   head_completion_two_contexts.err, smoke_*_f07290a66.txt, g12_ladder.out, q35_rollback.out - fork f07290a66
+#     (C:/Strata-exp/batchA-gpu-1210-2340, C:/Strata-exp/headcheck);
+#   i10_*, i11_*, i6_*, smoke_sfa16_dirty.err - build 4d5252a7a-dirty; i2_* - b8190549d (batchA probes);
+#   legacy_rev3_* - rev-3 suite logs from phase4-runs (no DKV_STATUS line; the "dense fallback" text).
 FIX = Path(__file__).resolve().parent / "fixtures" / "phase4"
 
 
@@ -468,19 +471,33 @@ def fixture(name):
 
 
 def test_parse_dkv_status_reads_every_line():
-    lines = M.parse_dkv_status(fixture("dkv_status_two_contexts_one_dense.txt"))
-    assert [(x["active"], x["reason"]) for x in lines] == [(1, "ok"), (0, "scratch_alloc")]
-    assert lines[0]["hist_cap"] == 4096 and lines[0]["commit"] == "a626cbb"
+    lines = M.parse_dkv_status(fixture("i10_ok_then_no_flash_attn.err"))
+    assert [(x["active"], x["reason"]) for x in lines] == [(1, "ok"), (0, "no_flash_attn")]
+    assert lines[0]["hist_cap"] == 2048 and lines[0]["n_ubatch"] == 512 and lines[0]["tail"] == 1664
+    assert lines[0]["commit"] == "4d5252a7a-dirty"
+    assert len(M.parse_dkv_status(fixture("head_completion_two_contexts.err"))) == 2
 
 
 @pytest.mark.parametrize("name,eval_tool,want", [
-    ("dkv_status_active.txt", False, (True, "ok")),
-    ("dkv_status_two_contexts_one_dense.txt", False, (False, "scratch_alloc")),
-    ("dkv_status_multislot_running_dense.txt", False, (False, "n_seq_max")),
-    ("no_dkv_status.txt", False, (False, "no_dkv_status")),
+    ("head_completion_two_contexts.err", False, (True, "ok")),
+    ("smoke_sfa16_f07290a66.txt", True, (True, "ok")),
+    ("g12_ladder.out", True, (True, "ok")),
+    ("q35_rollback.out", True, (True, "ok")),
+    ("smoke_dense_f07290a66.txt", False, (False, "not_wanted")),
+    ("i10_ok_then_no_flash_attn.err", False, (False, "no_flash_attn")),
+    ("i11_placement.err", False, (False, "placement")),
+    ("i6_ubatch_align.err", False, (False, "ubatch_align")),
+    ("i2_ok_then_n_seq_max.err", False, (False, "n_seq_max")),
+    ("legacy_rev3_bench_sfa16_no_dkv_status.log", False, (False, "no_dkv_status")),
 ])
 def test_sfa16_confirmed(name, eval_tool, want):
     assert M.sfa16_confirmed(fixture(name), eval_tool=eval_tool) == want
+
+
+def test_any_snake_case_reason_is_not_confirmed():
+    for reason in ("auto_min_ctx", "fa_resolved_off", "compute_capability", "hist_cap", "some_future_reason"):
+        line = "DKV_STATUS active=0 reason=%s hist_cap=0 n_ubatch=512 tail=0 commit=f07290a66\n" % reason
+        assert M.sfa16_confirmed(line) == (False, reason)
 
 
 def test_sfa16_confirmed_accepts_dkv_active_from_the_eval_tool_only():
@@ -489,42 +506,61 @@ def test_sfa16_confirmed_accepts_dkv_active_from_the_eval_tool_only():
     assert M.sfa16_confirmed("DKV_ACTIVE=0\n", eval_tool=True)[0] is False
 
 
-def _multislot(tmp_path, text, rc=0):
+# llama-batched-bench's data row (the stderr around it is real captured output).
+BATCHED_ROW = ('{"pp": 32768, "tg": 64, "pl": 4, "n_kv": 131328, "t_pp": 90.65, "speed_pp": 1445.86, '
+               '"t_tg": 4.95, "speed_tg": 51.74, "t": 95.6, "speed": 1373.71}\n')
+
+
+def _multislot(tmp_path, stderr, rc=0):
     s = make_suite("B1", make_state(), tmp_path)
     s.bins["batched"] = "batched"
     s.cfg = dict(s.cfg, multislot=[32768])
-    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(rc=rc, stderr=text)
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(rc=rc, stdout=BATCHED_ROW, stderr=stderr)
     s.step_multislot()
     return s, s.state["results"]["multislot:sfa16:np4:d32768"]
 
 
-# M12 under the new engine text ("running dense", not "dense fallback").
-def test_m12_multislot_running_dense_is_refused(tmp_path):
-    s, rec = _multislot(tmp_path, fixture("dkv_status_multislot_running_dense.txt"))
+def _sfa_row(s):
+    return [r for r in s.multislot_output_rows() if r["slots"] == 4 and not r["kv_type"].startswith("q4_0")][0]
+
+
+# M12 under the new engine (any per-context decline, here n_seq_max after an ok context).
+def test_m12_multislot_running_dense_is_refused_and_names_the_reason(tmp_path):
+    s, rec = _multislot(tmp_path, fixture("i2_ok_then_n_seq_max.err"))
     assert rec["status"] == "REFUSED" and rec["sfa16_reason"] == "n_seq_max", rec
-    row = [r for r in s.multislot_output_rows() if r["slots"] == 4 and r["kv_type"] != "q4_0"][0]
-    assert row["kv_type"] == "sfa16->dense", row
+    assert _sfa_row(s)["kv_type"] == "sfa16->dense(n_seq_max)"
 
 
 def test_m12_multislot_without_dkv_status_is_not_sfa16(tmp_path):
-    _, rec = _multislot(tmp_path, fixture("no_dkv_status.txt"))
+    s, rec = _multislot(tmp_path, "llama_context: n_ctx = 131328\n")
     assert rec["status"] == "REFUSED", rec
+    assert _sfa_row(s)["kv_type"] == "sfa16->dense(no_dkv_status)"
 
 
 def test_m12_multislot_confirmed_is_sfa16_ok(tmp_path):
-    s, rec = _multislot(tmp_path, fixture("dkv_status_multislot_active.txt"))
+    s, rec = _multislot(tmp_path, fixture("head_completion_two_contexts.err"))
     assert rec["status"] == "OK", rec
-    row = [r for r in s.multislot_output_rows() if r["slots"] == 4 and r["kv_type"] != "q4_0"][0]
-    assert row["kv_type"] == "sfa16"
+    row = _sfa_row(s)
+    assert row["kv_type"] == "sfa16" and not row.get("provisional")
 
 
 def test_m12_legacy_record_still_uses_the_text_fallback(tmp_path):
     state = make_state()
     state["results"]["multislot:sfa16:np4:d32768"] = {
         "step": "multislot", "kv_type": "sfa16", "slots": 4, "depth": 32768, "status": "OK",
-        "log": fixture("legacy_rev3_dense_fallback.txt")}
+        "log": fixture("legacy_rev3_multislot_dense_fallback.log")}
     rows = make_suite("B1", state, tmp_path).multislot_output_rows()
-    assert rows[0]["kv_type"] == "sfa16->dense"
+    assert rows[0]["kv_type"] == "sfa16->dense(legacy_dense_fallback_text)"
+
+
+# A row from a dirty engine build cannot be published as final.
+def test_dirty_engine_commit_makes_the_row_provisional(tmp_path):
+    s, rec = _multislot(tmp_path, fixture("smoke_sfa16_dirty.err"))
+    assert rec["status"] == "OK" and rec["engine_commit"] == "4d5252a7a-dirty"
+    row = _sfa_row(s)
+    assert row["provisional"] is True and row["provisional_reason"] == "dirty_engine_build", row
+    summ = s.build_summary()
+    assert summ["provisional"] is True and "dirty_engine_build" in summ["provisional_reasons"], summ
 
 
 def test_bench_sfa16_unconfirmed_is_refused(tmp_path):
@@ -533,10 +569,12 @@ def test_bench_sfa16_unconfirmed_is_refused(tmp_path):
     s.cfg = dict(s.cfg, bench_depths=[0])
     out = '[{"n_prompt": 512, "n_gen": 0, "avg_ts": 900.0}, {"n_prompt": 0, "n_gen": 64, "avg_ts": 30.0}]'
     s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
-        stdout=out, stderr=fixture("no_dkv_status.txt") if "sfa16" in key else "")
+        stdout=out, stderr=fixture("i6_ubatch_align.err") if "sfa16" in key else "")
     s.step_bench()
     assert s.state["results"]["bench:sfa16:d0"]["status"] == "REFUSED"
     assert s.state["results"]["bench:f16:d0"]["status"] == "OK"
+    modes = {r["mode"] for r in s.bench_output_rows()}
+    assert "sfa16->dense(ubatch_align)" in modes, modes
 
 
 def test_ladder_sfa16_station_from_a_dense_run_is_refused(tmp_path):
@@ -544,11 +582,21 @@ def test_ladder_sfa16_station_from_a_dense_run_is_refused(tmp_path):
     s.bins["eval"] = "eval"
     s.ladder_ppl_tokens = 4096
     s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
-        stdout=ladder_text(16384, FIVE),
-        stderr="DKV_STATUS active=0 reason=no_flash_attn hist_cap=0 n_ubatch=512 tail=0 commit=x\n")
+        stdout=ladder_text(16384, FIVE), stderr=fixture("i11_placement.err"))
     s.run_ladder_group("sfa16", [16384], 4)
     rec = s.state["results"]["ladder:sfa16:L16384:nd4"]
-    assert rec["status"] == "REFUSED" and rec["sfa16_reason"] == "no_flash_attn", rec
+    assert rec["status"] == "REFUSED" and rec["sfa16_reason"] == "placement", rec
+    assert {r["mode"] for r in s.ladder_output_rows()} == {"sfa16->dense(placement)"}
+
+
+def test_ladder_from_the_real_eval_tool_is_confirmed(tmp_path):
+    s = make_suite("B3", make_state(), tmp_path)
+    s.bins["eval"] = "eval"
+    s.ladder_ppl_tokens = 4096
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(stdout=fixture("g12_ladder.out"))
+    s.run_ladder_group("sfa16", [16384], 4)
+    rec = s.state["results"]["ladder:sfa16:L16384:nd4"]
+    assert rec["sfa16_confirmed"] is True and rec["engine_commit"] == "f07290a66", rec
 
 
 # S-5: G9 must not pass when nothing shows DKV ran on the SFA16 smoke runs.

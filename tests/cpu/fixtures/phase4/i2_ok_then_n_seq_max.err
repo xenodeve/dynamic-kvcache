@@ -1,0 +1,6 @@
+dkv-adapter: core ready: 32 layers, max_ctx 2048, tail_rows 1664, staging_rows 1536, hist_nkv 2048, logit_softcap=0.0, refine=host bytes=67108864
+create_memory: dkv SFA16 armed for dense KV cache
+llama_kv_cache: dkv SFA16 buffers bound (32 layers, tail 1664 rows, hist cap 2048 cells)
+DKV_STATUS active=1 reason=ok hist_cap=2048 n_ubatch=512 tail=1664 commit=b8190549d
+dkv_try_setup: dkv SFA16 supports a single sequence only (n_seq_max=2); adapter not armed, using dense
+DKV_STATUS active=0 reason=n_seq_max hist_cap=0 n_ubatch=512 tail=0 commit=b8190549d

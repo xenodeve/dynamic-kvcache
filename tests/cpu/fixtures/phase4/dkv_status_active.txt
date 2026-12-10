@@ -1,4 +1,0 @@
-llama_context: n_ctx = 32832
-llama_context: flash_attn = enabled
-dkv: SFA16 core ready (36 layers)
-DKV_STATUS active=1 reason=ok hist_cap=4096 n_ubatch=512 tail=256 commit=a626cbb

@@ -1,0 +1,108 @@
+# key: bench:sfa16:d0
+# argv: /content/build/bin/llama-bench -m /content/models/Qwen3-14B-Q4_K_M.gguf -ngl 99 -fa 1 -p 512 -n 64 -r 1 -ctk f16 -ctv f16 -o json
+# env: CUDA_DEVICE_ORDER=PCI_BUS_ID
+# env: CUDA_VISIBLE_DEVICES=0
+# env: LLAMA_DKV_SFA16=1
+# started: 2026-12-09T06:53:05Z
+[stderr] ggml_cuda_init: found 1 CUDA devices (Total VRAM: 22563 MiB):
+[stderr]   Device 0: NVIDIA L4, compute capability 8.9, VMM: yes, VRAM: 22563 MiB
+[stderr] dkv-adapter: core ready: 40 layers, max_ctx 512, tail_rows 1664, staging_rows 1536, hist_nkv 512, logit_softcap=0.0
+[
+  {
+    "build_commit": "unknown",
+    "build_number": 0,
+    "cpu_info": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "gpu_info": "NVIDIA L4",
+    "backends": "CUDA",
+    "model_filename": "/content/models/Qwen3-14B-Q4_K_M.gguf",
+    "model_type": "qwen3 14B Q4_K - Medium",
+    "model_size": 8995793920,
+    "model_n_params": 14768307200,
+    "n_batch": 2048,
+    "n_ubatch": 512,
+    "n_threads": 6,
+    "cpu_mask": "0x0",
+    "cpu_strict": false,
+    "poll": 50,
+    "type_k": "f16",
+    "type_v": "f16",
+    "n_gpu_layers": 99,
+    "n_cpu_moe": 0,
+    "split_mode": "layer",
+    "main_gpu": 0,
+    "no_kv_offload": false,
+    "flash_attn": 1,
+    "devices": "auto",
+    "tensor_split": "0.00",
+    "tensor_buft_overrides": "none",
+    "load_mode": "auto",
+    "lazy_mode": "auto",
+    "embeddings": false,
+    "no_op_offload": 0,
+    "no_host": false,
+    "repack": true,
+    "fit_target": 0,
+    "fit_min_ctx": 0,
+    "n_prompt": 512,
+    "n_gen": 0,
+    "n_depth": 0,
+    "test_time": "2026-12-09T06:53:08Z",
+    "avg_ns": 317922264,
+    "stddev_ns": 0,
+    "avg_ts": 1610.456574,
+    "stddev_ts": 0.000000,
+    "samples_ns": [ 317922264 ],
+    "samples_ts": [ 1610.46 ]
+[stderr] dkv-adapter: core ready: 40 layers, max_ctx 256, tail_rows 1152, staging_rows 1152, hist_nkv 256, logit_softcap=0.0
+  },
+  {
+    "build_commit": "unknown",
+    "build_number": 0,
+    "cpu_info": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "gpu_info": "NVIDIA L4",
+    "backends": "CUDA",
+    "model_filename": "/content/models/Qwen3-14B-Q4_K_M.gguf",
+    "model_type": "qwen3 14B Q4_K - Medium",
+    "model_size": 8995793920,
+    "model_n_params": 14768307200,
+    "n_batch": 2048,
+    "n_ubatch": 512,
+    "n_threads": 6,
+    "cpu_mask": "0x0",
+    "cpu_strict": false,
+    "poll": 50,
+    "type_k": "f16",
+    "type_v": "f16",
+    "n_gpu_layers": 99,
+    "n_cpu_moe": 0,
+    "split_mode": "layer",
+    "main_gpu": 0,
+    "no_kv_offload": false,
+    "flash_attn": 1,
+    "devices": "auto",
+    "tensor_split": "0.00",
+    "tensor_buft_overrides": "none",
+    "load_mode": "auto",
+    "lazy_mode": "auto",
+    "embeddings": false,
+    "no_op_offload": 0,
+    "no_host": false,
+    "repack": true,
+    "fit_target": 0,
+    "fit_min_ctx": 0,
+    "n_prompt": 0,
+    "n_gen": 64,
+    "n_depth": 0,
+    "test_time": "2026-12-09T06:53:09Z",
+    "avg_ns": 2667656816,
+    "stddev_ns": 0,
+    "avg_ts": 23.991092,
+    "stddev_ts": 0.000000,
+    "samples_ns": [ 2667656816 ],
+    "samples_ts": [ 23.9911 ]
+  }
+]
+# rc: 0
+# duration_s: 7.038
+# peak_vram_mib: 9606
+# cut: False (None)

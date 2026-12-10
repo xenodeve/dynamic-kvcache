@@ -719,9 +719,25 @@ def sfa16_check(status, text, eval_tool=False):
     explicit_dense = any(d.get("active") != 1 for d in parse_dkv_status(text))
     if not ok and (status == "OK" or explicit_dense):
         status = "REFUSED"
-    return status, {"dkv_status": parse_dkv_status(text),
-                    "sfa16_confirmed": ok, "sfa16_reason": why,
-                    "fallback": None if ok or status != "REFUSED" else why}
+    fields = engine_fields(text)
+    fields.update(sfa16_confirmed=ok, sfa16_reason=why,
+                  fallback=None if ok or status != "REFUSED" else why)
+    return status, fields
+
+
+def engine_fields(text):
+    """DKV_STATUS lines, the engine commit(s) they name, and provisional for a dirty build.
+
+    A commit such as ``4d5252a7a-dirty`` is a build from an uncommitted tree:
+    its rows cannot be traced to source, so they are provisional.
+    """
+    lines = parse_dkv_status(text)
+    commits = sorted({str(d["commit"]) for d in lines if d.get("commit") is not None})
+    dirty = any(c.endswith("-dirty") for c in commits)
+    return {"dkv_status": lines,
+            "engine_commit": ",".join(commits) or None,
+            "provisional": True if dirty else None,
+            "provisional_reason": "dirty_engine_build" if dirty else None}
 
 
 FAILED_CONTEXT_RE = re.compile(r"failed to create context", re.I)
@@ -738,6 +754,22 @@ def _log_matches(log, pattern):
             return bool(pattern.search(f.read()))
     except OSError:
         return False
+
+
+def _dense_label(rec, label="sfa16"):
+    """``label`` for a confirmed/non-SFA16 record, else "sfa16->dense(<reason>)"."""
+    if not _dense_fallback_seen(rec):
+        return label
+    if "sfa16_confirmed" in rec:
+        why = rec.get("fallback") or rec.get("sfa16_reason") or "unconfirmed"
+    else:
+        why = "legacy_dense_fallback_text"
+    return "sfa16->dense(%s)" % why
+
+
+def _provisional_fields(rec):
+    return {"provisional": bool(rec.get("provisional")),
+            "provisional_reason": rec.get("provisional_reason")}
 
 
 def _dense_fallback_seen(rec):
@@ -1979,7 +2011,7 @@ class Suite(object):
                                                   if sha_stdout else None)
             swa = pick_int(metrics, *SWA_ALIASES)
             status = classify_status(res, bool(sha), text)
-            proof = {"dkv_status": parse_dkv_status(text)}
+            proof = engine_fields(text)
             if case["sfa16"]:
                 status, proof = sfa16_check(status, text,
                                             eval_tool=self.smoke_method == "eval")
@@ -2174,7 +2206,7 @@ class Suite(object):
                 # so the verdict does not depend on depth order or history.
                 status = classify_status(
                     res, not (pp512 is None and tg64 is None), text)
-                proof = {}
+                proof = engine_fields(text)
                 if spec["sfa16"]:
                     status, proof = sfa16_check(status, text)
                 ftcc = (res.rc != 0 and pp512 is None and tg64 is None and
@@ -2278,7 +2310,7 @@ class Suite(object):
             # deterministic OOM would burn CU every session); --fresh retries.
             status = classify_status(res, False,
                                      unparsed="PARTIAL" if rows else "NO_DATA")
-        proof = {}
+        proof = engine_fields(res.combined())
         if mode == "sfa16":
             status, proof = sfa16_check(status, res.combined(), eval_tool=True)
         rec = {
@@ -2531,7 +2563,7 @@ class Suite(object):
                         res, row is not None, text, unparsed="REFUSED",
                         nonzero=lambda t: "REFUSED" if MULTISLOT_REFUSED_RE.search(
                             t) else None)
-                    proof = {}
+                    proof = engine_fields(text)
                     if kv == "sfa16":
                         status, proof = sfa16_check(status, text)
                     fell_back = bool(proof.get("fallback"))
@@ -2553,10 +2585,7 @@ class Suite(object):
                         "command": res.argv,
                         "env": diff,
                         "log": str(res.log_path) if res.log_path else None,
-                        "fallback": proof.get("fallback"),
-                        "dkv_status": proof.get("dkv_status"),
-                        "sfa16_confirmed": proof.get("sfa16_confirmed"),
-                        "sfa16_reason": proof.get("sfa16_reason"),
+                        **proof,
                         "error": res.error or (
                             None if status == "OK" else
                             ("engine fell back to dense" if fell_back else
@@ -3558,8 +3587,9 @@ class Suite(object):
                                        int(x.get("depth") or 0))):
             rows.append({
                 "model_id": self.model_id,
-                "mode": ("sfa16->dense" if r.get("mode") == "sfa16" and
-                         _dense_fallback_seen(r) else r.get("mode")),
+                "mode": (_dense_label(r) if r.get("mode") == "sfa16"
+                         else r.get("mode")),
+                **_provisional_fields(r),
                 "kv_type": r.get("kv_type"),
                 "depth": r.get("depth"),
                 "pp512": r.get("pp512"),
@@ -3581,8 +3611,9 @@ class Suite(object):
                 "model_id": self.model_id,
                 "length": rec.get("length"),
                 "needles": rec.get("needles"),
-                "mode": ("sfa16->dense" if rec.get("mode") == "sfa16" and
-                         rec.get("fallback") else rec.get("mode")),
+                "mode": (_dense_label(rec) if rec.get("mode") == "sfa16"
+                         else rec.get("mode")),
+                **_provisional_fields(rec),
                 "ppl_tokens": rec.get("ppl_tokens"),
                 "status": rec.get("status"),
                 "source_key": rec.get("key"),
@@ -3604,8 +3635,9 @@ class Suite(object):
             rows.append({
                 "model_id": self.model_id,
                 # Rev 4 (M12): a run that fell back is not an SFA16 result.
-                "kv_type": ("%s->dense" % rec.get("kv_type")) if fell_back
-                           else rec.get("kv_type"),
+                "kv_type": (_dense_label(rec) if rec.get("kv_type") == "sfa16"
+                            else rec.get("kv_type")),
+                **_provisional_fields(rec),
                 "slots": rec.get("slots"),
                 "depth": rec.get("depth"),
                 "pp": row.get("pp"),
@@ -3705,7 +3737,7 @@ class Suite(object):
         write_csv(self.out / "bench_sweep.csv",
                   ["model_id", "mode", "kv_type", "depth", "pp512", "tg64",
                    "peak_vram_mib", "baseline_vram_mib", "status", "duration_s",
-                   "returncode", "log", "ts"],
+                   "returncode", "provisional", "provisional_reason", "log", "ts"],
                   bench_rows)
 
         ladder_rows = self.ladder_output_rows()
@@ -3717,7 +3749,8 @@ class Suite(object):
         })
         write_csv(self.out / "ladder.csv",
                   ["model_id", "length", "needles", "mode", "arm", "ppl_tokens",
-                   "status", *METRIC_KEYS, "source_key"],
+                   "status", *METRIC_KEYS, "provisional", "provisional_reason",
+                   "source_key"],
                   ladder_rows)
 
         multi_rows = self.multislot_output_rows()
@@ -3810,9 +3843,9 @@ class Suite(object):
             "started_at": self.state.get("created_at"),
             "deadline_epoch": self.deadline,
             "remaining_s": round(self.remaining_s(), 1),
-            # S-2: a cut run is incomplete too.
-            "provisional": (not bool(self.state.get("terminal")) or
-                            bool(self.state.get("cut"))),
+            # S-2: a cut run is incomplete too; see provisional_reasons.
+            "provisional": bool(self.provisional_reasons()),
+            "provisional_reasons": self.provisional_reasons(),
             "cut": bool(self.state.get("cut")),
             "cut_reason": self.state.get("cut_reason"),
             "previous_cut": self.state.get("previous_cut"),
@@ -3848,6 +3881,18 @@ class Suite(object):
             "notes": self.state.get("notes") or [],
         }
         return summary
+
+    def provisional_reasons(self):
+        """Why this run's results are not final ([] when they are)."""
+        reasons = []
+        if not self.state.get("terminal"):
+            reasons.append("not_finished")
+        if self.state.get("cut"):
+            reasons.append("cut")
+        if any(r.get("provisional_reason") == "dirty_engine_build"
+               for r in (self.state.get("results") or {}).values()):
+            reasons.append("dirty_engine_build")
+        return reasons
 
     def write_summary(self):
         summary = self.build_summary()
