@@ -693,3 +693,34 @@ def test_chat_template_and_special_tokens_are_read_from_the_gguf(tmp_path):
     assert meta == {"chat_template": QWEN_LIKE, "bos_token": "<s>", "eos_token": "<|im_end|>"}
     mt = ruler.model_template_from_gguf(path)
     assert mt["source"] == "gguf:tokenizer.chat_template" and mt["suffix"].endswith("</think>\n\n")
+
+
+def test_runner_retries_a_launch_that_never_started_and_records_it(tmp_path, monkeypatch):
+    """0xC0000142 (STATUS_DLL_INIT_FAILED): the child never ran, no output. Seen under concurrent load (#182 flake)."""
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    real = run.subprocess.run
+    state = {"n": 0}
+
+    def flaky(argv, **kw):
+        if argv[:len(engine)] == engine and state["n"] < 2:
+            state["n"] += 1
+            return run.subprocess.CompletedProcess(argv, 0xC0000142, b"", b"")
+        return real(argv, **kw)
+
+    monkeypatch.setattr(run.subprocess, "run", flaky)
+    monkeypatch.setattr(run, "LAUNCH_BACKOFF_S", 0.0)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run.main(["--plan", str(plan)]) == 0
+    rows = rows_of(tmp_path)
+    assert rows[0]["arm"] == "dense" and rows[0]["status"] == "OK" and rows[0]["launch_retries"] == 2
+    assert rows[1]["launch_retries"] == 0
+
+
+def test_runner_gives_up_after_bounded_launch_retries(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    monkeypatch.setattr(run.subprocess, "run",
+                        lambda argv, **kw: run.subprocess.CompletedProcess(argv, 0xC0000142, b"", b""))
+    monkeypatch.setattr(run, "LAUNCH_BACKOFF_S", 0.0)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    r = rows_of(tmp_path)[0]
+    assert r["status"] == "ERROR" and "STATUS_DLL_INIT_FAILED" in r["reason"] and r["launch_retries"] == run.LAUNCH_RETRIES

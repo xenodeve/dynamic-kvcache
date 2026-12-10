@@ -44,6 +44,12 @@ EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
 DONE = ("OK", "SKIP")
 KL_METRICS = ("kl_mean", "kl_p50", "kl_p90", "kl_p99", "top1_agree", "nll_mean", "ref_nll_mean")
 RUNNER_SHA256 = common.sha256_file(__file__)
+# A child that never started: Windows STATUS_DLL_INIT_FAILED, no output at all. Seen when several pytest / engine
+# processes start at once on this PC (#182 flake, 2026-12-11); the process ran nothing, so a bounded relaunch is safe.
+NEVER_STARTED = 0xC0000142
+LAUNCH_RETRIES = 3
+LAUNCH_BACKOFF_S = 2.0
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # research.md §6: no window on the developer's display
 safe_name = common.SUITE.safe_name
 
 
@@ -196,14 +202,26 @@ class Runner:
         if not arm.get("sfa16"):
             argv += ["-ctk", arm.get("ctk", "f16"), "-ctv", arm.get("ctv", arm.get("ctk", "f16"))]
         gpu = self.gpu_fields()
-        t0, started = time.time(), common.iso_now()
-        res = subprocess.run(argv, env=env, capture_output=True, timeout=self.plan.get("timeout_s"))
-        wall = time.time() - t0
+        retries = 0
+        while True:
+            t0, started = time.time(), common.iso_now()
+            res = subprocess.run(argv, env=env, capture_output=True, timeout=self.plan.get("timeout_s"),
+                                 creationflags=NO_WINDOW)
+            wall = time.time() - t0
+            never = (res.returncode & 0xFFFFFFFF) == NEVER_STARTED and not res.stdout and not res.stderr
+            if not never or retries >= LAUNCH_RETRIES:
+                break
+            retries += 1
+            print("relaunch %d/%d after STATUS_DLL_INIT_FAILED: %s" % (retries, LAUNCH_RETRIES, log_name), file=sys.stderr)
+            time.sleep(LAUNCH_BACKOFF_S * retries)
         text = res.stdout.decode("utf-8", "replace") + "\n" + res.stderr.decode("utf-8", "replace")
         (self.logs / (safe_name(log_name) + ".log")).write_text(text, encoding="utf-8")
         tail = res.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
-        meta = dict(self.prov, **gpu, stderr_tail=" | ".join(tail), argv=argv, argv_str=common.shell_join(argv),
-                    env=recorded, started=started, wall_s=round(wall, 3), returncode=res.returncode,
+        if never:
+            tail = ["STATUS_DLL_INIT_FAILED (0xC0000142): the process never started, %d relaunches" % retries]
+        meta = dict(self.prov, **gpu, launch_retries=retries, stderr_tail=" | ".join(tail), argv=argv,
+                    argv_str=common.shell_join(argv), env=recorded, started=started, wall_s=round(wall, 3),
+                    returncode=res.returncode,
                     dkv_status=common.parse_dkv_status(text),
                     dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x))
         return res.returncode, text, meta
