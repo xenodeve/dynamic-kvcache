@@ -42,9 +42,19 @@ with open(os.environ["FAKE_CALLS"], "a") as f:
     f.write(json.dumps({"arm": arm, "mode": opt("--mode"), "ref_write": opt("--ref-write"),
                         "ref_read": opt("--ref-read"), "window": opt("--context-window"),
                         "ref_exists": bool(opt("--ref-read")) and os.path.exists(opt("--ref-read")),
-                        "sfa16": sfa, "ctk": opt("-ctk"), "c": opt("-c")}) + "\n")
+                        "sfa16": sfa, "ctk": opt("-ctk"), "c": opt("-c"), "expect": opt("--expect-dkv"),
+                        "require": os.environ.get("LLAMA_DKV_REQUIRE")}) + "\n")
 if mode_cfg.get("crash_arm") == arm:
     sys.exit(1)
+# the engine's own checks (llama.cpp-dkv#1): LLAMA_DKV_REQUIRE=1 fails a declined context, --expect-dkv a mismatch
+if not mode_cfg.get("ignore_expect"):
+    if sfa and not active and os.environ.get("LLAMA_DKV_REQUIRE") == "1":
+        sys.stderr.write("LLAMA_DKV_REQUIRE=1: DKV was requested but this context declined it\n")
+        sys.exit(1)
+    if opt("--expect-dkv") is not None and int(opt("--expect-dkv")) != active:
+        sys.stderr.write("--expect-dkv %s but this context is %s\n" % (opt("--expect-dkv"), status))
+        sys.exit(1)
+fallbacks = 1 if mode_cfg.get("fallback_arm") == arm else 0
 KL = {"dense": None, "dense_aa": 0.0, "q8_0": 0.010, "q4_0": 0.050, "sfa16": 0.011, "sfa16_rep": 0.011, "window": 0.2}
 out = open(opt("--out"), "w")
 if opt("--mode") == "kl":
@@ -54,15 +64,18 @@ if opt("--mode") == "kl":
         assert os.path.exists(opt("--ref-read")), "ref missing"
     for L in [int(x) for x in opt("--lengths").split(",")]:
         row = {"arm": arm, "dkv_active": active, "dkv_status": status, "doc": idx[0]["id"], "L": L, "S": 4,
-               "argv": " ".join(sys.argv)}
+               "argv": " ".join(sys.argv), "dense_fallbacks": fallbacks}
         if idx[0]["length"] < L:
             row.update(status="SKIP", reason="document shorter than L")
         else:
             if opt("--ref-write"):
-                open(opt("--ref-write"), "wb").write(b"REF")
+                ref_status = status.replace("active=0", "active=1") if mode_cfg.get("ref_active") else status
+                open(opt("--ref-write"), "w").write(ref_status)
             base = 2.0 + (hash(idx[0]["id"]) % 7) / 100.0
             row.update(status="OK", nonfinite=0, nll_mean=base)
             if opt("--ref-read"):
+                if not mode_cfg.get("ref_status_missing"):
+                    row["ref_dkv_status"] = open(opt("--ref-read")).read()
                 k = KL.get(arm, 0.0)
                 if mode_cfg.get("nan_arm") == arm:
                     k = float("nan")
@@ -78,11 +91,15 @@ if opt("--mode") == "kl":
                         else:
                             pt.write("0 %d %d %d 7 %.9g\n" % (L, i, L - 4 + i, base))
         out.write(json.dumps(row) + "\n")
+    if fallbacks:
+        out.close()
+        sys.exit(1)   # dkv-paper-eval exits 1 after writing its rows when it counted a dense fallback
 else:
     for line in open(opt("--prompts")):
         p = json.loads(line)
         n = len(p["tokens"]) + mode_cfg.get("n_prompt_shift", 0)
         out.write(json.dumps({"arm": arm, "dkv_active": active, "dkv_status": status, "id": p["id"],
+                              "dense_fallbacks": fallbacks,
                               "n_prompt": n, "max_new": p["max_new"], "status": "OK",
                               "output": mode_cfg.get("answer", " 1234567."), "n_gen": 3, "stop": "eog",
                               "argv": " ".join(sys.argv)}) + "\n")
@@ -357,7 +374,7 @@ def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tm
 
 
 def test_runner_refuses_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
-    engine, calls = make_engine(tmp_path, {"sfa16_inactive": True}, monkeypatch)
+    engine, calls = make_engine(tmp_path, {"sfa16_inactive": True, "ignore_expect": True}, monkeypatch)
     assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
     rows = rows_of(tmp_path)
     bad = [r for r in rows if r["arm"] == "sfa16"]
@@ -366,7 +383,7 @@ def test_runner_refuses_unconfirmed_sfa16_and_stops(tmp_path, monkeypatch):
 
 
 def test_runner_refuses_baseline_that_shows_dkv_active(tmp_path, monkeypatch):
-    engine, _ = make_engine(tmp_path, {"baseline_active": True}, monkeypatch)
+    engine, _ = make_engine(tmp_path, {"baseline_active": True, "ignore_expect": True}, monkeypatch)
     assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_REFUSED
     rows = rows_of(tmp_path)
     assert rows[0]["arm"] == "dense" and rows[0]["status"] == "REFUSED"
@@ -724,3 +741,44 @@ def test_runner_gives_up_after_bounded_launch_retries(tmp_path, monkeypatch):
     assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     r = rows_of(tmp_path)[0]
     assert r["status"] == "ERROR" and "STATUS_DLL_INIT_FAILED" in r["reason"] and r["launch_retries"] == run.LAUNCH_RETRIES
+
+
+# Engine provenance (xenodeve/llama.cpp-dkv#1): each arm states what it expects (--expect-dkv; LLAMA_DKV_REQUIRE=1 on
+# the SFA16 arm), and a KL row is ERROR unless its reference was written by a dense context (ref_dkv_status active=0),
+# its own context matches the arm, and it counted no dense fallback.  The runner's REFUSED rule stays the backstop
+# for an engine that does not enforce --expect-dkv (the tests above, "ignore_expect").
+def test_runner_states_the_expected_arm_on_every_call(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    monkeypatch.setenv("LLAMA_DKV_REQUIRE", "1")   # inherited: the runner must strip it for baselines
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == 0
+    c = calls_of(calls)
+    want = {"dense": "0", "dense_aa": "0", "q8_0": "0", "q4_0": "0", "sfa16": "1", "window": "0"}
+    assert {x["arm"]: x["expect"] for x in c} == want
+    assert {x["arm"]: x["require"] for x in c} == {a: ("1" if e == "1" else None) for a, e in want.items()}
+    rows = rows_of(tmp_path)
+    ok = [r for r in rows if r["status"] == "OK" and r["arm"] != "dense"]
+    assert ok and all(r["fork_commit"] == "c314da1b8" and r["ref_fork_commit"] == "c314da1b8" for r in ok)
+
+
+def test_runner_engine_enforced_mismatch_is_an_error_row_with_its_commit(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, {"sfa16_inactive": True}, monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    bad = [r for r in rows_of(tmp_path) if r["arm"] == "sfa16"]
+    assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["fork_commit"] == "c314da1b8", bad
+
+
+def test_runner_rejects_a_kl_row_with_a_dense_fallback(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, {"fallback_arm": "sfa16"}, monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    bad = [r for r in rows_of(tmp_path) if r["arm"] == "sfa16"]
+    assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["reason"].startswith("dense_fallbacks"), bad
+
+
+@pytest.mark.parametrize("mode,why", [({"ref_active": True}, "ref_dkv_status"),
+                                      ({"ref_status_missing": True}, "ref_dkv_status")])
+def test_runner_rejects_a_kl_row_whose_reference_was_not_dense(tmp_path, monkeypatch, mode, why):
+    engine, _ = make_engine(tmp_path, mode, monkeypatch)
+    assert run.main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    rows = rows_of(tmp_path)
+    assert rows[0]["arm"] == "dense" and rows[0]["status"] == "OK"
+    assert rows[1]["arm"] == "dense_aa" and rows[1]["status"] == "ERROR" and why in rows[1]["reason"], rows[1]

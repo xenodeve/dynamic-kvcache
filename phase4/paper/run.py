@@ -14,7 +14,11 @@ Every row records: fork commit (DKV_STATUS), sha256 of the binary and the DLLs b
 driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVICES, argv, the LLAMA_DKV_* env, the
 DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
 baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
-and the run stops at the first refusal (exit 3) instead of burning every document.
+and the run stops at the first refusal (exit 3) instead of burning every document. That is the backstop: every call
+passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
+1 on a mismatch and the row is ERROR. A KL row is also ERROR when it counted a dense fallback (``dense_fallbacks`` > 0
+or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
+``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
 Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is done and never re-run. A group whose
 reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
@@ -106,7 +110,9 @@ def arm_env(arm, cuda_visible_devices):
     if cuda_visible_devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
     if arm.get("sfa16"):
+        # a declined DKV context is a context-creation error, not a dense row under an SFA16 label
         env["LLAMA_DKV_SFA16"] = "1"
+        env["LLAMA_DKV_REQUIRE"] = "1"
     for k, v in (arm.get("env") or {}).items():
         if not k.startswith("LLAMA_DKV_"):
             raise ValueError("arm %s: only LLAMA_DKV_* env is allowed, got %s" % (arm["name"], k))
@@ -131,6 +137,23 @@ def judge(arm, row, text):
     elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
         return "REFUSED", dict(fields, refusal="baseline_dkv_active")
     return row.get("status") or "ERROR", fields
+
+
+def kl_provenance_error(row, ref_read):
+    """Why a KL engine row must not be kept, or None: a dense fallback, or (``ref_read``) a reference that was not
+    written by a dense context (``ref_dkv_status`` must say active=0)."""
+    n = row.get("dense_fallbacks")
+    if n is None or not isinstance(n, int) or n > 0:
+        return "dense_fallbacks=%s" % n
+    if ref_read:
+        lines = common.parse_dkv_status(row.get("ref_dkv_status") or "")
+        if not lines or any(d.get("active") != 0 for d in lines):
+            return "ref_dkv_status is not a dense reference: %r" % row.get("ref_dkv_status")
+    return None
+
+
+def commit_of(text):
+    return common.engine_fields(text or "").get("engine_commit")
 
 
 def read_per_token(path, L, S):
@@ -201,6 +224,7 @@ class Runner:
         argv = self.engine + ["-m", self.plan["gguf"], "--arm", arm["name"]] + list(self.plan.get("common_args", [])) + args
         if not arm.get("sfa16"):
             argv += ["-ctk", arm.get("ctk", "f16"), "-ctv", arm.get("ctv", arm.get("ctk", "f16"))]
+        argv += ["--expect-dkv", "1" if arm.get("sfa16") else "0"]   # the engine exits 1 on a mismatch
         gpu = self.gpu_fields()
         retries = 0
         while True:
@@ -222,7 +246,7 @@ class Runner:
         meta = dict(self.prov, **gpu, launch_retries=retries, stderr_tail=" | ".join(tail), argv=argv,
                     argv_str=common.shell_join(argv), env=recorded, started=started, wall_s=round(wall, 3),
                     returncode=res.returncode,
-                    dkv_status=common.parse_dkv_status(text),
+                    dkv_status=common.parse_dkv_status(text), fork_commit=commit_of(text),
                     dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x))
         return res.returncode, text, meta
 
@@ -316,7 +340,14 @@ class Runner:
         rows = common.read_jsonl(out)
         base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L,
                     sets=d.get("sets") or [d.get("set")])
-        if rc != 0 or len(rows) != 1:
+        ref_read = "--ref-read" in args
+        bad = kl_provenance_error(rows[0], ref_read) if len(rows) == 1 else None
+        if ref_read and len(rows) == 1:
+            base["ref_fork_commit"] = commit_of(rows[0].get("ref_dkv_status"))
+        if bad:   # checked before rc: the engine writes its rows, then exits 1 on a dense fallback
+            row = dict(base, status="ERROR", reason=bad, dense_fallbacks=rows[0].get("dense_fallbacks"),
+                       ref_dkv_status=rows[0].get("ref_dkv_status"))
+        elif rc != 0 or len(rows) != 1:
             why = "engine rc=%d, %d rows: %s" % (rc, len(rows), meta["stderr_tail"])
             row = dict(base, status="ERROR", reason=why)
         else:
