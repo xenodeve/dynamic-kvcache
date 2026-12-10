@@ -585,3 +585,59 @@ def test_s15_g8_names_the_dkv_rollback_path(tmp_path):
     state["results"][M.ROLLBACK_KEY] = _rollback_rec(stale=0, rollback_kv_type="f16")
     g8 = make_suite("B2", state, tmp_path).evaluate_gates()["G8"]
     assert g8["status"] == "pass" and g8["path"] == "dkv_rollback", g8
+
+
+# S-2: a resumed session is provisional until it finishes, and a cut run is never final.
+def test_s2_resumed_state_is_provisional(tmp_path):
+    state = make_state(model_id="B2", cut=True, cut_reason="signal 15", terminal=True)
+    s = make_suite("B2", state, tmp_path)
+    s.state_path.write_text(json.dumps(state), encoding="utf-8")
+    s.state = None
+    s.load_state()
+    assert s.build_summary()["provisional"] is True
+
+
+def test_s2_a_cut_run_is_provisional(tmp_path):
+    s = make_suite("B2", make_state(model_id="B2", cut=True, cut_reason="deadline", terminal=True), tmp_path)
+    assert s.build_summary()["provisional"] is True
+
+
+# S-10: every session's invocation arguments are kept.
+def test_s10_invocation_arguments_are_recorded(tmp_path):
+    s = make_suite("B2", make_state(), tmp_path)
+    s.state = None
+    s.args.steps = "smoke,ladder"
+    s.load_state()
+    summ = s.build_summary()
+    assert summ["invocations"][-1]["args"]["steps"] == "smoke,ladder", summ.get("invocations")
+
+
+# S-7: the suite records a hash of itself and of the binaries and GGUF it ran.
+def test_s7_state_records_suite_hash(tmp_path):
+    import hashlib
+    st = make_suite("B2", make_state(), tmp_path).new_state()
+    assert st["suite_sha256"] == hashlib.sha256((PHASE4 / "run_vm_suite.py").read_bytes()).hexdigest()
+
+
+def test_s7_binaries_and_gguf_are_hashed_once(tmp_path):
+    import hashlib
+    eval_bin = tmp_path / "bin" / "dkv-phase4-eval"
+    eval_bin.parent.mkdir()
+    eval_bin.write_bytes(b"elf")
+    (eval_bin.parent / "libllama.so").write_bytes(b"lib")
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    s = make_suite("B2", make_state(), tmp_path / "out")
+    s.state = None
+    s.load_state()
+    s.bins["eval"] = str(eval_bin)
+    s.gguf = str(gguf)
+    s.record_provenance()
+    inv = s.state["invocations"][-1]
+    assert inv["binaries"]["eval"]["sha256"] == hashlib.sha256(b"elf").hexdigest()
+    assert inv["libraries"]["libllama.so"] == hashlib.sha256(b"lib").hexdigest()
+    assert s.state["gguf_provenance"]["sha256"] == hashlib.sha256(b"GGUF").hexdigest()
+    s.state["gguf_provenance"]["sha256"] = "cached"
+    s.record_provenance()
+    assert s.state["gguf_provenance"]["sha256"] == "cached"
+    assert s.build_summary()["gguf_provenance"]["sha256"] == "cached"

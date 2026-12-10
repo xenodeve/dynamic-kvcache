@@ -178,6 +178,25 @@ SMOKE_PROMPT = ("Explain in one sentence why a compressed KV cache can make "
 # =============================================================================
 
 
+def sha256_file(path):
+    """sha256 of a file's raw bytes (the value bundle.py's MANIFEST.json records)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _suite_sha256():
+    try:
+        return sha256_file(__file__)
+    except OSError:
+        return None
+
+
+SUITE_SHA256 = _suite_sha256()
+
+
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
 
@@ -1119,6 +1138,7 @@ class Suite(object):
         return {
             "schema": SCHEMA,
             "suite_rev": SUITE_REV,
+            "suite_sha256": SUITE_SHA256,
             "model_id": self.model_id,
             "model_name": self.cfg.get("name"),
             "gguf": self.gguf,
@@ -1192,12 +1212,52 @@ class Suite(object):
                     (self.state.get("cut_reason") or "unknown"))
                 self.state["cut"] = False
                 self.state["cut_reason"] = None
+            # Rev 4 (S-2): "terminal" belongs to the session that set it.
+            # Kept, every summary of this session would read as final.
+            self.state.pop("terminal", None)
             self.state["deadline_epoch"] = self.deadline
             self.log("resuming: %d completed sub-test(s) in %s" %
                      (len(self.state.get("results") or {}), self.state_path))
         else:
             self.state = self.new_state()
             self.log("new run state: %s" % self.state_path)
+        # Rev 4 (S-10, S-7): one entry per session, never overwritten, so a
+        # resume that changed --steps/--max-depth/--bench-repeats or the
+        # suite file is visible.  record_provenance() adds the binaries.
+        self.state.setdefault("invocations", []).append({
+            "at": iso_now(), "suite_rev": SUITE_REV,
+            "suite_sha256": SUITE_SHA256, "args": jsonable(vars(self.args)),
+        })
+
+    def record_provenance(self):
+        """Hash the binaries (and the shared libraries beside them) and the GGUF.
+
+        The GGUF is hashed once per (path, size, mtime): it is many GB.
+        """
+        inv = self.state.setdefault("invocations", [{}])[-1]
+        bins, libs = {}, {}
+        for key, path in sorted(self.bins.items()):
+            if not path:
+                continue
+            try:
+                bins[key] = {"path": str(path), "sha256": sha256_file(path)}
+            except OSError as exc:
+                bins[key] = {"path": str(path), "error": str(exc)}
+            d = Path(path).parent
+            for lib in sorted(d.glob("lib*.so*")) + sorted(d.glob("*.dll")):
+                if lib.name not in libs and lib.is_file():
+                    libs[lib.name] = sha256_file(lib)
+        inv["binaries"] = bins
+        inv["libraries"] = libs
+        if self.gguf and Path(self.gguf).is_file():
+            st = os.stat(self.gguf)
+            ident = {"path": self.gguf, "size": st.st_size,
+                     "mtime": int(st.st_mtime)}
+            old = self.state.get("gguf_provenance") or {}
+            if {k: old.get(k) for k in ident} != ident or not old.get("sha256"):
+                self.log("hashing GGUF %s (%d bytes)" % (self.gguf, st.st_size))
+                self.state["gguf_provenance"] = dict(
+                    ident, sha256=sha256_file(self.gguf), at=iso_now())
 
     def gate_pass_recorded(self):
         # Rev 4 (M3): honour a recorded fail only when this revision's
@@ -1609,6 +1669,8 @@ class Suite(object):
                                       not Path(self.gguf).is_file()):
             raise RuntimeError("--gguf does not exist: %r" % self.gguf)
         self.discover_bins()
+        if not self.args.dry_run:
+            self.record_provenance()
         self.smoke_method = ("eval" if (self.bins.get("eval") and
                                         self.supports("eval", "--mode",
                                                       default_if_empty=True))
@@ -3708,7 +3770,9 @@ class Suite(object):
             "started_at": self.state.get("created_at"),
             "deadline_epoch": self.deadline,
             "remaining_s": round(self.remaining_s(), 1),
-            "provisional": not bool(self.state.get("terminal")),
+            # S-2: a cut run is incomplete too.
+            "provisional": (not bool(self.state.get("terminal")) or
+                            bool(self.state.get("cut"))),
             "cut": bool(self.state.get("cut")),
             "cut_reason": self.state.get("cut_reason"),
             "previous_cut": self.state.get("previous_cut"),
@@ -3735,6 +3799,12 @@ class Suite(object):
             "multislot": self.multislot_output_rows(),
             "results_count": len(self.state.get("results") or {}),
             "state_file": str(self.state_path),
+            "suite_rev": SUITE_REV,
+            "suite_sha256": SUITE_SHA256,
+            "invocations": self.state.get("invocations") or [],
+            "gguf_provenance": self.state.get("gguf_provenance"),
+            "g8_waiver": self.state.get("g8_waiver"),
+            "fail_closed": self.state.get("fail_closed"),
             "notes": self.state.get("notes") or [],
         }
         return summary
