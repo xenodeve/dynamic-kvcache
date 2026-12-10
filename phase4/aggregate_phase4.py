@@ -142,7 +142,6 @@ def summarize_session(session):
     else:
         gates = (summary or {}).get("gates") or (state or {}).get("gates") or {}
         gates_source = "as recorded by the suite that ran"
-    final = bool(summary) and not summary.get("cut")
     if not summary and not state:
         status = "missing"
     elif summary and summary.get("cut"):

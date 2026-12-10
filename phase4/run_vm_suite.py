@@ -1001,7 +1001,7 @@ class Suite(object):
                 with open(self.state_path, "r", encoding="utf-8") as f:
                     state = json.load(f)
             except Exception as exc:
-                raise RuntimeError("cannot parse %s: %s" % (self.state_path, exc))
+                raise RuntimeError("cannot parse %s: %s" % (self.state_path, exc)) from exc
             if state.get("schema") != SCHEMA:
                 raise RuntimeError("unexpected state schema in %s" % self.state_path)
             if state.get("model_id") != self.model_id:
@@ -2379,7 +2379,6 @@ class Suite(object):
         gates = {}
         smoke = self.smoke_records()
         bench = self.bench_map()
-        ladder = self.ladder_rows_flat()
 
         # ---- G1: graph parity (hard) + G1b: dense delta (recorded) ----
         # Suite rev 3 (ERRATA DKV-21).  Before the memfix build, every DKV
@@ -2395,7 +2394,7 @@ class Suite(object):
         on_run = smoke.get("smoke:sfa16_graph_on")
         off_run = smoke.get("smoke:sfa16_graph_off")
         shas = dict(zip(SMOKE_KEYS, [r.get("sha") if r else None
-                                     for r in present]))
+                                     for r in present], strict=True))
         on_sha = (on_run or {}).get("sha")
         off_sha = (off_run or {}).get("sha")
 
