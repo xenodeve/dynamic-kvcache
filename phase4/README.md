@@ -13,11 +13,12 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 
 ## Engine
 
-The suite builds the engine from `llamacpp-dkv-src.tar.gz`, and the source it ran is pinned in
+The suite builds the engine from `llamacpp-dkv-src.tar.gz`. The source the L4 Wave 2/3 runs used is pinned in
 [`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) as fork commit `phase4-rev3-source`. A
 tarball re-packed from that commit has the same files but a new sha256: the original was packed with CRLF line
 endings, so its hash `c0b45a97...` cannot be regenerated. The pin README says how the two were proved equal. The tarball
-itself is not committed (38 MB).
+itself is not committed (38 MB). Wave 1 built from a different tarball (`29bfb335...`) and is unpinned
+([`docs/ERRATA.md`](../docs/ERRATA.md) DKV-28).
 
 ## Re-run
 
