@@ -913,3 +913,16 @@ def test_runner_records_corpus_and_prompt_hashes_on_every_row(tmp_path, monkeypa
     for r in ru:
         assert r["ruler_manifest_sha256"] == common.sha256_file(tmp_path / "ruler" / "manifest.json")
         assert r["prompts_sha256"] == common.sha256_file(tmp_path / "ruler" / "niah_single_2-64.jsonl")
+
+
+# Finding 5: with no A/A rows in the final, the floor comes from the pre-registered aa_floor_nats, never a silent 0.
+def test_analysis_without_aa_rows_needs_a_preregistered_floor():
+    rows = [r for r in synthetic_rows() if r["arm"] != "dense_aa"]
+    m = analyze.analyze(rows, CFG)["models"]["m"]["kl"]["1024"]
+    assert {v["verdict"] for v in m["q2"].values()} == {"refused_no_aa_floor"}
+    assert m["truncation"]["verdict"] == "refused_no_aa_floor"
+    m = analyze.analyze(rows, dict(CFG, aa_floor_nats=0.0))["models"]["m"]["kl"]["1024"]
+    assert m["q2"]["sfa16-q8_0"]["verdict"] == "comparable" and m["q2"]["sfa16-q4_0"]["verdict"] == "closer"
+    assert m["aa_floor"] == {"nats": 0.0, "source": "config:aa_floor_nats"}
+    m = analyze.analyze(rows, dict(CFG, aa_floor_nats=0.05))["models"]["m"]["kl"]["1024"]
+    assert m["q2"]["sfa16-q4_0"]["verdict"] == "tie_within_aa_floor"

@@ -13,7 +13,9 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
       floor); with no margin in the config there is no "comparable" verdict.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
-  A/A the dense-vs-dense arm's KL (the floor) and the SFA16 repeat (determinism).
+  A/A the dense-vs-dense arm's KL (the floor) and the SFA16 repeat (determinism). Final rows without an A/A arm
+      take the floor from the pre-registered ``aa_floor_nats`` (the pilot's A/A); with neither, Q2 and the
+      truncation control are "refused_no_aa_floor" (never a floor of 0).
   Truncation control: window - SFA16 in mean KL; when its CI lower bound is not above the margin (0 without one),
       the verdict is "tail_only": Q1-Q3 measure only the exact tail and the quality claim must rest on RULER.
 
@@ -49,7 +51,7 @@ def nearest_rank(values, q):
     return v[min(int(math.floor(q * (len(v) - 1) + 0.5)), len(v) - 1)]
 DEFAULTS = {"seed": 182, "n_boot": 10000, "alpha": 0.05, "reference_arm": "dense", "aa_arm": "dense_aa",
             "sfa16_arm": "sfa16", "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"],
-            "window_arm": "window", "margin_nats": None, "ruler_reference": "dense",
+            "window_arm": "window", "margin_nats": None, "aa_floor_nats": None, "ruler_reference": "dense",
             "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"]}
 
 
@@ -104,12 +106,18 @@ def check_pooling(rows):
                                % (model, len(b), sorted(map(str, b))))
 
 
+NO_FLOOR = "refused_no_aa_floor"
+
+
 def verdict_q2(ci, margin, floor):
-    """§7: a difference inside the A/A floor is a tie, so "closer" needs the whole CI below -floor."""
+    """§7: a difference inside the A/A floor is a tie, so "closer" needs the whole CI below -floor. With no floor
+    (no A/A rows and no pre-registered ``aa_floor_nats``) there is no verdict: a missing floor is never 0."""
     hi = ci[1]
     if hi is None:
         return "no_data"
-    if hi < -(floor or 0.0):
+    if floor is None:
+        return NO_FLOOR
+    if hi < -floor:
         return "closer"
     if hi < 0:
         return "tie_within_aa_floor"
@@ -166,7 +174,11 @@ def analyze_kl(rows, cfg):
                          "floor": max(0.0, s["ci"][1]) if s["ci"][1] is not None else None, "max": max(vals)}
             if margin is not None and res["aa"]["floor"] is not None and margin < res["aa"]["floor"]:
                 res["aa"]["warning"] = "margin_nats is below the A/A floor: a 'comparable' verdict is inside noise"
-        floor = res.get("aa", {}).get("floor") or 0.0
+        if aa in by:
+            floor, source = res["aa"]["floor"], "aa_rows"
+        else:   # the pilot's A/A sets the floor (PROTOCOL §3); the final must carry it pre-registered
+            floor, source = cfg.get("aa_floor_nats"), "config:aa_floor_nats"
+        res["aa_floor"] = {"nats": floor, "source": source}
         for b in cfg["baselines"]:
             label = "%s-%s" % (sfa, b)
             s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
@@ -180,8 +192,11 @@ def analyze_kl(rows, cfg):
                                    "max_abs_diff": max(diff) if diff else None}
         if win in by and sfa in by:
             s = paired(by, win, sfa, docs_all, "kl_mean", cfg, "trunc|%s" % L)
-            m = max(margin if margin is not None else 0.0, floor)
-            s["verdict"] = "history_matters" if s["ci"][0] is not None and s["ci"][0] > m else "tail_only"
+            if floor is None:
+                s["verdict"] = NO_FLOOR
+            else:
+                m = max(margin if margin is not None else 0.0, floor)
+                s["verdict"] = "history_matters" if s["ci"][0] is not None and s["ci"][0] > m else "tail_only"
             res["truncation"] = s
         out[str(L)] = res
     return out
