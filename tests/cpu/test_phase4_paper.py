@@ -1189,3 +1189,22 @@ def test_analysis_aa_floor_per_length():
     assert res["1024"]["q2"]["sfa16-q4_0"]["verdict"] == "tie_within_aa_floor"
     assert res["1024"]["aa_floor"] == {"nats": 0.05, "source": "config:aa_floor_nats"}
     assert {v["verdict"] for v in res["2048"]["q2"].values()} == {"refused_no_aa_floor"}
+
+
+# B-M3 follow-up: with a non-dense reference (B-M1), a dense* arm must still run the reference's KV type.
+@pytest.mark.parametrize("arms", [[ARMS[2], {"name": "dense_aa", "ctk": "f16", "ctv": "f16"}],
+                                  [{"name": "f16", "ctk": "f16", "ctv": "f16"},
+                                   {"name": "dense_aa", "ctk": "q8_0", "ctv": "q8_0"}]])
+def test_runner_binds_dense_arms_to_a_non_dense_reference(tmp_path, monkeypatch, arms):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=arms)
+    with pytest.raises(ValueError, match="dense"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+def test_analysis_refuses_an_aa_row_not_of_its_references_kv_type():
+    q = dict(ref_arm="q8_0", ref_ctk="q8_0", ref_ctv="q8_0")
+    rows = [dict(kl_row("q8_0", "d%d" % d, 131072, None, ref_nll=None), **q) for d in range(4)]
+    rows += [dict(kl_row("dense_aa", "d%d" % d, 131072, 0.0), **q) for d in range(4)]   # f16 A/A vs a q8_0 ref
+    with pytest.raises(ValueError, match="dense"):
+        analyze.analyze(rows, CFG)

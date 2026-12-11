@@ -115,9 +115,16 @@ def _build(r):
             gpu.get("name") if isinstance(gpu, dict) else gpu)
 
 
-def check_dense_kv(rows):
+def check_dense_kv(rows, aa_arm="dense_aa"):
     """dense* rows are the reference, the A/A arm and the RULER reference: per model they carry one recorded KV type,
-    and a KL row read against a dense* reference names that same type."""
+    a KL row read against a dense* reference names that same type, and a dense* or A/A KL row runs exactly its own
+    reference's KV type (with a q8_0 reference, an f16 "A/A" row is not an A/A)."""
+    for r in rows:
+        if r.get("kind") == "kl" and (str(r.get("arm")).startswith("dense") or r.get("arm") == aa_arm) \
+                and (r.get("ctk"), r.get("ctv")) != (r.get("ref_ctk"), r.get("ref_ctv")):
+            raise ValueError("model %s: dense/A-A arm %s at L=%s runs %s/%s, its reference %s runs %s/%s"
+                             % (r.get("model"), r.get("arm"), r.get("L"), r.get("ctk"), r.get("ctv"),
+                                r.get("ref_arm"), r.get("ref_ctk"), r.get("ref_ctv")))
     kv = collections.defaultdict(set)
     for r in rows:
         if str(r.get("arm")).startswith("dense"):
@@ -346,7 +353,8 @@ def analyze(rows, cfg, include_pilot=False):
     use = [r for r in use if not r.get("provisional")]   # a dirty engine build cannot be traced to source
     rows = [r for r in rows if not r.get("provisional")]
     check_pooling(use)
-    check_dense_kv(use + [r for r in rows if r.get("kind") == "ruler" and r.get("phase", "final") in phases])
+    check_dense_kv(use + [r for r in rows if r.get("kind") == "ruler" and r.get("phase", "final") in phases],
+                   cfg["aa_arm"])
     models = {}
     for model in sorted({r.get("model") for r in use}):
         mr = [r for r in use if r.get("model") == model]

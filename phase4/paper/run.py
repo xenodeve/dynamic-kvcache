@@ -245,9 +245,12 @@ class Runner:
         self.rows_path = self.out / "rows.jsonl"
         for a in self.plan["arms"]:
             check_arm(a)
-        dense_kv = {(a["ctk"], a["ctv"]) for a in self.plan["arms"] if a["name"].startswith("dense")}
-        if len(dense_kv) > 1:
-            raise ValueError("dense arms (reference, A/A) must share one KV type, got %s" % sorted(dense_kv))
+        ref_kv = kv_types(self.plan["arms"][0])
+        for a in self.plan["arms"]:
+            if a["name"].startswith("dense") and (a["ctk"], a["ctv"]) != ref_kv:
+                raise ValueError("dense arm %s runs %s/%s, the reference arm %s runs %s/%s: dense arms (reference, A/A) "
+                                 "share the reference's KV type" % ((a["name"], a["ctk"], a["ctv"],
+                                                                     self.plan["arms"][0]["name"]) + ref_kv))
         lk = self.plan.get("engine_lock")
         if not isinstance(lk, dict) or not lk.get("script") or lk.get("gpu") is None:
             raise ValueError("the plan needs engine_lock {script, gpu} (research.md §6): every run holds the GPU lock")
