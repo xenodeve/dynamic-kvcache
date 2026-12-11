@@ -920,7 +920,8 @@ def test_runner_refuses_a_corpus_not_built_for_this_model_or_these_files(tmp_pat
     (lambda j: j.update(pilot=True), "pilot", False),
     (lambda j: None, "pilot", True),
     (lambda j: j["files"].update({"niah_single_2-64.jsonl": "0" * 64}), "niah_single_2-64.jsonl", False),
-    (lambda j: j["files"].clear(), "niah_single_2-64.jsonl", False)])
+    (lambda j: j["files"].clear(), "niah_single_2-64.jsonl", False),
+    (lambda j: j["files"].update({"vt-64.jsonl": "0" * 64}), "vt-64.jsonl", False)])   # listed, file gone
 def test_runner_refuses_ruler_prompts_not_built_for_this_model_phase_or_files(tmp_path, monkeypatch, capsys, breakit,
                                                                                why, pilot):
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)

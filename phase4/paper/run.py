@@ -21,9 +21,10 @@ passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``,
 or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
 ``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
-Bindings (checked before the first call, ERROR on a mismatch): the PG19 manifest must name the plan's GGUF sha256
-for the docs' tag and the docs + index files by sha256; the RULER manifest must name the GGUF, ``pilot`` equal to
---pilot, and every prompts file by sha256. Rows carry those shas.
+Bindings (checked before each half's first call, KL then RULER; ERROR on a mismatch): the PG19 manifest must
+name the plan's GGUF sha256 for the docs' tag and the docs + index files by sha256; the RULER manifest must name
+the GGUF, ``pilot`` equal to --pilot, and exactly the prompts files in the directory, by sha256. Rows carry those
+shas.
 
 Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is done and never re-run. A group whose
 reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
@@ -308,6 +309,9 @@ class Runner:
             if (m.get("files") or {}).get(f.name) != shas[f.name]:
                 raise RuntimeError("RULER prompts %s: %s is not in the manifest with sha256 %s"
                                    % (pdir, f.name, shas[f.name]))
+        gone = sorted(set(m.get("files") or {}) - set(shas))
+        if gone:   # a deleted prompts file would silently shrink the RULER run
+            raise RuntimeError("RULER prompts %s: manifest lists %s, not in the directory" % (pdir, ", ".join(gone)))
         self.prov["ruler_manifest_sha256"] = common.sha256_file(mpath)
         return shas
 
