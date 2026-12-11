@@ -15,7 +15,7 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 ## Engine
 
 The suite builds the engine from `llamacpp-dkv-src.tar.gz`, a `git archive` of the fork commit pinned in
-[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) (rev 4: fork `main` @ `3fabecc49`, #182).
+[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) (rev 4: fork `main` @ `e1e3b7690`, #182 #188; the first rev 4 engine `3fabecc49` is history).
 `setup_and_build.sh` reads that commit from the tarball and stamps the build with it, and `run_vm_suite.py` refuses
 any row whose `DKV_STATUS` names a commit other than the commit it read from the tarball. That proves the rows match
 the tarball, not that the tarball is the pin: `aggregate_phase4.py` checks every row against `pin.json` `fork_commit`

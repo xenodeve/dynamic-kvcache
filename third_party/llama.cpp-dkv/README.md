@@ -5,7 +5,38 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4 (#182, the engine for the re-measure)
+## Pin: Phase 4 rev 4, engine update #188 (the engine for the re-measure)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `e1e3b769009f6471b89004b466db533c7d9208a5` (fork `main` fast-forwarded from `3fabecc49` to the reviewed branch `fix/188-refined-prefill`, so the pinned commit is the one built and measured) |
+| patch | `phase4-rev4-188.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `009128c28a4d71f55a7159ab0234939ccd88807b`, equal to the fork commit's tree (checked 2026-12-11) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `677f4f3d3d0f0f030e7e8a7134750fb0f22a60be3235ba41d0a296645fa4e255` with git 2.54.0.windows.1 |
+
+The tarball's gzip bytes depend on the git version that packed it, so another git can give another sha256 for the
+same files. What the L4 build trusts is the commit inside the tarball: `setup_and_build.sh` reads it with
+`git get-tar-commit-id` and builds with `-DGGML_SOURCE_COMMIT`, so every `DKV_STATUS` line names the commit. On the
+VM, `run_vm_suite.py` refuses a row whose commit is not the tarball's (`ENGINE_COMMIT`); on this PC,
+`aggregate_phase4.py` checks every row against this pin and marks any other run `not-pinned`.
+
+**What changed from `3fabecc49` (#188).** SFA16 now prefills the history through the 3-bit base plus the nested
++4-bit refine (7-bit), not the 3-bit base alone, and K2a stores the true per-unit mass maximum, so the decode
+selection matches its CPU reference. Two production knobs restore the old behaviour as an ablation, and every
+`DKV_STATUS` line shows both: `LLAMA_DKV_PREFILL=refined|3bit` (default `refined`) and `LLAMA_DKV_UMAX_FIX=1|0`
+(default `1`). With `LLAMA_DKV_PREFILL=3bit LLAMA_DKV_UMAX_FIX=0` this engine reproduces `3fabecc49` exactly (KL
+rows equal field for field at 16/32/64K on Qwen3.5-4B and Llama-3.1-8B); dense, q8_0 and q4_0 are unchanged. The
+fork also carries the `LLAMA_DKV_DIAG*` diagnostic knobs, all off by default. Evidence: #188 (ledger B25–B30) and
+[`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-29, DKV-30.
+
+Pin gate on this commit (2026-12-11, RTX 5060 Ti, `C:/Strata-exp/pin-gate-188`): `check_dkv24` GREEN ((a) multi vs
+single-chunk PPL rel 0.0029, (b)(c) path markers, (k) KL(single‖multi) mean 4.6e-6, top-1 1.0); smoke SHA dense =
+SFA16 on Llama-3.1-8B, Gemma-12B and Qwen3.5-4B, each equal to the `3fabecc49` SHA. The 64K needle line reads 3/4
+where `3fabecc49` read 4/4: dense f16 misses the same needle on the same haystack, so the refined prefill now answers
+like dense (#188 B32).
+
+## History: Phase 4 rev 4, first engine (3fabecc49)
 
 | field | value |
 |---|---|
@@ -15,15 +46,10 @@ its own directory here (#180).
 | tree after apply | `55dbe8e532cc3103880dfdb3f94c620e3b793922`, equal to the fork commit's tree (checked 2026-12-11) |
 | suite tarball | `git archive --format=tar.gz` of the fork commit (what `phase4/bundle.py` packs), sha256 `5dc6a083c1af28b6b9656eaf1db62de0fc2cfb94f633efe6c7be677e6bce946e` with git 2.54.0.windows.1 |
 
-The tarball's gzip bytes depend on the git version that packed it, so another git can give another sha256 for the
-same files. What the L4 build trusts is the commit inside the tarball: `setup_and_build.sh` reads it with
-`git get-tar-commit-id` and builds with `-DGGML_SOURCE_COMMIT`, so every `DKV_STATUS` line names
-`3fabecc49cc9-archive`. On the VM, `run_vm_suite.py` refuses a row whose commit is not the tarball's
-(`ENGINE_COMMIT`); on this PC, `aggregate_phase4.py` checks every row against this pin and marks any other run
-`not-pinned`.
-
-This engine carries the DKV-24 multi-chunk prefill fix (`a626cbb`, #179), a per-cache shift guard, the rewind rule,
-`tools/dkv-paper-eval` and the build stamp. Fork PR #1 lists the four review rounds and the evidence: smoke SHAs
+The pilot KL rows of #182/#188 before the re-pin were measured on this engine; its `DKV_STATUS` lines name
+`3fabecc49`. It carries the DKV-24 multi-chunk prefill fix (`a626cbb`, #179), a per-cache shift guard, the rewind
+rule, `tools/dkv-paper-eval` and the build stamp. Its SFA16 prefills the history through the 3-bit base only
+(DKV-29). Rebuild it with `git checkout 3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63` or `phase4-rev4.patch`. Fork PR #1 lists the four review rounds and the evidence: smoke SHAs
 dense = SFA16 on Llama-3.1-8B, Gemma-12B and Qwen3.5-4B, and `check_dkv24` GREEN.
 
 ## History: Phase 4 rev 3 (the source of the L4 Wave 2/3 numbers only, #173 #177 #178)
@@ -57,10 +83,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout 3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63
+git checkout e1e3b769009f6471b89004b466db533c7d9208a5
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-188.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run

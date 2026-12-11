@@ -68,10 +68,24 @@ def test_pin_is_the_reviewed_engine_with_build_provenance():
     # (llama.cpp-dkv#1, -DGGML_SOURCE_COMMIT); the rev 3 pin predates it and stays as history.
     pin = _pin()
     assert pin["fork_branch"] == "main"
-    assert pin["patch"] == "phase4-rev4.patch"
+    assert pin["patch"].startswith("phase4-rev4")
     assert (PIN_DIR / "phase4-rev3.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
     assert "## Pin: Phase 4 rev 4" in readme and "## History: Phase 4 rev 3" in readme
+
+
+def test_pin_is_the_188_engine_with_refined_prefill_and_umax_fix():
+    # #188: the engine whose SFA16 defaults are the refined prefill and the umax fix (fork main fast-forwarded to
+    # e1e3b769). The first rev 4 engine 3fabecc49 stays rebuildable: its patch is kept and its section is history.
+    pin = _pin()
+    assert pin["fork_commit"] == "e1e3b769009f6471b89004b466db533c7d9208a5"
+    assert pin["patch"] == "phase4-rev4-188.patch"
+    assert (PIN_DIR / "phase4-rev4.patch").is_file()
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## History: Phase 4 rev 4, first engine (3fabecc49)" in readme
+    assert "3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63" in readme
+    for knob in ("LLAMA_DKV_PREFILL", "LLAMA_DKV_UMAX_FIX"):
+        assert knob in readme, knob
 
 
 def test_phase4_readme_says_which_check_proves_the_pin():
