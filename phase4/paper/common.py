@@ -135,7 +135,8 @@ class LlamaTokenize:
         a = [self.exe, "-m", self.gguf, "-f", str(path), "--ids", "--log-disable", "--no-escape"]
         if not add_bos:
             a.append("--no-bos")
-        a.append("--parse-special" if parse_special else "--no-parse-special")
+        if not parse_special:   # on is llama-tokenize's default (arg.cpp:1407); it has no --parse-special flag
+            a.append("--no-parse-special")
         return a
 
     def __call__(self, text, add_bos=True, parse_special=True):
