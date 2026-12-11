@@ -85,17 +85,16 @@ def check_arm(arm):
     name = arm["name"]
     if arm.get("sfa16") not in (None, False, True):
         raise ValueError("arm %s: sfa16 must be true or false, got %r" % (name, arm.get("sfa16")))
+    for t in KV_TYPES:
+        if name == t or name.startswith(t + "_"):
+            if arm.get("sfa16") or arm.get("ctk") != t or arm.get("ctv") != t:
+                raise ValueError("arm %s: a %s arm runs ctk/ctv %s and no SFA16, got %r/%r sfa16=%r"
+                                 % (name, t, t, arm.get("ctk"), arm.get("ctv"), arm.get("sfa16")))
     if arm.get("sfa16"):
         if "ctk" in arm or "ctv" in arm or arm.get("window"):
             raise ValueError("arm %s: an SFA16 arm takes no ctk/ctv/window" % name)
-        return
-    if "sfa16" in name.lower():
+    elif "sfa16" in name.lower():
         raise ValueError("arm %s: named sfa16 but not \"sfa16\": true" % name)
-    for t in KV_TYPES:
-        if name == t or name.startswith(t + "_"):
-            if arm.get("ctk") != t or arm.get("ctv") != t:
-                raise ValueError("arm %s: ctk/ctv must both be %s, got %r/%r" % (name, t, arm.get("ctk"),
-                                                                                  arm.get("ctv")))
 
 
 def gpu_query():
@@ -405,7 +404,8 @@ class Runner:
                 ref_row = self.done[self.kl_key(d["id"], L, self.ref_arm)]
             if ref_row["status"] == "SKIP":
                 for a in pending:   # nothing to score: the others are SKIP too, without a process each
-                    self.emit(dict(ref_row, arm=a, key=self.kl_key(d["id"], L, a), not_run=True,
+                    ctk, ctv = kv_types(self.arms[a])
+                    self.emit(dict(ref_row, arm=a, key=self.kl_key(d["id"], L, a), not_run=True, ctk=ctk, ctv=ctv,
                                    reason="reference SKIP: %s" % ref_row.get("reason")))
                 return
             if ref_row["status"] != "OK":
