@@ -1298,7 +1298,7 @@ def test_runner_resume_refuses_rows_of_another_engine_pin(tmp_path, monkeypatch,
             r["pin_commit"] = old_pin
         common.append_jsonl(path, r)
     calls.unlink()
-    with pytest.raises(ValueError, match="pin"):
+    with pytest.raises(ValueError, match="another engine pin"):
         run_main(["--plan", str(plan)])
     assert not calls.exists()
 
@@ -1313,3 +1313,29 @@ def test_analysis_refuses_a_kl_row_read_against_a_non_pin_reference(value):
         del r["ref_fork_commit"]
     with pytest.raises(ValueError, match="ref_fork_commit"):
         analyze.analyze(rows, CFG)
+
+
+# #182 review of #187 (Medium): on a Linux L4 the engine is shared-lib; the SFA16 adapter is in libggml-cuda.so.
+def test_binary_hashes_cover_the_shared_libraries_beside_the_engine(tmp_path):
+    for n in ("dkv-paper-eval", "libggml-cuda.so", "libllama.so.0", "ggml-cuda.dll", "notes.txt"):
+        (tmp_path / n).write_bytes(n.encode())
+    got = run.binary_hashes(tmp_path / "dkv-paper-eval")
+    assert sorted(got) == ["dkv-paper-eval", "ggml-cuda.dll", "libggml-cuda.so", "libllama.so.0"]
+
+
+# #182 review of #186 (L1): a reference written by another build is refused when the row is made, not only by analyze.
+def test_kl_row_read_against_a_reference_from_another_build_is_an_error():
+    row = {"dense_fallbacks": 0,
+           "ref_dkv_status": "DKV_STATUS active=0 reason=not_wanted hist_cap=0 n_ubatch=512 tail=0 commit=0123456789"}
+    assert run.kl_provenance_error(row, True, pin=PIN)
+    ok = dict(row, ref_dkv_status=row["ref_dkv_status"].replace("0123456789", PIN[:9]))
+    assert run.kl_provenance_error(ok, True, pin=PIN) is None
+
+
+# #182 review of #186 (L2): ref_fork_commit lists distinct stamps comma-joined, as fork_commit does.
+def test_check_pin_reads_every_stamp_of_ref_fork_commit():
+    r = {"kind": "kl", "arm": "sfa16", "ref_arm": "dense", "pin_commit": PIN, "fork_commit": PIN[:9],
+         "ref_fork_commit": "%s,%s-archive" % (PIN[:9], PIN[:12])}
+    analyze.check_pin([r], PIN)
+    with pytest.raises(ValueError, match="ref_fork_commit"):
+        analyze.check_pin([dict(r, ref_fork_commit="%s,0123456789" % PIN[:9])], PIN)
