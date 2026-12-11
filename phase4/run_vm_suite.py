@@ -1356,6 +1356,8 @@ class Suite(object):
             "gguf": self.gguf,
             "build_dir": str(self.build_dir),
             "out_dir": str(self.out),
+            # the commit every row of this state was checked against (A-M2)
+            "engine_commit": self.want_commit(),
             "created_at": iso_now(),
             "updated_at": iso_now(),
             "started_epoch": self.start_time,
@@ -1412,6 +1414,7 @@ class Suite(object):
                 raise RuntimeError(
                     "out-dir %s belongs to GGUF %s, not %s; use --fresh or a "
                     "new --out-dir" % (self.out, old_gguf, self.gguf))
+            self.check_resumed_engine_commit(state)
             self.state = state
             # A resumed session gets a fresh deadline and a fresh cut flag.
             if self.state.get("cut"):
@@ -1440,6 +1443,27 @@ class Suite(object):
             "at": iso_now(), "suite_rev": SUITE_REV,
             "suite_sha256": SUITE_SHA256, "args": jsonable(vars(self.args)),
         })
+
+    def check_resumed_engine_commit(self, state):
+        """Refuse to resume rows another engine commit recorded (A-M2).
+
+        A state with rows must name the commit they were checked against, and it
+        must be this run's; a state from before rev 4 recorded none, so its rows
+        were never checked.  A state with no rows takes this run's commit.
+        """
+        if self.args.dry_run:
+            return
+        want = self.want_commit()
+        recorded = state.get("engine_commit")
+        if not state.get("results"):
+            state["engine_commit"] = want
+            return
+        if recorded != want:
+            raise RuntimeError(
+                "out-dir %s holds rows from engine commit %s, not %s%s; use --fresh "
+                "or a new --out-dir" % (
+                    self.out, recorded or "(not recorded)", want or "(none)",
+                    "" if recorded else ": its rows were never commit-checked"))
 
     def record_provenance(self):
         """Hash the binaries (and the shared libraries beside them) and the GGUF.

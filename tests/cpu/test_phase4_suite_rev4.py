@@ -1359,6 +1359,45 @@ def test_a_real_run_without_an_engine_commit_refuses(tmp_path, monkeypatch):
         s.run()
 
 
+# Review A-M2: a resumed out-dir kept rows that another engine commit recorded.  The state names the commit its
+# rows were checked against; a resume under another commit, or of rows never commit-checked, is refused.
+def _resume(tmp_path, recorded, want, results=None, *extra):
+    s = _real_suite(tmp_path, "--engine-commit", want, *extra)
+    state = make_state(model_id="B2", gguf=s.gguf, results=results if results is not None else {"a": {}})
+    if recorded is not None:
+        state["engine_commit"] = recorded
+    s.out.mkdir(parents=True, exist_ok=True)
+    s.state_path.write_text(json.dumps(state), encoding="utf-8")
+    s.load_state()
+    return s
+
+
+@pytest.mark.parametrize("recorded", ["a" * 40, None])
+def test_resume_refuses_rows_of_another_engine_commit(tmp_path, monkeypatch, recorded):
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    with pytest.raises(RuntimeError, match="--fresh"):
+        _resume(tmp_path, recorded, "b" * 40)
+
+
+def test_resume_of_the_same_engine_commit_continues(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    s = _resume(tmp_path, "b" * 40, "b" * 40)
+    assert s.state["results"] == {"a": {}} and s.state["engine_commit"] == "b" * 40
+
+
+def test_resume_with_fresh_starts_over_under_the_new_commit(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    s = _resume(tmp_path, "a" * 40, "b" * 40, None, "--fresh")
+    assert s.state["results"] == {} and s.state["engine_commit"] == "b" * 40
+
+
+def test_a_state_without_rows_takes_the_current_engine_commit(tmp_path, monkeypatch):
+    # an early error (no GGUF, no commit) flushes a state with no rows; it must not block the next real run
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    s = _resume(tmp_path, None, "b" * 40, {})
+    assert s.state["engine_commit"] == "b" * 40
+
+
 # setup_and_build.sh reads the commit from the tarball bundle.py makes (git archive of the pin's fork_commit) and
 # passes it as -DGGML_SOURCE_COMMIT, so an L4 build stamps <12 hex>-archive instead of unknown-nogit.
 def _bash():
