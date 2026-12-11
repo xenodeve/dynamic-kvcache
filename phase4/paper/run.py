@@ -251,6 +251,9 @@ class Runner:
         lk = self.plan.get("engine_lock")
         if not isinstance(lk, dict) or not lk.get("script") or lk.get("gpu") is None:
             raise ValueError("the plan needs engine_lock {script, gpu} (research.md §6): every run holds the GPU lock")
+        if str(self.plan.get("cuda_visible_devices")) != str(lk["gpu"]):
+            raise ValueError("engine_lock gpu %r is not the run's cuda_visible_devices %r: the lock must hold the GPU "
+                             "the engine runs on" % (lk["gpu"], self.plan.get("cuda_visible_devices")))
         if not pilot and not prereg_config:
             raise ValueError("a final run needs --prereg-config: the analysis config whose margin it is run under")
         self.arms = {a["name"]: a for a in self.plan["arms"]}

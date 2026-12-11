@@ -1147,3 +1147,15 @@ def test_runner_binds_every_engine_kv_type_name(tmp_path, monkeypatch, t):
         run.Runner(plan, prereg_config=tmp_path / "prereg.json")
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [{"name": t, "ctk": t, "ctv": t}])
     run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+# LOW (b): the GPU the lock holds is the GPU the engine runs on.
+@pytest.mark.parametrize("cvd", ["0", None, "1,0"])
+def test_runner_refuses_a_lock_on_another_gpu_than_the_run(tmp_path, monkeypatch, cvd):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine)
+    p = json.loads(plan.read_text())
+    p["cuda_visible_devices"] = cvd
+    plan.write_text(json.dumps(p))
+    with pytest.raises(ValueError, match="engine_lock"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
