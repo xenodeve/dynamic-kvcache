@@ -153,8 +153,9 @@ def check_pin(rows, pin):
             raise ValueError("row %s: fork_commit %r / pin_commit %r is not the engine pin %s"
                              % (r.get("key") or (r.get("arm"), r.get("doc") or r.get("task"), r.get("L")),
                                 r.get("fork_commit"), r.get("pin_commit"), pin))
+        ref_stamps = str(r.get("ref_fork_commit") or "").split(",")
         if r.get("kind") == "kl" and r.get("arm") != r.get("ref_arm") \
-                and not common.commit_matches(r.get("ref_fork_commit"), pin):   # its reference is a pin build too
+                and not all(common.commit_matches(c, pin) for c in ref_stamps):   # its reference is a pin build too
             raise ValueError("row %s: read against a reference of ref_fork_commit %r, not the engine pin %s"
                              % (r.get("key") or (r.get("arm"), r.get("doc"), r.get("L")), r.get("ref_fork_commit"), pin))
 

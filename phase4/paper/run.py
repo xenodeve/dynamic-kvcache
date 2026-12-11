@@ -138,12 +138,15 @@ def gpu_query():
 
 
 def binary_hashes(exe):
-    """sha256 of the engine and every DLL beside it (the SFA16 adapter lives in ggml-cuda.dll)."""
+    """sha256 of the engine and every shared library beside it (the SFA16 adapter lives in ggml-cuda.dll on Windows,
+    libggml-cuda.so on a Linux L4)."""
     exe = Path(exe)
     if not exe.exists() or exe.suffix == ".py":
         return {exe.name: common.sha256_file(exe)} if exe.exists() else {}
     out = {exe.name: common.sha256_file(exe)}
-    for p in sorted(exe.parent.glob("*.dll")):
+    libs = {p for pat in ("*.dll", "*.so", "*.so.*") for p in exe.parent.glob(pat)
+            if p.is_file() and not p.is_symlink()}   # a SOVERSION alias is the same file, hashed once
+    for p in sorted(libs):
         out[p.name] = common.sha256_file(p)
     return out
 
@@ -210,9 +213,9 @@ def judge(arm, row, text, pin=None):
     return row.get("status") or "ERROR", fields
 
 
-def kl_provenance_error(row, ref_read):
+def kl_provenance_error(row, ref_read, pin=None):
     """Why a KL engine row must not be kept, or None: a dense fallback, or (``ref_read``) a reference that was not
-    written by a dense context (``ref_dkv_status`` must say active=0)."""
+    written by a dense context (``ref_dkv_status`` must say active=0) or, with ``pin``, not by one clean build of it."""
     n = row.get("dense_fallbacks")
     if n is None or not isinstance(n, int) or n > 0:
         return "dense_fallbacks=%s" % n
@@ -220,6 +223,10 @@ def kl_provenance_error(row, ref_read):
         lines = common.parse_dkv_status(row.get("ref_dkv_status") or "")
         if not lines or any(d.get("active") != 0 for d in lines):
             return "ref_dkv_status is not a dense reference: %r" % row.get("ref_dkv_status")
+        if pin:
+            bad = common.build_check(lines, pin)
+            if bad:
+                return "reference not built at the engine pin (%s): %r" % (bad, row.get("ref_dkv_status"))
     return None
 
 
@@ -500,7 +507,7 @@ class Runner:
         base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L,
                     sets=d.get("sets") or [d.get("set")], ref_arm=self.ref_arm, ref_ctk=rk, ref_ctv=rv)
         ref_read = "--ref-read" in args
-        bad = kl_provenance_error(rows[0], ref_read) if len(rows) == 1 else None
+        bad = kl_provenance_error(rows[0], ref_read, self.pin) if len(rows) == 1 else None
         if ref_read and len(rows) == 1:
             base["ref_fork_commit"] = commit_of(rows[0].get("ref_dkv_status"))
         if bad:   # checked before rc: the engine writes its rows, then exits 1 on a dense fallback
