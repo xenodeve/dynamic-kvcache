@@ -1,0 +1,610 @@
+"""Paper-grade runner: drives ``dkv-paper-eval`` one process per arm, interleaved per document (PROTOCOL §2).
+
+KL rows (``--only kl``): for each document of the chosen set and each length L, the reference arm (the plan's first:
+dense, or q8_0 at a length dense does not fit, PROTOCOL §5) runs first with ``--ref-write`` (fp32 full-vocab
+log-softmax of the S scored positions), then every other arm with ``--ref-read`` (and ``--ref-ctk/--ref-ctv`` = the
+reference arm's KV type, which the engine checks against the writer) on the same file, in plan order; KL rows record
+``ref_arm``/``ref_ctk``/``ref_ctv``. The ref file (one per (doc, L), one-entry index) is deleted after
+that group's arms. A window arm (``"window": W`` or ``"tail"``) is the truncation control: dense KV,
+``--context-window W``; ``"tail"`` takes W from SFA16's ``DKV_STATUS tail=`` in this run.
+
+RULER rows (``--only ruler``): for each prompts file ``<task>-<L>.jsonl`` written by ``phase4.paper.ruler``, each
+RULER arm runs ``--mode generate`` over the pending prompts (token ids, so the measured length is what runs), and
+every answer is scored with RULER's string match.
+
+Every row records: fork commit (DKV_STATUS), sha256 of the binary and the DLLs beside it, GGUF sha256, GPU name +
+driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVICES, argv, the LLAMA_DKV_* env, the
+DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
+baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
+and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
+a RULER one stays REFUSED, exit 3). That is the backstop: every call
+passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
+1 on a mismatch and the row is ERROR. A KL row is also ERROR when it counted a dense fallback (``dense_fallbacks`` > 0
+or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
+``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
+
+A length dense does not fit (PROTOCOL §5, e.g. 8B at 128K on 16 GB) is its own plan whose first arm is
+``{"name": "q8_0", "ctk": "q8_0", "ctv": "q8_0"}``: KL there is "vs q8_0" (rows record ``ref_arm``/``ref_ctk``/
+``ref_ctv``; analyze reports ``kl_vs`` per length), q8_0 has no KL of its own (Q2 SFA16 - q8_0 reads
+"baseline_is_the_reference"), and any dense* arm in that plan, including its A/A arm, must run q8_0 too. Give it its
+own ``out_dir`` and lengths. analyze takes the reference and the dense KV type per (model, L), so these rows may sit
+beside the f16-reference lengths of the same model, but one model's rows must still come from one build (GGUF,
+fork, binary, GPU): rows run on another GPU (an L4) are analysed in their own ``--rows`` call.
+
+Pin: every row records ``pin_commit`` (third_party/llama.cpp-dkv/pin.json ``fork_commit``, or --engine-commit, 40
+hex); a row whose DKV_STATUS stamps are not one clean build of it (rev 4's build_check: commit_mismatch,
+stamp_mismatch, commit_unproven) is ERROR and stops the run; a dirty or git-less stamp never matches.
+
+Bindings (checked before each half's first call, KL then RULER; ERROR on a mismatch): the PG19 manifest must
+name the plan's GGUF sha256 for the docs' tag and the docs + index files by sha256; the RULER manifest must name
+the GGUF, ``pilot`` equal to --pilot, and exactly the prompts files in the directory, by sha256. Rows carry those
+shas.
+
+Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is done and never re-run. A group whose
+reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
+reference row.
+
+  python -m phase4.paper.run --plan plan.json (--prereg-config prereg.json | --pilot) [--only kl|ruler]
+
+Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
+common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
+env}] (a KV-type name, one of KV_TYPES or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
+ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (required:
+research.md §6's engine_lock.py, acquired with --gpu for the run; there is no dry-run mode, so every run holds it).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from phase4.paper import common, ruler
+
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
+DONE = ("OK", "SKIP")
+KL_METRICS = ("kl_mean", "kl_p50", "kl_p90", "kl_p99", "top1_agree", "nll_mean", "ref_nll_mean")
+RUNNER_SHA256 = common.sha256_file(__file__)
+# A child that never started: Windows STATUS_DLL_INIT_FAILED, no output at all. Seen when several pytest / engine
+# processes start at once on this PC (#182 flake, 2026-12-11); the process ran nothing, so a bounded relaunch is safe.
+NEVER_STARTED = 0xC0000142
+LAUNCH_RETRIES = 3
+LAUNCH_BACKOFF_S = 2.0
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # research.md §6: no window on the developer's display
+safe_name = common.SUITE.safe_name
+
+
+class Refused(Exception):
+    pass
+
+
+# the engine's own list (tools/dkv-common/dkv-tool-common.h arm_is_kv_type): an arm named one of these runs that type
+KV_TYPES = ("f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl")
+
+
+def kv_types(arm):
+    """(ctk, ctv) passed to the engine; (None, None) for an SFA16 arm, whose K/V are the DKV state, not -ctk/-ctv."""
+    if arm.get("sfa16"):
+        return None, None
+    ctk = arm.get("ctk", "f16")
+    return ctk, arm.get("ctv", ctk)
+
+
+def check_arm(arm):
+    """An arm's name is bound to what it runs: a name that is a KV type (or ``<type>_...``) must carry exactly that
+    ``ctk`` and ``ctv``; an SFA16 arm says ``"sfa16": true`` and passes no -ctk/-ctv; a name with ``sfa16`` in it
+    is not run as a dense arm."""
+    name = arm["name"]
+    if arm.get("sfa16") not in (None, False, True):
+        raise ValueError("arm %s: sfa16 must be true or false, got %r" % (name, arm.get("sfa16")))
+    for t in KV_TYPES:
+        if name == t or name.startswith(t + "_"):
+            if arm.get("sfa16") or arm.get("ctk") != t or arm.get("ctv") != t:
+                raise ValueError("arm %s: a %s arm runs ctk/ctv %s and no SFA16, got %r/%r sfa16=%r"
+                                 % (name, t, t, arm.get("ctk"), arm.get("ctv"), arm.get("sfa16")))
+    if name.startswith("dense"):   # the reference, the A/A arm, the RULER reference: their KV type is declared
+        if arm.get("sfa16") or not arm.get("ctk") or arm.get("ctk") != arm.get("ctv"):
+            raise ValueError("arm %s: a dense arm declares ctk == ctv and no SFA16, got %r/%r sfa16=%r"
+                             % (name, arm.get("ctk"), arm.get("ctv"), arm.get("sfa16")))
+    if arm.get("sfa16"):
+        if "ctk" in arm or "ctv" in arm or arm.get("window"):
+            raise ValueError("arm %s: an SFA16 arm takes no ctk/ctv/window" % name)
+    elif "sfa16" in name.lower():
+        raise ValueError("arm %s: named sfa16 but not \"sfa16\": true" % name)
+
+
+def gpu_query():
+    """Every card: index, name, driver, used MiB (nvidia-smi, PCI bus order); None without nvidia-smi."""
+    exe = common.SUITE.nvidia_smi_path()
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=index,name,driver_version,memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return None
+    cards = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 4 and parts[0].isdigit():
+            cards.append({"index": int(parts[0]), "name": parts[1], "driver": parts[2],
+                          "used_mib": int(parts[3]) if parts[3].isdigit() else None})
+    return cards
+
+
+def binary_hashes(exe):
+    """sha256 of the engine and every DLL beside it (the SFA16 adapter lives in ggml-cuda.dll)."""
+    exe = Path(exe)
+    if not exe.exists() or exe.suffix == ".py":
+        return {exe.name: common.sha256_file(exe)} if exe.exists() else {}
+    out = {exe.name: common.sha256_file(exe)}
+    for p in sorted(exe.parent.glob("*.dll")):
+        out[p.name] = common.sha256_file(p)
+    return out
+
+
+def cached_sha256(path, cache_path):
+    """GGUF sha256, cached by (path, size, mtime) so a multi-GB file is hashed once."""
+    st = os.stat(path)
+    key = "%s|%d|%d" % (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    cache = json.loads(Path(cache_path).read_text(encoding="utf-8")) if Path(cache_path).exists() else {}
+    if key not in cache:
+        cache[key] = common.sha256_file(path)
+        common.atomic_write_json(cache_path, cache)
+    return cache[key]
+
+
+def arm_env(arm, cuda_visible_devices):
+    """Process env: inherited LLAMA_DKV_* / cache-type switches stripped, then the arm's own; returns (env, recorded)."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("LLAMA_DKV_") or k.startswith("LLAMA_ARG_CACHE_TYPE_") or k == "GGML_CUDA_DISABLE_GRAPHS")}
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    if cuda_visible_devices is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
+    if arm.get("sfa16"):
+        # a declined DKV context is a context-creation error, not a dense row under an SFA16 label
+        env["LLAMA_DKV_SFA16"] = "1"
+        env["LLAMA_DKV_REQUIRE"] = "1"
+    for k, v in (arm.get("env") or {}).items():
+        if not k.startswith("LLAMA_DKV_"):
+            raise ValueError("arm %s: only LLAMA_DKV_* env is allowed, got %s" % (arm["name"], k))
+        env[k] = str(v)
+    recorded = {k: v for k, v in env.items() if k.startswith("LLAMA_DKV_") or k.startswith("CUDA_")}
+    return env, recorded
+
+
+def own_output(text):
+    """The run's own output: ``--ref-read`` also prints the reference WRITER's DKV_STATUS (``REF_STATUS ...`` on stdout,
+    ``dkv-paper-eval: reference written by: ...`` on stderr, tools/dkv-paper-eval/main.cpp), which is a dense line by
+    construction and must never be judged as this context's status."""
+    return "\n".join(x for x in (text or "").splitlines()
+                     if not x.lstrip().startswith("REF_") and "reference written by:" not in x)
+
+
+def judge(arm, row, text, pin=None):
+    """Apply the refusal rules to one engine row; returns (status, extra fields). ``pin``: every DKV_STATUS line must
+    come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch /
+    commit_unproven)."""
+    full = own_output(text) + "\n" + (row.get("dkv_status") or "")
+    lines = common.parse_dkv_status(full)
+    fields = common.engine_fields(full)
+    fields["fork_commit"] = fields.get("engine_commit")
+    if not lines:
+        return "REFUSED", dict(fields, refusal="no_dkv_status")
+    bad = common.build_check(lines, pin)
+    if bad:
+        return "REFUSED", dict(fields, refusal=bad)
+    if arm.get("sfa16"):
+        ok, why = common.sfa16_confirmed(full)
+        if not ok or row.get("dkv_active") != 1:
+            return "REFUSED", dict(fields, sfa16_confirmed=False, refusal="sfa16_not_confirmed:" + why)
+        fields["sfa16_confirmed"] = True
+    elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
+        return "REFUSED", dict(fields, refusal="baseline_dkv_active")
+    return row.get("status") or "ERROR", fields
+
+
+def kl_provenance_error(row, ref_read):
+    """Why a KL engine row must not be kept, or None: a dense fallback, or (``ref_read``) a reference that was not
+    written by a dense context (``ref_dkv_status`` must say active=0)."""
+    n = row.get("dense_fallbacks")
+    if n is None or not isinstance(n, int) or n > 0:
+        return "dense_fallbacks=%s" % n
+    if ref_read:
+        lines = common.parse_dkv_status(row.get("ref_dkv_status") or "")
+        if not lines or any(d.get("active") != 0 for d in lines):
+            return "ref_dkv_status is not a dense reference: %r" % row.get("ref_dkv_status")
+    return None
+
+
+def commit_of(text):
+    return common.engine_fields(text or "").get("engine_commit")
+
+
+def read_per_token(path, L, S):
+    """``--per-token`` lines "doc_index L i pos token nll [kl top1_match]" -> row fields, or an ERROR reason."""
+    lines = [x.split() for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()] \
+        if Path(path).exists() else []
+    lines = [x for x in lines if len(x) >= 6 and int(x[1]) == L]
+    if len(lines) != S or [int(x[2]) for x in lines] != list(range(S)):
+        return {"status": "ERROR", "reason": "per_token: %d lines for L=%d, expected %d" % (len(lines), L, S)}
+    out = {"tok_nll": [float(x[5]) for x in lines]}
+    if all(len(x) >= 8 for x in lines):
+        out["tok_kl"] = [float(x[6]) for x in lines]
+        out["tok_top1"] = [int(x[7]) for x in lines]
+    if not all(common.finite(v) for v in out["tok_nll"] + out.get("tok_kl", [])):
+        return {"status": "ERROR", "reason": "per_token: nonfinite value"}
+    return out
+
+
+def status_tail(text):
+    for d in common.parse_dkv_status(text or ""):
+        if d.get("active") == 1 and isinstance(d.get("tail"), int):
+            return d["tail"]
+    return None
+
+
+class Runner:
+    def __init__(self, plan_path, pilot=False, prereg_config=None, engine_commit=None):
+        self.plan_path = Path(plan_path)
+        self.pin = common.check_commit(engine_commit, "--engine-commit") if engine_commit is not None \
+            else common.pin_commit()
+        self.plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.pilot = pilot
+        self.phase = "pilot" if pilot else "final"
+        self.out = Path(self.plan["out_dir"]) / self.phase
+        self.work = self.out / "work"
+        self.logs = self.out / "logs"
+        for d in (self.out, self.work, self.logs):
+            d.mkdir(parents=True, exist_ok=True)
+        self.rows_path = self.out / "rows.jsonl"
+        for a in self.plan["arms"]:
+            check_arm(a)
+        ref_kv = kv_types(self.plan["arms"][0])
+        for a in self.plan["arms"]:
+            if a["name"].startswith("dense") and (a["ctk"], a["ctv"]) != ref_kv:
+                raise ValueError("dense arm %s runs %s/%s, the reference arm %s runs %s/%s: dense arms (reference, A/A) "
+                                 "share the reference's KV type" % ((a["name"], a["ctk"], a["ctv"],
+                                                                     self.plan["arms"][0]["name"]) + ref_kv))
+        lk = self.plan.get("engine_lock")
+        if not isinstance(lk, dict) or not lk.get("script") or lk.get("gpu") is None:
+            raise ValueError("the plan needs engine_lock {script, gpu} (research.md §6): every run holds the GPU lock")
+        if str(self.plan.get("cuda_visible_devices")) != str(lk["gpu"]):
+            raise ValueError("engine_lock gpu %r is not the run's cuda_visible_devices %r: the lock must hold the GPU "
+                             "the engine runs on" % (lk["gpu"], self.plan.get("cuda_visible_devices")))
+        if not pilot and not prereg_config:
+            raise ValueError("a final run needs --prereg-config: the analysis config whose margin it is run under")
+        self.arms = {a["name"]: a for a in self.plan["arms"]}
+        self.ref_arm = self.plan["arms"][0]["name"]
+        ref = self.arms[self.ref_arm]
+        if ref.get("sfa16") or ref.get("window"):
+            raise ValueError("the plan's first arm is the dense reference")
+        self.engine = list(self.plan["engine"])
+        self.done = {}
+        self.tail = None
+        prereg_sha = common.sha256_file(prereg_config) if prereg_config else None
+        old_rows = common.read_jsonl(self.rows_path)
+        seen = {r.get("prereg_sha256") for r in old_rows}
+        if old_rows and seen != {prereg_sha}:   # one rows file, one pre-registration
+            raise ValueError("resume under another prereg config: %s holds prereg_sha256 %s, this run's is %s"
+                             % (self.rows_path, sorted(map(str, seen)), prereg_sha))
+        for r in old_rows:
+            if r.get("status") in DONE:
+                self.done[r["key"]] = r
+                if self.arms.get(r.get("arm"), {}).get("sfa16"):
+                    self.tail = status_tail(r.get("dkv_status_text")) or self.tail
+        self.prov = {
+            "model": self.plan["model"], "phase": self.phase, "plan_sha256": common.sha256_file(self.plan_path),
+            "runner_sha256": RUNNER_SHA256, "binary_sha256": binary_hashes(self.engine[-1]),
+            "gguf": self.plan["gguf"], "gguf_sha256": cached_sha256(self.plan["gguf"], self.out.parent / "sha-cache.json"),
+            "cuda_visible_devices": self.plan.get("cuda_visible_devices"),
+            "prereg_config": str(prereg_config) if prereg_config else None,
+            "prereg_sha256": prereg_sha, "pin_commit": self.pin,
+        }
+
+    # -- bindings: the corpus and the prompts belong to this GGUF, these files and (RULER) this phase ------------
+    def bind_corpus(self):
+        """PG19 ``manifest.json`` (``corpus.prepare``; default ``<docs>/../../manifest.json``, tag = the docs' dir):
+        it must name this GGUF for the tag and the plan's docs + index files by sha256. The pilot/final split is
+        the index's ``sets``, so the index sha binds the phase too (the corpus manifest has no ``pilot`` flag)."""
+        kl = self.plan["kl"]
+        docs, index = Path(kl["docs"]), Path(kl["index"])
+        mpath = Path(kl.get("manifest") or docs.parent.parent / "manifest.json")
+        tag = kl.get("tag") or docs.parent.name
+        if not mpath.exists():
+            raise RuntimeError("corpus manifest %s not found" % mpath)
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        want = ((m.get("tokenization") or {}).get("tokenizers") or {}).get(tag, {}).get("gguf_sha256")
+        if want != self.prov["gguf_sha256"]:
+            raise RuntimeError("corpus %s tag %s was tokenized for gguf_sha256 %s, the plan's GGUF is %s"
+                               % (mpath, tag, want, self.prov["gguf_sha256"]))
+        got = {}
+        for name, path in (("pg19.bin", docs), ("pg19.json", index)):
+            got[name] = common.sha256_file(path)
+            if (m.get("files") or {}).get("%s/%s" % (tag, name)) != got[name]:
+                raise RuntimeError("corpus %s: %s sha256 %s is not the manifest's %s/%s"
+                                   % (mpath, path, got[name], tag, name))
+        self.prov.update(corpus_manifest_sha256=common.sha256_file(mpath), corpus_tag=tag,
+                         docs_sha256=got["pg19.bin"], index_sha256=got["pg19.json"])
+
+    def bind_ruler(self, pdir):
+        """RULER ``<prompts_dir>/manifest.json`` (``ruler generate``): this GGUF, this phase (``pilot``), and every
+        prompts file listed with its sha256; returns {file name: sha256}."""
+        mpath = Path(pdir) / "manifest.json"
+        if not mpath.exists():
+            raise RuntimeError("RULER manifest %s not found" % mpath)
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        if m.get("gguf_sha256") != self.prov["gguf_sha256"]:
+            raise RuntimeError("RULER prompts %s were built for gguf_sha256 %s, the plan's GGUF is %s"
+                               % (pdir, m.get("gguf_sha256"), self.prov["gguf_sha256"]))
+        if m.get("pilot") is not self.pilot:
+            raise RuntimeError("RULER prompts %s: manifest pilot=%r but this run is --pilot=%r"
+                               % (pdir, m.get("pilot"), self.pilot))
+        shas = {}
+        for f in sorted(Path(pdir).glob("*.jsonl")):
+            shas[f.name] = common.sha256_file(f)
+            if (m.get("files") or {}).get(f.name) != shas[f.name]:
+                raise RuntimeError("RULER prompts %s: %s is not in the manifest with sha256 %s"
+                                   % (pdir, f.name, shas[f.name]))
+        gone = sorted(set(m.get("files") or {}) - set(shas))
+        if gone:   # a deleted prompts file would silently shrink the RULER run
+            raise RuntimeError("RULER prompts %s: manifest lists %s, not in the directory" % (pdir, ", ".join(gone)))
+        self.prov["ruler_manifest_sha256"] = common.sha256_file(mpath)
+        return shas
+
+    def gpu_fields(self):
+        cards = gpu_query()
+        if not cards:
+            return {"gpu": None, "gpu_used_mib": None}
+        want = str(self.plan.get("cuda_visible_devices") or "0").split(",")[0]
+        sel = next((c for c in cards if str(c["index"]) == want), None)
+        return {"gpu": sel, "gpu_used_mib": {str(c["index"]): c["used_mib"] for c in cards}}
+
+    def call(self, arm, args, log_name):
+        env, recorded = arm_env(arm, self.plan.get("cuda_visible_devices"))
+        argv = self.engine + ["-m", self.plan["gguf"], "--arm", arm["name"]] + list(self.plan.get("common_args", [])) + args
+        ctk, ctv = kv_types(arm)
+        if ctk is not None:
+            argv += ["-ctk", ctk, "-ctv", ctv]
+        argv += ["--expect-dkv", "1" if arm.get("sfa16") else "0"]   # the engine exits 1 on a mismatch
+        gpu = self.gpu_fields()
+        retries = 0
+        while True:
+            t0, started = time.time(), common.iso_now()
+            res = subprocess.run(argv, env=env, capture_output=True, timeout=self.plan.get("timeout_s"),
+                                 creationflags=NO_WINDOW)
+            wall = time.time() - t0
+            never = (res.returncode & 0xFFFFFFFF) == NEVER_STARTED and not res.stdout and not res.stderr
+            if not never or retries >= LAUNCH_RETRIES:
+                break
+            retries += 1
+            print("relaunch %d/%d after STATUS_DLL_INIT_FAILED: %s" % (retries, LAUNCH_RETRIES, log_name), file=sys.stderr)
+            time.sleep(LAUNCH_BACKOFF_S * retries)
+        text = res.stdout.decode("utf-8", "replace") + "\n" + res.stderr.decode("utf-8", "replace")
+        (self.logs / (safe_name(log_name) + ".log")).write_text(text, encoding="utf-8")   # raw, REF_* lines kept
+        text = own_output(text)
+        tail = res.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        if never:
+            tail = ["STATUS_DLL_INIT_FAILED (0xC0000142): the process never started, %d relaunches" % retries]
+        meta = dict(self.prov, **gpu, ctk=ctk, ctv=ctv, launch_retries=retries, stderr_tail=" | ".join(tail), argv=argv,
+                    argv_str=common.shell_join(argv), env=recorded, started=started, wall_s=round(wall, 3),
+                    returncode=res.returncode,
+                    dkv_status=common.parse_dkv_status(text), fork_commit=commit_of(text),
+                    dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x))
+        return res.returncode, text, meta
+
+    def emit(self, row):
+        common.append_jsonl(self.rows_path, row)
+        if row["status"] in DONE:
+            self.done[row["key"]] = row
+        if row["status"] == "REFUSED":
+            raise Refused("%s: %s" % (row["key"], row.get("refusal")))
+
+    def _engine_row(self, base, arm, eng, text):
+        status, fields = judge(arm, eng, text, self.pin)
+        row = dict(base, **{k: v for k, v in eng.items() if k not in ("argv", "dkv_status", "arm", "id")})
+        row.update(fields, status=status, engine_argv=eng.get("argv"), engine_dkv_status=eng.get("dkv_status"))
+        return row
+
+    # -- KL ---------------------------------------------------------------
+    def kl_docs(self):
+        return json.loads(Path(self.plan["kl"]["index"]).read_text(encoding="utf-8"))
+
+    def wanted(self, d, L):
+        """Pilot docs in the pilot; final: the 128K set above ``long_threshold``, the 20-book main set below."""
+        sets = d.get("sets") or [d.get("set")]
+        if self.pilot:
+            return "pilot" in sets
+        return ("long" if L > int(self.plan["kl"].get("long_threshold", 65536)) else "main") in sets
+
+    def kl_key(self, doc, L, arm):
+        return "kl|%s|%s|%d|%s" % (self.plan["model"], doc, L, arm)
+
+    def run_kl(self):
+        self.bind_corpus()
+        for d in self.kl_docs():
+            for L in self.plan["kl"]["lengths"]:
+                if not self.wanted(d, L):
+                    continue
+                pending = [a for a in self.arms if self.kl_key(d["id"], L, a) not in self.done]
+                if pending:
+                    self.kl_group(d, L, pending)
+
+    def kl_group(self, d, L, pending):
+        kl = self.plan["kl"]
+        one = self.work / ("index-%s.json" % safe_name(d["id"]))
+        common.atomic_write_json(one, [{"id": d["id"], "offset": d["offset"], "length": d["length"]}])
+        ref = self.work / ("%s-%s-%d.ref" % (safe_name(self.plan["model"]), safe_name(d["id"]), L))
+        base = ["--mode", "kl", "--docs", kl["docs"], "--index", str(one), "--lengths", str(L),
+                "--score", str(kl.get("score", 512))]
+        try:
+            if self.ref_arm in pending:
+                ref_row = self.kl_call(self.ref_arm, d, L, base + ["--ref-write", str(ref)])
+                pending = pending[1:]
+            else:
+                ref_row = self.done[self.kl_key(d["id"], L, self.ref_arm)]
+            if ref_row["status"] == "SKIP":
+                for a in pending:   # nothing to score: the others are SKIP too, without a process each
+                    ctk, ctv = kv_types(self.arms[a])
+                    self.emit(dict(ref_row, arm=a, key=self.kl_key(d["id"], L, a), not_run=True, ctk=ctk, ctv=ctv,
+                                   reason="reference SKIP: %s" % ref_row.get("reason")))
+                return
+            if ref_row["status"] != "OK":
+                raise RuntimeError("reference %s: %s" % (ref_row["key"], ref_row.get("reason")))
+            if pending and not ref.exists():
+                regen = self.kl_call(self.ref_arm, d, L, base + ["--ref-write", str(ref)], record=False)
+                common.append_jsonl(self.out / "ref_regen.jsonl", regen)
+                if regen["status"] != "OK":
+                    raise RuntimeError("ref regeneration failed for %s L=%d" % (d["id"], L))
+            rk, rv = kv_types(self.arms[self.ref_arm])
+            for a in pending:
+                arm = self.arms[a]
+                extra = ["--ref-read", str(ref), "--ref-ctk", rk, "--ref-ctv", rv]   # the engine checks the writer's
+                if arm.get("window"):
+                    w = self.tail if arm["window"] == "tail" else int(arm["window"])
+                    if w is None:
+                        raise RuntimeError("window arm 'tail' needs a confirmed SFA16 row earlier in the plan")
+                    extra += ["--context-window", str(w)]
+                row = self.kl_call(a, d, L, base + extra)
+                if row["status"] not in DONE:
+                    raise RuntimeError("%s: %s" % (row["key"], row.get("reason")))
+        finally:
+            if ref.exists():
+                ref.unlink()
+
+    def kl_call(self, a, d, L, args, record=True):
+        arm = self.arms[a]
+        out = self.work / ("out-%s.jsonl" % safe_name(a))
+        if out.exists():
+            out.unlink()
+        pt = self.work / ("pt-%s.txt" % safe_name(a))
+        if pt.exists():
+            pt.unlink()
+        if self.plan["kl"].get("per_token"):
+            args = args + ["--per-token", str(pt)]
+        rc, text, meta = self.call(arm, args + ["--out", str(out)], "kl-%s-%d-%s" % (d["id"], L, a))
+        rows = common.read_jsonl(out)
+        rk, rv = kv_types(self.arms[self.ref_arm])
+        base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L,
+                    sets=d.get("sets") or [d.get("set")], ref_arm=self.ref_arm, ref_ctk=rk, ref_ctv=rv)
+        ref_read = "--ref-read" in args
+        bad = kl_provenance_error(rows[0], ref_read) if len(rows) == 1 else None
+        if ref_read and len(rows) == 1:
+            base["ref_fork_commit"] = commit_of(rows[0].get("ref_dkv_status"))
+        if bad:   # checked before rc: the engine writes its rows, then exits 1 on a dense fallback
+            row = dict(base, status="ERROR", reason=bad, dense_fallbacks=rows[0].get("dense_fallbacks"),
+                       ref_dkv_status=rows[0].get("ref_dkv_status"))
+        elif rc != 0 or len(rows) != 1:
+            why = "engine rc=%d, %d rows: %s" % (rc, len(rows), meta["stderr_tail"])
+            row = dict(base, status="ERROR", reason=why)
+        else:
+            row = self._engine_row(base, arm, rows[0], text)
+            if row["status"] == "REFUSED":   # a KL row that is not its arm is ERROR (#182); RULER keeps REFUSED
+                row.update(status="ERROR", reason=row.get("refusal"))
+            if row["status"] == "OK" and any(k in rows[0] and not common.finite(rows[0][k]) for k in KL_METRICS):
+                row.update(status="ERROR", reason="nonfinite_metric")
+            if row["status"] == "OK" and self.plan["kl"].get("per_token"):
+                row.update(read_per_token(pt, L, int(self.plan["kl"].get("score", 512))))
+            if row["status"] == "OK" and arm.get("sfa16"):
+                self.tail = status_tail(meta["dkv_status_text"]) or self.tail
+        if record:
+            self.emit(row)
+        return row
+
+    # -- RULER ------------------------------------------------------------
+    def run_ruler(self):
+        rc = self.plan.get("ruler")
+        if not rc:
+            return
+        pdir = Path(rc["pilot_prompts_dir"] if self.pilot else rc["prompts_dir"])
+        shas = self.bind_ruler(pdir)
+        for f in sorted(pdir.glob("*.jsonl")):
+            samples = common.read_jsonl(f)
+            for a in rc.get("arms", list(self.arms)):
+                todo = [s for s in samples if self.ruler_key(s, a) not in self.done]
+                if todo:
+                    self.ruler_call(a, todo, rc, shas[f.name])
+
+    def ruler_key(self, s, a):
+        return "ruler|%s|%s|%d|%d|%s" % (self.plan["model"], s["task"], s["L"], s["index"], a)
+
+    def ruler_call(self, a, samples, rc, prompts_sha256):
+        arm = self.arms[a]
+        L = max(s["L"] for s in samples)
+        prompts = self.work / ("prompts-%s.jsonl" % safe_name(a))
+        with open(prompts, "w", encoding="utf-8", newline="\n") as f:
+            for s in samples:
+                f.write(json.dumps({"id": s["id"], "tokens": s["tokens"], "max_new": s["max_new"]}) + "\n")
+        out = self.work / ("gen-%s.jsonl" % safe_name(a))
+        if out.exists():
+            out.unlink()
+        ctx = L + int(rc.get("ctx_margin", 64))
+        code, text, meta = self.call(arm, ["--mode", "generate", "--prompts", str(prompts), "-c", str(ctx),
+                                           "--out", str(out)], "ruler-%s-%d-%s" % (samples[0]["task"], L, a))
+        got = {str(r.get("id")): r for r in common.read_jsonl(out)}
+        for s in samples:
+            base = dict(meta, kind="ruler", key=self.ruler_key(s, a), arm=a, task=s["task"], L=s["L"],
+                        index=s["index"], sample_id=s["id"], set=self.phase, outputs=s["outputs"],
+                        n_prompt_expected=s["n_prompt"], prompts_sha256=prompts_sha256)
+            eng = got.get(str(s["id"]))
+            if code != 0 or eng is None:
+                self.emit(dict(base, status="ERROR", reason="engine rc=%d, no row: %s" % (code, meta["stderr_tail"])))
+                continue
+            row = self._engine_row(base, arm, eng, text)
+            if row["status"] == "OK":
+                if eng.get("n_prompt") != s["n_prompt"]:
+                    row.update(status="ERROR", reason="prompt_length_mismatch")
+                else:
+                    row["score"] = ruler.sample_score(s["task"], eng.get("output") or "", s["outputs"])
+            self.emit(row)
+        if code != 0:
+            raise RuntimeError("engine rc=%d on %s %s: %s" % (code, a, samples[0]["id"], meta["stderr_tail"]))
+
+    # -- lock -------------------------------------------------------------
+    def lock(self, action):
+        lk = self.plan["engine_lock"]
+        argv = [lk.get("python", sys.executable), lk["script"], action, "--owner", lk.get("owner", "dkv-paper"),
+                "--gpu", str(lk["gpu"])]
+        if action == "acquire":
+            argv += ["--pid", str(os.getpid()), "--need-bytes-of", self.plan["gguf"]]
+        res = subprocess.run(argv, capture_output=True, text=True)
+        if res.returncode != 0 and action == "acquire":
+            raise RuntimeError("engine lock not acquired: " + (res.stderr or res.stdout)[-300:])
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--plan", required=True)
+    p.add_argument("--pilot", action="store_true", help="pilot documents / prompts; rows go to <out>/pilot/")
+    p.add_argument("--only", choices=("kl", "ruler"))
+    p.add_argument("--prereg-config", help="pre-registered analysis config (JSON); its sha256 goes on every row. "
+                   "Required for a final run; analyze refuses rows run under another config")
+    p.add_argument("--engine-commit", help="40-hex commit the engine must be built from (default: "
+                   "third_party/llama.cpp-dkv/pin.json fork_commit)")
+    a = p.parse_args(argv)
+    if not a.pilot and not a.prereg_config:
+        p.error("a final run needs --prereg-config")
+    r = Runner(a.plan, a.pilot, a.prereg_config, a.engine_commit)
+    r.lock("acquire")
+    try:
+        if a.only in (None, "kl"):
+            r.run_kl()
+        if a.only in (None, "ruler"):
+            r.run_ruler()
+    except Refused as e:
+        print("REFUSED, run stopped: %s" % e, file=sys.stderr)
+        return EXIT_REFUSED
+    except RuntimeError as e:
+        print("ERROR, run stopped: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        r.lock("release")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
