@@ -1,0 +1,14 @@
+dkv-adapter: core ready: 32 layers, max_ctx 4096, tail_rows 1664, staging_rows 1536, hist_nkv 4096, logit_softcap=0.0, refine=host bytes=134217728
+DKV_STATUS active=1 reason=ok hist_cap=4096 n_ubatch=512 tail=1664 commit=f07290a66
+0.02.201.110 I cmn          init: llama threadpool init, n_threads = 14
+dkv-adapter: released: dkv_swa_intercepts=0 dense_fallbacks=0
+MODEL=llama 8B Q4_K - Medium
+CTX=4096 N_BATCH=2048 N_UBATCH=512 NGL=99
+DKV_ACTIVE=1 DKV_WANTED=1
+SMOKE_SHA256=a4f2fedc7e12082f87a25a7699c2d37b91ce167fcbf1afad93518daaa9a5d649
+SMOKE_TOKENS=64
+SWA_INTERCEPTS=0
+DECODE_TOK_S=68.252
+DKV_ACTIVE=1
+SMOKE_TEXT= a city of grandeur and beauty, with a rich history and culture that is reflected in its stunning architecture, world-class museums, and vibrant arts scene. From the iconic Eiffel Tower to the charming streets of Montmartre, Paris is a city that has something for everyone.
+The Eiffel Tower is one

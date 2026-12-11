@@ -1,0 +1,12 @@
+DKV_STATUS active=0 reason=not_wanted hist_cap=0 n_ubatch=512 tail=0 commit=f07290a66
+0.02.388.275 I cmn          init: llama threadpool init, n_threads = 14
+MODEL=llama 8B Q4_K - Medium
+CTX=4096 N_BATCH=2048 N_UBATCH=512 NGL=99
+DKV_ACTIVE=0 DKV_WANTED=0
+SMOKE_SHA256=a4f2fedc7e12082f87a25a7699c2d37b91ce167fcbf1afad93518daaa9a5d649
+SMOKE_TOKENS=64
+SWA_INTERCEPTS=0
+DECODE_TOK_S=79.754
+DKV_ACTIVE=0
+SMOKE_TEXT= a city of grandeur and beauty, with a rich history and culture that is reflected in its stunning architecture, world-class museums, and vibrant arts scene. From the iconic Eiffel Tower to the charming streets of Montmartre, Paris is a city that has something for everyone.
+The Eiffel Tower is one

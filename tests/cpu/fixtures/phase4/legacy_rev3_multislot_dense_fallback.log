@@ -1,0 +1,12 @@
+# key: multislot:sfa16:np4:d32768
+# argv: /content/build/bin/llama-batched-bench -m /content/models/gemma-3-12b-it-Q4_K_M.gguf -ngl 99 -fa on -c 131392 -npp 32768 -ntg 64 -npl 4 -ctk f16 -ctv f16 --output-format jsonl
+# env: CUDA_DEVICE_ORDER=PCI_BUS_ID
+# env: CUDA_VISIBLE_DEVICES=0
+# env: LLAMA_DKV_SFA16=1
+# started: 2026-12-09T05:27:17Z
+[stderr] 0.00.597.326 W load: control-looking token:    212 '</s>' was not control-type; this is probably a bug in the model. its type will be overridden
+[stderr] 0.02.701.971 W llama_context: n_ctx is not divisible by n_seq_max - rounding down to 132096
+[stderr] 0.02.704.138 W dkv_try_setup: dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback
+{"n_kv_max": 132096, "n_batch": 2048, "n_ubatch": 512, "flash_attn": 1, "is_pp_shared": 0, "n_gpu_layers": 99, "n_threads": 6, "n_threads_batch": 6, "pp": 32768, "tg": 64, "pl": 4, "n_kv": 131328, "t_pp": 90.653351, "speed_pp": 1445.859375, "t_tg": 4.947350, "speed_tg": 51.744873, "t": 95.600700, "speed": 1373.713745}
+
+# rc: 0

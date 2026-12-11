@@ -1,0 +1,7 @@
+dkv-adapter: core ready: 32 layers, max_ctx 2048, tail_rows 1664, staging_rows 1536, hist_nkv 2048, logit_softcap=0.0, refine=host bytes=67108864
+create_memory: dkv SFA16 armed for dense KV cache
+llama_kv_cache: dkv SFA16 buffers bound (32 layers, tail 1664 rows, hist cap 2048 cells)
+DKV_STATUS active=1 reason=ok hist_cap=2048 n_ubatch=512 tail=1664 commit=4d5252a7a-dirty.5e0c41b7
+dkv-adapter: released: dkv_swa_intercepts=0 dense_fallbacks=0
+dkv_try_setup: dkv SFA16 requires flash attention (fa=1); dense fallback
+DKV_STATUS active=0 reason=no_flash_attn hist_cap=0 n_ubatch=512 tail=0 commit=4d5252a7a-dirty.5e0c41b7

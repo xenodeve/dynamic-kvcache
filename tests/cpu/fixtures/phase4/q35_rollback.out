@@ -1,0 +1,17 @@
+dkv-adapter: core ready: 8 layers, max_ctx 8448, tail_rows 1664, staging_rows 1536, hist_nkv 8448, logit_softcap=0.0, refine=host bytes=69206016
+DKV_STATUS active=1 reason=ok hist_cap=8448 n_ubatch=512 tail=1664 commit=f07290a66
+0.01.702.013 I cmn          init: llama threadpool init, n_threads = 14
+MODEL=qwen35 4B Q4_K - Medium
+CTX=8448 N_BATCH=2048 N_UBATCH=512 NGL=99
+DKV_ACTIVE=1 DKV_WANTED=1
+dkv-phase4-eval: seq_rm(0,8192,-1) returned false (recurrent suffix rollback)
+PROMPT_LEN=8192
+STATE_RESTORE=1
+RECURRENT_STATE_BYTES=52691548
+ROLLBACK_TOKENS_MATCH=1
+ROLLBACK_EXACT=1
+MAX_LOGIT_DIFF=0.000000000e+00
+SWA_INTERCEPTS=0
+DKV_ACTIVE=1
+0.04.530.975 W ~llama_context:  CUDA_Host compute buffer size of  18.0196 MiB, does not match expectation of  10.5218 MiB
+dkv-adapter: released: dkv_swa_intercepts=0 dense_fallbacks=0

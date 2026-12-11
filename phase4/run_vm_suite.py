@@ -36,11 +36,13 @@ No third-party Python packages are required.
 """
 
 import argparse
+import collections
 import csv
 import datetime
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -131,7 +133,13 @@ BENCH_MODES = [
     {"mode": "q4_0", "kv": "q4_0", "sfa16": False},
     {"mode": "q8_0", "kv": "q8_0", "sfa16": False},
 ]
-MODE_ORDER = {"sfa16": 0, "f16": 1, "q4_0": 2, "q8_0": 3}
+# Rev 4 (S-4): the KV type every measured SFA16 row uses (bench -ctk f16,
+# multislot -ctk f16, the eval tool's default for the ladder).  The fail-closed
+# smoke (G1/G9) and rollback (G8) runs use it too, so the gates certify the
+# configuration the measurements use; f32 stays for the dense reference only.
+SFA16_KV_TYPE = "f16"
+EVAL_DEFAULT_KV = "f16 (eval tool default; -ctk unavailable)"
+MODE_ORDER = {m["mode"]: i for i, m in enumerate(BENCH_MODES)}
 
 SMOKE_KEYS = [
     "smoke:dense_f32",
@@ -140,6 +148,7 @@ SMOKE_KEYS = [
     "smoke:sfa16_graph_off",
 ]
 ROLLBACK_KEY = "rollback:2048"
+FAIL_CLOSED_GATES = ("G1", "G9", "G8")
 GATE_NAMES = ["G1", "G1b", "G2", "G3", "G4", "G5a", "G5b", "G6", "G7",
               "G8", "G9", "G10", "G11"]
 
@@ -156,13 +165,37 @@ SCHEMA = "phase4-vm-suite/1"
 #                expected.  Its size is reported; quality is gated by
 #                G5a/G5b/G7 and the G2/G3 needles, not here.
 #                (Reason: ERRATA DKV-21, 2026-12-09.)
-SUITE_REV = 3
+# rev 4 (2026-12-10 bug hunt): G10 counts only OK stations with a finite PPL
+# (M1); a recorded fail-closed gate is honoured only when this rev evaluated it
+# (M3); a missing SFA16 arm is never filled with another arm (M9); a run that
+# fell back to dense is not published as SFA16 (M12).  Plans pass
+# --max-minutes (M2).
+SUITE_REV = 4
 SMOKE_PROMPT = ("Explain in one sentence why a compressed KV cache can make "
                 "a long-context decode faster than a dense f16 cache.")
 
 # =============================================================================
 # Small utilities
 # =============================================================================
+
+
+def sha256_file(path):
+    """sha256 of a file's raw bytes (the value bundle.py's MANIFEST.json records)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _suite_sha256():
+    try:
+        return sha256_file(__file__)
+    except OSError:
+        return None
+
+
+SUITE_SHA256 = _suite_sha256()
 
 
 def utc_now():
@@ -447,6 +480,25 @@ def looks_like_oom(text):
     return bool(OOM_RE.search(clean_text(text)))
 
 
+def classify_status(res, parsed, text=None, nonzero=None, unparsed="ERROR"):
+    """The one status rule every step uses (Q1).
+
+    spawn error -> ERROR; per-command timeout -> TIMEOUT; non-zero exit -> OOM when the output says
+    so, else ``nonzero(text)`` (a step-specific refinement) or ERROR; nothing parsed -> ``unparsed``;
+    otherwise OK.
+    """
+    text = res.combined() if text is None else text
+    if res.error:
+        return "ERROR"
+    if res.timed_out:
+        return "TIMEOUT"
+    if res.rc != 0:
+        if looks_like_oom(text):
+            return "OOM"
+        return (nonzero(text) if nonzero else None) or "ERROR"
+    return "OK" if parsed else unparsed
+
+
 def recall_percent(value):
     x = num(value)
     if x is None:
@@ -601,6 +653,314 @@ def arm_from_key(key, mode):
     return None
 
 
+# Rev 4 (S-12): only a refusal to build the context/model is REFUSED.  The old
+# pattern also matched "n_ctx"/"context", which every llama.cpp log prints, so
+# every crash read as REFUSED.
+MULTISLOT_REFUSED_RE = re.compile(
+    r"failed to create context|unable to load model", re.I)
+
+# Rev 4 (M12): the rev-3 adapter's line when it refused SFA16 and ran dense,
+# e.g. "dkv SFA16 requires n_seq_max == 1 (got 4); dense fallback".  LEGACY
+# ONLY: the shipping engine words it differently ("...; running dense"), so it
+# is read only for records from before DKV_STATUS (no "sfa16_confirmed" key).
+DENSE_FALLBACK_RE = re.compile(r"dense fallback", re.I)
+
+# The engine's machine-readable line, one per context (seam, 2026-12-10):
+#   DKV_STATUS active=<0|1> reason=<token> hist_cap=<int> n_ubatch=<int>
+#              tail=<int> commit=<string>
+# A value stops at a quote, comma or bracket, so a line quoted inside a JSON row
+# ("dkv_status": "DKV_STATUS ... commit=abc") parses to the same commit.
+DKV_STATUS_RE = re.compile(r"\bDKV_STATUS((?:[ \t]+[A-Za-z_]+=[^\s\"',{}\[\]]*)+)")
+# dkv-phase4-eval's process-wide count, printed once at exit (must be 0).
+DENSE_FALLBACKS_RE = re.compile(r"\bDENSE_FALLBACKS=(\d+)")
+# Rev 4 (S-15): on a hybrid model the eval tool cannot remove the recurrent
+# suffix and restores a full state snapshot instead.
+SEQ_RM_REFUSED_RE = re.compile(r"seq_rm\([^)]*\) returned false", re.I)
+DKV_ACTIVE_RE = re.compile(r"\bDKV_ACTIVE\s*=\s*(\d+)")
+
+
+# Engine build stamps: text even when all digits (a short id such as 012345678).
+DKV_STAMP_KEYS = ("commit", "ggml", "llama")
+
+
+def parse_dkv_status(text):
+    """Every DKV_STATUS line in ``text``, in order, as a dict (ints as int,
+    build stamps as text)."""
+    out = []
+    for m in DKV_STATUS_RE.finditer(clean_text(text or "")):
+        d = {}
+        for tok in m.group(1).split():
+            k, _, v = tok.partition("=")
+            d[k] = (int(v) if k not in DKV_STAMP_KEYS and re.fullmatch(r"-?\d+", v)
+                    else v)
+        out.append(d)
+    return out
+
+
+def sfa16_confirmed(text, eval_tool=False):
+    """(True, reason) only when the output proves the SFA16 path ran.
+
+    At least one DKV_STATUS line and every line active=1.  With no line at all,
+    dkv-phase4-eval's DKV_ACTIVE=1 is accepted as a secondary signal
+    (``eval_tool``); anything else is not an SFA16 run.
+    """
+    lines = parse_dkv_status(text)
+    if lines:
+        for d in lines:
+            if d.get("active") != 1:
+                return False, str(d.get("reason") or "inactive")
+        return True, "ok"
+    if eval_tool:
+        vals = [int(v) for v in DKV_ACTIVE_RE.findall(clean_text(text or ""))]
+        if vals:
+            return (True, "dkv_active") if all(v == 1 for v in vals) else (
+                False, "dkv_active=0")
+    return False, "no_dkv_status"
+
+
+def build_check(lines, want_commit=None):
+    """None when every DKV_STATUS line comes from one consistent build of the
+    expected commit; else "stamp_mismatch" (binaries from different builds),
+    "commit_unproven" (``want_commit`` given but no line names any commit) or
+    "commit_mismatch" (not ``want_commit``)."""
+    if any(d.get("stamp_mismatch") == 1 for d in lines):
+        return "stamp_mismatch"
+    if want_commit and not lines:
+        return "commit_unproven"
+    if want_commit and not all(commit_matches(d.get("commit"), want_commit) for d in lines):
+        return "commit_mismatch"
+    return None
+
+
+def sfa16_check(status, text, eval_tool=False, want_commit=None):
+    """Apply the SFA16 proof to a requested-SFA16 run: (status, record fields).
+
+    An unconfirmed run is never an SFA16 OK: it becomes REFUSED.  A crash with
+    no DKV_STATUS line keeps its OOM/ERROR (nothing says it ran dense); one
+    whose line says active=0 is REFUSED, since what it measured was dense.
+    """
+    ok, why = sfa16_confirmed(text, eval_tool)
+    explicit_dense = any(d.get("active") != 1 for d in parse_dkv_status(text))
+    if not ok and (status == "OK" or explicit_dense):
+        status = "REFUSED"
+    fields = engine_fields(text)
+    fields.update(sfa16_confirmed=ok, sfa16_reason=why,
+                  fallback=None if ok or status != "REFUSED" else why)
+    bad = build_check(parse_dkv_status(text), want_commit)
+    # A run that failed before printing any line keeps its OOM/ERROR reading.
+    if bad and not (bad == "commit_unproven" and status != "OK"):
+        status, fields["dkv_check"] = "ERROR", bad
+    return status, fields
+
+
+def engine_fields(text):
+    """DKV_STATUS lines, the engine commit(s) they name, and provisional for an
+    untraceable build.
+
+    The engine stamps ``<short>-dirty.<8 hex>`` for a build from an uncommitted
+    tree (older engines printed ``<short>-dirty``) and ``<fallback>-nogit`` when
+    it cannot name its source (ggml/cmake/build-stamp.cmake).  Neither row can
+    be traced to source, so both are provisional.
+    """
+    lines = parse_dkv_status(text)
+    commits = sorted({str(d["commit"]) for d in lines if d.get("commit") is not None})
+    if any("-dirty" in c for c in commits):
+        reason = "dirty_engine_build"
+    elif any(c.endswith("-nogit") for c in commits):
+        reason = "untraceable_engine_build"
+    else:
+        reason = None
+    return {"dkv_status": lines,
+            "engine_commit": ",".join(commits) or None,
+            "provisional": True if reason else None,
+            "provisional_reason": reason}
+
+
+def read_engine_commit(build_dir):
+    """The commit setup_and_build.sh wrote to <build_dir>/ENGINE_COMMIT, or None."""
+    try:
+        text = (Path(build_dir) / "ENGINE_COMMIT").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text if re.fullmatch(r"[0-9a-f]{40}", text) else None
+
+
+def commit_matches(stamp, want):
+    """True when an engine stamp names the expected commit ``want`` (full or short hex).
+
+    A plain short id, or ``<id>-archive`` (a build from ``git archive``, no .git),
+    matches when ``want`` starts with it; a dirty or git-less stamp never does.
+    """
+    stamp = str(stamp or "")
+    if stamp.endswith("-archive"):
+        stamp = stamp[:-len("-archive")]
+    return (re.fullmatch(r"[0-9a-f]{7,40}", stamp) is not None
+            and str(want or "").lower().startswith(stamp))
+
+
+def dkv_arm_check(status, text, want_active, rows=(), want_commit=None):
+    """Fail closed unless the output proves the arm ran as labelled: (status, fields).
+
+    ``want_active`` is 1 for an SFA16 arm, 0 for a dense one.  ``dkv_check`` is
+    "ok" only with at least one DKV_STATUS line (process output, or a row's own
+    ``dkv_status``), every line active=<want_active>, and no dense fallback
+    (each row's ``dense_fallbacks``, else the process DENSE_FALLBACKS=).  Any
+    other result makes the row ERROR, except a run that already failed
+    (OOM/TIMEOUT/...) with no line at all: the line is printed only once the
+    context is built, so a crash before it says nothing about the arm.  That
+    row keeps its status and reads "not_reached" (a real crash/OOM for S-13
+    and G4-G6), unlike "no_status" (output that should have proven the arm).
+    """
+    lines = parse_dkv_status(text)
+    for r in rows:
+        if isinstance(r.get("dkv_status"), str):
+            lines += parse_dkv_status(r["dkv_status"])
+    counts = [r["dense_fallbacks"] for r in rows if r.get("dense_fallbacks") is not None]
+    if not counts:
+        counts = [int(x) for x in DENSE_FALLBACKS_RE.findall(clean_text(text or ""))]
+    if any(int(c) > 0 for c in counts):
+        check = "dense_fallbacks"
+    elif not lines:
+        check = "no_status"
+    elif any(d.get("active") != want_active for d in lines):
+        check = "mismatch"
+    else:
+        check = build_check(lines, want_commit) or "ok"
+    kept = check == "no_status" and status != "OK"
+    if kept:
+        check = "not_reached"
+    elif check != "ok":
+        status = "ERROR"
+    fields = engine_fields(text)
+    if lines and not fields["dkv_status"]:
+        fields = engine_fields("\n".join(r["dkv_status"] for r in rows
+                                         if isinstance(r.get("dkv_status"), str)))
+    fields["dkv_check"] = check
+    if want_active == 1:
+        ok = check == "ok"
+        why = "ok" if ok else next(
+            (str(d.get("reason") or "inactive") for d in lines if d.get("active") != 1),
+            "no_dkv_status" if check in ("no_status", "not_reached") else check)
+        fields.update(sfa16_confirmed=ok, sfa16_reason=why,
+                      fallback=None if ok or kept else why)
+    return status, fields
+
+
+FAILED_CONTEXT_RE = re.compile(r"failed to create context", re.I)
+
+
+def _log_matches(log, pattern):
+    """True when a record's ``log`` (inline text or a readable file) matches."""
+    if not log:
+        return False
+    if pattern.search(str(log)):
+        return True
+    try:
+        with open(log, "r", encoding="utf-8", errors="replace") as f:
+            return bool(pattern.search(f.read()))
+    except OSError:
+        return False
+
+
+def _dense_label(rec, label="sfa16"):
+    """``label`` for a confirmed/non-SFA16 record, else "sfa16->dense(<reason>)"."""
+    if not _dense_fallback_seen(rec):
+        return label
+    if "sfa16_confirmed" in rec:
+        why = rec.get("fallback") or rec.get("sfa16_reason") or "unconfirmed"
+    else:
+        why = "legacy_dense_fallback_text"
+    return "sfa16->dense(%s)" % why
+
+
+def _provisional_fields(rec):
+    return {"provisional": bool(rec.get("provisional")),
+            "provisional_reason": rec.get("provisional_reason")}
+
+
+def _dense_fallback_seen(rec):
+    """True when a requested-SFA16 record did not run SFA16.
+
+    Rev 4 records carry the DKV_STATUS verdict; older ones fall back to the
+    legacy "dense fallback" text (flag, inline text or log file).
+    """
+    if "sfa16_confirmed" in rec:
+        return bool(rec.get("fallback"))
+    if rec.get("fallback") == "dense":
+        return True
+    return _log_matches(rec.get("log"), DENSE_FALLBACK_RE)
+
+
+def _sfa16_proven(rec):
+    """A requested-SFA16 record shows DKV ran (rev 4 proof, else DKV_ACTIVE=1)."""
+    if "sfa16_confirmed" in rec:
+        return rec.get("sfa16_confirmed") is True
+    try:
+        return int(rec.get("dkv_active")) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _rollback_path(rb):
+    """"state_restore" when the rollback run restored a snapshot, else "dkv_rollback"."""
+    restored = rb.get("state_restore")
+    if restored is None:
+        restored = (rb.get("metrics") or {}).get("state_restore")
+    refused = rb.get("seq_rm_refused")
+    if refused is None:
+        refused = bool(SEQ_RM_REFUSED_RE.search(rb.get("stderr_tail") or ""))
+    return "state_restore" if truthy(restored) or refused else "dkv_rollback"
+
+
+def _is_sfa16_kv(kv):
+    """True for SFA16's measured KV type (or the eval tool's f16 default)."""
+    return kv is None or kv == SFA16_KV_TYPE or kv == EVAL_DEFAULT_KV
+
+
+# Q2: the one list of per-arm metric columns (ladder.csv, curves-1m.csv).
+METRIC_KEYS = ("ppl", "needle_recall", "needle_recall_single",
+               "needle_recall_multi", "wsh", "trigger_rate_pct", "extra_io_pct",
+               "tok_s", "decode_tok_s", "peak_vram_mib", "swa_intercepts")
+
+
+def _station_rows(rec):
+    """One output row per arm of a ladder station; one empty row when it has none.
+
+    An empty station keeps its process peak VRAM (both outputs, Q2).
+    """
+    rows = rec.get("rows") or []
+    if not rows:
+        empty = dict.fromkeys(METRIC_KEYS)
+        empty.update(arm="base" if rec.get("mode") == "sfa16" else rec.get("mode"),
+                     peak_vram_mib=rec.get("peak_vram_mib"))
+        return [empty]
+    out = []
+    for r in rows:
+        row = {k: r.get(k) for k in METRIC_KEYS}
+        row["decode_tok_s"] = r.get("tok_s")
+        row["arm"] = r.get("arm")
+        out.append(row)
+    return out
+
+
+def _finite(x):
+    """True for a real, finite number (not None, NaN, inf, bool or a string)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return False
+    return math.isfinite(x)
+
+
+def _row_provenance(obj):
+    """A dkv-phase4-eval row's own dkv_status line and dense-fallback count."""
+    out = {}
+    if isinstance(obj.get("dkv_status"), str):
+        out["dkv_status"] = obj["dkv_status"]
+    n = num(obj.get("dense_fallbacks"))
+    if n is not None:
+        out["dense_fallbacks"] = int(n)
+    return out
+
+
 def _deeper_rows(obj, inherited_length, inherited_arm, mode, default_length,
                  default_arm, out, depth=0):
     """Walk a decoded JSON value and emit one row per (length, arm) leaf."""
@@ -629,6 +989,7 @@ def _deeper_rows(obj, inherited_length, inherited_arm, mode, default_length,
         if not child_nodes or explicit_arm or explicit_length:
             row = {"length": int(local_length), "arm": local_arm}
             row.update(metrics)
+            row.update(_row_provenance(obj))
             row["_score"] = (2 if explicit_arm else 0) + (1 if explicit_length else 0)
             out.append(row)
 
@@ -705,6 +1066,9 @@ def _parse_ladder_text(text, mode, default_length, default_arm):
             continue
         row = {"length": int(cur_length), "arm": arm}
         row.update(metrics)
+        fm = re.search(r"\bfallbacks=(\d+)", line) if am else None
+        if fm:
+            row["dense_fallbacks"] = int(fm.group(1))
         row["_score"] = 1
         rows.append(row)
     return rows
@@ -826,6 +1190,38 @@ class VramMonitor(threading.Thread):
         return max(self.samples) if self.samples else None
 
 
+class CappedText(object):
+    """A stream kept for parsing, at most ~``cap`` characters (Q5).
+
+    Keeps the first half and the last half.  The old cap kept only the head,
+    dropping the tail where final metrics and errors are, with no note.
+    """
+
+    def __init__(self, cap):
+        self.half = max(1, int(cap) // 2)
+        self.head = []
+        self.head_len = 0
+        self.tail = collections.deque()
+        self.tail_len = 0
+        self.truncated = False
+
+    def add(self, line):
+        if self.head_len < self.half:
+            self.head.append(line)
+            self.head_len += len(line)
+            return
+        self.tail.append(line)
+        self.tail_len += len(line)
+        while self.tail_len > self.half and len(self.tail) > 1:
+            self.tail_len -= len(self.tail.popleft())
+            self.truncated = True
+
+    def text(self):
+        mid = "\n[... output truncated for parsing; full text in the log ...]\n" \
+            if self.truncated else ""
+        return "".join(self.head) + mid + "".join(self.tail)
+
+
 class CmdResult(object):
     def __init__(self):
         self.argv = []
@@ -838,6 +1234,7 @@ class CmdResult(object):
         self.cut = False
         self.cut_reason = None
         self.timed_out = False
+        self.parse_truncated = False
         self.error = None
         self.vram_peak = None
         self.vram_baseline = None
@@ -855,6 +1252,7 @@ class CmdResult(object):
             "cut": self.cut,
             "cut_reason": self.cut_reason,
             "timed_out": self.timed_out,
+            "parse_truncated": self.parse_truncated,
             "error": self.error,
             "vram_peak_mib": self.vram_peak,
             "vram_baseline_mib": self.vram_baseline,
@@ -892,6 +1290,7 @@ class Suite(object):
         self.gguf = (str(Path(args.gguf).expanduser().resolve())
                      if args.gguf else "")
         self.build_dir = Path(args.build_dir)
+        self.engine_commit = args.engine_commit or read_engine_commit(self.build_dir)
         self.out = Path(args.out_dir)
         self.logs = self.out / "logs"
         self.state_path = self.out / "run_state.json"
@@ -904,7 +1303,7 @@ class Suite(object):
         self._shutdown_reason = None
         self._log_lock = threading.Lock()
         self.bins = {"eval": None, "bench": None, "completion": None,
-                     "batched": None, "server": None}
+                     "batched": None}
         self.help = {}
         self.state = None
         self.smoke_method = None
@@ -917,6 +1316,13 @@ class Suite(object):
     # ------------------------------------------------------------------
     # Logging and time
     # ------------------------------------------------------------------
+
+    def want_commit(self):
+        """The engine commit rows must name (--engine-commit, else the build dir's
+        ENGINE_COMMIT), or None."""
+        return (getattr(self, "engine_commit", None)
+                or getattr(self.args, "engine_commit", None) or None)
+
     def log(self, message, level="INFO"):
         line = "[%s] [%s] %s" % (iso_now(), level, message)
         with self._log_lock:
@@ -954,11 +1360,14 @@ class Suite(object):
         return {
             "schema": SCHEMA,
             "suite_rev": SUITE_REV,
+            "suite_sha256": SUITE_SHA256,
             "model_id": self.model_id,
             "model_name": self.cfg.get("name"),
             "gguf": self.gguf,
             "build_dir": str(self.build_dir),
             "out_dir": str(self.out),
+            # the commit every row of this state was checked against (A-M2)
+            "engine_commit": self.want_commit(),
             "created_at": iso_now(),
             "updated_at": iso_now(),
             "started_epoch": self.start_time,
@@ -977,7 +1386,8 @@ class Suite(object):
         names = ["run_state.json", "bench_sweep.json", "bench_sweep.csv",
                  "ladder.json", "ladder.csv", "multislot.json",
                  "curves-1m.json", "curves-1m.csv", "summary.json",
-                 "FAIL_CLOSED_G1_G9.json", "FAIL_CLOSED_G8.json"]
+                 "FAIL_CLOSED_G1_G9.json", "FAIL_CLOSED_G8.json",
+                 "FAIL_CLOSED_EVAL_ERROR.json"]
         existing = [n for n in names if (self.out / n).exists()]
         if not existing:
             return
@@ -1014,6 +1424,7 @@ class Suite(object):
                 raise RuntimeError(
                     "out-dir %s belongs to GGUF %s, not %s; use --fresh or a "
                     "new --out-dir" % (self.out, old_gguf, self.gguf))
+            self.check_resumed_engine_commit(state)
             self.state = state
             # A resumed session gets a fresh deadline and a fresh cut flag.
             if self.state.get("cut"):
@@ -1026,14 +1437,80 @@ class Suite(object):
                     (self.state.get("cut_reason") or "unknown"))
                 self.state["cut"] = False
                 self.state["cut_reason"] = None
+            # Rev 4 (S-2): "terminal" belongs to the session that set it.
+            # Kept, every summary of this session would read as final.
+            self.state.pop("terminal", None)
             self.state["deadline_epoch"] = self.deadline
             self.log("resuming: %d completed sub-test(s) in %s" %
                      (len(self.state.get("results") or {}), self.state_path))
         else:
             self.state = self.new_state()
             self.log("new run state: %s" % self.state_path)
+        # Rev 4 (S-10, S-7): one entry per session, never overwritten, so a
+        # resume that changed --steps/--max-depth/--bench-repeats or the
+        # suite file is visible.  record_provenance() adds the binaries.
+        self.state.setdefault("invocations", []).append({
+            "at": iso_now(), "suite_rev": SUITE_REV,
+            "suite_sha256": SUITE_SHA256, "args": jsonable(vars(self.args)),
+        })
+
+    def check_resumed_engine_commit(self, state):
+        """Refuse to resume rows another engine commit recorded (A-M2).
+
+        A state with rows must name the commit they were checked against, and it
+        must be this run's; a state from before rev 4 recorded none, so its rows
+        were never checked.  A state with no rows takes this run's commit.
+        """
+        if self.args.dry_run:
+            return
+        want = self.want_commit()
+        recorded = state.get("engine_commit")
+        if not state.get("results"):
+            state["engine_commit"] = want
+            return
+        if recorded != want:
+            raise RuntimeError(
+                "out-dir %s holds rows from engine commit %s, not %s%s; use --fresh "
+                "or a new --out-dir" % (
+                    self.out, recorded or "(not recorded)", want or "(none)",
+                    "" if recorded else ": its rows were never commit-checked"))
+
+    def record_provenance(self):
+        """Hash the binaries (and the shared libraries beside them) and the GGUF.
+
+        The GGUF is hashed once per (path, size, mtime): it is many GB.
+        """
+        inv = self.state.setdefault("invocations", [{}])[-1]
+        bins, libs = {}, {}
+        for key, path in sorted(self.bins.items()):
+            if not path:
+                continue
+            try:
+                bins[key] = {"path": str(path), "sha256": sha256_file(path)}
+            except OSError as exc:
+                bins[key] = {"path": str(path), "error": str(exc)}
+            d = Path(path).parent
+            for lib in sorted(d.glob("lib*.so*")) + sorted(d.glob("*.dll")):
+                if lib.name not in libs and lib.is_file():
+                    libs[lib.name] = sha256_file(lib)
+        inv["binaries"] = bins
+        inv["libraries"] = libs
+        if self.gguf and Path(self.gguf).is_file():
+            st = os.stat(self.gguf)
+            ident = {"path": self.gguf, "size": st.st_size,
+                     "mtime": int(st.st_mtime)}
+            old = self.state.get("gguf_provenance") or {}
+            if {k: old.get(k) for k in ident} != ident or not old.get("sha256"):
+                self.log("hashing GGUF %s (%d bytes)" % (self.gguf, st.st_size))
+                self.state["gguf_provenance"] = dict(
+                    ident, sha256=sha256_file(self.gguf), at=iso_now())
 
     def gate_pass_recorded(self):
+        # Rev 4 (M3): honour a recorded fail only when this revision's
+        # evaluator produced it.  A fail from an older rev is re-evaluated by
+        # the current rules instead of aborting the session.
+        if self.state.get("gates_suite_rev") != SUITE_REV:
+            return None
         gates = self.state.get("gates") or {}
         for name in ("G1", "G9", "G8"):
             if (gates.get(name) or {}).get("status") == "fail":
@@ -1058,10 +1535,12 @@ class Suite(object):
             return
         self.state["updated_at"] = iso_now()
         self.state["deadline_epoch"] = self.deadline
-        try:
-            self.state["gates"] = self.evaluate_gates()
-        except Exception:
-            pass
+        # Q3: flush() owns state["gates"]; everything else reads them from here.
+        self.state["gates"] = self.evaluate_gates()
+        self.state["gates_suite_rev"] = SUITE_REV
+        reasons = self.provisional_reasons()
+        self.state["provisional"] = bool(reasons)
+        self.state["provisional_reason"] = reasons[0] if reasons else None
         atomic_write_json(self.state_path, self.state)
         try:
             self.write_result_files()
@@ -1162,10 +1641,8 @@ class Suite(object):
                 monitor = VramMonitor()
                 monitor.start()
 
-            out_parts = []
-            err_parts = []
-            out_len = 0
-            err_len = 0
+            out_cap = CappedText(MAX_PARSE_CHARS)
+            err_cap = CappedText(MAX_PARSE_CHARS)
             out_eof = False
             err_eof = False
             cut = False
@@ -1208,14 +1685,10 @@ class Suite(object):
                 else:
                     if name == "out":
                         logf.write(line)
-                        if out_len < MAX_PARSE_CHARS:
-                            out_parts.append(line)
-                            out_len += len(line)
+                        out_cap.add(line)
                     else:
                         logf.write("[stderr] " + line)
-                        if err_len < MAX_PARSE_CHARS:
-                            err_parts.append(line)
-                            err_len += len(line)
+                        err_cap.add(line)
                     logf.flush()
 
                 if out_eof and err_eof and proc.poll() is not None:
@@ -1251,21 +1724,18 @@ class Suite(object):
                     continue
                 if name == "out":
                     logf.write(line)
-                    if out_len < MAX_PARSE_CHARS:
-                        out_parts.append(line)
-                        out_len += len(line)
+                    out_cap.add(line)
                 else:
                     logf.write("[stderr] " + line)
-                    if err_len < MAX_PARSE_CHARS:
-                        err_parts.append(line)
-                        err_len += len(line)
+                    err_cap.add(line)
 
             if monitor is not None:
                 monitor.stop()
                 res.vram_peak = monitor.peak()
 
-            res.stdout = "".join(out_parts)
-            res.stderr = "".join(err_parts)
+            res.stdout = out_cap.text()
+            res.stderr = err_cap.text()
+            res.parse_truncated = out_cap.truncated or err_cap.truncated
             res.duration_s = round(time.time() - start, 3)
             if timed_out:
                 res.timed_out = True
@@ -1303,7 +1773,6 @@ class Suite(object):
             "batched": (self.args.batched_bin, ("llama-batched-bench",
                                                 "batched-bench",
                                                 "llama_batched_bench")),
-            "server": (None, ("llama-server", "server")),
         }
         if self.args.dry_run and not self.build_dir.exists():
             return
@@ -1438,7 +1907,14 @@ class Suite(object):
         if not self.args.dry_run and (not self.gguf or
                                       not Path(self.gguf).is_file()):
             raise RuntimeError("--gguf does not exist: %r" % self.gguf)
+        if not self.args.dry_run and not self.want_commit():
+            raise RuntimeError(
+                "no engine commit: pass --engine-commit (the pin's fork_commit) "
+                "or build with setup_and_build.sh, which writes %s"
+                % (self.build_dir / "ENGINE_COMMIT"))
         self.discover_bins()
+        if not self.args.dry_run:
+            self.record_provenance()
         self.smoke_method = ("eval" if (self.bins.get("eval") and
                                         self.supports("eval", "--mode",
                                                       default_if_empty=True))
@@ -1452,6 +1928,7 @@ class Suite(object):
                 % self.build_dir)
         self.log("smoke method: %s" % self.smoke_method)
 
+        self.note_skipped_steps()
         try:
             def _want(name):
                 steps = [s.strip() for s in (self.args.steps or "").split(",")
@@ -1508,8 +1985,11 @@ class Suite(object):
         env.setdefault("CUDA_VISIBLE_DEVICES", "0")
         diff = {}
         if sfa16:
-            env["LLAMA_DKV_SFA16"] = "1"
-            diff["LLAMA_DKV_SFA16"] = "1"
+            # A declined DKV context is a context-creation error, not a dense
+            # run under an SFA16 label (engine seam, llama.cpp-dkv#1).
+            for k in ("LLAMA_DKV_SFA16", "LLAMA_DKV_REQUIRE"):
+                env[k] = "1"
+                diff[k] = "1"
         if graphs_off:
             env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
             diff["GGML_CUDA_DISABLE_GRAPHS"] = "1"
@@ -1522,6 +2002,15 @@ class Suite(object):
             diff[k] = env.get(k, "")
         return env, diff
 
+    @staticmethod
+    def expect_dkv_args(sfa16):
+        """dkv-phase4-eval exits 1 unless its DKV_STATUS says active=<this>.
+
+        Passed unconditionally (not gated on --help): an eval tool that cannot
+        state the arm it ran must not produce rows.
+        """
+        return ["--expect-dkv", "1" if sfa16 else "0"]
+
     def common_llama_args(self, key):
         argv = []
         if self.supports(key, "-ngl", default_if_empty=True):
@@ -1531,13 +2020,94 @@ class Suite(object):
         return argv
 
     # ------------------------------------------------------------------
+    # Fail-closed checkpoint
+    # ------------------------------------------------------------------
+    def check_fail_closed(self, names, kind, what):
+        """Stop unless every gate in ``names`` is "pass" (S-1).
+
+        "unknown", "unmeasurable" and "error" stop like "fail": a fail-closed
+        gate that was not shown to hold does not let the run spend CU on
+        measurements.  An evaluator error writes FAIL_CLOSED_EVAL_ERROR.json
+        with the exception.  The one waiver is G8 "unmeasurable" (the tool
+        prints no stale-ID count) under --allow-unverified-g8; G8 keeps its
+        status, and the waiver is recorded in the state.
+        """
+        self.flush()
+        gates = self.state["gates"]
+        bad = {g: gates[g].get("status") for g in names
+               if gates[g].get("status") != "pass"}
+        self.log("%s: %s" % (what, ", ".join(
+            "%s=%s" % (g, gates[g].get("status")) for g in names)))
+        if not bad:
+            self.clear_fail_closed(kind)
+            return gates
+        if bad == {"G8": "unmeasurable"} and getattr(
+                self.args, "allow_unverified_g8", False):
+            self.clear_fail_closed(kind)
+            if not self.state.get("g8_waiver"):
+                self.state["g8_waiver"] = {
+                    "flag": "--allow-unverified-g8", "at": iso_now(),
+                    "detail": gates["G8"].get("detail")}
+                self.state.setdefault("notes", []).append(
+                    "G8 unmeasurable (no stale-ID count); continued under "
+                    "--allow-unverified-g8")
+                self.flush()
+            self.log("G8 is unmeasurable; continuing under "
+                     "--allow-unverified-g8 (G8 is not passed)", "WARN")
+            return self.state["gates"]
+        errors = ["%s: %s" % (g, gates[g].get("detail")) for g in bad
+                  if bad[g] == "error"]
+        if errors:
+            kind, reason = "EVAL_ERROR", "; ".join(errors)
+        else:
+            reason = "%s did not pass: %s" % (what, ", ".join(
+                "%s=%s (%s)" % (g, st, gates[g].get("detail"))
+                for g, st in bad.items()))
+        self.write_fail_closed(kind, gates, reason,
+                               gate_status=next(iter(bad.values())))
+        raise GateFailure(3, "%s fail-closed" % kind)
+
+    def clear_fail_closed(self, kind):
+        """A stop from an earlier session that this checkpoint now clears.
+
+        The stop for ``kind`` (or an evaluator-error stop) no longer holds once
+        the same checkpoint passes or is waived: drop state["fail_closed"] and
+        rename the FAIL_CLOSED file to CLEARED_*, so neither the summary nor
+        the aggregator reports the run fail-closed.  History is kept.
+        """
+        fc = self.state.get("fail_closed") or {}
+        if fc.get("gate") not in (kind, "EVAL_ERROR"):
+            return
+        fc = dict(fc, cleared_at=iso_now(), cleared_by=kind)
+        self.state.setdefault("fail_closed_history", []).append(fc)
+        self.state["fail_closed"] = None
+        path = Path(fc.get("file") or "")
+        if path.name.startswith("FAIL_CLOSED_") and path.exists():
+            try:
+                path.replace(path.with_name("CLEARED_" + path.name))
+            except OSError as exc:
+                self.log("could not rename %s: %s" % (path, exc), "WARN")
+        self.log("cleared the earlier %s stop (%s)" % (fc.get("gate"), kind))
+        self.flush()
+
+    # ------------------------------------------------------------------
     # Step 1: G1 + G9 smoke parity (FAIL-CLOSED)
     # ------------------------------------------------------------------
+    def smoke_kv(self, case):
+        return case.get("kv") or (SFA16_KV_TYPE if case.get("sfa16") else "f32")
+
+    def recorded_kv(self, kv):
+        """The KV type a run really used: the eval tool ignores it without -ctk."""
+        if self.smoke_method == "eval" and not self.eval_ctk:
+            return EVAL_DEFAULT_KV
+        return kv
+
     def build_smoke_argv(self, case):
         method = self.smoke_method
-        kv = case.get("kv") or env_default("SMOKE_KV_TYPE", "f32")
+        kv = self.smoke_kv(case)
         if method == "eval":
             argv = [self.bins["eval"], "--mode", "smoke"]
+            argv += self.expect_dkv_args(case["sfa16"])
             argv += self.model_args("eval")
             argv += self.common_llama_args("eval")
             if self.eval_ctk:
@@ -1577,15 +2147,19 @@ class Suite(object):
             ("smoke:sfa16_graph_off", dict(sfa16=True, graphs_off=True,
                                            label="SFA16 graph OFF")),
         ]
+        for key in ("smoke:sfa16_graph_on", "smoke:sfa16_graph_off"):
+            old = self.state["results"].get(key)
+            if old and not _is_sfa16_kv(old.get("smoke_kv_type")):
+                # S-4: an SFA16 smoke recorded at another KV type certifies
+                # nothing that is measured; run it again at SFA16_KV_TYPE.
+                self.state["results"].pop(key)
+                self.state.setdefault("notes", []).append(
+                    "%s re-run: recorded at KV %s, SFA16 is measured at %s" %
+                    (key, old.get("smoke_kv_type"), SFA16_KV_TYPE))
         existing = [self.state["results"].get(k) for k in SMOKE_KEYS]
         if all(existing):
-            gates = self.evaluate_gates()
-            self.state["gates"] = gates
-            self.flush()
-            if gates["G1"]["status"] == "fail" or gates["G9"]["status"] == "fail":
-                self.write_fail_closed("G1_G9", gates,
-                                       "recorded smoke parity failure")
-                raise GateFailure(3, "G1/G9 fail-closed")
+            self.check_fail_closed(("G1", "G9"), "G1_G9",
+                                   "recorded smoke parity")
             self.log("G1/G9 smoke: already completed and passing; skipping")
             return
 
@@ -1611,37 +2185,33 @@ class Suite(object):
             sha_source = "tool" if sha_tool else ("stdout_sha256"
                                                   if sha_stdout else None)
             swa = pick_int(metrics, *SWA_ALIASES)
-            if res.error:
-                status = "ERROR"
-            elif res.timed_out:
-                status = "TIMEOUT"
-            elif res.rc != 0:
-                status = "OOM" if looks_like_oom(text) else "ERROR"
-            elif not sha:
-                status = "ERROR"
+            status = classify_status(res, bool(sha), text)
+            if case["sfa16"]:
+                status, proof = sfa16_check(status, text,
+                                            eval_tool=self.smoke_method == "eval",
+                                            want_commit=self.want_commit())
             else:
-                status = "OK"
-            kv = case.get("kv") or env_default("SMOKE_KV_TYPE", "f32")
+                status, proof = dkv_arm_check(status, text, 0,
+                                              want_commit=self.want_commit())
             rec = {
                 "step": "smoke",
                 "label": case["label"],
                 "status": status,
                 "returncode": res.rc,
+                "parse_truncated": res.parse_truncated,
                 "duration_s": res.duration_s,
                 "sha": sha,
                 "sha_tool": sha_tool,
                 "sha_stdout": sha_stdout,
                 "sha_source": sha_source,
                 "swa_intercepts": swa,
-                "smoke_kv_type": (
-                    kv if self.eval_ctk else
-                    "f16 (eval tool default; -ctk unavailable)"
-                    if self.smoke_method == "eval" else kv),
+                "smoke_kv_type": self.recorded_kv(self.smoke_kv(case)),
                 "smoke_tokens": pick_int(metrics, "smoke_tokens"),
                 "smoke_text": pick(metrics, "smoke_text"),
                 "decode_tok_s": pick_float(metrics, "decode_tok_s"),
                 "dkv_active": pick_int(metrics, "dkv_active"),
                 "dkv_wanted": pick_int(metrics, "dkv_wanted"),
+                **proof,
                 "peak_vram_mib": res.vram_peak,
                 "baseline_vram_mib": res.vram_baseline,
                 "metrics": {k: v for k, v in metrics.items()
@@ -1657,28 +2227,21 @@ class Suite(object):
             }
             self.record(key, rec)
 
-        gates = self.evaluate_gates()
-        self.state["gates"] = gates
-        self.flush()
-        self.log("G1: %s; G1b: %s; G9: %s" % (gates["G1"]["status"],
-                                              gates["G1b"]["status"],
-                                              gates["G9"]["status"]))
-        if gates["G1"]["status"] == "fail" or gates["G9"]["status"] == "fail":
-            self.write_fail_closed("G1_G9", gates, "smoke parity failed")
-            raise GateFailure(3, "G1/G9 fail-closed")
+        self.check_fail_closed(("G1", "G9"), "G1_G9", "smoke parity")
 
     # ------------------------------------------------------------------
     # Step 2: G8 / C4 rollback parity (FAIL-CLOSED)
     # ------------------------------------------------------------------
     def step_rollback(self):
+        old = self.state["results"].get(ROLLBACK_KEY)
+        if old and not _is_sfa16_kv(old.get("rollback_kv_type")):
+            self.state["results"].pop(ROLLBACK_KEY)
+            self.state.setdefault("notes", []).append(
+                "rollback re-run: recorded at KV %s, SFA16 is measured at %s" %
+                (old.get("rollback_kv_type"), SFA16_KV_TYPE))
         if ROLLBACK_KEY in self.state["results"]:
-            gates = self.evaluate_gates()
-            self.state["gates"] = gates
-            self.flush()
-            if gates["G8"]["status"] == "fail":
-                self.write_fail_closed("G8", gates, "recorded rollback failure")
-                raise GateFailure(3, "G8 fail-closed")
-            self.log("G8 rollback: already completed and passing; skipping")
+            self.check_fail_closed(("G8",), "G8", "recorded rollback parity")
+            self.log("G8 rollback: already completed; skipping")
             return
 
         if not self.bins.get("eval"):
@@ -1686,7 +2249,6 @@ class Suite(object):
             gates["G8"] = {"status": "fail",
                            "detail": "dkv-phase4-eval is missing; rollback gate "
                                      "cannot run"}
-            self.state["gates"] = gates
             self.write_fail_closed("G8", gates,
                                    "dkv-phase4-eval is missing")
             raise GateFailure(3, "G8 fail-closed (no eval binary)")
@@ -1696,14 +2258,15 @@ class Suite(object):
 
         env, diff = self.make_env(sfa16=True, graphs_off=False)
         argv = [self.bins["eval"], "--mode", "rollback"]
+        argv += self.expect_dkv_args(True)
         argv += self.model_args("eval")
         if self.supports("eval", "--prompt-len"):
             argv += ["--prompt-len", "2048"]
         elif self.supports("eval", "--prompt-length"):
             argv += ["--prompt-length", "2048"]
         if self.eval_ctk:
-            kv = env_default("ROLLBACK_KV_TYPE", "f32")
-            argv += [self.eval_ctk_flag, kv, self.eval_ctv_flag, kv]
+            argv += [self.eval_ctk_flag, SFA16_KV_TYPE,
+                     self.eval_ctv_flag, SFA16_KV_TYPE]
         argv += self.common_llama_args("eval")
 
         res = self.run_cmd(ROLLBACK_KEY, argv, env, diff, use_vram=True)
@@ -1713,32 +2276,27 @@ class Suite(object):
         metrics = collect_metrics(text)
         rollback = pick(metrics, *ROLLBACK_ALIASES)
         stale = pick_int(metrics, *STALE_ALIASES)
-        if res.error:
-            status = "ERROR"
-        elif res.timed_out:
-            status = "TIMEOUT"
-        elif res.rc != 0:
-            status = "OOM" if looks_like_oom(text) else "ERROR"
-        elif not truthy(rollback):
-            status = "ERROR"
-        elif stale is not None and stale != 0:
-            status = "ERROR"
-        else:
-            status = "OK"
+        status = classify_status(
+            res, truthy(rollback) and (stale is None or stale == 0), text)
+        status, proof = sfa16_check(status, text, eval_tool=True,
+                                    want_commit=self.want_commit())
         rec = {
             "step": "rollback",
             "prompt_len": 2048,
-            "rollback_kv_type": (
-                env_default("ROLLBACK_KV_TYPE", "f32") if self.eval_ctk else
-                ("f16 (eval tool default; -ctk unavailable)")),
+            "rollback_kv_type": (SFA16_KV_TYPE if self.eval_ctk
+                                 else EVAL_DEFAULT_KV),
+            "state_restore": pick_int(metrics, "state_restore"),
+            "seq_rm_refused": bool(SEQ_RM_REFUSED_RE.search(clean_text(text))),
             "status": status,
             "returncode": res.rc,
+            "parse_truncated": res.parse_truncated,
             "duration_s": res.duration_s,
             "rollback_exact": rollback,
             "rollback_exact_bool": truthy(rollback) if rollback is not None else None,
             "rollback_tokens_match": pick_int(metrics, "rollback_tokens_match"),
             "max_logit_diff": pick_float(metrics, "max_logit_diff"),
             "stale_ids": stale,
+            **proof,
             "peak_vram_mib": res.vram_peak,
             "baseline_vram_mib": res.vram_baseline,
             "metrics": {k: v for k, v in metrics.items() if len(str(k)) < 64},
@@ -1754,13 +2312,7 @@ class Suite(object):
         }
         self.record(ROLLBACK_KEY, rec)
 
-        gates = self.evaluate_gates()
-        self.state["gates"] = gates
-        self.flush()
-        self.log("G8: %s" % gates["G8"]["status"])
-        if gates["G8"]["status"] == "fail":
-            self.write_fail_closed("G8", gates, "rollback parity failed")
-            raise GateFailure(3, "G8 fail-closed")
+        self.check_fail_closed(("G8",), "G8", "rollback parity")
 
     # ------------------------------------------------------------------
     # Step 3: speed and peak-VRAM sweep
@@ -1813,7 +2365,7 @@ class Suite(object):
                 if spec["sfa16"]:
                     if self.supports("bench", "-ctk", default_if_empty=True) and \
                             self.supports("bench", "-ctv", default_if_empty=True):
-                        argv += ["-ctk", "f16", "-ctv", "f16"]
+                        argv += ["-ctk", SFA16_KV_TYPE, "-ctv", SFA16_KV_TYPE]
                 else:
                     if self.supports("bench", "-ctk", default_if_empty=True) and \
                             self.supports("bench", "-ctv", default_if_empty=True):
@@ -1829,24 +2381,16 @@ class Suite(object):
                 text = res.combined()
                 pp512, tg64, parsed_rows, parse_note = parse_bench_output(
                     res.stdout, res.stderr)
-                if res.error:
-                    status = "ERROR"
-                elif res.timed_out:
-                    status = "TIMEOUT"
-                elif res.rc != 0:
-                    oom = looks_like_oom(text)
-                    if not oom and depth > 0 and pp512 is None and tg64 is None:
-                        # llama-bench reports an allocation failure as
-                        # "llama_bench: error: failed to create context ..." at a
-                        # depth where the same mode already built a context.
-                        if ("failed to create context" in clean_text(text) and
-                                self._prior_bench_ok(mode, depth)):
-                            oom = True
-                    status = "OOM" if oom else "ERROR"
-                elif pp512 is None and tg64 is None:
-                    status = "ERROR"
-                else:
-                    status = "OK"
+                # Rev 4 (S-13): the raw "failed to create context" signal is
+                # stored and bench_records() decides OOM at evaluation time,
+                # so the verdict does not depend on depth order or history.
+                status = classify_status(
+                    res, not (pp512 is None and tg64 is None), text)
+                status, proof = dkv_arm_check(status, text,
+                                              1 if spec["sfa16"] else 0,
+                                              want_commit=self.want_commit())
+                ftcc = (res.rc != 0 and pp512 is None and tg64 is None and
+                        bool(FAILED_CONTEXT_RE.search(clean_text(text))))
                 rec = {
                     "step": "bench",
                     "mode": mode,
@@ -1860,6 +2404,9 @@ class Suite(object):
                     "status": status,
                     "duration_s": res.duration_s,
                     "returncode": res.rc,
+                    "parse_truncated": res.parse_truncated,
+                    "failed_to_create_context": ftcc,
+                    **proof,
                     "parsed_rows": parsed_rows,
                     "parse_note": parse_note,
                     "command": res.argv,
@@ -1879,15 +2426,12 @@ class Suite(object):
         return "ladder:%s:L%d:nd%d" % (mode, length, needles)
 
     def bench_status(self, mode, depth):
-        for rec in (self.state["results"].values()):
-            if rec.get("step") == "bench" and rec.get("mode") == mode and \
-                    int(rec.get("depth", -1)) == int(depth):
-                return rec.get("status")
-        return None
+        return (self.bench_map().get((mode, int(depth))) or {}).get("status")
 
     def build_ladder_argv(self, mode, lengths, needles, ppl_tokens, json_out,
                           csv_out=None):
         argv = [self.bins["eval"], "--mode", "ladder"]
+        argv += self.expect_dkv_args(mode == "sfa16")
         argv += self.model_args("eval")
         argv += self.common_llama_args("eval")
         if mode != "sfa16" and self.eval_ctk:
@@ -1928,25 +2472,33 @@ class Suite(object):
         key = self.ladder_key(mode, length, needles)
         if key in self.state["results"]:
             return
-        if rows and cut:
-            # A cut may land mid-station.  Only a station with every requested
-            # arm is complete; otherwise leave it missing so the next session
-            # replays it from the same prefill path.
-            expected = ({"base", "s1", "s2", "halo", "full"}
-                        if mode == "sfa16" else {mode})
-            present = {str(r.get("arm")) for r in rows}
-            if not expected.issubset(present):
-                return
-        if rows:
+        # Rev 4 (S-3): only a station with every requested arm is complete,
+        # whatever the exit code.  One process measures a whole group of
+        # lengths, so a crash at the largest station must not demote the
+        # complete ones before it, and the partial one must not read as OK.
+        expected = ({"base", "s1", "s2", "halo", "full"}
+                    if mode == "sfa16" else {mode})
+        arms_missing = sorted(expected - {str(r.get("arm")) for r in rows})
+        if rows and not arms_missing:
             status = "OK"
         elif cut:
-            return  # not reached: leave missing so it is retried
-        elif res.timed_out:
-            status = "TIMEOUT"
-        elif res.rc != 0:
-            status = "OOM" if looks_like_oom(res.combined()) else "ERROR"
+            # A cut may land mid-station: leave it missing so the next session
+            # replays it from the same prefill path.
+            return
         else:
-            status = "NO_DATA"
+            # A clean exit that left arms out is PARTIAL; a crash/timeout keeps
+            # its OOM/ERROR/TIMEOUT.  Neither is retried on resume (a
+            # deterministic OOM would burn CU every session); --fresh retries.
+            status = classify_status(res, False,
+                                     unparsed="PARTIAL" if rows else "NO_DATA")
+        status, proof = dkv_arm_check(status, res.combined(),
+                                      1 if mode == "sfa16" else 0, rows,
+                                      want_commit=self.want_commit())
+        commit = proof.get("engine_commit")
+        rows = [dict(r, engine_commit=(
+            (parse_dkv_status(r["dkv_status"]) or [{}])[0].get("commit")
+            if isinstance(r.get("dkv_status"), str) else None) or commit)
+            for r in rows]
         rec = {
             "step": "ladder",
             "mode": mode,
@@ -1957,13 +2509,16 @@ class Suite(object):
                 "sfa16" if mode == "sfa16" else
                 (mode if self.eval_ctk else "f16 (eval tool default)")),
             "status": status,
+            "arms_missing": arms_missing if rows else None,
             "returncode": res.rc,
+            "parse_truncated": res.parse_truncated,
             "duration_s": res.duration_s,
             "rows": rows,
             "peak_vram_mib": res.vram_peak,
             "baseline_vram_mib": res.vram_baseline,
             "invocation": invocation,
             "invocation_cut": bool(cut),
+            **proof,
             "command": res.argv,
             "env": res.env_diff,
             "log": str(res.log_path) if res.log_path else None,
@@ -1984,10 +2539,6 @@ class Suite(object):
             raise CutInterrupt("less than 6 minutes left before ladder %s" % mode)
 
         ppl_tokens = int(self.ladder_ppl_tokens or self.cfg["ppl_tokens"])
-        if ppl_tokens <= 0:
-            ppl_tokens = int(self.cfg["ppl_tokens"])
-            if self.remaining_s() < 40 * 60:
-                ppl_tokens = min(ppl_tokens, 1024)
 
         invocation = "ladder_run:%s:%d-%d:nd%d:ppl%d" % (
             mode, min(lengths), max(lengths), needles, ppl_tokens)
@@ -2179,7 +2730,7 @@ class Suite(object):
                         if self.supports("batched", "-ctk", default_if_empty=True) \
                                 and self.supports("batched", "-ctv",
                                                   default_if_empty=True):
-                            argv += ["-ctk", "f16", "-ctv", "f16"]
+                            argv += ["-ctk", SFA16_KV_TYPE, "-ctv", SFA16_KV_TYPE]
                     else:
                         if self.supports("batched", "-ctk", default_if_empty=True) \
                                 and self.supports("batched", "-ctv",
@@ -2194,22 +2745,17 @@ class Suite(object):
                     text = res.combined()
                     row = parse_multislot_output(res.stdout, res.stderr, slots,
                                                  depth)
-                    if res.error:
-                        status = "ERROR"
-                    elif res.timed_out:
-                        status = "TIMEOUT"
-                    elif res.rc != 0:
-                        if looks_like_oom(text):
-                            status = "OOM"
-                        elif re.search(r"(failed to create|unable to load|"
-                                       r"n_ctx|context)", text, re.I):
-                            status = "REFUSED"
-                        else:
-                            status = "ERROR"
-                    elif row is None:
-                        status = "REFUSED"
+                    status = classify_status(
+                        res, row is not None, text, unparsed="REFUSED",
+                        nonzero=lambda t: "REFUSED" if MULTISLOT_REFUSED_RE.search(
+                            t) else None)
+                    if kv == "sfa16":
+                        status, proof = sfa16_check(status, text,
+                                                    want_commit=self.want_commit())
                     else:
-                        status = "OK"
+                        status, proof = dkv_arm_check(status, text, 0,
+                                                      want_commit=self.want_commit())
+                    fell_back = bool(proof.get("fallback"))
                     rec = {
                         "step": "multislot",
                         "kv_type": kv,
@@ -2217,6 +2763,7 @@ class Suite(object):
                         "depth": depth,
                         "status": status,
                         "returncode": res.rc,
+                        "parse_truncated": res.parse_truncated,
                         "duration_s": res.duration_s,
                         "peak_vram_mib": res.vram_peak,
                         "baseline_vram_mib": res.vram_baseline,
@@ -2227,9 +2774,11 @@ class Suite(object):
                         "command": res.argv,
                         "env": diff,
                         "log": str(res.log_path) if res.log_path else None,
+                        **proof,
                         "error": res.error or (
                             None if status == "OK" else
-                            ("no batched-bench data row" if status == "REFUSED"
+                            ("engine fell back to dense" if fell_back else
+                             "no batched-bench data row" if status == "REFUSED"
                              else None)),
                     }
                     self.record(key, rec)
@@ -2271,8 +2820,42 @@ class Suite(object):
         return {k: self.state["results"].get(k) for k in SMOKE_KEYS}
 
     def bench_records(self):
-        return [r for r in self.state["results"].values()
+        """Bench records with the status decided now (S-13), not when recorded.
+
+        llama-bench reports an allocation failure as "failed to create
+        context".  It is an OOM when the same mode built a context at a smaller
+        depth; the record keeps the raw signal and the status it was stored
+        with (``status_recorded``).
+        """
+        recs = [r for r in self.state["results"].values()
                 if r.get("step") == "bench"]
+        ok_depths = {}
+        for r in recs:
+            if r.get("status") == "OK":
+                try:
+                    d = int(r.get("depth"))
+                except (TypeError, ValueError):
+                    continue
+                m = r.get("mode")
+                ok_depths[m] = min(d, ok_depths.get(m, d))
+        out = []
+        for r in recs:
+            ftcc = r.get("failed_to_create_context")
+            if ftcc is None and r.get("status") == "ERROR":
+                # A record from before rev 4 has no flag: read its log.
+                ftcc = _log_matches(r.get("log"), FAILED_CONTEXT_RE)
+            # A row that failed the DKV arm check (LLAMA_DKV_REQUIRE=1 turns a
+            # declined context into "failed to create context") is no OOM.
+            if r.get("status") == "ERROR" and ftcc and \
+                    r.get("dkv_check") in (None, "ok", "not_reached"):
+                try:
+                    prior = int(r.get("depth")) > ok_depths.get(r.get("mode"), 1 << 62)
+                except (TypeError, ValueError):
+                    prior = False
+                if prior:
+                    r = dict(r, status="OOM", status_recorded="ERROR")
+            out.append(r)
+        return out
 
     def bench_map(self):
         out = {}
@@ -2283,24 +2866,18 @@ class Suite(object):
                 pass
         return out
 
-    def _prior_bench_ok(self, mode, depth):
-        """True when this mode already built a context at a smaller depth."""
-        for r in self.bench_records():
-            try:
-                if (r.get("mode") == mode and int(r.get("depth")) < int(depth)
-                        and r.get("status") == "OK"):
-                    return True
-            except Exception:
-                continue
-        return False
-
     def ladder_records(self):
         return [r for r in self.state["results"].values()
                 if r.get("step") == "ladder"]
 
     def ladder_rows_flat(self):
+        # Rev 4 (S-3): rows of a station that did not complete (PARTIAL, or
+        # an OOM/ERROR/TIMEOUT with some arms parsed) feed no gate; the CSV
+        # still lists them under their status.
         out = []
         for rec in self.ladder_records():
+            if rec.get("status") != "OK":
+                continue
             for row in rec.get("rows") or []:
                 if not isinstance(row, dict):
                     continue
@@ -2325,7 +2902,10 @@ class Suite(object):
             if arm and str(row.get("arm")) != str(arm):
                 continue
             rows.append(row)
-        if arm and not rows:
+        # Rev 4 (M9): never fill a missing SFA16 arm with another arm's rows
+        # (G7 read `full` when `base` was absent).  A dense mode has one arm,
+        # so its label may differ between tool versions; keep that fallback.
+        if arm and not rows and mode != "sfa16":
             return self._metric_rows(mode, length, None, needles)
         if mode == "sfa16" and not arm:
             base = [r for r in rows if str(r.get("arm")) == "base"]
@@ -2361,24 +2941,45 @@ class Suite(object):
         values = []
         for row in self._metric_rows(mode, length, None, needles):
             for k in keys:
-                v = recall_percent(row.get(k))
+                # S-14: rows store percents already (metrics_from_mapping);
+                # recall_percent() again would turn 1 % into 100 %.
+                v = num(row.get(k))
                 if v is not None:
                     values.append(float(v))
                     break
         return values
 
     def evaluate_gates(self):
-        try:
-            return self._evaluate_gates()
-        except Exception as exc:
-            detail = "gate evaluation error: %s" % exc
-            return {g: {"status": "unknown", "detail": detail}
-                    for g in GATE_NAMES}
+        """Evaluate every gate; never raises (flush() and rescoring call it).
 
-    def _evaluate_gates(self):
+        Rev 4 (S-1): the fail-closed gates G1/G1b/G9/G8 are evaluated on their
+        own, so an exception in another gate cannot hide them.  An exception in
+        the fail-closed part is not turned into "unknown": those gates get
+        status "error", which stops the run (check_fail_closed).
+        """
+        gates = {}
+        try:
+            gates.update(self._fail_closed_gates())
+        except Exception as exc:
+            detail = "gate evaluation error: %s: %s" % (type(exc).__name__, exc)
+            for g in FAIL_CLOSED_GATES + ("G1b",):
+                gates[g] = {"status": "error", "detail": detail}
+        try:
+            measured = dict(gates)
+            self._measurement_gates(measured)
+            gates = measured
+        except Exception as exc:
+            detail = "gate evaluation error: %s: %s" % (type(exc).__name__, exc)
+            for g in GATE_NAMES:
+                gates.setdefault(g, {"status": "unknown", "detail": detail})
+        # Ensure every gate is present.
+        for g in GATE_NAMES:
+            gates.setdefault(g, {"status": "unknown", "detail": "not evaluated"})
+        return gates
+
+    def _fail_closed_gates(self):
         gates = {}
         smoke = self.smoke_records()
-        bench = self.bench_map()
 
         # ---- G1: graph parity (hard) + G1b: dense delta (recorded) ----
         # Suite rev 3 (ERRATA DKV-21).  Before the memfix build, every DKV
@@ -2407,7 +3008,27 @@ class Suite(object):
         if _bad(off_run):
             sfa_bad.append("SFA16 graph OFF")
 
-        if sfa_bad:
+        if on_run is None or off_run is None:
+            # Not run yet (e.g. a cut during smoke): unknown, not a recorded
+            # fail that would abort the resume.  check_fail_closed stops on
+            # anything but "pass" once smoke has run.
+            gates["G1"] = {"status": "unknown",
+                           "detail": "SFA16 smoke run(s) not recorded yet",
+                           "shas": shas}
+            gates["G1b"] = {"status": "unknown",
+                            "detail": "SFA16 smoke run(s) missing"}
+        elif not all(_is_sfa16_kv(r.get("smoke_kv_type"))
+                     for r in (on_run, off_run)):
+            gates["G1"] = {
+                "status": "unknown",
+                "detail": "the SFA16 smoke runs used KV %s/%s, but SFA16 is "
+                          "measured at %s; G1 does not certify it (S-4)" %
+                          (on_run.get("smoke_kv_type"),
+                           off_run.get("smoke_kv_type"), SFA16_KV_TYPE),
+                "shas": shas}
+            gates["G1b"] = {"status": "unknown",
+                            "detail": "SFA16 smoke KV type mismatch"}
+        elif sfa_bad:
             gates["G1"] = {
                 "status": "fail",
                 "detail": "SFA16 smoke run(s) did not complete or produced no "
@@ -2511,8 +3132,14 @@ class Suite(object):
             dense_swa = dense_run.get("swa_intercepts") if dense_run else None
             active = [r.get("dkv_active") for r in sfa_runs]
             dense_active = dense_run.get("dkv_active") if dense_run else None
-            active_bad = [x for x in active if x is not None and int(x) != 1]
-            dense_active_bad = (dense_active is not None and int(dense_active) != 0)
+            # Rev 4 (S-5): DKV must be shown to have run on both SFA16 runs
+            # (DKV_STATUS, or DKV_ACTIVE=1 on older records); a missing signal
+            # is not a pass.  The dense run must not show DKV active.
+            active_bad = [r for r in sfa_runs if not _sfa16_proven(r)]
+            dense_active_bad = (
+                (dense_active is not None and int(dense_active) != 0) or
+                any(d.get("active") == 1 for d in
+                    (dense_run or {}).get("dkv_status") or []))
             if any(int(x) != 0 for x in swa) or (dense_swa is not None and
                                                  int(dense_swa) != 0):
                 gates["G9"] = {
@@ -2540,11 +3167,15 @@ class Suite(object):
                                    "dense": dense_active},
                 }
             elif gates["G1"]["status"] != "pass":
+                # Only a G1 fail fails G9; a G1 that could not be judged
+                # (unknown/error) leaves G9 unknown, so a rescore of an older
+                # state cannot record a fail-closed fail it never measured.
                 gates["G9"] = {
-                    "status": "fail",
+                    "status": ("fail" if gates["G1"]["status"] == "fail"
+                               else "unknown"),
                     "detail": "SWA_INTERCEPTS is 0, but graph parity (G1) "
-                              "did not pass, so the DKV path is not proven to "
-                              "have run",
+                              "is %s, so the DKV path is not proven to "
+                              "have run" % gates["G1"]["status"],
                     "swa_intercepts": {"sfa16_on": swa[0],
                                        "sfa16_off": swa[1],
                                        "dense": dense_swa},
@@ -2564,17 +3195,34 @@ class Suite(object):
 
         # ---- G8: rollback / fork -------------------------------------
         rb = self.state["results"].get(ROLLBACK_KEY)
-        if rb is None:
+        skipped = self.state.get("rollback_not_requested")
+        if rb is None and skipped:
+            gates["G8"] = {"status": "not_run",
+                           "detail": "rollback was not requested (--steps %s); "
+                                     "G8 was not measured" % skipped.get("steps")}
+        elif rb is None:
             gates["G8"] = {"status": "unknown",
                            "detail": "rollback run not completed"}
+        elif not _is_sfa16_kv(rb.get("rollback_kv_type")):
+            gates["G8"] = {"status": "unknown",
+                           "detail": "the rollback ran SFA16 at KV %s, but SFA16 "
+                                     "is measured at %s; G8 does not certify it "
+                                     "(S-4)" % (rb.get("rollback_kv_type"),
+                                                SFA16_KV_TYPE)}
         elif rb.get("status") == "OK" and rb.get("rollback_exact_bool") is True:
             stale = rb.get("stale_ids")
             if stale is None:
+                # Rev 4 (S-1): the shipped eval tool prints no stale-ID count,
+                # so this half cannot be measured.  Say so; never "pass".
+                waiver = self.state.get("g8_waiver")
                 gates["G8"] = {
-                    "status": "unknown",
+                    "status": "unmeasurable",
                     "detail": "ROLLBACK_EXACT=1, but the eval tool does not "
                               "report stale IDs; the 0-stale-IDs half of the "
-                              "gate is unverified",
+                              "gate cannot be measured, so G8 is not passed%s" %
+                              ("" if not waiver else
+                               " [run continued under %s at %s]" %
+                               (waiver.get("flag"), waiver.get("at"))),
                     "rollback_exact": rb.get("rollback_exact"),
                     "stale_ids": None,
                 }
@@ -2601,6 +3249,59 @@ class Suite(object):
                 "rollback_exact": rb.get("rollback_exact"),
                 "stale_ids": rb.get("stale_ids"),
             }
+
+        # Rev 4 (S-15): say which mechanism produced ROLLBACK_EXACT.  On a
+        # hybrid model the tool's seq_rm is refused and it restores a full
+        # state snapshot: that is not DKV's O(1) rollback, and a reader must
+        # be able to tell.  The gate is not failed for it.
+        if rb is not None:
+            path = _rollback_path(rb)
+            gates["G8"]["path"] = path
+            if path == "state_restore":
+                gates["G8"]["detail"] = (
+                    "[via full state restore after seq_rm was refused, not "
+                    "DKV rollback] " + (gates["G8"].get("detail") or ""))
+
+        # A fail-closed decision already written to disk is sticky, even when
+        # the underlying run record is missing (e.g. the eval binary was absent)
+        # — but only while the gate that produced it still means the same thing.
+        # Suite rev 3 redefined G1 (byte parity -> graph parity), so a decision
+        # recorded by an older revision must not re-fail the new G1/G9; the
+        # recorded rows are re-scored by the current evaluator instead.
+        fc = self.state.get("fail_closed") or {}
+        if fc.get("gate") == "G8" and fc.get("gate_status", "fail") == "fail":
+            # Only a real failure is sticky.  A stop because G8 was
+            # unmeasurable (or the evaluator raised) is re-evaluated, so a
+            # rerun with --allow-unverified-g8 can continue.
+            if (gates.get("G8") or {}).get("status") != "fail":
+                gates["G8"] = {"status": "fail",
+                               "detail": fc.get("reason") or
+                                         "a previous session wrote FAIL_CLOSED_G8.json"}
+        elif fc.get("gate") in ("G1_G9", "G1", "G9"):
+            if fc.get("suite_rev", 0) == SUITE_REV:
+                reason = fc.get("reason") or "a previous session wrote FAIL_CLOSED_G1_G9.json"
+                for g in ("G1", "G9"):
+                    if (gates.get(g) or {}).get("status") != "fail":
+                        gates[g] = {"status": "fail", "detail": reason}
+            else:
+                g1 = gates.get("G1") or {}
+                if g1.get("status") == "pass":
+                    g1["detail"] = (
+                        (g1.get("detail") or "") +
+                        " [a FAIL_CLOSED recorded by suite rev %s at %s was "
+                        "ignored: rev %s redefines G1]" %
+                        (fc.get("suite_rev", "legacy"), fc.get("at"), SUITE_REV))
+
+        return gates
+
+    def _measurement_gates(self, gates):
+        # An SFA16 row REFUSED only because the output carried no DKV_STATUS
+        # line is unproven, not measured: it is left out of G4/G5/G6 (as an
+        # absent row).  An explicit engine decline (active=0) still counts.
+        bench = {k: r for k, r in self.bench_map().items()
+                 if not (r.get("status") == "REFUSED" and
+                         r.get("sfa16_reason") == "no_dkv_status")
+                 and r.get("dkv_check") != "no_status"}
 
         # ---- Bench-based gates ---------------------------------------
         def ok_bench(mode, depth):
@@ -2949,11 +3650,15 @@ class Suite(object):
                     "k2b_global_fallback": k2b_state,
                 }
             else:
+                # S-9: G10 is the curve AND the K2b global fallback.  With K2b
+                # unverified the curve half alone is not a pass (as G8/G11
+                # treat a half they cannot measure).
                 gates["G10"] = {
-                    "status": "pass",
+                    "status": "pass" if truthy(k2b) else "unknown",
                     "detail": "all %d lengths exported with OK SFA16 base rows; "
                               "k2b=%s" % (len(target), k2b_state),
                     "present": sorted(complete_lengths),
+                    "curve_complete": True,
                     "k2b_global_fallback": k2b_state,
                 }
 
@@ -2979,6 +3684,13 @@ class Suite(object):
                     "tok_s": num(row.get("tok_s")),
                 }
         required = {"base", "s1", "s2", "halo", "full"}
+        # S-8: all five arms must have run at each length, not as a union
+        # over lengths (base+s1 at 16K and s2/halo/full at 65K passed).
+        arms_at = {}
+        for (L, arm) in arm_res:
+            arms_at.setdefault(L, set()).add(arm)
+        short = {L: sorted(required - a) for L, a in sorted(arms_at.items())
+                 if not required.issubset(a)}
         deltas = []
         for (L, arm) in sorted(arm_res):
             if arm == "base":
@@ -2999,18 +3711,21 @@ class Suite(object):
         if not arms:
             gates["G11"] = {"status": "unknown",
                             "detail": "no SFA16 ladder arms were reported"}
-        elif not required.issubset(arms):
+        elif short:
             gates["G11"] = {
                 "status": "unknown",
-                "detail": "missing SFA16 arm(s): %s" %
-                          ",".join(sorted(required - arms)),
+                "detail": "missing SFA16 arm(s) at length(s): %s" % "; ".join(
+                    "%d: %s" % (L, ",".join(m)) for L, m in short.items()),
                 "arms": sorted(arms),
+                "arms_missing_by_length": {str(L): m for L, m in short.items()},
             }
         elif gates["G1"]["status"] != "pass":
             gates["G11"] = {
-                "status": "fail",
-                "detail": "all five arms ran, but the flags-OFF path did not "
-                          "pass G1 (zero-regression condition)",
+                "status": ("fail" if gates["G1"]["status"] == "fail"
+                           else "unknown"),
+                "detail": "all five arms ran, but G1 on the flags-OFF path is "
+                          "%s (zero-regression condition)" %
+                          gates["G1"]["status"],
                 "arms": sorted(arms),
             }
         elif not extra_io:
@@ -3035,37 +3750,6 @@ class Suite(object):
                 "max_extra_io_pct": worst,
             }
 
-        # A fail-closed decision already written to disk is sticky, even when
-        # the underlying run record is missing (e.g. the eval binary was absent)
-        # — but only while the gate that produced it still means the same thing.
-        # Suite rev 3 redefined G1 (byte parity -> graph parity), so a decision
-        # recorded by an older revision must not re-fail the new G1/G9; the
-        # recorded rows are re-scored by the current evaluator instead.
-        fc = self.state.get("fail_closed") or {}
-        if fc.get("gate") == "G8":
-            if (gates.get("G8") or {}).get("status") != "fail":
-                gates["G8"] = {"status": "fail",
-                               "detail": fc.get("reason") or
-                                         "a previous session wrote FAIL_CLOSED_G8.json"}
-        elif fc.get("gate") in ("G1_G9", "G1", "G9"):
-            if fc.get("suite_rev", 0) == SUITE_REV:
-                reason = fc.get("reason") or "a previous session wrote FAIL_CLOSED_G1_G9.json"
-                for g in ("G1", "G9"):
-                    if (gates.get(g) or {}).get("status") != "fail":
-                        gates[g] = {"status": "fail", "detail": reason}
-            else:
-                g1 = gates.get("G1") or {}
-                if g1.get("status") == "pass":
-                    g1["detail"] = (
-                        (g1.get("detail") or "") +
-                        " [a FAIL_CLOSED recorded by suite rev %s at %s was "
-                        "ignored: rev %s redefines G1]" %
-                        (fc.get("suite_rev", "legacy"), fc.get("at"), SUITE_REV))
-
-        # Ensure every gate is present.
-        for g in GATE_NAMES:
-            gates.setdefault(g, {"status": "unknown", "detail": "not evaluated"})
-        return gates
 
     # ------------------------------------------------------------------
     # Output files
@@ -3101,7 +3785,11 @@ class Suite(object):
                                        int(x.get("depth") or 0))):
             rows.append({
                 "model_id": self.model_id,
-                "mode": r.get("mode"),
+                "mode": (_dense_label(r) if r.get("mode") == "sfa16"
+                         else r.get("mode")),
+                **_provisional_fields(r),
+                "engine_commit": r.get("engine_commit"),
+                "dkv_check": r.get("dkv_check"),
                 "kv_type": r.get("kv_type"),
                 "depth": r.get("depth"),
                 "pp512": r.get("pp512"),
@@ -3123,39 +3811,17 @@ class Suite(object):
                 "model_id": self.model_id,
                 "length": rec.get("length"),
                 "needles": rec.get("needles"),
-                "mode": rec.get("mode"),
+                "mode": (_dense_label(rec) if rec.get("mode") == "sfa16"
+                         else rec.get("mode")),
+                **_provisional_fields(rec),
+                "engine_commit": rec.get("engine_commit"),
+                "dkv_check": rec.get("dkv_check"),
                 "ppl_tokens": rec.get("ppl_tokens"),
                 "status": rec.get("status"),
                 "source_key": rec.get("key"),
             }
-            rec_rows = rec.get("rows") or []
-            if not rec_rows:
-                row = dict(base)
-                row.update({"arm": "base", "ppl": None,
-                            "needle_recall": None, "needle_recall_single": None,
-                            "needle_recall_multi": None, "wsh": None,
-                            "trigger_rate_pct": None, "extra_io_pct": None,
-                            "tok_s": None, "decode_tok_s": None,
-                            "peak_vram_mib": None, "swa_intercepts": None})
-                rows.append(row)
-                continue
-            for r in rec_rows:
-                row = dict(base)
-                row.update({
-                    "arm": r.get("arm"),
-                    "ppl": r.get("ppl"),
-                    "needle_recall": r.get("needle_recall"),
-                    "needle_recall_single": r.get("needle_recall_single"),
-                    "needle_recall_multi": r.get("needle_recall_multi"),
-                    "wsh": r.get("wsh"),
-                    "trigger_rate_pct": r.get("trigger_rate_pct"),
-                    "extra_io_pct": r.get("extra_io_pct"),
-                    "tok_s": r.get("tok_s"),
-                    "decode_tok_s": r.get("tok_s"),
-                    "peak_vram_mib": r.get("peak_vram_mib"),
-                    "swa_intercepts": r.get("swa_intercepts"),
-                })
-                rows.append(row)
+            for r in _station_rows(rec):
+                rows.append(dict(base, **r))
         rows.sort(key=lambda r: (int(r.get("length") or 0),
                                  str(r.get("mode") or ""),
                                  str(r.get("arm") or "")))
@@ -3167,9 +3833,13 @@ class Suite(object):
             if rec.get("step") != "multislot":
                 continue
             row = rec.get("row") or {}
+            fell_back = _dense_fallback_seen(rec)
             rows.append({
                 "model_id": self.model_id,
-                "kv_type": rec.get("kv_type"),
+                # Rev 4 (M12): a run that fell back is not an SFA16 result.
+                "kv_type": (_dense_label(rec) if rec.get("kv_type") == "sfa16"
+                            else rec.get("kv_type")),
+                **_provisional_fields(rec),
                 "slots": rec.get("slots"),
                 "depth": rec.get("depth"),
                 "pp": row.get("pp"),
@@ -3181,7 +3851,7 @@ class Suite(object):
                 "total_tg": rec.get("total_tg"),
                 "total_speed": rec.get("total_speed"),
                 "peak_vram_mib": rec.get("peak_vram_mib"),
-                "status": rec.get("status"),
+                "status": "REFUSED" if fell_back else rec.get("status"),
                 "duration_s": rec.get("duration_s"),
                 "returncode": rec.get("returncode"),
                 "log": rec.get("log"),
@@ -3198,59 +3868,30 @@ class Suite(object):
             mode = rec.get("mode")
             if mode not in ("sfa16", "f16", "q8_0", "q4_0"):
                 continue
-            rec_rows = rec.get("rows") or []
-            if not rec_rows:
-                arm = "base" if mode == "sfa16" else mode
-                rows.append({
-                    "model_id": self.model_id, "length": rec.get("length"),
-                    "mode": mode, "arm": arm, "status": rec.get("status"),
-                    "ppl": None, "needle_recall": None,
-                    "needle_recall_single": None, "needle_recall_multi": None,
-                    "wsh": None, "trigger_rate_pct": None, "extra_io_pct": None,
-                    "tok_s": None, "decode_tok_s": None,
-                    "peak_vram_mib": rec.get("peak_vram_mib"),
-                    "swa_intercepts": None,
-                    "source_key": rec.get("key"),
-                })
-                continue
-            for r in rec_rows:
-                rows.append({
-                    "model_id": self.model_id, "length": rec.get("length"),
-                    "mode": mode, "arm": r.get("arm"),
-                    "status": rec.get("status"),
-                    "ppl": r.get("ppl"),
-                    "needle_recall": r.get("needle_recall"),
-                    "needle_recall_single": r.get("needle_recall_single"),
-                    "needle_recall_multi": r.get("needle_recall_multi"),
-                    "wsh": r.get("wsh"),
-                    "trigger_rate_pct": r.get("trigger_rate_pct"),
-                    "extra_io_pct": r.get("extra_io_pct"),
-                    "tok_s": r.get("tok_s"),
-                    "decode_tok_s": r.get("tok_s"),
-                    "peak_vram_mib": r.get("peak_vram_mib"),
-                    "swa_intercepts": r.get("swa_intercepts"),
-                    "source_key": rec.get("key"),
-                })
+            for r in _station_rows(rec):
+                rows.append(dict({"model_id": self.model_id,
+                                  "length": rec.get("length"), "mode": mode,
+                                  "status": rec.get("status"),
+                                  "source_key": rec.get("key")}, **r))
         # Make a hole visible rather than silently missing.
         have_base = {int(r.get("length")) for r in rows
                      if r.get("mode") == "sfa16" and r.get("arm") == "base"}
         for L in target:
             if L not in have_base:
-                rows.append({
-                    "model_id": self.model_id, "length": L, "mode": "sfa16",
-                    "arm": "base", "status": "MISSING", "ppl": None,
-                    "needle_recall": None, "needle_recall_single": None,
-                    "needle_recall_multi": None, "wsh": None,
-                    "trigger_rate_pct": None, "extra_io_pct": None,
-                    "tok_s": None, "decode_tok_s": None, "source_key": None,
-                })
+                rows.append(dict({"model_id": self.model_id, "length": L,
+                                  "mode": "sfa16", "arm": "base",
+                                  "status": "MISSING", "source_key": None},
+                                 **dict.fromkeys(METRIC_KEYS)))
         rows.sort(key=lambda r: (int(r.get("length") or 0), str(r.get("mode")),
                                  str(r.get("arm"))))
+        # Rev 4 (M1): a station is complete only when it measured something.
+        # OOM / ERROR / TIMEOUT stations used to count, so G10 passed on a
+        # curve of failures.
         complete_lengths = sorted({int(r["length"]) for r in rows
                                    if r.get("mode") == "sfa16"
                                    and r.get("arm") == "base"
-                                   and r.get("status") not in ("MISSING",
-                                                               "NO_DATA")})
+                                   and r.get("status") == "OK"
+                                   and _finite(r.get("ppl"))})
         complete = all(L in complete_lengths for L in target)
         l_break = None
         l_break_reason = "no degradation measured up to %d" % max(target)
@@ -3298,7 +3939,8 @@ class Suite(object):
         write_csv(self.out / "bench_sweep.csv",
                   ["model_id", "mode", "kv_type", "depth", "pp512", "tg64",
                    "peak_vram_mib", "baseline_vram_mib", "status", "duration_s",
-                   "returncode", "log", "ts"],
+                   "returncode", "provisional", "provisional_reason",
+                   "engine_commit", "dkv_check", "log", "ts"],
                   bench_rows)
 
         ladder_rows = self.ladder_output_rows()
@@ -3310,9 +3952,8 @@ class Suite(object):
         })
         write_csv(self.out / "ladder.csv",
                   ["model_id", "length", "needles", "mode", "arm", "ppl_tokens",
-                   "status", "ppl", "needle_recall", "needle_recall_single",
-                   "needle_recall_multi", "wsh", "trigger_rate_pct",
-                   "extra_io_pct", "tok_s", "decode_tok_s", "peak_vram_mib", "swa_intercepts", "source_key"],
+                   "status", *METRIC_KEYS, "provisional", "provisional_reason",
+                   "engine_commit", "dkv_check", "source_key"],
                   ladder_rows)
 
         multi_rows = self.multislot_output_rows()
@@ -3333,18 +3974,18 @@ class Suite(object):
                 "rows": curves,
             })
             write_csv(self.out / "curves-1m.csv",
-                      ["model_id", "length", "mode", "arm", "status", "ppl",
-                       "needle_recall", "needle_recall_single",
-                       "needle_recall_multi", "wsh", "trigger_rate_pct",
-                       "extra_io_pct", "tok_s", "decode_tok_s", "peak_vram_mib", "swa_intercepts", "source_key"],
+                      ["model_id", "length", "mode", "arm", "status",
+                       *METRIC_KEYS, "source_key"],
                       curves)
 
     # ------------------------------------------------------------------
     # Summary
     # ------------------------------------------------------------------
     def build_summary(self):
-        gates = self.evaluate_gates()
-        self.state["gates"] = gates
+        # Q3: reuse the gates flush() just evaluated instead of a second pass.
+        gates = (self.state.get("gates")
+                 if self.state.get("gates_suite_rev") == SUITE_REV and
+                 self.state.get("gates") else self.evaluate_gates())
         counts = {}
         for g in gates.values():
             st = g.get("status", "unknown")
@@ -3405,7 +4046,10 @@ class Suite(object):
             "started_at": self.state.get("created_at"),
             "deadline_epoch": self.deadline,
             "remaining_s": round(self.remaining_s(), 1),
-            "provisional": not bool(self.state.get("terminal")),
+            # S-2: a cut run is incomplete too; see provisional_reasons.
+            "provisional": bool(self.provisional_reasons()),
+            "provisional_reason": (self.provisional_reasons() or [None])[0],
+            "provisional_reasons": self.provisional_reasons(),
             "cut": bool(self.state.get("cut")),
             "cut_reason": self.state.get("cut_reason"),
             "previous_cut": self.state.get("previous_cut"),
@@ -3432,9 +4076,39 @@ class Suite(object):
             "multislot": self.multislot_output_rows(),
             "results_count": len(self.state.get("results") or {}),
             "state_file": str(self.state_path),
+            "suite_rev": SUITE_REV,
+            "suite_sha256": SUITE_SHA256,
+            "invocations": self.state.get("invocations") or [],
+            "gguf_provenance": self.state.get("gguf_provenance"),
+            "g8_waiver": self.state.get("g8_waiver"),
+            "fail_closed": self.state.get("fail_closed"),
             "notes": self.state.get("notes") or [],
         }
         return summary
+
+    def provisional_reasons(self):
+        """Why this run's results are not final ([] when they are), most substantive first."""
+        reasons = []
+        if self.state.get("g8_waiver"):
+            reasons.append("g8_unverified")
+        if ((self.state.get("gates") or {}).get("G8") or {}).get("status") == "not_run":
+            reasons.append("g8_not_run")
+        for why in ("dirty_engine_build", "untraceable_engine_build"):
+            if any(r.get("provisional_reason") == why
+                   for r in (self.state.get("results") or {}).values()):
+                reasons.append(why)
+        if self.state.get("cut"):
+            reasons.append("cut")
+        if not self.state.get("terminal"):
+            reasons.append("not_finished")
+        return reasons
+
+    def note_skipped_steps(self):
+        """Record that this session's --steps leave out rollback, so G8 reads not_run."""
+        steps = [x.strip() for x in (self.args.steps or "").split(",") if x.strip()]
+        if steps and "rollback" not in steps:
+            self.state["rollback_not_requested"] = {"steps": ",".join(steps),
+                                                    "at": iso_now()}
 
     def write_summary(self):
         summary = self.build_summary()
@@ -3458,17 +4132,21 @@ class Suite(object):
     # ------------------------------------------------------------------
     # Fail-closed artefacts
     # ------------------------------------------------------------------
-    def write_fail_closed(self, kind, gates, reason):
-        if kind == "G8":
-            name = "FAIL_CLOSED_G8.json"
-        else:
-            name = "FAIL_CLOSED_G1_G9.json"
+    def write_fail_closed(self, kind, gates, reason, gate_status="fail"):
+        name = {"G8": "FAIL_CLOSED_G8.json",
+                "EVAL_ERROR": "FAIL_CLOSED_EVAL_ERROR.json"}.get(
+                    kind, "FAIL_CLOSED_G1_G9.json")
         payload = {
             "schema": SCHEMA,
             "suite_rev": SUITE_REV,
             "status": "FAIL_CLOSED",
             "gate": kind,
+            "gate_status": gate_status,
             "reason": reason,
+            # Rev 4 (M3): every caller passes gates from this revision's
+            # evaluator (a recorded fail is honoured only when this rev wrote
+            # it), so the failure is this revision's.
+            "source_suite_rev": SUITE_REV,
             "model_id": self.model_id,
             "model_name": self.cfg.get("name"),
             "gguf": self.gguf,
@@ -3482,7 +4160,9 @@ class Suite(object):
         }
         atomic_write_json(self.out / name, payload)
         self.state["gates"] = gates
+        self.state["gates_suite_rev"] = SUITE_REV
         self.state["fail_closed"] = {"gate": kind, "reason": reason,
+                                     "gate_status": gate_status,
                                      "suite_rev": SUITE_REV,
                                      "file": str(self.out / name),
                                      "at": iso_now()}
@@ -3680,6 +4360,14 @@ def parse_args(argv=None):
     parser.add_argument("--completion-bin",
                         default=env_default("COMPLETION_BIN"))
     parser.add_argument("--batched-bin", default=env_default("BATCHED_BIN"))
+    parser.add_argument("--engine-commit", default=env_default("ENGINE_COMMIT"),
+                        help="the engine commit every DKV_STATUS line must name "
+                             "(the pin's fork_commit); a row from any other "
+                             "build is ERROR (dkv_check=commit_mismatch)")
+    parser.add_argument("--allow-unverified-g8", action="store_true",
+                        help="continue past G8 when it is unmeasurable (the "
+                             "eval tool prints no stale-ID count); G8 stays "
+                             "'unmeasurable' and the waiver is recorded")
     parser.add_argument("--fresh", action="store_true",
                         help="archive any previous run state and start over")
     parser.add_argument("--dry-run", action="store_true",
@@ -3696,6 +4384,9 @@ def parse_args(argv=None):
         args.out_dir = "/content/phase4-out/%s" % args.model_id
     if not args.dry_run and not args.gguf:
         parser.error("--gguf is required (or set GGUF)")
+    if args.engine_commit and not re.fullmatch(r"[0-9a-f]{40}", args.engine_commit):
+        parser.error("--engine-commit (or ENGINE_COMMIT) must be the full 40-hex "
+                     "lowercase commit, got %r" % args.engine_commit)
     return args
 
 

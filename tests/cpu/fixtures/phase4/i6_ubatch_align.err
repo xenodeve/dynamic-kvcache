@@ -1,0 +1,2 @@
+dkv-adapter: n_ubatch 500 / hist_cap 4096 not supported (ubatch_align), dense fallback
+DKV_STATUS active=0 reason=ubatch_align hist_cap=0 n_ubatch=500 tail=0 commit=4d5252a7a-dirty.5e0c41b7

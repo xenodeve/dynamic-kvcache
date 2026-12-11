@@ -1,4 +1,4 @@
-# Phase 4: the Colab L4 suite (rev 3)
+# Phase 4: the Colab L4 suite (rev 4)
 
 These are the scripts and plans that produced every Phase 4 number (#173, #177, #178). They were imported
 byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of each file. Rev 4 (the five suite fixes from the
@@ -8,34 +8,39 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 |---|---|
 | `setup_and_build.sh` | on the VM: check the L4, verify the source tarball's sha256, build `llama-bench`, `llama-completion`, `dkv-phase4-eval`, download the GGUF |
 | `run_vm_suite.py` | on the VM: one model's gates (G1, G9, G8), speed and VRAM sweep, KV-ECC ladder, needles, PPL and C1 concurrency, resumable |
+| `bundle.py` | on this PC: pack `C:/Strata-exp/phase4-bundle/` (the plans' upload folder) from this repo, with a hash manifest |
 | `aggregate_phase4.py` | on this PC: merge the pulled run directories into `phase4-aggregate.{json,md}` |
 | `plans/plan-w*.json` | one Colab driver plan per run (wave 1-3), in the mip-research driver format that [`colab/`](../colab/README.md) uses |
 
 ## Engine
 
-The suite builds the engine from `llamacpp-dkv-src.tar.gz`. The source the L4 Wave 2/3 runs used is pinned in
-[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) as fork commit `phase4-rev3-source`. A
-tarball re-packed from that commit has the same files but a new sha256: the original was packed with CRLF line
-endings, so its hash `c0b45a97...` cannot be regenerated. The pin README says how the two were proved equal. The tarball
-itself is not committed (38 MB). Wave 1 built from a different tarball (`29bfb335...`; an earlier, superseded `p4b1` build used `2fed9f2e...`) and is unpinned
-([`docs/ERRATA.md`](../docs/ERRATA.md) DKV-28).
+The suite builds the engine from `llamacpp-dkv-src.tar.gz`, a `git archive` of the fork commit pinned in
+[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) (rev 4: fork `main` @ `3fabecc49`, #182).
+`setup_and_build.sh` reads that commit from the tarball and stamps the build with it, and `run_vm_suite.py` refuses
+any row whose `DKV_STATUS` names a commit other than the commit it read from the tarball. That proves the rows match
+the tarball, not that the tarball is the pin: `aggregate_phase4.py` checks every row against `pin.json` `fork_commit`
+on this PC, and a run with any other commit, or with none, is `not-pinned`, never final. The rev 3 L4 Wave 2/3 rows were built from a tarball with CRLF line
+endings whose hash `c0b45a97...` cannot be regenerated; the pin README says how it was proved equal to
+`phase4-rev3-source`. Wave 1 built from a different tarball (`29bfb335...`; an earlier, superseded `p4b1` build used
+`2fed9f2e...`) and is unpinned ([`docs/ERRATA.md`](../docs/ERRATA.md) DKV-28). No tarball is committed (38 MB).
 
 ## Re-run
 
-1. Build the source tarball from the pin. In a clone of the fork, run
-   `git archive --format=tar.gz -o llamacpp-dkv-src.tar.gz phase4-rev3-source`, then
-   `sha256sum llamacpp-dkv-src.tar.gz > llamacpp-dkv-src.sha256`. `git archive` packs tracked files only, as the
-   original did, and leaves out `.git`. `setup_and_build.sh` checks the tarball against the `.sha256` and handles a
-   tarball with or without one top-level directory.
-2. Put the tarball, the `.sha256`, `setup_and_build.sh` and `run_vm_suite.py` where the plan's `uploads` expect them.
-   Rev 3 plans hard-code `C:/Strata-exp/phase4-bundle/`; edit the local side of each upload pair, or copy the
-   files there.
+1. Have a clone of the fork that holds the pinned commit (`third_party/llama.cpp-dkv/pin.json` `fork_commit`).
+2. Pack the upload folder from this repo: `python phase4/bundle.py pack --fork <fork clone>`. It builds
+   `llamacpp-dkv-src.tar.gz` itself by `git archive` of the pinned commit (with `core.autocrlf=false`), writes its
+   `.sha256`, and copies the suite. Every plan uploads from `C:/Strata-exp/phase4-bundle/`, and packing it from the
+   repo is what stops a re-run from shipping an older suite or engine. `MANIFEST.json` records the sha256 of each
+   packed file, the suite revision and `fork_commit`. `--engine-tarball <file>` still takes a ready tarball, and
+   the manifest then records `"pinned": false`.
 3. Run the plan with mip-research's driver, with `USERPROFILE` set to a Colab account folder, as
    [`colab/`](../colab/README.md) does: `python D:/Github/mip-research/scripts/colab/session_driver.py
    phase4/plans/plan-w1-b2-llama31-8b.json`. It runs the `setup` stage, then the `suite` stage, and pulls
    `suite_out`. Stop the VM by hand afterwards and confirm `Active assignments = 0`, because the driver has failed
    to stop VMs in the past.
-4. Merge the pulled run directories: `python phase4/aggregate_phase4.py`. Rev 3 reads `C:/Strata-exp/phase4-runs`
-   and writes `phase4-aggregate.{json,md}` there.
+4. Merge the pulled run directories: `python phase4/aggregate_phase4.py`. By default it reads
+   `C:/Strata-exp/phase4-runs` and `C:/Strata-exp/phase4-backups`, checks the rows against
+   `third_party/llama.cpp-dkv/pin.json`, and writes `phase4-aggregate.{json,md}` into the runs folder; `--runs`,
+   `--backups`, `--pin`, `--out-json` and `--out-md` override each.
 
 Rev 3 is kept as it ran. Its known defects are tracked in the open-work ledger and fixed in rev 4.
