@@ -238,7 +238,8 @@ def ratio_bar_of(cfg):
         return None
     ok = isinstance(rb, dict)
     r, n = (rb.get("ratio"), rb.get("min_n", 5)) if ok else (None, None)
-    if (not ok or rb.get("baseline") not in cfg["baselines"] or isinstance(r, bool)
+    if (not ok or not isinstance(cfg["baselines"], list) or rb.get("baseline") not in cfg["baselines"]
+            or isinstance(r, bool)
             or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0
             or isinstance(n, bool) or not isinstance(n, int) or n < 2):
         raise ValueError("ratio_bar must be {baseline: one of %s, ratio: number > 0, min_n: int >= 2}, got %r"
@@ -455,6 +456,21 @@ def analyze(rows, cfg, include_pilot=False, pin=None):
             "excluded_provisional": len(provisional), "notes": notes}
 
 
+def json_safe(o):
+    """Strict JSON: a non-finite float (an inf ratio bar is a normal outcome) becomes the string "inf"/"-inf"/"nan"."""
+    if isinstance(o, float) and not math.isfinite(o):
+        return "nan" if o != o else ("inf" if o > 0 else "-inf")
+    if isinstance(o, dict):
+        return {k: json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [json_safe(v) for v in o]
+    return o
+
+
+def to_json(res):
+    return json.dumps(json_safe(res), indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+
 def _f(v, fmt="%.4g"):
     return "-" if v is None else fmt % v
 
@@ -542,7 +558,7 @@ def main(argv=None):
         return EXIT_PREREG
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     res = analyze(rows, cfg, a.include_pilot)
-    common.atomic_write_text(a.out + ".json", json.dumps(res, indent=2, sort_keys=True) + "\n")
+    common.atomic_write_text(a.out + ".json", to_json(res))
     common.atomic_write_text(a.out + ".md", markdown(res))
     return 0
 

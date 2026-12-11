@@ -1455,7 +1455,16 @@ def test_analysis_ratio_bar_counts_a_zero_baseline_document_as_infinite():
     _set_kl(rows, "sfa16", [0.0] + [0.001] * 6 + [0.0105] * 5)
     rb = _rb(rows)
     assert rb["n"] == 12 and rb["n_zero_baseline"] == 7
-    assert rb["median_ratio"] == math.inf and rb["verdict"] == "outside_bar"
+    assert rb["median_ratio"] == math.inf and rb["ci"][1] == math.inf and rb["verdict"] == "outside_bar"
+    # 4 of 12 zero: the median is finite but the CI upper bound is inf (inverted-CDF quantiles, never nan)
+    rows = synthetic_rows()
+    _set_kl(rows, "q8_0", [0.0] * 4 + [0.01] * 8)
+    _set_kl(rows, "sfa16", [0.001] * 4 + [0.0105] * 8)
+    rb = _rb(rows)
+    assert math.isfinite(rb["median_ratio"]) and rb["ci"][1] == math.inf and rb["verdict"] == "outside_bar"
+    text = analyze.to_json(analyze.analyze(rows, dict(CFG, ratio_bar=RB)))
+    json.loads(text, parse_constant=lambda c: pytest.fail("non-strict JSON constant %s" % c))
+    assert '"inf"' in text
 
 
 def test_analysis_ratio_bar_needs_min_n_and_drops_only_non_finite():
@@ -1487,3 +1496,8 @@ def test_analysis_ratio_bar_at_a_q8_0_reference_length_is_undefined_not_missing(
 def test_analysis_refuses_a_malformed_ratio_bar(bad):
     with pytest.raises(ValueError, match="ratio_bar"):
         analyze.analyze(synthetic_rows(), dict(CFG, ratio_bar=bad))
+
+
+def test_ratio_bar_baseline_check_needs_a_list_of_baselines():
+    with pytest.raises(ValueError, match="ratio_bar"):   # "q8" in "q8_0" would accept the typo
+        analyze.ratio_bar_of({"baselines": "q8_0", "ratio_bar": {"baseline": "q8", "ratio": 1.5}})
