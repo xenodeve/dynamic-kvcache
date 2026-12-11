@@ -12,6 +12,13 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
   Q2  paired difference SFA16 - q8_0 and SFA16 - q4_0 in nats of mean KL. "closer" when the CI upper bound < 0;
       "comparable" only when the CI upper bound <= ``margin_nats`` (pre-registered in the config from the A/A
       floor); with no margin in the config there is no "comparable" verdict.
+      ``ratio_bar`` {baseline, ratio, min_n} (#114, pre-registered because the A/A floor is 0): the median over
+      documents of KL(SFA16)/KL(baseline), the statistic #114 is written in, with a doc-resampling bootstrap CI;
+      "within_bar" when the CI upper bound <= ratio, "outside_bar" when the lower bound > ratio, else
+      "inconclusive"; n < min_n gives "insufficient_n". A zero-KL baseline
+      document counts as an infinite ratio (1 when both are 0), never dropped.
+      analysis.json is strict JSON: a non-finite float is written as the string "inf", "-inf" or "nan", so a numeric
+      field (ci, mean, median_ratio) may hold one of those strings.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
       Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm);
@@ -57,7 +64,7 @@ def nearest_rank(values, q):
 DEFAULTS = {"seed": 182, "n_boot": 10000, "alpha": 0.05, "reference_arm": "dense", "aa_arm": "dense_aa",
             "sfa16_arm": "sfa16", "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"],
             "window_arm": "window", "margin_nats": None, "aa_floor_nats": None, "ruler_reference": "dense",
-            "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"]}
+            "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"], "ratio_bar": None}
 
 
 EXIT_PREREG = 4
@@ -226,9 +233,60 @@ def reference_of(rows, L):
     return arm, {"arm": arm, "ctk": ctk, "ctv": ctv}
 
 
+def ratio_bar_of(cfg):
+    """``ratio_bar`` {baseline, ratio, min_n?}: #114's bar (median per-document KL ratio vs q8_0 <= 1.5), pre-registered;
+    None when absent. The baseline must be one of ``baselines`` so a typo cannot silently burn the pre-registration."""
+    rb = cfg.get("ratio_bar")
+    if rb is None:
+        return None
+    ok = isinstance(rb, dict)
+    r, n = (rb.get("ratio"), rb.get("min_n", 5)) if ok else (None, None)
+    if (not ok or not isinstance(cfg["baselines"], list) or rb.get("baseline") not in cfg["baselines"]
+            or isinstance(r, bool)
+            or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0
+            or isinstance(n, bool) or not isinstance(n, int) or n < 2):
+        raise ValueError("ratio_bar must be {baseline: one of %s, ratio: number > 0, min_n: int >= 2}, got %r"
+                         % (cfg["baselines"], rb))
+    return rb["baseline"], float(r), n
+
+
+def doc_ratio(s, b):
+    """KL(sfa)/KL(base) for one document; a zero baseline counts as inf (or 1 when both are exactly 0), never dropped,
+    because dropping it would flatter the arm whose KL is the numerator."""
+    if b > 0:
+        return s / b
+    return 1.0 if s == 0 else math.inf
+
+
+def ratio_bar(by, sfa, rb, ref, docs_all, cfg, L):
+    """#114 as written: the median over documents of KL(sfa)/KL(base). Its CI is a doc-resampling bootstrap of the
+    median (inverted-CDF quantiles, so inf ratios stay inf); "within_bar" when the CI upper bound <= ratio,
+    "outside_bar" when the lower bound > ratio, else "inconclusive" (a point median under the bar is not a pass)."""
+    base, ratio, min_n = rb
+    out = {"baseline": base, "ratio": ratio, "min_n": min_n, "arm": sfa}
+    if base == ref:   # KL here is measured against the baseline itself: the bar is undefined, not missing
+        return dict(out, median_ratio=None, ci=[None, None], n=0, n_zero_baseline=0, dropped=[],
+                    verdict="baseline_is_the_reference")
+    ds = sorted(d for d in set(by.get(sfa, {})) & set(by.get(base, {}))
+                if common.finite(by[sfa][d].get("kl_mean")) and common.finite(by[base][d].get("kl_mean")))
+    x = np.array([doc_ratio(by[sfa][d]["kl_mean"], by[base][d]["kl_mean"]) for d in ds], dtype=np.float64)
+    lo = hi = med = None
+    if x.size:
+        rng = np.random.Generator(np.random.PCG64(sub_seed(cfg["seed"], "ratio_bar|%s|%s|%s" % (L, sfa, base))))
+        meds = np.median(x[rng.integers(0, x.size, size=(cfg["n_boot"], x.size))], axis=1)
+        a = cfg["alpha"]
+        lo, hi = (float(v) for v in np.quantile(meds, [a / 2, 1 - a / 2], method="inverted_cdf"))
+        med = float(np.median(x))
+    verdict = ("no_data" if hi is None else "insufficient_n" if x.size < min_n
+               else "within_bar" if hi <= ratio else "outside_bar" if lo > ratio else "inconclusive")
+    return dict(out, median_ratio=med, ci=[lo, hi], n=int(x.size), n_zero_baseline=sum(
+        1 for d in ds if by[base][d]["kl_mean"] <= 0), dropped=sorted(set(docs_all) - set(ds)), verdict=verdict)
+
+
 def analyze_kl(rows, cfg):
     out = {}
     preregistered_floor(cfg, 0)   # validate up front, even where every length has A/A rows
+    rb = ratio_bar_of(cfg)
     sfa, rep, aa, win = cfg["sfa16_arm"], cfg["sfa16_repeat_arm"], cfg["aa_arm"], cfg["window_arm"]
     margin = cfg.get("margin_nats")
     for L in sorted({r["L"] for r in rows}):
@@ -281,6 +339,8 @@ def analyze_kl(rows, cfg):
             s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
             s["verdict"] = verdict_q2(s["ci"], margin, floor)
             res["q2"][label] = s
+        if rb is not None:
+            res["ratio_bar"] = ratio_bar(by, sfa, rb, ref, docs_all, cfg, L)
         if rep in by and sfa in by:
             ds = sorted(set(by[rep]) & set(by[sfa]))
             diff = [max(abs((by[rep][d].get(k) or 0) - (by[sfa][d].get(k) or 0)) for k in ("kl_mean", "nll_mean",
@@ -400,6 +460,25 @@ def analyze(rows, cfg, include_pilot=False, pin=None):
             "excluded_provisional": len(provisional), "notes": notes}
 
 
+def json_safe(o):
+    """Strict JSON: a non-finite float (an inf ratio bar is a normal outcome) becomes the string "inf"/"-inf"/"nan"."""
+    if isinstance(o, float) and not math.isfinite(o):
+        return "nan" if o != o else ("inf" if o > 0 else "-inf")
+    if isinstance(o, dict):
+        return {k: json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [json_safe(v) for v in o]
+    return o
+
+
+def to_json(res):
+    return json.dumps(json_safe(res), indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+
+def _f(v, fmt="%.4g"):
+    return "-" if v is None else fmt % v
+
+
 def _ci(s, fmt="%.4g"):
     if not s or s.get("mean") is None:
         return "-"
@@ -429,6 +508,13 @@ def markdown(res):
             for label, s in k["q2"].items():
                 out.append("| %s | %s | %d | %s | %s |" % (label, _ci(s), s["n"], ",".join(s["dropped"]) or "-",
                                                           s["verdict"]))
+            if "ratio_bar" in k:
+                rb = k["ratio_bar"]
+                out.append("\nRatio bar (#114): median per-document KL(%s)/KL(%s) = %s [%s, %s], bar %g, n=%d "
+                           "(zero-baseline docs %d, dropped %s) -> **%s**" % (
+                               rb["arm"], rb["baseline"], _f(rb["median_ratio"]), _f(rb["ci"][0]), _f(rb["ci"][1]),
+                               rb["ratio"], rb["n"], rb["n_zero_baseline"], ",".join(rb["dropped"]) or "-",
+                               rb["verdict"]))
             if "aa" in k:
                 out.append("\nA/A floor: %s, bit-identical: %s%s" % (
                     _ci(k["aa"]["kl_mean"]), k["aa"]["bit_identical"],
@@ -476,7 +562,7 @@ def main(argv=None):
         return EXIT_PREREG
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     res = analyze(rows, cfg, a.include_pilot)
-    common.atomic_write_text(a.out + ".json", json.dumps(res, indent=2, sort_keys=True) + "\n")
+    common.atomic_write_text(a.out + ".json", to_json(res))
     common.atomic_write_text(a.out + ".md", markdown(res))
     return 0
 

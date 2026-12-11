@@ -663,6 +663,19 @@ def test_analysis_writes_markdown_and_json(tmp_path):
     assert (tmp_path / "rep2.json").read_text() == (tmp_path / "rep.json").read_text()   # deterministic
 
 
+def test_analysis_main_writes_strict_json_with_an_infinite_ratio_bar(tmp_path):
+    rows_path, cfg = tmp_path / "rows.jsonl", tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(dict(CFG, ratio_bar={"baseline": "q8_0", "ratio": 1.5})))
+    for r in synthetic_rows():
+        if r["arm"] == "q8_0" and r["doc"] in ("d0", "d1", "d2", "d3"):
+            r["kl_mean"] = 0.0                  # zero-baseline docs: the CI upper bound is inf
+        common.append_jsonl(rows_path, dict(r, prereg_sha256=common.sha256_file(cfg)))
+    assert analyze.main(["--rows", str(rows_path), "--config", str(cfg), "--out", str(tmp_path / "rep")]) == 0
+    j = json.loads((tmp_path / "rep.json").read_text(),
+                   parse_constant=lambda c: pytest.fail("non-strict JSON constant %s in analysis.json" % c))
+    assert j["models"]["m"]["kl"]["1024"]["ratio_bar"]["ci"][1] == "inf"
+
+
 # ---------------------------------------------------------------------------
 # review fixes (second commit)
 # ---------------------------------------------------------------------------
@@ -1400,6 +1413,118 @@ def test_judge_refuses_a_knob_the_engine_does_not_report():
     assert status == "REFUSED" and fields["refusal"] == "knob_unreported:prefill", fields
     status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1}, old)
     assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here
+
+
+# #182 prereg: the A/A floor is 0, so the "comparable" bar comes from #114 as written: the median over documents of
+# KL(SFA16)/KL(q8_0) <= 1.5, with a doc-resampling bootstrap CI of the median; "within_bar" only when its upper bound
+# <= 1.5 and n >= min_n. A zero-KL baseline document is an infinite ratio, never dropped (PR #198 review).
+RB = {"baseline": "q8_0", "ratio": 1.5}
+
+
+def _rb(rows, rb=RB, **cfg):
+    return analyze.analyze(rows, dict(CFG, ratio_bar=rb, **cfg))["models"]["m"]["kl"]["1024"]["ratio_bar"]
+
+
+def _set_kl(rows, arm, kls):
+    for r in rows:
+        if r["arm"] == arm and r["phase"] == "final":
+            r["kl_mean"] = kls[int(r["doc"][1:])]
+
+
+def test_analysis_ratio_bar_is_the_median_per_document_ratio():
+    rows = synthetic_rows()
+    q8 = [0.010 + 0.001 * d for d in range(12)]
+    rb = _rb(rows)
+    ratios = sorted((q + 0.001) / q for q in q8)
+    assert rb["median_ratio"] == pytest.approx((ratios[5] + ratios[6]) / 2)
+    assert ratios[0] <= rb["ci"][0] <= rb["median_ratio"] <= rb["ci"][1] <= ratios[-1]
+    assert rb["verdict"] == "within_bar" and rb["n"] == 12 and rb["n_zero_baseline"] == 0 and rb["arm"] == "sfa16"
+    md = analyze.markdown(analyze.analyze(rows, dict(CFG, ratio_bar=RB)))
+    assert "Ratio bar (#114): median per-document KL(sfa16)/KL(q8_0)" in md and "within_bar" in md
+    assert "ratio_bar" not in analyze.analyze(synthetic_rows(), CFG)["models"]["m"]["kl"]["1024"]
+
+
+def test_analysis_ratio_bar_follows_the_median_not_the_mean():
+    # 10 docs at ratio 1.2 plus 2 heavy docs at ratio 4: the median passes although the mean contrast would fail
+    rows = synthetic_rows()
+    q8 = [0.01] * 10 + [1.0] * 2
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", [1.2 * q for q in q8[:10]] + [4.0 * q for q in q8[10:]])
+    rb = _rb(rows)
+    assert rb["median_ratio"] == pytest.approx(1.2) and rb["verdict"] == "within_bar"
+    # 2 heavy docs at ratio 1 plus 10 tiny docs at ratio 2: the median fails although the mean contrast would pass
+    rows = synthetic_rows()
+    q8 = [1.0] * 2 + [0.001] * 10
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", q8[:2] + [2 * q for q in q8[2:]])
+    rb = _rb(rows)
+    assert rb["median_ratio"] == pytest.approx(2.0) and rb["ci"][0] > 1.5 and rb["verdict"] == "outside_bar"
+
+
+def test_analysis_ratio_bar_is_inconclusive_when_the_ci_straddles_the_bar():
+    # 9 docs at 1.2, 3 at 4.0: the point median (1.2) is under the bar but its CI reaches 2.6 -> not a pass
+    rows = synthetic_rows()
+    q8 = [0.01] * 9 + [1.0] * 3
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", [1.2 * q for q in q8[:9]] + [4.0 * q for q in q8[9:]])
+    rb = _rb(rows)
+    assert rb["median_ratio"] == pytest.approx(1.2) and rb["ci"][0] <= 1.5 < rb["ci"][1]
+    assert rb["verdict"] == "inconclusive"
+
+
+def test_analysis_ratio_bar_counts_a_zero_baseline_document_as_infinite():
+    rows = synthetic_rows()
+    q8 = [0.0] * 10 + [0.01] * 2
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", [0.0] + [0.001] * 9 + [0.0105] * 2)
+    rb = _rb(rows)
+    assert rb["n"] == 12 and rb["n_zero_baseline"] == 10
+    assert rb["median_ratio"] == math.inf and rb["ci"][1] == math.inf and rb["verdict"] == "outside_bar"
+    # 4 of 12 zero: the median is finite but the CI upper bound is inf (inverted-CDF quantiles, never nan)
+    rows = synthetic_rows()
+    _set_kl(rows, "q8_0", [0.0] * 4 + [0.01] * 8)
+    _set_kl(rows, "sfa16", [0.001] * 4 + [0.0105] * 8)
+    rb = _rb(rows)
+    assert math.isfinite(rb["median_ratio"]) and rb["ci"][1] == math.inf and rb["verdict"] == "inconclusive"
+    text = analyze.to_json(analyze.analyze(rows, dict(CFG, ratio_bar=RB)))
+    json.loads(text, parse_constant=lambda c: pytest.fail("non-strict JSON constant %s" % c))
+    assert '"inf"' in text
+
+
+def test_analysis_ratio_bar_needs_min_n_and_drops_only_non_finite():
+    rows = synthetic_rows()
+    rows = [r for r in rows if not (r["arm"] == "sfa16" and r["phase"] == "final" and r["doc"] not in ("d0", "d1"))]
+    rb = _rb(rows)
+    assert rb["n"] == 2 and rb["verdict"] == "insufficient_n" and len(rb["dropped"]) == 10
+    rows = synthetic_rows()
+    _set_kl(rows, "sfa16", [float("nan")] + [0.011] * 11)
+    rb = _rb(rows, dict(RB, min_n=11))
+    assert rb["n"] == 11 and rb["dropped"] == ["d0"] and rb["verdict"] == "within_bar"
+
+
+def test_analysis_ratio_bar_at_a_q8_0_reference_length_is_undefined_not_missing():
+    rows = []
+    for d in range(6):
+        q = dict(ref_arm="q8_0", ref_ctk="q8_0", ref_ctv="q8_0")
+        rows += [dict(kl_row("q8_0", "d%d" % d, 131072, None, ref_nll=None), **q),
+                 dict(kl_row("q4_0", "d%d" % d, 131072, 0.03), **q), dict(kl_row("sfa16", "d%d" % d, 131072, 0.002), **q)]
+    k = analyze.analyze(rows, dict(CFG, aa_floor_nats=0.0, ratio_bar=RB))["models"]["m"]["kl"]["131072"]
+    assert k["ratio_bar"]["verdict"] == "baseline_is_the_reference" and k["ratio_bar"]["median_ratio"] is None
+
+
+@pytest.mark.parametrize("bad", [{"baseline": "q8_0"}, {"baseline": "q8_0", "ratio": 0}, {"ratio": 1.5},
+                                 {"baseline": "q8_0", "ratio": "1.5"}, {"baseline": "q8_0", "ratio": True},
+                                 {"baseline": "q8_0", "ratio": float("inf")}, {"baseline": "q8_0", "ratio": -1},
+                                 {"baseline": "q8", "ratio": 1.5}, {"baseline": "q8_0", "ratio": 1.5, "min_n": 1},
+                                 {"baseline": "q8_0", "ratio": 1.5, "min_n": 2.5}, 1.5, ["q8_0", 1.5]])
+def test_analysis_refuses_a_malformed_ratio_bar(bad):
+    with pytest.raises(ValueError, match="ratio_bar"):
+        analyze.analyze(synthetic_rows(), dict(CFG, ratio_bar=bad))
+
+
+def test_ratio_bar_baseline_check_needs_a_list_of_baselines():
+    with pytest.raises(ValueError, match="ratio_bar"):   # "q8" in "q8_0" would accept the typo
+        analyze.ratio_bar_of({"baselines": "q8_0", "ratio_bar": {"baseline": "q8", "ratio": 1.5}})
 
 
 # #182: generate mode has no --context-window path (ruler_call passes none), so a window arm in RULER would run full
