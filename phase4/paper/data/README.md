@@ -11,7 +11,7 @@ GGUF sources, by sha256 in the manifest:
 
 | tag | source |
 |---|---|
-| llama31_8b | bartowski/Meta-Llama-3.1-8B-Instruct-GGUF (main) |
+| llama31_8b | bartowski/Meta-Llama-3.1-8B-Instruct-GGUF @ bf5b95e (sha 7b064f58…) |
 | qwen35_4b | **ggml-org/Qwen3.5-4B-GGUF @ 8d43d97** (sha 217002fa…), not the unsloth file the rev 3 Colab plans name |
-| qwen3_14b | unsloth/Qwen3-14B-GGUF @ a04a82c |
-| gemma3_12b | unsloth/gemma-3-12b-it-GGUF (main) |
+| qwen3_14b | unsloth/Qwen3-14B-GGUF @ a04a82c (sha 5eaa0870…) |
+| gemma3_12b | unsloth/gemma-3-12b-it-GGUF @ d15e4c7 (sha 15b8fd9d…) |
