@@ -1028,7 +1028,7 @@ def test_analysis_ruler_per_arm_scores_use_the_paired_intersection():
     assert r["mean_over_tasks"]["sfa16"]["mean"] == 1.0
     rows = [x for x in rows if x["arm"] != "q8_0"]   # a configured arm with no row at all is named, not ignored
     t = analyze.analyze(rows, CFG)["models"]["m"]["ruler"]["8192"]["tasks"]["vt"]
-    assert t["missing_arms"] == ["q8_0"] and t["arms"] == {}
+    assert t["missing_arms"] == ["q8_0"] and sorted(t["arms"]) == ["dense", "q4_0", "sfa16"]
 
 
 # Finding 8: the PG19 parquet is pinned by sha256 at the pinned dataset revision; a cached file that differs is refused.
@@ -1095,3 +1095,17 @@ def test_analysis_labels_kl_by_the_reference_arm_it_was_read_against():
     bad = rows + [kl_row("sfa16", "d9", 131072, 0.002)]   # a row read against another reference at the same L
     with pytest.raises(ValueError, match="ref_arm"):
         analyze.analyze(bad, CFG)
+
+
+# B-M2: at a length dense does not fit (128K), the other configured arms still get per-arm scores; dense is named.
+def test_analysis_ruler_scores_the_arms_that_ran_when_dense_did_not_fit():
+    rows = []
+    for i in range(10):
+        rows += [ruler_row("q8_0", "vt", 131072, i, 1.0), ruler_row("q4_0", "vt", 131072, i, 0.0 if i < 4 else 1.0),
+                 ruler_row("sfa16", "vt", 131072, i, 1.0 if i else None, status="OK" if i else "ERROR")]
+    r = analyze.analyze(rows, CFG)["models"]["m"]["ruler"]["131072"]
+    t = r["tasks"]["vt"]
+    assert t["missing_arms"] == ["dense"] and sorted(t["arms"]) == ["q4_0", "q8_0", "sfa16"]
+    assert t["arms"]["q4_0"]["n"] == 9 and t["arms"]["q4_0"]["mean"] == pytest.approx(6 / 9)   # i = 0 dropped
+    assert t["dropped"] == {"q8_0": 1, "q4_0": 1, "sfa16": 0}
+    assert r["mean_over_tasks"]["sfa16"]["mean"] == 1.0 and "dense" not in r["mean_over_tasks"]

@@ -273,14 +273,15 @@ def analyze_ruler(rows, cfg):
                     ok[r["arm"]][r["index"]] = float(r["score"])
                 else:
                     skipped[r["arm"]] += 1   # missing, not wrong
-            # per-arm scores on the paired intersection: the samples OK in every configured arm, so arms compare
-            # the same samples; a configured arm with no OK sample leaves the task without per-arm scores (named).
+            # per-arm scores on the paired intersection: the samples OK in every configured arm that ran here, so
+            # arms compare the same samples; a configured arm with no OK sample (dense at 128K) is named, not scored.
             missing = [a for a in arms if a not in ok]
-            both = set.intersection(*(set(ok[a]) for a in arms)) if arms and not missing else set()
+            present = [a for a in arms if a in ok]
+            both = set.intersection(*(set(ok[a]) for a in present)) if present else set()
             t = {"arms": {}, "paired": {}, "skipped": dict(skipped), "missing_arms": missing,
-                 "dropped": {a: len(ok[a]) - len(both) for a in arms if a in ok}}
+                 "dropped": {a: len(ok[a]) - len(both) for a in present}}
             if both:
-                for a in arms:
+                for a in present:
                     xs = [ok[a][i] for i in sorted(both)]
                     t["arms"][a] = summary(xs, cfg, "r|%s|%s|%s" % (L, task, a))
                     per_arm_task[a][task] = xs
