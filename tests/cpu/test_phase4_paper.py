@@ -1353,3 +1353,15 @@ def test_binary_hashes_skip_soversion_links(tmp_path):
     except OSError:
         pytest.skip("this OS account cannot create symlinks")
     assert sorted(run.binary_hashes(tmp_path / "dkv-paper-eval")) == ["dkv-paper-eval", "libggml-cuda.so.0.9.1"]
+
+
+# #182: llama-tokenize (fork 3fabecc49, common/arg.cpp) accepts --no-parse-special but not --parse-special, which is
+# registered for imatrix only; parse_special is already on by default for tokenize (arg.cpp:1407). The RULER prompts
+# (templates hold special tokens) failed with "invalid argument: --parse-special".
+def test_tokenize_argv_uses_only_flags_llama_tokenize_accepts():
+    t = common.LlamaTokenize.__new__(common.LlamaTokenize)
+    t.exe, t.gguf = "llama-tokenize", "m.gguf"
+    on = t.argv("x.txt", add_bos=True, parse_special=True)
+    off = t.argv("x.txt", add_bos=True, parse_special=False)
+    assert "--parse-special" not in on and "--no-parse-special" not in on
+    assert "--no-parse-special" in off
