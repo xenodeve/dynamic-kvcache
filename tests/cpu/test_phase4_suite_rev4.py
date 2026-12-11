@@ -20,6 +20,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 PHASE4 = ROOT / "phase4"
+# The engine commit the aggregator expects (pin.json fork_commit), as a row stamps it.
+PIN_COMMIT = json.loads((ROOT / "third_party" / "llama.cpp-dkv" / "pin.json").read_text(encoding="utf-8"))["fork_commit"]
+PINNED = PIN_COMMIT[:9]
 
 
 def _load(name: str, path: Path):
@@ -79,7 +82,7 @@ def make_res(rc=0, stdout="", stderr="", error=None, timed_out=False, cut=False)
 
 def smoke_rec(sha="a" * 64, active=1, swa=0, status="OK", kv=None):
     return {"step": "smoke", "status": status, "sha": sha, "swa_intercepts": swa, "dkv_active": active,
-            "smoke_kv_type": kv, "smoke_text": "t"}
+            "smoke_kv_type": kv, "smoke_text": "t", "engine_commit": PINNED}
 
 
 def passing_smoke(state):
@@ -821,9 +824,17 @@ def _summ(**kw):
     return d
 
 
+def _state(*stamps, **kw):
+    """A run state whose rows name ``stamps`` (default: the pinned engine)."""
+    d = {"model_id": "B1", "results": {"r%d" % i: {"engine_commit": c}
+                                       for i, c in enumerate(stamps or (PINNED,))}}
+    d.update(kw)
+    return d
+
+
 def test_s6_aggregator_reads_the_session_dir_pack(tmp_path, monkeypatch):
     sess, runs, backups = _agg(tmp_path, monkeypatch)
-    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ()})
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(), "suite_out/run_state.json": _state()})
     out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
     assert out["status"] == "final", out
     assert "suite.tar.gz" in out["sources"]["summary"]
@@ -861,7 +872,8 @@ def test_m9_fail_closed_in_a_pack_is_its_own_status(tmp_path, monkeypatch):
 
 def test_m9_provisional_is_reported_as_such(tmp_path, monkeypatch):
     sess, runs, backups = _agg(tmp_path, monkeypatch)
-    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(provisional=True)})
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(provisional=True),
+                                      "suite_out/run_state.json": _state()})
     out = A.summarize_session("p4x", runs=str(runs), backups=str(backups))
     assert out["status"] == "provisional", out
 
@@ -938,7 +950,8 @@ def test_q6_missing_bench_depth_is_not_zero(tmp_path, monkeypatch):
 def test_aggregator_paths_come_from_the_command_line(tmp_path, monkeypatch):
     sess, runs, backups = _agg(tmp_path, monkeypatch)
     make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(
-        gates={"G1": {"status": "pass"}, "G8": {"status": "unmeasurable"}})})
+        gates={"G1": {"status": "pass"}, "G8": {"status": "unmeasurable"}}),
+        "suite_out/run_state.json": _state()})
     monkeypatch.setattr(A, "SESSION_DIR", {"p4x": "w9-x"})
     oj, om = tmp_path / "agg.json", tmp_path / "agg.md"
     assert A.main(["--runs", str(runs), "--backups", str(backups), "--out-json", str(oj), "--out-md", str(om)]) == 0
@@ -1477,3 +1490,50 @@ def test_setup_never_patches_the_extracted_engine_source():
     assert "patching dkv-phase4-eval" not in text
     assert "text.replace(anchor" not in text
     assert 'die "the pinned dkv-phase4-eval does not accept -ctk/-ctv' in text
+
+
+# Review A-M3: the VM proves only that the rows match the tarball's commit.  On this PC the aggregator checks every
+# row against pin.json's fork_commit (commit_matches' rule); a run that does not match, or names no commit, is
+# "not-pinned", never final.
+def _pin_case(tmp_path, monkeypatch, members, pin=None):
+    sess, runs, backups = _agg(tmp_path, monkeypatch)
+    make_pack(sess / "suite.tar.gz", {"suite_out/summary.json": _summ(), **members})
+    return A.summarize_session("p4x", runs=str(runs), backups=str(backups), pin=pin)
+
+
+@pytest.mark.parametrize("stamps,pinned", [
+    ((PINNED,), True), ((PIN_COMMIT[:12] + "-archive", PINNED + "," + PINNED), True),
+    (("0ld000000",), False), ((PINNED, "0ld000000"), False), ((PINNED + "-dirty.1234abcd",), False),
+    (("unknown-nogit",), False)])
+def test_aggregate_checks_every_row_against_the_pin(tmp_path, monkeypatch, stamps, pinned):
+    out = _pin_case(tmp_path, monkeypatch, {"suite_out/run_state.json": _state(*stamps)})
+    assert out["pinned"] is pinned and out["status"] == ("final" if pinned else "not-pinned"), out
+    assert out["pin_commit"] == PIN_COMMIT
+
+
+def test_aggregate_run_naming_no_engine_commit_is_not_pinned(tmp_path, monkeypatch):
+    out = _pin_case(tmp_path, monkeypatch, {"suite_out/run_state.json": {"model_id": "B1", "results": {"a": {}}}})
+    assert out["pinned"] is False and out["status"] == "not-pinned", out
+
+
+def test_aggregate_checks_the_csv_and_multislot_rows_too(tmp_path, monkeypatch):
+    bench = "mode,depth,status,engine_commit\nsfa16,0,OK,0ld000000\n"
+    out = _pin_case(tmp_path, monkeypatch, {"suite_out/run_state.json": _state(),
+                                            "suite_out/bench_sweep.csv": bench})
+    assert out["status"] == "not-pinned" and "0ld000000" in out["engine_commits"], out
+    multi = {"rows": [{"kv_type": "sfa16", "engine_commit": "0ld000000"}]}
+    out = _pin_case(tmp_path / "m", monkeypatch, {"suite_out/run_state.json": _state(),
+                                                  "suite_out/multislot.json": multi})
+    assert out["status"] == "not-pinned", out
+
+
+def test_aggregate_without_a_readable_pin_is_not_pinned(tmp_path, monkeypatch):
+    out = _pin_case(tmp_path, monkeypatch, {"suite_out/run_state.json": _state()}, pin=str(tmp_path / "no.json"))
+    assert out["pinned"] is False and out["status"] == "not-pinned", out
+
+
+@pytest.mark.parametrize("stamp", ["341adb009", "341adb009abc-archive", "341adb009-dirty.1234abcd",
+                                   "unknown-nogit", "0ld000000", "341a", ""])
+def test_aggregate_uses_the_suite_commit_rule(stamp):
+    want = "341adb009abc" + "0" * 28
+    assert A.commit_matches(stamp, want) == M.commit_matches(stamp, want)

@@ -17,7 +17,9 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 The suite builds the engine from `llamacpp-dkv-src.tar.gz`, a `git archive` of the fork commit pinned in
 [`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) (rev 4: fork `main` @ `3fabecc49`, #182).
 `setup_and_build.sh` reads that commit from the tarball and stamps the build with it, and `run_vm_suite.py` refuses
-any row whose `DKV_STATUS` names another commit. The rev 3 rows were built from a tarball with CRLF line endings
+any row whose `DKV_STATUS` names a commit other than the commit it read from the tarball. That proves the rows match
+the tarball, not that the tarball is the pin: `aggregate_phase4.py` checks every row against `pin.json` `fork_commit`
+on this PC, and a run with any other commit, or with none, is `not-pinned`, never final. The rev 3 rows were built from a tarball with CRLF line endings
 whose hash `c0b45a97...` cannot be regenerated; the pin README says how it was proved equal to `phase4-rev3-source`.
 No tarball is committed (38 MB).
 
@@ -36,7 +38,8 @@ No tarball is committed (38 MB).
    `suite_out`. Stop the VM by hand afterwards and confirm `Active assignments = 0`, because the driver has failed
    to stop VMs in the past.
 4. Merge the pulled run directories: `python phase4/aggregate_phase4.py`. By default it reads
-   `C:/Strata-exp/phase4-runs` and `C:/Strata-exp/phase4-backups` and writes `phase4-aggregate.{json,md}` into the
-   runs folder; `--runs`, `--backups`, `--out-json` and `--out-md` override each.
+   `C:/Strata-exp/phase4-runs` and `C:/Strata-exp/phase4-backups`, checks the rows against
+   `third_party/llama.cpp-dkv/pin.json`, and writes `phase4-aggregate.{json,md}` into the runs folder; `--runs`,
+   `--backups`, `--pin`, `--out-json` and `--out-md` override each.
 
 Rev 3 is kept as it ran. Its known defects are tracked in the open-work ledger and fixed in rev 4.

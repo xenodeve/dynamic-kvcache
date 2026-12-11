@@ -72,3 +72,11 @@ def test_pin_is_the_reviewed_engine_with_build_provenance():
     assert (PIN_DIR / "phase4-rev3.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
     assert "## Pin: Phase 4 rev 4" in readme and "## History: Phase 4 rev 3" in readme
+
+
+def test_phase4_readme_says_which_check_proves_the_pin():
+    # #182 review A-M3: the VM matches rows to the tarball's commit; only the aggregator matches them to the pin.
+    text = " ".join((ROOT / "phase4" / "README.md").read_text(encoding="utf-8").split())
+    assert "the commit it read from the tarball" in text
+    assert "`aggregate_phase4.py` checks every row against `pin.json` `fork_commit`" in text
+    assert "`not-pinned`" in text

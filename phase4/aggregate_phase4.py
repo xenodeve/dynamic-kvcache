@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aggregate the Phase 4 Colab results into one JSON + a compact markdown table.
 
-    python phase4/aggregate_phase4.py [--runs DIR] [--backups DIR] [--out-json F] [--out-md F]
+    python phase4/aggregate_phase4.py [--runs DIR] [--backups DIR] [--pin F] [--out-json F] [--out-md F]
 
 Sources per session: everything under the pulled run dir named in SESSION_DIR (recursively, plain files and
 ``*.tar.gz`` packs), the backup-pull ``latest``/``history`` dirs and ``<backups>/_tmp/<session>-*.tar.gz``.
@@ -15,11 +15,16 @@ Rev 4 (M9, S-6, §16.5):
 - ``gates-v3.json`` (a rescore of recorded rows) is used only when its ``model_id`` matches and it was made from
   the chosen state (same directory, or its ``state_file`` is that state), and never over a rev-4 state.
   ``gate_summary`` is recounted from the gates actually reported.
-- status: missing > fail-closed > cut > provisional > final.
+- Pin (review A-M3): the VM checks each row only against the commit setup_and_build.sh read from the tarball.
+  Here every engine stamp the chosen run's rows name (state results, bench/ladder CSV rows, multislot rows) must
+  match ``third_party/llama.cpp-dkv/pin.json`` ``fork_commit`` by the suite's own ``commit_matches`` rule.  A run
+  with a stamp that does not, or with no stamp at all, or read with no readable pin, is ``not-pinned``.
+- status: missing > fail-closed > not-pinned > cut > provisional > final.
 """
 import argparse
 import csv
 import glob
+import importlib.util
 import json
 import os
 import sys
@@ -29,6 +34,19 @@ RUNS = r"C:\Strata-exp\phase4-runs"
 BACKUPS = r"C:\Strata-exp\phase4-backups"
 OUT_JSON = r"C:\Strata-exp\phase4-runs\phase4-aggregate.json"
 OUT_MD = r"C:\Strata-exp\phase4-runs\phase4-aggregate.md"
+HERE = os.path.dirname(os.path.abspath(__file__))
+PIN = os.path.join(os.path.dirname(HERE), "third_party", "llama.cpp-dkv", "pin.json")
+
+
+def _suite_module():
+    # The VM check's own rule, loaded by path so the aggregator cannot drift from it.
+    spec = importlib.util.spec_from_file_location("phase4_suite_rules", os.path.join(HERE, "run_vm_suite.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+commit_matches = _suite_module().commit_matches
 
 SESSION_DIR = {
     "p4b1": "w1-b1-qwen3-14b",
@@ -182,6 +200,36 @@ def _gates_v3_for(chosen, cands, model_id):
     return None, why
 
 
+def pin_commit(pin):
+    """pin.json's fork_commit, or None when the pin cannot be read (then no run is pinned)."""
+    try:
+        with open(pin, "r", encoding="utf-8") as f:
+            return json.load(f).get("fork_commit") or None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def engine_stamps(files):
+    """Every engine stamp the chosen run's rows name, as a sorted list."""
+    rows = []
+    state = files.get("state")
+    if isinstance(state, dict):
+        rows += [r for r in (state.get("results") or {}).values() if isinstance(r, dict)]
+    for kind in ("bench", "ladder"):
+        if isinstance(files.get(kind), list):
+            rows += files[kind]
+    multi = files.get("multislot")
+    if isinstance(multi, dict):
+        multi = multi.get("rows")
+    if isinstance(multi, list):
+        rows += multi
+    stamps = set()
+    for r in rows:
+        if isinstance(r, dict) and r.get("engine_commit"):
+            stamps.update(c.strip() for c in str(r["engine_commit"]).split(",") if c.strip())
+    return sorted(stamps)
+
+
 def _bench_depth(value):
     # Q6: a missing depth is unknown, not 0.
     try:
@@ -190,9 +238,10 @@ def _bench_depth(value):
         return None
 
 
-def summarize_session(session, runs=None, backups=None):
+def summarize_session(session, runs=None, backups=None, pin=None):
     runs = RUNS if runs is None else runs
     backups = BACKUPS if backups is None else backups
+    want = pin_commit(PIN if pin is None else pin)
     cands = collect(session, runs, backups)
     runs_found = [c for c in cands if "summary" in c["files"] or "state" in c["files"]]
     chosen = max(runs_found, key=_rank) if runs_found else None
@@ -220,10 +269,15 @@ def summarize_session(session, runs=None, backups=None):
         if isinstance(fc, dict) and fc.get("gate") and fc["gate"] not in fail_closed:
             fail_closed.append(fc["gate"])
 
+    stamps = engine_stamps(files)
+    pinned = bool(want and stamps and all(commit_matches(c, want) for c in stamps))
+
     if not chosen:
         status = "missing"
     elif fail_closed:
         status = "fail-closed"
+    elif not pinned:
+        status = "not-pinned"
     elif run.get("cut"):
         status = "cut"
     elif not summary or summary.get("provisional") is not False:
@@ -241,6 +295,9 @@ def summarize_session(session, runs=None, backups=None):
         "provisional": (summary or {}).get("provisional"),
         "provisional_reason": (summary or state or {}).get("provisional_reason"),
         "suite_rev": run.get("suite_rev"),
+        "pinned": pinned,
+        "pin_commit": want,
+        "engine_commits": stamps,
         "gates": statuses,
         "gates_source": gates_source,
         "gate_summary": counts,
@@ -282,6 +339,8 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Aggregate the Phase 4 results.")
     p.add_argument("--runs", default=RUNS, help="pulled run dirs (default: %(default)s)")
     p.add_argument("--backups", default=BACKUPS, help="backup-pull dirs (default: %(default)s)")
+    p.add_argument("--pin", default=PIN, help="pin.json whose fork_commit every row must name "
+                                              "(default: %(default)s)")
     p.add_argument("--out-json", default=OUT_JSON, help="(default: %(default)s)")
     p.add_argument("--out-md", default=OUT_MD, help="(default: %(default)s)")
     return p.parse_args(argv)
@@ -289,7 +348,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    sessions = [summarize_session(s, runs=args.runs, backups=args.backups) for s in SESSION_DIR]
+    sessions = [summarize_session(s, runs=args.runs, backups=args.backups, pin=args.pin) for s in SESSION_DIR]
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump({"sessions": sessions}, f, indent=2, default=str)
 
