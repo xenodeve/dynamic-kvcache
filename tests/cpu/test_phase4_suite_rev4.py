@@ -1581,3 +1581,52 @@ def test_an_all_digit_commit_stays_text(stamp):
     assert M.parse_dkv_status(line)[0]["commit"] == stamp
     status, f = M.dkv_arm_check("OK", line, 1, want_commit=stamp + "a" * 31)
     assert status == "OK" and f["dkv_check"] == "ok" and f["engine_commit"] == stamp, f
+
+
+# #182: the 14B/12B paper rows run on an L4, so the VM build needs the paper instrument and the tokenizer the corpus
+# and RULER prompts were made with, both required (a missing one stops the setup) and both in the build manifest.
+def test_setup_builds_and_records_the_paper_tools():
+    text = (PHASE4 / "setup_and_build.sh").read_text(encoding="utf-8")
+    assert "for t in llama-bench llama-completion dkv-phase4-eval dkv-paper-eval llama-tokenize; do" in text
+    assert 'PAPER_EVAL_BIN=$(find_bin dkv-paper-eval) || die' in text
+    assert 'TOKENIZE_BIN=$(find_bin llama-tokenize) || die' in text
+    assert '"dkv-paper-eval":' in text and '"llama-tokenize":' in text
+    # a build manifest from before the paper tools must not be reused (it would skip building them)
+    assert 'for need in ("dkv-paper-eval", "llama-tokenize"):' in text
+
+
+def _manifest_ok(out, sha):
+    bash = _bash()
+    if not bash:
+        pytest.skip("no bash with git")
+    script = (PHASE4 / "setup_and_build.sh").as_posix()
+    snippet = ('set -euo pipefail; eval "$(sed -n \'/^manifest_ok() {/,/^}/p\' "$1")"; OUT="$2"; ACTUAL_SHA="$3"; '
+               'if manifest_ok; then echo REUSE; else echo REBUILD; fi')
+    return subprocess.run([bash, "-c", snippet, "x", script, Path(out).as_posix(), sha],
+                          capture_output=True, text=True)
+
+
+# #182 review L3: run the real manifest_ok; a manifest from before the paper tools makes the setup rebuild.
+def test_setup_rebuilds_from_a_manifest_without_the_paper_tools(tmp_path):
+    import json
+    bins = {}
+    for name in ("llama-bench", "llama-completion", "dkv-phase4-eval", "dkv-paper-eval", "llama-tokenize"):
+        p = tmp_path / name
+        p.write_bytes(b"x")
+        bins[name] = {"path": p.as_posix(), "sha256": "0" * 64}
+    m = {"source": {"sha256": "ab" * 32, "fork_commit": "c" * 40},
+         "build": {"eval_cache_type_patch": {"state": "native"}}, "binaries": bins}
+    (tmp_path / "build_manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    r = _manifest_ok(tmp_path, "ab" * 32)
+    assert r.stdout.strip() == "REUSE", r.stderr
+    for gone in ("dkv-paper-eval", "llama-tokenize"):
+        old = dict(m, binaries={k: v for k, v in bins.items() if k != gone})
+        (tmp_path / "build_manifest.json").write_text(json.dumps(old), encoding="utf-8")
+        assert _manifest_ok(tmp_path, "ab" * 32).stdout.strip() == "REBUILD", gone
+
+
+# #182 review L1: "export X=$(cmd)" hides cmd's failure from set -e; a hash must be a plain assignment first.
+def test_setup_never_hides_a_failed_command_behind_export():
+    import re
+    text = (PHASE4 / "setup_and_build.sh").read_text(encoding="utf-8")
+    assert not re.findall(r"^\s*export\s+\w+=\$\(", text, re.M)
