@@ -23,6 +23,10 @@ passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``,
 or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
 ``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
+Pin: every row records ``pin_commit`` (third_party/llama.cpp-dkv/pin.json ``fork_commit``, or --engine-commit, 40
+hex); a row whose DKV_STATUS stamps are not one clean build of it (rev 4's build_check: commit_mismatch,
+stamp_mismatch, commit_unproven) is ERROR and stops the run; a dirty or git-less stamp never matches.
+
 Bindings (checked before each half's first call, KL then RULER; ERROR on a mismatch): the PG19 manifest must
 name the plan's GGUF sha256 for the docs' tag and the docs + index files by sha256; the RULER manifest must name
 the GGUF, ``pilot`` equal to --pilot, and exactly the prompts files in the directory, by sha256. Rows carry those
@@ -173,14 +177,19 @@ def own_output(text):
                      if not x.lstrip().startswith("REF_") and "reference written by:" not in x)
 
 
-def judge(arm, row, text):
-    """Apply the refusal rules to one engine row; returns (status, extra fields)."""
+def judge(arm, row, text, pin=None):
+    """Apply the refusal rules to one engine row; returns (status, extra fields). ``pin``: every DKV_STATUS line must
+    come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch /
+    commit_unproven)."""
     full = own_output(text) + "\n" + (row.get("dkv_status") or "")
     lines = common.parse_dkv_status(full)
     fields = common.engine_fields(full)
     fields["fork_commit"] = fields.get("engine_commit")
     if not lines:
         return "REFUSED", dict(fields, refusal="no_dkv_status")
+    bad = common.build_check(lines, pin)
+    if bad:
+        return "REFUSED", dict(fields, refusal=bad)
     if arm.get("sfa16"):
         ok, why = common.sfa16_confirmed(full)
         if not ok or row.get("dkv_active") != 1:
@@ -232,8 +241,10 @@ def status_tail(text):
 
 
 class Runner:
-    def __init__(self, plan_path, pilot=False, prereg_config=None):
+    def __init__(self, plan_path, pilot=False, prereg_config=None, engine_commit=None):
         self.plan_path = Path(plan_path)
+        self.pin = common.check_commit(engine_commit, "--engine-commit") if engine_commit is not None \
+            else common.pin_commit()
         self.plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
         self.pilot = pilot
         self.phase = "pilot" if pilot else "final"
@@ -284,7 +295,7 @@ class Runner:
             "gguf": self.plan["gguf"], "gguf_sha256": cached_sha256(self.plan["gguf"], self.out.parent / "sha-cache.json"),
             "cuda_visible_devices": self.plan.get("cuda_visible_devices"),
             "prereg_config": str(prereg_config) if prereg_config else None,
-            "prereg_sha256": prereg_sha,
+            "prereg_sha256": prereg_sha, "pin_commit": self.pin,
         }
 
     # -- bindings: the corpus and the prompts belong to this GGUF, these files and (RULER) this phase ------------
@@ -386,7 +397,7 @@ class Runner:
             raise Refused("%s: %s" % (row["key"], row.get("refusal")))
 
     def _engine_row(self, base, arm, eng, text):
-        status, fields = judge(arm, eng, text)
+        status, fields = judge(arm, eng, text, self.pin)
         row = dict(base, **{k: v for k, v in eng.items() if k not in ("argv", "dkv_status", "arm", "id")})
         row.update(fields, status=status, engine_argv=eng.get("argv"), engine_dkv_status=eng.get("dkv_status"))
         return row
@@ -564,10 +575,12 @@ def main(argv=None):
     p.add_argument("--only", choices=("kl", "ruler"))
     p.add_argument("--prereg-config", help="pre-registered analysis config (JSON); its sha256 goes on every row. "
                    "Required for a final run; analyze refuses rows run under another config")
+    p.add_argument("--engine-commit", help="40-hex commit the engine must be built from (default: "
+                   "third_party/llama.cpp-dkv/pin.json fork_commit)")
     a = p.parse_args(argv)
     if not a.pilot and not a.prereg_config:
         p.error("a final run needs --prereg-config")
-    r = Runner(a.plan, a.pilot, a.prereg_config)
+    r = Runner(a.plan, a.pilot, a.prereg_config, a.engine_commit)
     r.lock("acquire")
     try:
         if a.only in (None, "kl"):

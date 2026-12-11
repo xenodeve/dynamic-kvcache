@@ -21,7 +21,8 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
   Truncation control: window - SFA16 in mean KL; when its CI lower bound is not above the margin (0 without one),
       the verdict is "tail_only": Q1-Q3 measure only the exact tail and the quality claim must rest on RULER.
 
-Only final rows (``phase == "final"``) with status OK enter a claim; pilot rows never do. Rows of one model are
+Only final rows (``phase == "final"``) with status OK enter a claim; pilot rows never do. A final claim row must
+record ``pin_commit`` == pin.json ``fork_commit`` and a ``fork_commit`` that names it (else refused). Rows of one model are
 never pooled across GGUF, fork commit, binary or GPU (``PoolingError``). A document missing an arm is dropped from
 that comparison only, and listed.
 
@@ -136,6 +137,19 @@ def check_dense_kv(rows, aa_arm="dense_aa"):
         if len(pairs) != 1 or None in next(iter(pairs)):
             raise ValueError("model %s: dense arms (reference, A/A) must share one recorded ctk/ctv, got %s"
                              % (model, sorted(map(str, pairs))))
+
+
+def check_pin(rows, pin):
+    """Final claim rows come from the engine pin: ``pin_commit`` recorded as the pin and every stamp in ``fork_commit``
+    naming it (rev 4's commit_matches: a short id or ``<id>-archive``; a dirty or git-less stamp never matches)."""
+    for r in rows:
+        if r.get("phase", "final") != "final":
+            continue
+        stamps = str(r.get("fork_commit") or "").split(",")
+        if r.get("pin_commit") != pin or not all(common.commit_matches(c, pin) for c in stamps):
+            raise ValueError("row %s: fork_commit %r / pin_commit %r is not the engine pin %s"
+                             % (r.get("key") or (r.get("arm"), r.get("doc") or r.get("task"), r.get("L")),
+                                r.get("fork_commit"), r.get("pin_commit"), pin))
 
 
 def check_pooling(rows):
@@ -345,13 +359,14 @@ def analyze_ruler(rows, cfg):
     return out
 
 
-def analyze(rows, cfg, include_pilot=False):
+def analyze(rows, cfg, include_pilot=False, pin=None):
     cfg = dict(DEFAULTS, **cfg)
     phases = ("final", "pilot") if include_pilot else ("final",)
     use = [r for r in rows if r.get("phase", "final") in phases and r.get("status") == "OK"]
     provisional = [r for r in use if r.get("provisional")]
     use = [r for r in use if not r.get("provisional")]   # a dirty engine build cannot be traced to source
     rows = [r for r in rows if not r.get("provisional")]
+    check_pin(use, common.pin_commit() if pin is None else pin)
     check_pooling(use)
     check_dense_kv(use + [r for r in rows if r.get("kind") == "ruler" and r.get("phase", "final") in phases],
                    cfg["aa_arm"])

@@ -19,6 +19,11 @@ import pytest
 
 from phase4.paper import analyze, common, corpus, ruler, run
 
+# the engine pin (third_party/llama.cpp-dkv/pin.json): the fake engine stamps its short id unless told otherwise
+PIN = json.loads((Path(__file__).resolve().parents[2] / "third_party" / "llama.cpp-dkv" / "pin.json")
+                 .read_text(encoding="utf-8"))["fork_commit"]
+PIN_SHORT = PIN[:9]
+
 # ---------------------------------------------------------------------------
 # fake engine
 # ---------------------------------------------------------------------------
@@ -32,7 +37,7 @@ mode_cfg = json.loads(os.environ.get("FAKE_ENGINE_MODE", "{}"))
 arm = opt("--arm")
 sfa = os.environ.get("LLAMA_DKV_SFA16") == "1"
 active = 1 if (sfa and not mode_cfg.get("sfa16_inactive")) or (not sfa and mode_cfg.get("baseline_active")) else 0
-commit = mode_cfg.get("commit", "c314da1b8")
+commit = mode_cfg.get("commit", "@PIN_SHORT@")
 status = "DKV_STATUS active=%d reason=%s hist_cap=0 n_ubatch=512 tail=256 commit=%s" % (
     active, "ok" if active else "disabled", commit)
 if mode_cfg.get("no_status"):
@@ -125,7 +130,7 @@ out.close()
 
 def make_engine(tmp_path, mode=None, monkeypatch=None):
     eng = tmp_path / "fake_engine.py"
-    eng.write_text(FAKE_ENGINE, encoding="utf-8")
+    eng.write_text(FAKE_ENGINE.replace("@PIN_SHORT@", PIN_SHORT), encoding="utf-8")
     calls = tmp_path / "calls.jsonl"
     monkeypatch.setenv("FAKE_CALLS", str(calls))
     monkeypatch.setenv("FAKE_ENGINE_MODE", json.dumps(mode or {}))
@@ -428,7 +433,7 @@ def test_runner_interleaves_arms_per_document_with_one_ref_per_doc_and_length(tm
     for k in ("fork_commit", "binary_sha256", "gguf_sha256", "gpu", "gpu_used_mib", "argv", "env", "dkv_status",
               "wall_s", "sets", "phase"):
         assert k in r, k
-    assert r["fork_commit"] == "c314da1b8" and r["sfa16_confirmed"] is True
+    assert r["fork_commit"] == PIN_SHORT and r["sfa16_confirmed"] is True
     assert r["gpu"]["name"] == "RTX 5060 Ti" and r["gpu_used_mib"] == {"0": 900, "1": 300}
     assert r["env"]["LLAMA_DKV_SFA16"] == "1" and r["gguf_sha256"] == common.sha256_file(tmp_path / "m.gguf")
     assert "LLAMA_DKV_SFA16" not in next(x for x in ok if x["arm"] == "q8_0")["env"]
@@ -549,9 +554,9 @@ def test_mcnemar_exact():
     assert math.isclose(analyze.mcnemar_exact(3, 3), 1.0)
 
 
-def kl_row(arm, doc, L, kl, nll=2.0, ref_nll=2.0, phase="final", commit="c314da1b8", top1=None):
+def kl_row(arm, doc, L, kl, nll=2.0, ref_nll=2.0, phase="final", commit=PIN_SHORT, top1=None):
     kv = arm if arm in ("q8_0", "q4_0") else None if arm.startswith("sfa16") else "f16"
-    r = {"kind": "kl", "model": "m", "arm": arm, "doc": doc, "L": L, "status": "OK", "phase": phase,
+    r = {"kind": "kl", "model": "m", "arm": arm, "doc": doc, "L": L, "status": "OK", "phase": phase, "pin_commit": PIN,
          "ref_arm": "dense", "ref_ctk": "f16", "ref_ctv": "f16", "ctk": kv, "ctv": kv,
          "nll_mean": nll, "fork_commit": commit, "gguf_sha256": "g",
          "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
@@ -606,7 +611,7 @@ def test_analysis_without_margin_gives_no_comparable_verdict_and_window_separate
 
 def test_analysis_refuses_to_pool_builds():
     rows = synthetic_rows()
-    rows[3]["fork_commit"] = "other"
+    rows[3]["fork_commit"] = PIN[:12] + "-archive"   # the pin, but another build of it
     with pytest.raises(analyze.PoolingError):
         analyze.analyze(rows, CFG)
 
@@ -622,7 +627,7 @@ def ruler_row(arm, task, L, idx, score, stop="eog", status="OK"):
     kv = arm if arm in ("q8_0", "q4_0") else None if arm.startswith("sfa16") else "f16"
     return {"kind": "ruler", "model": "m", "arm": arm, "task": task, "L": L, "index": idx, "score": score,
             "ctk": kv, "ctv": kv,
-            "status": status, "stop": stop, "phase": "final", "fork_commit": "c314da1b8", "gguf_sha256": "g",
+            "status": status, "stop": stop, "phase": "final", "fork_commit": PIN_SHORT, "gguf_sha256": "g", "pin_commit": PIN,
             "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
 
 
@@ -840,14 +845,14 @@ def test_runner_states_the_expected_arm_on_every_call(tmp_path, monkeypatch):
     assert {x["arm"]: x["require"] for x in c} == {a: ("1" if e == "1" else None) for a, e in want.items()}
     rows = rows_of(tmp_path)
     ok = [r for r in rows if r["status"] == "OK" and r["arm"] != "dense"]
-    assert ok and all(r["fork_commit"] == "c314da1b8" and r["ref_fork_commit"] == "c314da1b8" for r in ok)
+    assert ok and all(r["fork_commit"] == PIN_SHORT and r["ref_fork_commit"] == PIN_SHORT for r in ok)
 
 
 def test_runner_engine_enforced_mismatch_is_an_error_row_with_its_commit(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, {"sfa16_inactive": True}, monkeypatch)
     assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
     bad = [r for r in rows_of(tmp_path) if r["arm"] == "sfa16"]
-    assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["fork_commit"] == "c314da1b8", bad
+    assert len(bad) == 1 and bad[0]["status"] == "ERROR" and bad[0]["fork_commit"] == PIN_SHORT, bad
 
 
 def test_runner_rejects_a_kl_row_with_a_dense_fallback(tmp_path, monkeypatch):
@@ -1207,4 +1212,38 @@ def test_analysis_refuses_an_aa_row_not_of_its_references_kv_type():
     rows = [dict(kl_row("q8_0", "d%d" % d, 131072, None, ref_nll=None), **q) for d in range(4)]
     rows += [dict(kl_row("dense_aa", "d%d" % d, 131072, 0.0), **q) for d in range(4)]   # f16 A/A vs a q8_0 ref
     with pytest.raises(ValueError, match="dense"):
+        analyze.analyze(rows, CFG)
+
+
+# H1: rows are tied to the engine pin (pin.json fork_commit): a clean build of any other commit is not a claim row.
+@pytest.mark.parametrize("stamp,ok,why", [("286a86de6", False, "commit_mismatch"), (PIN_SHORT, True, None),
+                                          (PIN[:12] + "-archive", True, None),
+                                          (PIN_SHORT + "-dirty.0badc0de", False, "commit_mismatch")])
+def test_runner_ties_rows_to_the_engine_pin(tmp_path, monkeypatch, stamp, ok, why):
+    engine, _ = make_engine(tmp_path, {"commit": stamp}, monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == (0 if ok else run.EXIT_ERROR)
+    r = rows_of(tmp_path)[0]
+    assert r["pin_commit"] == PIN
+    if ok:
+        assert r["status"] == "OK" and r["fork_commit"] == stamp
+    else:
+        assert r["status"] == "ERROR" and r["reason"] == why and len(rows_of(tmp_path)) == 1   # the run stopped
+
+
+@pytest.mark.parametrize("bad", ["ABC", PIN.upper(), PIN[:39], PIN + "0"])
+def test_runner_engine_commit_override_must_be_40_lowercase_hex(tmp_path, monkeypatch, bad):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine)
+    with pytest.raises(ValueError, match="engine.commit"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json", engine_commit=bad)
+
+
+@pytest.mark.parametrize("field,value", [("fork_commit", "286a86de6"), ("fork_commit", PIN_SHORT + "-nogit"),
+                                         ("pin_commit", "0" * 40), ("pin_commit", None)])
+def test_analysis_refuses_final_rows_not_built_at_the_pin(field, value):
+    rows = synthetic_rows()
+    for r in rows:
+        r[field] = value
+    with pytest.raises(ValueError, match="pin"):
         analyze.analyze(rows, CFG)

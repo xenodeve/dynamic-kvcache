@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,8 @@ SUITE = _load_suite()
 parse_dkv_status = SUITE.parse_dkv_status
 sfa16_confirmed = SUITE.sfa16_confirmed
 engine_fields = SUITE.engine_fields
+build_check = SUITE.build_check
+commit_matches = SUITE.commit_matches
 finite = SUITE._finite
 sha256_file = SUITE.sha256_file
 sha256_text = SUITE.sha256_text
@@ -44,6 +47,18 @@ atomic_write_text = SUITE.atomic_write_text
 jsonable = SUITE.jsonable
 
 USER_AGENT = "python-urllib"
+PIN_PATH = ROOT / "third_party" / "llama.cpp-dkv" / "pin.json"
+
+
+def check_commit(c, what="engine commit"):
+    if not isinstance(c, str) or not re.fullmatch(r"[0-9a-f]{40}", c):
+        raise ValueError("%s must be 40 lowercase hex, got %r" % (what, c))
+    return c
+
+
+def pin_commit(path=PIN_PATH):
+    """The engine pin every claim row must come from: ``fork_commit`` of third_party/llama.cpp-dkv/pin.json."""
+    return check_commit(json.loads(Path(path).read_text(encoding="utf-8")).get("fork_commit"), "pin.json fork_commit")
 
 
 def append_jsonl(path, row):
