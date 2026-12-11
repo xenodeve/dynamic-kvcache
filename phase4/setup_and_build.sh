@@ -169,7 +169,9 @@ printf '%s\n' "$ACTUAL_SHA" > "$OUT/source.sha256"
 # any row whose DKV_STATUS names another commit.
 tarball_commit() {
   local c
-  c=$(gzip -dc "$1" | git get-tar-commit-id 2>/dev/null) || return 1
+  # git reads only the tar header and exits, so gzip dies of SIGPIPE on any archive larger than the pipe
+  # buffer; under pipefail that failed the whole read.  Only git's output decides, by the 40-hex check below.
+  c=$(set +o pipefail; gzip -dc "$1" 2>/dev/null | git get-tar-commit-id 2>/dev/null) || true
   printf '%s' "$c" | grep -qxE '[0-9a-f]{40}' || return 1
   printf '%s\n' "$c"
 }

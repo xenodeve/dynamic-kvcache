@@ -1341,7 +1341,8 @@ def _tarball_commit(tgz):
     if not bash:
         pytest.skip("no bash with git")
     script = (PHASE4 / "setup_and_build.sh").as_posix()
-    snippet = 'eval "$(sed -n \'/^tarball_commit() {/,/^}/p\' "$1")"; tarball_commit "$2"'
+    # setup_and_build.sh runs under "set -euo pipefail"; so does the function here.
+    snippet = 'set -euo pipefail; eval "$(sed -n \'/^tarball_commit() {/,/^}/p\' "$1")"; tarball_commit "$2"'
     return subprocess.run([bash, "-c", snippet, "x", script, Path(tgz).as_posix()],
                           capture_output=True, text=True)
 
@@ -1364,6 +1365,26 @@ def test_setup_reads_the_commit_of_a_git_archive(tmp_path):
         t.add(repo / "f.txt", arcname="f.txt")
     res = _tarball_commit(plain)
     assert res.returncode != 0 and res.stdout.strip() == "", res
+
+
+# Review A-H1: git get-tar-commit-id reads only the tar header and exits, so gzip gets SIGPIPE on any archive larger
+# than the pipe buffer and, under pipefail, the real 38 MB engine tarball named no commit.  4 MB of random bytes
+# (incompressible) overflows the pipe.
+def test_setup_reads_the_commit_of_a_large_git_archive(tmp_path):
+    import os
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+    subprocess.run(git + ["init", "-q"], check=True)
+    (repo / "big.bin").write_bytes(os.urandom(4 * 1024 * 1024))
+    subprocess.run(git + ["add", "big.bin"], check=True)
+    subprocess.run(git + ["commit", "-q", "-m", "c"], check=True)
+    sha = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    tgz = tmp_path / "a.tar.gz"
+    subprocess.run(git + ["archive", "--format=tar.gz", "-o", str(tgz), sha], check=True)
+    assert tgz.stat().st_size > 1024 * 1024
+    res = _tarball_commit(tgz)
+    assert res.returncode == 0 and res.stdout.strip() == sha, res
 
 
 def test_setup_passes_the_commit_to_the_build_and_the_suite():
