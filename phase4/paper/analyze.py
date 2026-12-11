@@ -17,6 +17,8 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
       "within_bar" when the CI upper bound <= ratio, "outside_bar" when the lower bound > ratio, else
       "inconclusive"; n < min_n gives "insufficient_n". A zero-KL baseline
       document counts as an infinite ratio (1 when both are 0), never dropped.
+      analysis.json is strict JSON: a non-finite float is written as the string "inf", "-inf" or "nan", so a numeric
+      field (ci, mean, median_ratio) may hold one of those strings.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
       Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm);

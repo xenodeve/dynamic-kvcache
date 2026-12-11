@@ -663,6 +663,19 @@ def test_analysis_writes_markdown_and_json(tmp_path):
     assert (tmp_path / "rep2.json").read_text() == (tmp_path / "rep.json").read_text()   # deterministic
 
 
+def test_analysis_main_writes_strict_json_with_an_infinite_ratio_bar(tmp_path):
+    rows_path, cfg = tmp_path / "rows.jsonl", tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(dict(CFG, ratio_bar={"baseline": "q8_0", "ratio": 1.5})))
+    for r in synthetic_rows():
+        if r["arm"] == "q8_0" and r["doc"] in ("d0", "d1", "d2", "d3"):
+            r["kl_mean"] = 0.0                  # zero-baseline docs: the CI upper bound is inf
+        common.append_jsonl(rows_path, dict(r, prereg_sha256=common.sha256_file(cfg)))
+    assert analyze.main(["--rows", str(rows_path), "--config", str(cfg), "--out", str(tmp_path / "rep")]) == 0
+    j = json.loads((tmp_path / "rep.json").read_text(),
+                   parse_constant=lambda c: pytest.fail("non-strict JSON constant %s in analysis.json" % c))
+    assert j["models"]["m"]["kl"]["1024"]["ratio_bar"]["ci"][1] == "inf"
+
+
 # ---------------------------------------------------------------------------
 # review fixes (second commit)
 # ---------------------------------------------------------------------------
