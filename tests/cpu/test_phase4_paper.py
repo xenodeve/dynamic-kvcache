@@ -1159,3 +1159,16 @@ def test_runner_refuses_a_lock_on_another_gpu_than_the_run(tmp_path, monkeypatch
     plan.write_text(json.dumps(p))
     with pytest.raises(ValueError, match="engine_lock"):
         run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+# LOW (c): a resume under another pre-registration config would mix two configs in one rows file.
+def test_runner_resume_refuses_another_prereg_config(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, {"crash_arm": "q4_0"}, monkeypatch)
+    plan = make_plan(tmp_path, engine)
+    assert run_main(["--plan", str(plan)]) == run.EXIT_ERROR
+    (tmp_path / "prereg.json").write_text(json.dumps({"seed": 182, "margin_nats": 0.5}), encoding="utf-8")
+    monkeypatch.setenv("FAKE_ENGINE_MODE", "{}")
+    calls.unlink()
+    with pytest.raises(ValueError, match="prereg"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()

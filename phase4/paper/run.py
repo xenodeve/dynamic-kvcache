@@ -264,7 +264,13 @@ class Runner:
         self.engine = list(self.plan["engine"])
         self.done = {}
         self.tail = None
-        for r in common.read_jsonl(self.rows_path):
+        prereg_sha = common.sha256_file(prereg_config) if prereg_config else None
+        old_rows = common.read_jsonl(self.rows_path)
+        seen = {r.get("prereg_sha256") for r in old_rows}
+        if old_rows and seen != {prereg_sha}:   # one rows file, one pre-registration
+            raise ValueError("resume under another prereg config: %s holds prereg_sha256 %s, this run's is %s"
+                             % (self.rows_path, sorted(map(str, seen)), prereg_sha))
+        for r in old_rows:
             if r.get("status") in DONE:
                 self.done[r["key"]] = r
                 if self.arms.get(r.get("arm"), {}).get("sfa16"):
@@ -275,7 +281,7 @@ class Runner:
             "gguf": self.plan["gguf"], "gguf_sha256": cached_sha256(self.plan["gguf"], self.out.parent / "sha-cache.json"),
             "cuda_visible_devices": self.plan.get("cuda_visible_devices"),
             "prereg_config": str(prereg_config) if prereg_config else None,
-            "prereg_sha256": common.sha256_file(prereg_config) if prereg_config else None,
+            "prereg_sha256": prereg_sha,
         }
 
     # -- bindings: the corpus and the prompts belong to this GGUF, these files and (RULER) this phase ------------
