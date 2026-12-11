@@ -321,6 +321,12 @@ class Runner:
         ref = self.arms[self.ref_arm]
         if ref.get("sfa16") or ref.get("window"):
             raise ValueError("the plan's first arm is the dense reference")
+        rc = self.plan.get("ruler")
+        for a in (rc.get("arms", list(self.arms)) if rc else []):
+            if a not in self.arms:
+                raise ValueError("ruler arm %s is not one of the plan's arms" % a)
+            if self.arms[a].get("window"):   # generate mode has no --context-window path: it would run full dense
+                raise ValueError("ruler arm %s is a window arm; RULER has no truncation path" % a)
         self.engine = list(self.plan["engine"])
         self.done = {}
         self.tail = None

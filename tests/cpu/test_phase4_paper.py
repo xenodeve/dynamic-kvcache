@@ -1400,3 +1400,29 @@ def test_judge_refuses_a_knob_the_engine_does_not_report():
     assert status == "REFUSED" and fields["refusal"] == "knob_unreported:prefill", fields
     status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1}, old)
     assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here
+
+
+# #182: generate mode has no --context-window path (ruler_call passes none), so a window arm in RULER would run full
+# dense under the name "window". The runner refuses it, whether listed in ruler.arms or inherited from the plan's arms.
+@pytest.mark.parametrize("ruler_arms", [["dense", "window"], None])
+def test_runner_refuses_a_window_arm_in_ruler(tmp_path, monkeypatch, ruler_arms):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    p = make_plan(tmp_path, engine, ruler_dir=tmp_path / "ruler")
+    plan = json.loads(p.read_text(encoding="utf-8"))
+    if ruler_arms is None:
+        plan["ruler"].pop("arms")
+    else:
+        plan["ruler"]["arms"] = ruler_arms
+    p.write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(ValueError, match="window"):
+        run.Runner(p, pilot=True)
+
+
+def test_runner_refuses_a_ruler_arm_the_plan_does_not_define(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    p = make_plan(tmp_path, engine, ruler_dir=tmp_path / "ruler")
+    plan = json.loads(p.read_text(encoding="utf-8"))
+    plan["ruler"]["arms"] = ["dense", "sfa16_typo"]
+    p.write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(ValueError, match="sfa16_typo"):
+        run.Runner(p, pilot=True)
