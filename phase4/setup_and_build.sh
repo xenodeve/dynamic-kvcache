@@ -5,7 +5,8 @@
 # Runs on a Linux Colab NVIDIA L4 VM.  It is deliberately fail-closed:
 #   * the card must be an L4 with at least 22,000 MiB of VRAM;
 #   * the source tarball must match its .sha256;
-#   * llama-bench, llama-completion and dkv-phase4-eval must build;
+#   * llama-bench, llama-completion, dkv-phase4-eval and the paper tools
+#     dkv-paper-eval and llama-tokenize must build;
 #   * llama-server / llama-batched-bench are optional (their target names
 #     differ between llama.cpp revisions and the suite degrades gracefully);
 #   * HF_REPO and HF_FILE must name the GGUF to download (unless
@@ -393,6 +394,8 @@ log "  llama-batched-bench= ${BATCHED_BIN:-<missing>}"
 BENCH_SHA=$(sha256sum "$BENCH_BIN" | awk '{print $1}')
 COMPLETION_SHA=$(sha256sum "$COMPLETION_BIN" | awk '{print $1}')
 EVAL_SHA=$(sha256sum "$EVAL_BIN" | awk '{print $1}')
+PAPER_EVAL_SHA=$(sha256sum "$PAPER_EVAL_BIN" | awk '{print $1}')
+TOKENIZE_SHA=$(sha256sum "$TOKENIZE_BIN" | awk '{print $1}')
 SERVER_SHA=""
 BATCHED_SHA=""
 if [ -n "$SERVER_BIN" ]; then
@@ -417,9 +420,9 @@ export MANIFEST_BENCH="$BENCH_BIN"
 export MANIFEST_COMPLETION="$COMPLETION_BIN"
 export MANIFEST_EVAL="$EVAL_BIN"
 export MANIFEST_PAPER_EVAL="$PAPER_EVAL_BIN"
-export MANIFEST_PAPER_EVAL_SHA=$(sha256sum "$PAPER_EVAL_BIN" | awk '{print $1}')
+export MANIFEST_PAPER_EVAL_SHA="$PAPER_EVAL_SHA"
 export MANIFEST_TOKENIZE="$TOKENIZE_BIN"
-export MANIFEST_TOKENIZE_SHA=$(sha256sum "$TOKENIZE_BIN" | awk '{print $1}')
+export MANIFEST_TOKENIZE_SHA="$TOKENIZE_SHA"
 export MANIFEST_SERVER="${SERVER_BIN:-}"
 export MANIFEST_BATCHED="${BATCHED_BIN:-}"
 export MANIFEST_BENCH_SHA="$BENCH_SHA"
@@ -579,6 +582,8 @@ log "  manifest   : $OUT/build_manifest.json"
 log "  bench      : $BENCH_BIN"
 log "  completion : $COMPLETION_BIN"
 log "  eval       : $EVAL_BIN"
+log "  paper-eval : $PAPER_EVAL_BIN"
+log "  tokenize   : $TOKENIZE_BIN"
 [ -n "$BATCHED_BIN" ] && log "  batched    : $BATCHED_BIN" || log "  batched    : <missing>"
 if [ "${SKIP_MODEL_DOWNLOAD:-0}" != "1" ]; then
   log "  model      : $MODEL_PATH"
