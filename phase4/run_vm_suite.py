@@ -679,14 +679,20 @@ SEQ_RM_REFUSED_RE = re.compile(r"seq_rm\([^)]*\) returned false", re.I)
 DKV_ACTIVE_RE = re.compile(r"\bDKV_ACTIVE\s*=\s*(\d+)")
 
 
+# Engine build stamps: text even when all digits (a short id such as 012345678).
+DKV_STAMP_KEYS = ("commit", "ggml", "llama")
+
+
 def parse_dkv_status(text):
-    """Every DKV_STATUS line in ``text``, in order, as a dict (ints as int)."""
+    """Every DKV_STATUS line in ``text``, in order, as a dict (ints as int,
+    build stamps as text)."""
     out = []
     for m in DKV_STATUS_RE.finditer(clean_text(text or "")):
         d = {}
         for tok in m.group(1).split():
             k, _, v = tok.partition("=")
-            d[k] = int(v) if re.fullmatch(r"-?\d+", v) else v
+            d[k] = (int(v) if k not in DKV_STAMP_KEYS and re.fullmatch(r"-?\d+", v)
+                    else v)
         out.append(d)
     return out
 
@@ -714,10 +720,13 @@ def sfa16_confirmed(text, eval_tool=False):
 
 def build_check(lines, want_commit=None):
     """None when every DKV_STATUS line comes from one consistent build of the
-    expected commit; else "stamp_mismatch" (binaries from different builds) or
-    "commit_mismatch" (not ``want_commit``, when one is given)."""
+    expected commit; else "stamp_mismatch" (binaries from different builds),
+    "commit_unproven" (``want_commit`` given but no line names any commit) or
+    "commit_mismatch" (not ``want_commit``)."""
     if any(d.get("stamp_mismatch") == 1 for d in lines):
         return "stamp_mismatch"
+    if want_commit and not lines:
+        return "commit_unproven"
     if want_commit and not all(commit_matches(d.get("commit"), want_commit) for d in lines):
         return "commit_mismatch"
     return None
@@ -738,7 +747,8 @@ def sfa16_check(status, text, eval_tool=False, want_commit=None):
     fields.update(sfa16_confirmed=ok, sfa16_reason=why,
                   fallback=None if ok or status != "REFUSED" else why)
     bad = build_check(parse_dkv_status(text), want_commit)
-    if bad:
+    # A run that failed before printing any line keeps its OOM/ERROR reading.
+    if bad and not (bad == "commit_unproven" and status != "OK"):
         status, fields["dkv_check"] = "ERROR", bad
     return status, fields
 
@@ -4374,6 +4384,9 @@ def parse_args(argv=None):
         args.out_dir = "/content/phase4-out/%s" % args.model_id
     if not args.dry_run and not args.gguf:
         parser.error("--gguf is required (or set GGUF)")
+    if args.engine_commit and not re.fullmatch(r"[0-9a-f]{40}", args.engine_commit):
+        parser.error("--engine-commit (or ENGINE_COMMIT) must be the full 40-hex "
+                     "lowercase commit, got %r" % args.engine_commit)
     return args
 
 

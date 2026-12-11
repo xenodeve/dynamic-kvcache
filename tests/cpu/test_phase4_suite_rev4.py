@@ -1537,3 +1537,47 @@ def test_aggregate_without_a_readable_pin_is_not_pinned(tmp_path, monkeypatch):
 def test_aggregate_uses_the_suite_commit_rule(stamp):
     want = "341adb009abc" + "0" * 28
     assert A.commit_matches(stamp, want) == M.commit_matches(stamp, want)
+
+
+# Review LOW: the expected commit is exactly 40 lowercase hex; no DKV_STATUS line proves no commit; a stamp is text.
+@pytest.mark.parametrize("bad", ["3fabecc49", "A" * 40, "g" * 40, "a" * 41, " " + "a" * 40])
+def test_engine_commit_must_be_a_full_lowercase_sha(tmp_path, monkeypatch, bad):
+    monkeypatch.delenv("ENGINE_COMMIT", raising=False)
+    with pytest.raises(SystemExit):
+        M.parse_args(["--model-id", "B2", "--gguf", "m.gguf", "--engine-commit", bad])
+    monkeypatch.setenv("ENGINE_COMMIT", bad)
+    with pytest.raises(SystemExit):
+        M.parse_args(["--model-id", "B2", "--gguf", "m.gguf"])
+
+
+def test_engine_commit_full_sha_and_empty_env_are_accepted(monkeypatch):
+    monkeypatch.setenv("ENGINE_COMMIT", "")
+    assert M.parse_args(["--model-id", "B2", "--gguf", "m.gguf"]).engine_commit is None
+    monkeypatch.setenv("ENGINE_COMMIT", "a" * 40)
+    assert M.parse_args(["--model-id", "B2", "--gguf", "m.gguf"]).engine_commit == "a" * 40
+
+
+def test_build_check_without_a_status_line_cannot_prove_the_commit():
+    assert M.build_check([], "a" * 40) == "commit_unproven"
+    assert M.build_check([]) is None
+
+
+def test_eval_tool_fallback_needs_a_status_line_once_a_commit_is_expected():
+    status, f = M.sfa16_check("OK", "DKV_ACTIVE=1\n", eval_tool=True, want_commit="a" * 40)
+    assert status == "ERROR" and f["dkv_check"] == "commit_unproven", f
+    status, f = M.sfa16_check("OK", "DKV_ACTIVE=1\n", eval_tool=True)
+    assert status == "OK" and f["sfa16_confirmed"] is True and "dkv_check" not in f, f
+
+
+@pytest.mark.parametrize("status", ["OOM", "ERROR", "TIMEOUT"])
+def test_a_crash_before_any_status_line_keeps_its_reading(status):
+    got, f = M.sfa16_check(status, "CUDA error: out of memory\n", eval_tool=True, want_commit="a" * 40)
+    assert got == status and "dkv_check" not in f, f
+
+
+@pytest.mark.parametrize("stamp", ["012345678", "123456789"])
+def test_an_all_digit_commit_stays_text(stamp):
+    line = ST1.replace("341adb009", stamp)
+    assert M.parse_dkv_status(line)[0]["commit"] == stamp
+    status, f = M.dkv_arm_check("OK", line, 1, want_commit=stamp + "a" * 31)
+    assert status == "OK" and f["dkv_check"] == "ok" and f["engine_commit"] == stamp, f
