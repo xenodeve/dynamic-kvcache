@@ -22,19 +22,20 @@ VM, `run_vm_suite.py` refuses a row whose commit is not the tarball's (`ENGINE_C
 `aggregate_phase4.py` checks every row against this pin and marks any other run `not-pinned`.
 
 **What changed from `3fabecc49` (#188).** SFA16 now prefills the history through the 3-bit base plus the nested
-+4-bit refine (7-bit), not the 3-bit base alone, and K2a stores the true per-unit mass maximum, so the decode
-selection matches its CPU reference. Two production knobs restore the old behaviour as an ablation, and every
++4-bit refine (7-bit), not the 3-bit base alone, and K2a stores the true per-unit mass maximum; with it the decode
+selection equals its CPU reference in the kernel test (T = 4K/32K/64K, D128 and D256 geometries; DKV-30). Two production knobs restore the old behaviour as an ablation, and every
 `DKV_STATUS` line shows both: `LLAMA_DKV_PREFILL=refined|3bit` (default `refined`) and `LLAMA_DKV_UMAX_FIX=1|0`
-(default `1`). With `LLAMA_DKV_PREFILL=3bit LLAMA_DKV_UMAX_FIX=0` this engine reproduces `3fabecc49` exactly (KL
-rows equal field for field at 16/32/64K on Qwen3.5-4B and Llama-3.1-8B); dense, q8_0 and q4_0 are unchanged. The
+(default `1`). With `LLAMA_DKV_PREFILL=3bit LLAMA_DKV_UMAX_FIX=0` this engine's KL rows equal `3fabecc49`'s field for field on
+the #188 pilot (3 PG19 docs, 16/32/64K, Qwen3.5-4B and Llama-3.1-8B), and so do its dense, q8_0 and q4_0 rows (B26). The
 fork also carries the `LLAMA_DKV_DIAG*` diagnostic knobs, all off by default. Evidence: #188 (ledger B25–B30) and
 [`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-29, DKV-30.
 
 Pin gate on this commit (2026-12-11, RTX 5060 Ti, `C:/Strata-exp/pin-gate-188`): `check_dkv24` GREEN ((a) multi vs
 single-chunk PPL rel 0.0029, (b)(c) path markers, (k) KL(single‖multi) mean 4.6e-6, top-1 1.0); smoke SHA dense =
-SFA16 on Llama-3.1-8B, Gemma-12B and Qwen3.5-4B, each equal to the `3fabecc49` SHA. The 64K needle line reads 3/4
-where `3fabecc49` read 4/4: dense f16 misses the same needle on the same haystack, so the refined prefill now answers
-like dense (#188 B32).
+SFA16 on Llama-3.1-8B, Gemma-12B and Qwen3.5-4B, each equal to the `3fabecc49` SHA (the smoke prompt is short, so
+it guards the dense path and the build, not the changed prefill or selection). The 64K needle line reads 3/4 where
+`3fabecc49` read 4/4; dense f16 misses the same needle on the same haystack, so the miss is not a DKV regression
+(#188 B32). Four needles on one haystack cannot rank the two engines.
 
 ## History: Phase 4 rev 4, first engine (3fabecc49)
 
@@ -42,7 +43,7 @@ like dense (#188 B32).
 |---|---|
 | upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
 | fork | `xenodeve/llama.cpp-dkv` branch `main` @ `3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63` (squash merge of fork PR #1) |
-| patch | `phase4-rev4.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| patch | `phase4-rev4.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 `30c4c703ed9d12b49fb5ac37d80773233185a0bf1856fc1d5be4cd610307b86c`) |
 | tree after apply | `55dbe8e532cc3103880dfdb3f94c620e3b793922`, equal to the fork commit's tree (checked 2026-12-11) |
 | suite tarball | `git archive --format=tar.gz` of the fork commit (what `phase4/bundle.py` packs), sha256 `5dc6a083c1af28b6b9656eaf1db62de0fc2cfb94f633efe6c7be677e6bce946e` with git 2.54.0.windows.1 |
 
@@ -64,7 +65,7 @@ numbers are unpinned; and the local RTX 5060 Ti rows are build `201a347`. See
 |---|---|
 | upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` (the fork's `main` until #182) |
 | fork | `xenodeve/llama.cpp-dkv` branch `phase4-rev3-source` @ `4069ba2a899f3ff9e11192152fa2c77a2c4fe373` |
-| patch | `phase4-rev3.patch` (upstream → fork commit; sha256 in [`pin.json`](pin.json)) |
+| patch | `phase4-rev3.patch` (upstream → fork commit; sha256 `945fc4199df55edd48382df299e18fa78ea66a65f68ea1dfef0a439f44ec1624`) |
 | tree after apply | `4c332ff35a9f4aaaac95dfabe2ae71f66629db13`, equal to the fork commit's tree (checked 2026-12-10) |
 | suite tarball | `llamacpp-dkv-src.tar.gz`, sha256 `c0b45a97c469bc0f4c4383fd3de19bbf4eb5973083aecca632c9abc754d96970` |
 

@@ -190,8 +190,9 @@ def own_output(text):
                      if not x.lstrip().startswith("REF_") and "reference written by:" not in x)
 
 
-# #188: the SFA16 knobs every DKV_STATUS line reports, the env names that set them (a DIAG_ name wins, as in the
-# engine's dkv-policy.h) and the engine default when neither is set.
+# #188: the SFA16 knobs every DKV_STATUS line reports, the env names that set them and the engine default when neither
+# is set. The runner wants the DIAG_ value whenever the arm sets one; the engine takes it only when valid, so a
+# malformed DIAG_ value is refused here even if a valid production value is in force (fail closed).
 SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "refined"),
                ("umax_fix", ("LLAMA_DKV_DIAG_UMAX_FIX", "LLAMA_DKV_UMAX_FIX"), "1"))
 

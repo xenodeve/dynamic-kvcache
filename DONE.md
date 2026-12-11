@@ -14,8 +14,10 @@ matches its CPU reference (DKV-30).
 - Fork PR xenodeve/llama.cpp-dkv#2, fork `main` fast-forwarded `3fabecc49` → `e1e3b769`; `pin.json`,
   `phase4-rev4-188.patch` (tree after apply `009128c2` = fork tree), the old rev 4 pin kept as history.
 - Evidence (#188 ledger B25–B32): ablation `LLAMA_DKV_PREFILL=3bit LLAMA_DKV_UMAX_FIX=0` == `3fabecc49` field for
-  field; default == diag build at 16/32/64K; K2 selection == `cpu_select` with the fix (old kernel 85–95%); KL pilot
-  SFA16/q8_0 4B 1.11/1.18/1.25, 8B 0.77/0.75/0.92; pin gate GREEN, smoke SHAs unchanged; 64K needle 3/4 = dense.
+  field on the pilot rows (3 docs, 16/32/64K, 4B and 8B); default == diag build at 16/32/64K; K2 selection ==
+  `cpu_select` with the fix at 4K/32K/64K (old kernel 84–96% of the IDs); pin gate GREEN; 64K needle 3/4, the same
+  miss as dense f16. Pilot KL (3 docs, pooled, not paper-grade; #182 is): SFA16/q8_0 4B 1.11/1.18/1.25, 8B
+  0.77/0.75/0.92 at 16/32/64K.
 - Open: permanent multi-tile selection gate; the standalone `dkv_core/` still has the defect; split the paper
   ablation arm into one knob per arm.
 
