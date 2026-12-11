@@ -1365,3 +1365,38 @@ def test_tokenize_argv_uses_only_flags_llama_tokenize_accepts():
     off = t.argv("x.txt", add_bos=True, parse_special=False)
     assert "--parse-special" not in on and "--no-parse-special" not in on
     assert "--no-parse-special" in off
+
+
+# #188 review: an invalid knob value (e.g. "3BIT", "3bit\r") makes the engine warn and keep its default, so an
+# ablation arm would silently run the default SFA16. The runner refuses a row whose DKV_STATUS prefill=/umax_fix=
+# is not what the arm's env asked for (a DIAG_ name wins, as in the engine; unset = refined / 1).
+def _sfa16_text(prefill="refined", umax=1):
+    return ("DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 prefill=%s umax_fix=%d commit=%s"
+            % (prefill, umax, PIN_SHORT))
+
+
+@pytest.mark.parametrize("env,prefill,umax,ok", [
+    ({}, "refined", 1, True),
+    ({"LLAMA_DKV_PREFILL": "3bit", "LLAMA_DKV_UMAX_FIX": "0"}, "3bit", 0, True),
+    ({"LLAMA_DKV_PREFILL": "3bit", "LLAMA_DKV_UMAX_FIX": "0"}, "refined", 1, False),   # invalid value fell back
+    ({"LLAMA_DKV_PREFILL": "3bit"}, "3bit", 0, False),                                # umax unset must be 1
+    ({"LLAMA_DKV_DIAG_PREFILL": "exact", "LLAMA_DKV_PREFILL": "3bit"}, "exact", 1, True),
+    ({}, "3bit", 1, False),
+    ({}, "refined", 0, False),
+])
+def test_judge_refuses_an_sfa16_row_whose_knobs_are_not_the_arms(env, prefill, umax, ok):
+    arm = {"name": "sfa16", "sfa16": True, "env": env}
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sfa16_text(prefill, umax))
+    if ok:
+        assert status == "OK", fields
+    else:
+        assert status == "REFUSED" and fields["refusal"].startswith("knob_mismatch"), fields
+
+
+def test_judge_refuses_a_knob_the_engine_does_not_report():
+    arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_PREFILL": "3bit"}}
+    old = "DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 commit=%s" % PIN_SHORT
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, old)
+    assert status == "REFUSED" and fields["refusal"] == "knob_unreported:prefill", fields
+    status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1}, old)
+    assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here

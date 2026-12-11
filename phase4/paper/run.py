@@ -16,6 +16,7 @@ Every row records: fork commit (DKV_STATUS), sha256 of the binary and the DLLs b
 driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVICES, argv, the LLAMA_DKV_* env, the
 DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
 baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
+an SFA16 row whose DKV_STATUS prefill=/umax_fix= is not what the arm's env asked for is REFUSED (#188, knob_mismatch),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
 a RULER one stays REFUSED, exit 3). That is the backstop: every call
 passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
@@ -189,6 +190,31 @@ def own_output(text):
                      if not x.lstrip().startswith("REF_") and "reference written by:" not in x)
 
 
+# #188: the SFA16 knobs every DKV_STATUS line reports, the env names that set them and the engine default when neither
+# is set. The runner wants the DIAG_ value whenever the arm sets one; the engine takes it only when valid, so a
+# malformed DIAG_ value is refused here even if a valid production value is in force (fail closed).
+SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "refined"),
+               ("umax_fix", ("LLAMA_DKV_DIAG_UMAX_FIX", "LLAMA_DKV_UMAX_FIX"), "1"))
+
+
+def knob_mismatch(arm, lines):
+    """None when every DKV_STATUS line reports the knob values the arm's env asked for. The engine warns and keeps
+    its default on an invalid value ("3BIT", "3bit\\r"), so without this an ablation arm could run the default SFA16.
+    A line without the field is accepted only when the arm sets no name for that knob."""
+    env = arm.get("env") or {}
+    for key, names, default in SFA16_KNOBS:
+        asked = [n for n in names if n in env]
+        want = env[asked[0]] if asked else default
+        for d in lines:
+            if key not in d:
+                if asked:
+                    return "knob_unreported:" + key
+                continue
+            if str(d[key]) != str(want):
+                return "knob_mismatch:%s=%s!=%s" % (key, d[key], want)
+    return None
+
+
 def judge(arm, row, text, pin=None):
     """Apply the refusal rules to one engine row; returns (status, extra fields). ``pin``: every DKV_STATUS line must
     come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch). Its third
@@ -208,6 +234,9 @@ def judge(arm, row, text, pin=None):
         if not ok or row.get("dkv_active") != 1:
             return "REFUSED", dict(fields, sfa16_confirmed=False, refusal="sfa16_not_confirmed:" + why)
         fields["sfa16_confirmed"] = True
+        knob = knob_mismatch(arm, lines)
+        if knob:
+            return "REFUSED", dict(fields, refusal=knob)
     elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
         return "REFUSED", dict(fields, refusal="baseline_dkv_active")
     return row.get("status") or "ERROR", fields
