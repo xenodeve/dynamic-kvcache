@@ -1,8 +1,10 @@
 """Paper-grade runner: drives ``dkv-paper-eval`` one process per arm, interleaved per document (PROTOCOL §2).
 
-KL rows (``--only kl``): for each document of the chosen set and each length L, the reference arm (the plan's first,
-dense) runs first with ``--ref-write`` (fp32 full-vocab log-softmax of the S scored positions), then every other arm
-with ``--ref-read`` on the same file, in plan order; the ref file (one per (doc, L), one-entry index) is deleted after
+KL rows (``--only kl``): for each document of the chosen set and each length L, the reference arm (the plan's first:
+dense, or q8_0 at a length dense does not fit, PROTOCOL §5) runs first with ``--ref-write`` (fp32 full-vocab
+log-softmax of the S scored positions), then every other arm with ``--ref-read`` (and ``--ref-ctk/--ref-ctv`` = the
+reference arm's KV type, which the engine checks against the writer) on the same file, in plan order; KL rows record
+``ref_arm``/``ref_ctk``/``ref_ctv``. The ref file (one per (doc, L), one-entry index) is deleted after
 that group's arms. A window arm (``"window": W`` or ``"tail"``) is the truncation control: dense KV,
 ``--context-window W``; ``"tail"`` takes W from SFA16's ``DKV_STATUS tail=`` in this run.
 
@@ -419,9 +421,10 @@ class Runner:
                 common.append_jsonl(self.out / "ref_regen.jsonl", regen)
                 if regen["status"] != "OK":
                     raise RuntimeError("ref regeneration failed for %s L=%d" % (d["id"], L))
+            rk, rv = kv_types(self.arms[self.ref_arm])
             for a in pending:
                 arm = self.arms[a]
-                extra = ["--ref-read", str(ref)]
+                extra = ["--ref-read", str(ref), "--ref-ctk", rk, "--ref-ctv", rv]   # the engine checks the writer's
                 if arm.get("window"):
                     w = self.tail if arm["window"] == "tail" else int(arm["window"])
                     if w is None:
@@ -446,8 +449,9 @@ class Runner:
             args = args + ["--per-token", str(pt)]
         rc, text, meta = self.call(arm, args + ["--out", str(out)], "kl-%s-%d-%s" % (d["id"], L, a))
         rows = common.read_jsonl(out)
+        rk, rv = kv_types(self.arms[self.ref_arm])
         base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L,
-                    sets=d.get("sets") or [d.get("set")])
+                    sets=d.get("sets") or [d.get("set")], ref_arm=self.ref_arm, ref_ctk=rk, ref_ctv=rv)
         ref_read = "--ref-read" in args
         bad = kl_provenance_error(rows[0], ref_read) if len(rows) == 1 else None
         if ref_read and len(rows) == 1:

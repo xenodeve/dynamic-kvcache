@@ -44,6 +44,7 @@ with open(os.environ["FAKE_CALLS"], "a") as f:
     f.write(json.dumps({"arm": arm, "mode": opt("--mode"), "ref_write": opt("--ref-write"),
                         "ref_read": opt("--ref-read"), "window": opt("--context-window"),
                         "ref_exists": bool(opt("--ref-read")) and os.path.exists(opt("--ref-read")),
+                        "ref_ctk": opt("--ref-ctk"), "ref_ctv": opt("--ref-ctv"),
                         "sfa16": sfa, "ctk": opt("-ctk"), "c": opt("-c"), "expect": opt("--expect-dkv"),
                         "require": os.environ.get("LLAMA_DKV_REQUIRE")}) + "\n")
 if mode_cfg.get("crash_arm") == arm:
@@ -65,13 +66,18 @@ if opt("--mode") == "kl":
     if opt("--ref-read"):
         assert os.path.exists(opt("--ref-read")), "ref missing"
         # what dkv-paper-eval prints for --ref-read (tools/dkv-paper-eval/main.cpp): the WRITER's status line
-        ref_line = open(opt("--ref-read")).read()
+        ref_line, ref_kv = open(opt("--ref-read")).read().split("\n")
         ref_commit = ref_line.rsplit("commit=", 1)[-1] if "commit=" in ref_line else ""
         print("REF_STATUS %s" % ref_line)
         print("REF_COMMIT writer=%s reader=%s" % (ref_commit, commit))
         print("REF_MODEL fake-model-id")
         print("REF_KV ctk=f16 ctv=f16 n_ubatch=512")
         sys.stderr.write("dkv-paper-eval: reference written by: %s\n" % ref_line)
+        want = "%s %s" % (opt("--ref-ctk", "f16"), opt("--ref-ctv", "f16"))   # paper-eval-lib.h ref_compat
+        if "active=0" in ref_line and ref_kv != want:
+            sys.stderr.write("--ref-read refused: written with %s, the reference this run expects is %s\n"
+                             % (ref_kv, want))
+            sys.exit(1)
     for L in [int(x) for x in opt("--lengths").split(",")]:
         row = {"arm": arm, "dkv_active": active, "dkv_status": status, "doc": idx[0]["id"], "L": L, "S": 4,
                "argv": " ".join(sys.argv), "dense_fallbacks": fallbacks}
@@ -80,12 +86,12 @@ if opt("--mode") == "kl":
         else:
             if opt("--ref-write"):
                 ref_status = status.replace("active=0", "active=1") if mode_cfg.get("ref_active") else status
-                open(opt("--ref-write"), "w").write(ref_status)
+                open(opt("--ref-write"), "w").write(ref_status + "\n%s %s" % (opt("-ctk"), opt("-ctv")))
             base = 2.0 + (hash(idx[0]["id"]) % 7) / 100.0
             row.update(status="OK", nonfinite=0, nll_mean=base)
             if opt("--ref-read"):
                 if not mode_cfg.get("ref_status_missing"):
-                    row["ref_dkv_status"] = open(opt("--ref-read")).read()
+                    row["ref_dkv_status"] = open(opt("--ref-read")).read().split("\n")[0]
                 k = KL.get(arm, 0.0)
                 if mode_cfg.get("nan_arm") == arm:
                     k = float("nan")
@@ -544,7 +550,9 @@ def test_mcnemar_exact():
 
 
 def kl_row(arm, doc, L, kl, nll=2.0, ref_nll=2.0, phase="final", commit="c314da1b8", top1=None):
+    kv = arm if arm in ("q8_0", "q4_0") else None if arm.startswith("sfa16") else "f16"
     r = {"kind": "kl", "model": "m", "arm": arm, "doc": doc, "L": L, "status": "OK", "phase": phase,
+         "ref_arm": "dense", "ref_ctk": "f16", "ref_ctv": "f16", "ctk": kv, "ctv": kv,
          "nll_mean": nll, "fork_commit": commit, "gguf_sha256": "g",
          "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
     if kl is not None:   # the dense reference row (--ref-write) has no KL fields
@@ -1058,3 +1066,32 @@ def test_runner_holds_the_engine_lock_around_the_run(tmp_path, monkeypatch):
     log = [json.loads(x) for x in (tmp_path / "lock.log").read_text().splitlines()]
     assert [x[0] for x in log] == ["acquire", "release"]
     assert log[0][log[0].index("--gpu") + 1] == "1"
+
+
+# B-M1: a length with no dense reference reports KL vs q8_0 (PROTOCOL §5): the runner tells the engine the
+# reference's KV type, rows record the reference arm, and the analysis labels the KL "vs <ref arm>".
+def test_runner_reads_a_q8_0_reference_and_records_it(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=[ARMS[2], ARMS[4]], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == 0
+    c = calls_of(calls)
+    assert [(x["arm"], x["ref_ctk"], x["ref_ctv"]) for x in c if x["ref_read"]] == [("sfa16", "q8_0", "q8_0")]
+    s = next(r for r in rows_of(tmp_path) if r["arm"] == "sfa16")
+    assert s["status"] == "OK" and (s["ref_arm"], s["ref_ctk"], s["ref_ctv"]) == ("q8_0", "q8_0", "q8_0")
+
+
+def test_analysis_labels_kl_by_the_reference_arm_it_was_read_against():
+    rows = []
+    for d in range(6):
+        q = dict(ref_arm="q8_0", ref_ctk="q8_0", ref_ctv="q8_0")
+        rows += [dict(kl_row("q8_0", "d%d" % d, 131072, None, ref_nll=None), **q),
+                 dict(kl_row("q4_0", "d%d" % d, 131072, 0.03), **q), dict(kl_row("sfa16", "d%d" % d, 131072, 0.002), **q)]
+    res = analyze.analyze(rows, dict(CFG, aa_floor_nats=0.0))
+    k = res["models"]["m"]["kl"]["131072"]
+    assert k["kl_vs"] == {"arm": "q8_0", "ctk": "q8_0", "ctv": "q8_0"} and k["n_docs"] == 6
+    assert "q8_0" not in k["q1"] and k["q2"]["sfa16-q8_0"]["verdict"] == "baseline_is_the_reference"
+    assert k["q2"]["sfa16-q4_0"]["verdict"] == "closer"
+    assert "KL vs q8_0" in analyze.markdown(res)
+    bad = rows + [kl_row("sfa16", "d9", 131072, 0.002)]   # a row read against another reference at the same L
+    with pytest.raises(ValueError, match="ref_arm"):
+        analyze.analyze(bad, CFG)

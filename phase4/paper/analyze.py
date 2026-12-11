@@ -5,7 +5,8 @@ documents (the same resampled documents for both arms of a difference); RULER ro
 over samples plus an exact McNemar test on fully-correct answers. Every bootstrap is seeded from ``config.seed`` and
 the comparison's label (sha256), so adding a comparison never shifts another's CI and a rerun is byte-identical.
 
-  Q1  KL(dense || arm): mean and p50/p90/p95/p99 of the per-token KL per document, top-1 agreement. Percentiles
+  Q1  KL(ref || arm), ref = each length's recorded ref_arm (dense f16, or q8_0 where dense does not fit; reported
+      as kl_vs): mean and p50/p90/p95/p99 of the per-token KL per document, top-1 agreement. Percentiles
       come from the ``--per-token`` dump (engine's nearest-rank rule) when every row of the arm has it; otherwise
       the engine row's p50/p90/p99 and p95 = "unavailable", never interpolated.
   Q2  paired difference SFA16 - q8_0 and SFA16 - q4_0 in nats of mean KL. "closer" when the CI upper bound < 0;
@@ -152,18 +153,29 @@ def paired(by, a, b, docs_all, key, cfg, label):
     return s
 
 
+def reference_of(rows, L):
+    """The arm every KL row at this length was read against (run.py records ``ref_arm``/``ref_ctk``/``ref_ctv``):
+    dense f16 normally, q8_0 where dense does not fit (PROTOCOL §5). One reference per length, or refuse."""
+    refs = {(r.get("ref_arm"), r.get("ref_ctk"), r.get("ref_ctv")) for r in rows}
+    if len(refs) != 1 or None in next(iter(refs)):
+        raise ValueError("KL rows at L=%s: need one recorded reference (ref_arm, ref_ctk, ref_ctv), got %s"
+                         % (L, sorted(map(str, refs))))
+    arm, ctk, ctv = refs.pop()
+    return arm, {"arm": arm, "ctk": ctk, "ctv": ctv}
+
+
 def analyze_kl(rows, cfg):
     out = {}
-    ref, sfa, rep, aa, win = (cfg["reference_arm"], cfg["sfa16_arm"], cfg["sfa16_repeat_arm"], cfg["aa_arm"],
-                              cfg["window_arm"])
+    sfa, rep, aa, win = cfg["sfa16_arm"], cfg["sfa16_repeat_arm"], cfg["aa_arm"], cfg["window_arm"]
     margin = cfg.get("margin_nats")
     for L in sorted({r["L"] for r in rows}):
         by = collections.defaultdict(dict)
         for r in rows:
             if r["L"] == L:
                 by[r["arm"]][r["doc"]] = r
+        ref, kl_vs = reference_of([r for r in rows if r["L"] == L], L)
         docs_all = sorted(by.get(ref, {}))
-        res = {"n_docs": len(docs_all), "q1": {}, "q2": {}, "q3": {}}
+        res = {"kl_vs": kl_vs, "n_docs": len(docs_all), "q1": {}, "q2": {}, "q3": {}}
         for arm in sorted(a for a in by if a != ref):
             docs = sorted(by[arm])
             q1 = {k: summary([by[arm][d].get(k) for d in docs], cfg, "q1|%s|%s|%s" % (L, arm, k))
@@ -199,6 +211,10 @@ def analyze_kl(rows, cfg):
         res["aa_floor"] = {"nats": floor, "source": source}
         for b in cfg["baselines"]:
             label = "%s-%s" % (sfa, b)
+            if b == ref:   # e.g. 128K vs q8_0: the baseline has no KL of its own
+                res["q2"][label] = {"mean": None, "ci": [None, None], "n": 0, "dropped": [],
+                                    "verdict": "baseline_is_the_reference"}
+                continue
             s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
             s["verdict"] = verdict_q2(s["ci"], margin, floor)
             res["q2"][label] = s
@@ -327,7 +343,9 @@ def markdown(res):
     for model, m in res["models"].items():
         out += ["", "## %s" % model, "", "Build: `%s`" % json.dumps(m["build"], sort_keys=True)]
         for L, k in m["kl"].items():
-            out += ["", "### KL, L = %s (%d documents)" % (L, k["n_docs"]), "",
+            vs = k["kl_vs"]
+            out += ["", "### KL vs %s (ctk %s, ctv %s), L = %s (%d documents)" % (vs["arm"], vs["ctk"], vs["ctv"], L,
+                                                                              k["n_docs"]), "",
                     "| arm | KL mean | KL p50 | KL p90 | KL p95 | KL p99 | top-1 | dNLL | PPL ratio |",
                     "|---|---|---|---|---|---|---|---|---|"]
             for arm, q in k["q1"].items():
