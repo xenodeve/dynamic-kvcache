@@ -14,11 +14,12 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 
 ## Engine
 
-The suite builds the engine from `llamacpp-dkv-src.tar.gz`, and the source it ran is pinned in
-[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) as fork commit `phase4-rev3-source`. A
-tarball re-packed from that commit has the same files but a new sha256: the original was packed with CRLF line
-endings, so its hash `c0b45a97...` cannot be regenerated. The pin README says how the two were proved equal. The tarball
-itself is not committed (38 MB).
+The suite builds the engine from `llamacpp-dkv-src.tar.gz`, a `git archive` of the fork commit pinned in
+[`third_party/llama.cpp-dkv/`](../third_party/llama.cpp-dkv/README.md) (rev 4: fork `main` @ `3fabecc49`, #182).
+`setup_and_build.sh` reads that commit from the tarball and stamps the build with it, and `run_vm_suite.py` refuses
+any row whose `DKV_STATUS` names another commit. The rev 3 rows were built from a tarball with CRLF line endings
+whose hash `c0b45a97...` cannot be regenerated; the pin README says how it was proved equal to `phase4-rev3-source`.
+No tarball is committed (38 MB).
 
 ## Re-run
 

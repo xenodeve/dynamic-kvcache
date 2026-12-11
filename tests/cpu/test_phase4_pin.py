@@ -1,7 +1,7 @@
 """#180: the Phase 4 suite is versioned here and the DKV engine is pinned by a patch.
 
 A clone of this repo alone must rebuild the engine source that produced the Phase 4 numbers:
-upstream llama.cpp at ``pin.json["upstream_commit"]`` plus ``phase4-rev3.patch`` equals fork commit
+upstream llama.cpp at ``pin.json["upstream_commit"]`` plus ``pin.json["patch"]`` equals fork commit
 ``pin.json["fork_commit"]``. These tests guard the pin's internal consistency; the apply-and-compare
 check needs the upstream tree and is recorded in the PR instead.
 """
@@ -61,3 +61,14 @@ def test_phase4_readme_gives_rerun_steps():
     readme = (ROOT / "phase4" / "README.md").read_text(encoding="utf-8")
     assert "## Re-run" in readme
     assert "aggregate_phase4.py" in readme
+
+
+def test_pin_is_the_reviewed_engine_with_build_provenance():
+    # #182: Phase 4 rev 4 runs need the engine that stamps every DKV_STATUS line with its commit
+    # (llama.cpp-dkv#1, -DGGML_SOURCE_COMMIT); the rev 3 pin predates it and stays as history.
+    pin = _pin()
+    assert pin["fork_branch"] == "main"
+    assert pin["patch"] == "phase4-rev4.patch"
+    assert (PIN_DIR / "phase4-rev3.patch").is_file()
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## Pin: Phase 4 rev 4" in readme and "## History: Phase 4 rev 3" in readme
