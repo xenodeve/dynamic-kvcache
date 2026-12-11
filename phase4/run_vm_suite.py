@@ -2244,7 +2244,8 @@ class Suite(object):
         stale = pick_int(metrics, *STALE_ALIASES)
         status = classify_status(
             res, truthy(rollback) and (stale is None or stale == 0), text)
-        status, proof = sfa16_check(status, text, eval_tool=True)
+        status, proof = sfa16_check(status, text, eval_tool=True,
+                                    want_commit=self.want_commit())
         rec = {
             "step": "rollback",
             "prompt_len": 2048,

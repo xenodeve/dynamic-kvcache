@@ -1314,6 +1314,20 @@ def test_multislot_rows_from_another_engine_commit_are_error(tmp_path):
         assert rec["status"] == "ERROR" and rec["dkv_check"] == "commit_mismatch", rec
 
 
+# Review A-M1: the rollback (G8) row passed no expected commit, so a rollback from another engine build stood.
+def test_rollback_checks_the_expected_commit(tmp_path):
+    s = _eval_suite(tmp_path)
+    s.args.engine_commit = "0" * 40
+    s.run_cmd = lambda key, argv, env, diff, use_vram=True: make_res(
+        stdout="ROLLBACK_EXACT=1\nSTALE_IDS=0\nDKV_ACTIVE=1\n", stderr=ST1)
+    try:
+        s.step_rollback()
+    except M.GateFailure:
+        pass  # an ERROR rollback row fails G8 closed
+    rec = s.state["results"][M.ROLLBACK_KEY]
+    assert rec["status"] == "ERROR" and rec["dkv_check"] == "commit_mismatch", rec
+
+
 def test_sfa16_check_refuses_a_stamp_mismatch():
     status, f = M.sfa16_check("OK", ST1.strip() + " stamp_mismatch=1 ggml=a llama=b\n")
     assert status == "ERROR" and f["dkv_check"] == "stamp_mismatch", f
