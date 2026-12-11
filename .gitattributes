@@ -8,3 +8,4 @@ phase4/*.sh text eol=lf
 # sha256 is pinned in third_party/llama.cpp-dkv/pin.json, so neither may be normalised.
 phase4/plans/*.json -text
 third_party/**/*.patch -text
+phase4/paper/data/** -text
