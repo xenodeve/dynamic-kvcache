@@ -1,4 +1,4 @@
-# Phase 4: the Colab L4 suite (rev 3)
+# Phase 4: the Colab L4 suite (rev 4)
 
 These are the scripts and plans that produced every Phase 4 number (#173, #177, #178). They were imported
 byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of each file. Rev 4 (the five suite fixes from the
@@ -19,9 +19,10 @@ The suite builds the engine from `llamacpp-dkv-src.tar.gz`, a `git archive` of t
 `setup_and_build.sh` reads that commit from the tarball and stamps the build with it, and `run_vm_suite.py` refuses
 any row whose `DKV_STATUS` names a commit other than the commit it read from the tarball. That proves the rows match
 the tarball, not that the tarball is the pin: `aggregate_phase4.py` checks every row against `pin.json` `fork_commit`
-on this PC, and a run with any other commit, or with none, is `not-pinned`, never final. The rev 3 rows were built from a tarball with CRLF line endings
-whose hash `c0b45a97...` cannot be regenerated; the pin README says how it was proved equal to `phase4-rev3-source`.
-No tarball is committed (38 MB).
+on this PC, and a run with any other commit, or with none, is `not-pinned`, never final. The rev 3 L4 Wave 2/3 rows were built from a tarball with CRLF line
+endings whose hash `c0b45a97...` cannot be regenerated; the pin README says how it was proved equal to
+`phase4-rev3-source`. Wave 1 built from a different tarball (`29bfb335...`; an earlier, superseded `p4b1` build used
+`2fed9f2e...`) and is unpinned ([`docs/ERRATA.md`](../docs/ERRATA.md) DKV-28). No tarball is committed (38 MB).
 
 ## Re-run
 

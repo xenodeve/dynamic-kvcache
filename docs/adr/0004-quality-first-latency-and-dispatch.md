@@ -3,6 +3,8 @@
 - **Status:** Accepted (developer, 2026-12-09) — **implemented** on branch `feat/dkv-quality-first`
   (`c1870cd`, parent `afbd83d`), both knobs env-gated and default-off, verified locally; the quality-risky
   option is **rejected**. The refine-store expectation was measured and **corrected** (`ERRATA DKV-22`).
+  **Amended 2026-12-10 (Amendment 1, below):** the dispatch crossover is unconfirmed and `LLAMA_DKV_AUTO` may carry
+  no default.
 - **Area:** Engine — SFA16 activation policy and per-step latency work.
 - **Supersedes:** nothing. Constrains #174/#175/#176's activation-crossover text (see `ERRATA DKV-18`).
 - **Build labels:** measured on `afbd83d` (RTX 5060 Ti, local); Colab L4 numbers are cited where they exist.
@@ -116,6 +118,41 @@ env unset: dense d0 81.5 tok/s, SFA16 d0 68.2–68.5 tok/s, within run noise of 
   per head) is the real crossover for it.
 - Both knobs stay **off by default**. Turning either on for a shipped configuration needs its own measured
   row on the target card and a report entry, not just this ADR.
+
+## Amendment 1 (2026-12-10) — the crossover is unconfirmed, so the dispatch carries no default
+
+This amends the record; the text above is kept as written on 2026-12-09. Decision 1 (Adaptive Top-K rejected,
+`pages_per_sel = 128` frozen), Decision 3 (numerics-neutral work, with the `ERRATA DKV-22` correction) and Decision 4
+(G5a/G5b/G7/G2/G3 remain the judges) stand unchanged.
+
+- **The measured basis of Decision 2 does not exist.** The local latency table in Context is build **`201a347`**, not
+  `afbd83d`: every row of `C:\Strata-exp\phase4-runs\local-bench\H-8B.csv` has `build_commit: 201a347` in its companion
+  `H-*.stdout`, and no pack records `afbd83d`. At 65K, the deepest depth with a valid `f16` row, SFA16 is
+  **25.593 tok/s / 39.07 ms/token** against `f16` 26.305 / 38.02 and `q4_0` 27.304 / 36.63: **slower than both**. The
+  table's `f16` 131K cell is not an OOM: that row ran **0.292 tok/s (≈3,429 ms/token)** with rc 0 and is unusable. So
+  `≈75K` vs `f16` is an extrapolation: **the `f16` crossover is unmeasured on this card**. SFA16 does beat `q4_0` at
+  131K (18.106 vs 16.843), so the `q4_0` crossover is measured to lie between 65K and 131K, and `≈91K` is an
+  interpolation inside that bracket (`ERRATA DKV-27`; the `ERRATA DKV-18` 2026-12-09 update is
+  corrected to match).
+- **The fixed tax is not a flat +8 ms.** Over `q4_0` it is +2.0 / +8.0 / +8.1 / +6.0 / +2.4 ms/token at
+  d0 / 4K / 16K / 32K / 65K. Read Context's "≈ +8 ms/token at short context" as 4K–16K only.
+- **Decision 2 is amended:** the dispatch stays implemented and default-off, but is **unconfirmed**. The per-card table
+  holds one row that measures no `f16` crossover and only brackets the `q4_0` one, so it is labelled *unmeasured*, not "measured here", until one measured
+  row per (model, card) exists.
+- **No default threshold.** `LLAMA_DKV_AUTO` must not carry a default: the knob may activate only when
+  `LLAMA_DKV_MIN_CTX` is set explicitly. The `min_ctx = 75000` default named in Measured outcome is **withdrawn**;
+  removing it from the engine is tracked in #182. Re-adding a default needs one measured row on the target card and a
+  report entry, not this ADR alone.
+- **Build labels, corrected.** Only the Context latency table is `201a347`. Measured outcome and Review findings are
+  `feat/dkv-quality-first` @ `c1870cd` as they say. "Every claim in this ADR is from `afbd83d`" (Consequences) is
+  withdrawn: the L4 numbers carry a tarball, not a commit (`ERRATA DKV-28`).
+- **The quality evidence near the crossover is not usable yet.** D3's 1M curves ran with a failed rollback: the
+  adapter refused **96,796** mid-sequence removals, the tool warned once per process, and it still wrote `OK` rows for
+  16K–524K (`w2-pulled/p4d3-ext/suite_out/logs/ladder_run_sfa16_16384-1048576_nd4_ppl4096.log`). Until they are
+  re-measured with a fail-closed rollback (#182), no crossover or dispatch statement may cite them.
+
+**Evidence:** `C:\Strata-exp\audit-2026-12-10\CONSOLIDATED-HUNT-2026-12-10.md` §3 R1–R3, R8, §32;
+`n5\CLAIMS-REGISTER.md` D-05; `C:\Strata-exp\phase4-runs\local-bench\H-8B.csv`; Phase 4 report Part 4 (corrected).
 
 ## Review findings (independent review of `c1870cd`, 2026-12-09)
 
