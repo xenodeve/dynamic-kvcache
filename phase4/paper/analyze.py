@@ -118,8 +118,9 @@ def _build(r):
 
 
 def check_dense_kv(rows, aa_arm="dense_aa"):
-    """dense* rows are the reference, the A/A arm and the RULER reference: per model they carry one recorded KV type,
-    a KL row read against a dense* reference names that same type, and a dense* or A/A KL row runs exactly its own
+    """dense* rows are the reference, the A/A arm and the RULER reference: per (model, L) they carry one recorded KV
+    type (f16 where dense fits, q8_0 at a q8_0-reference length, matching B-M1's per-length reference), a KL row
+    read against a dense* reference names that same type, and a dense* or A/A KL row runs exactly its own
     reference's KV type (with a q8_0 reference, an f16 "A/A" row is not an A/A)."""
     for r in rows:
         if r.get("kind") == "kl" and (str(r.get("arm")).startswith("dense") or r.get("arm") == aa_arm) \
@@ -130,14 +131,14 @@ def check_dense_kv(rows, aa_arm="dense_aa"):
     kv = collections.defaultdict(set)
     for r in rows:
         if str(r.get("arm")).startswith("dense"):
-            kv[r.get("model")].add((r.get("ctk"), r.get("ctv")))
+            kv[(r.get("model"), r.get("L"))].add((r.get("ctk"), r.get("ctv")))
     for r in rows:
         if r.get("kind") == "kl" and str(r.get("ref_arm")).startswith("dense"):
-            kv[r.get("model")].add((r.get("ref_ctk"), r.get("ref_ctv")))
-    for model, pairs in kv.items():
+            kv[(r.get("model"), r.get("L"))].add((r.get("ref_ctk"), r.get("ref_ctv")))
+    for (model, L), pairs in kv.items():
         if len(pairs) != 1 or None in next(iter(pairs)):
-            raise ValueError("model %s: dense arms (reference, A/A) must share one recorded ctk/ctv, got %s"
-                             % (model, sorted(map(str, pairs))))
+            raise ValueError("model %s, L=%s: dense arms (reference, A/A) must share one recorded ctk/ctv, got %s"
+                             % (model, L, sorted(map(str, pairs))))
 
 
 def check_pin(rows, pin):

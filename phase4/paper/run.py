@@ -23,6 +23,14 @@ passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``,
 or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
 ``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
+A length dense does not fit (PROTOCOL §5, e.g. 8B at 128K on 16 GB) is its own plan whose first arm is
+``{"name": "q8_0", "ctk": "q8_0", "ctv": "q8_0"}``: KL there is "vs q8_0" (rows record ``ref_arm``/``ref_ctk``/
+``ref_ctv``; analyze reports ``kl_vs`` per length), q8_0 has no KL of its own (Q2 SFA16 - q8_0 reads
+"baseline_is_the_reference"), and any dense* arm in that plan, including its A/A arm, must run q8_0 too. Give it its
+own ``out_dir`` and lengths. analyze takes the reference and the dense KV type per (model, L), so these rows may sit
+beside the f16-reference lengths of the same model, but one model's rows must still come from one build (GGUF,
+fork, binary, GPU): rows run on another GPU (an L4) are analysed in their own ``--rows`` call.
+
 Pin: every row records ``pin_commit`` (third_party/llama.cpp-dkv/pin.json ``fork_commit``, or --engine-commit, 40
 hex); a row whose DKV_STATUS stamps are not one clean build of it (rev 4's build_check: commit_mismatch,
 stamp_mismatch, commit_unproven) is ERROR and stops the run; a dirty or git-less stamp never matches.

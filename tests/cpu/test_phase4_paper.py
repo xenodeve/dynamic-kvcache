@@ -1262,3 +1262,20 @@ def test_analysis_mean_over_tasks_uses_tasks_every_arm_scored():
     assert r["mean_tasks_excluded"] == ["cwe"]
     md = analyze.markdown(res)
     assert "Mean over 1 task(s), sfa16" in md and "excluded: cwe" in md
+
+
+# L1: the dense KV type is one per (model, L): f16 dense at 1K and a q8_0 reference (and q8_0 A/A) at 128K coexist.
+def test_analysis_dense_kv_type_is_checked_per_length():
+    q = dict(ref_arm="q8_0", ref_ctk="q8_0", ref_ctv="q8_0")
+    long = []
+    for d in range(4):
+        long += [dict(kl_row("q8_0", "d%d" % d, 131072, None, ref_nll=None), **q),
+                 dict(kl_row("dense_aa", "d%d" % d, 131072, 0.0), ctk="q8_0", ctv="q8_0", **q),
+                 dict(kl_row("sfa16", "d%d" % d, 131072, 0.002), **q)]
+    res = analyze.analyze(synthetic_rows() + long, CFG)["models"]["m"]["kl"]
+    assert res["1024"]["kl_vs"]["ctk"] == "f16" and res["131072"]["kl_vs"]["ctk"] == "q8_0"
+    assert res["131072"]["aa"]["bit_identical"] is True
+    mixed = synthetic_rows()
+    next(r for r in mixed if r["arm"] == "dense")["ctk"] = "q8_0"   # one length, two dense KV types
+    with pytest.raises(ValueError, match="dense"):
+        analyze.analyze(mixed, CFG)
