@@ -1,0 +1,383 @@
+[
+  {
+    "id": "pg19-7987",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "The Fair Maid of Perth by Sir Walter Scott",
+    "url": "http://www.gutenberg.org/ebooks/7987",
+    "text_sha256": "b40703732d7159ba2ef9de8dddbe159c12b23b3bb288d6d0f8c179920bb833d6",
+    "offset": 0,
+    "length": 250390
+  },
+  {
+    "id": "pg19-5396",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "The Crisis Complete by Winston Churchill",
+    "url": "http://www.gutenberg.org/ebooks/5396",
+    "text_sha256": "976c7d6552dac6b6cd8be82c037487515a526f8ea121d183dc2feab30e678117",
+    "offset": 250390,
+    "length": 231728
+  },
+  {
+    "id": "pg19-3608",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "The Ragged Trousered Philanthropists by Robert Tressell",
+    "url": "http://www.gutenberg.org/ebooks/3608",
+    "text_sha256": "9dac0246285e69aebd33f8179479cb7d28220bb37682a135c511e4182133f7de",
+    "offset": 482118,
+    "length": 339441
+  },
+  {
+    "id": "pg19-9931",
+    "sets": [
+      "pilot"
+    ],
+    "title": "K by Mary Roberts Rinehart",
+    "url": "http://www.gutenberg.org/ebooks/9931",
+    "text_sha256": "197f558900f718a6a253c3ec5fdcec8f933d2b724aab5a2dd7f0a592afc9ada4",
+    "offset": 821559,
+    "length": 126086
+  },
+  {
+    "id": "pg19-26493",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "The Life of Gordon Volume II by Demetrius Charles Boulger",
+    "url": "http://www.gutenberg.org/ebooks/26493",
+    "text_sha256": "12a0292d2f09ee26d4e21f4dccfd79a629e29d18825f53f7b11ecb10560d43c7",
+    "offset": 947645,
+    "length": 136936
+  },
+  {
+    "id": "pg19-41603",
+    "sets": [
+      "pilot"
+    ],
+    "title": "Toto's Merry Winter by Laura E. Richards",
+    "url": "http://www.gutenberg.org/ebooks/41603",
+    "text_sha256": "613986cbd83e432fcc6ce0f5a1c302eda42063096d9d5173c2ed0409db96d890",
+    "offset": 1084581,
+    "length": 70548
+  },
+  {
+    "id": "pg19-22424",
+    "sets": [
+      "pilot"
+    ],
+    "title": "Frank Merriwell Down South by Burt L. Standish",
+    "url": "http://www.gutenberg.org/ebooks/22424",
+    "text_sha256": "86f33b3cde592573807d3beb8ba88eecc92b1a5af9e33be593a704f61f37f479",
+    "offset": 1155129,
+    "length": 109150
+  },
+  {
+    "id": "pg19-6412",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "Nature's Serial Story by E. P. Roe",
+    "url": "http://www.gutenberg.org/ebooks/6412",
+    "text_sha256": "a37a4ca623d3d9d74993d0d2ce6abe93e85851bf494981268d9aad3069326c89",
+    "offset": 1264279,
+    "length": 205809
+  },
+  {
+    "id": "pg19-5962",
+    "sets": [
+      "main"
+    ],
+    "title": "Oh Money! Money! by Eleanor Hodgman Porter",
+    "url": "http://www.gutenberg.org/ebooks/5962",
+    "text_sha256": "f27f63fad16caf64c9b566b6c8e6eed2138ea42143eea5225d51a3a7563847e7",
+    "offset": 1470088,
+    "length": 117108
+  },
+  {
+    "id": "pg19-33426",
+    "sets": [
+      "main"
+    ],
+    "title": "Reminiscences of the Great Mutiny 1857-59 by William Forbes-Mitchell",
+    "url": "http://www.gutenberg.org/ebooks/33426",
+    "text_sha256": "53eeb910ea9034b6617032ab2672d9c39bf942e2c55dba2a0b917596723a8108",
+    "offset": 1587196,
+    "length": 112599
+  },
+  {
+    "id": "pg19-45888",
+    "sets": [
+      "main"
+    ],
+    "title": "Scott's Lady of the Lake by Walter Scott",
+    "url": "http://www.gutenberg.org/ebooks/45888",
+    "text_sha256": "d77feb2d3f19a08267b00d9eacfd1189e1625b7c9b9b19022d531e942d8a3b55",
+    "offset": 1699795,
+    "length": 72259
+  },
+  {
+    "id": "pg19-41607",
+    "sets": [
+      "main"
+    ],
+    "title": "Oom Paul's People by Howard C. Hillegas",
+    "url": "http://www.gutenberg.org/ebooks/41607",
+    "text_sha256": "d37ae4655db9b850ccc571b323241529a306d06ea8800f2b27000fdb4a53edc2",
+    "offset": 1772054,
+    "length": 75229
+  },
+  {
+    "id": "pg19-2544",
+    "sets": [
+      "main"
+    ],
+    "title": "From Sand Hill to Pine by Bret Harte",
+    "url": "http://www.gutenberg.org/ebooks/2544",
+    "text_sha256": "2d3f063a6fca226f57f133b298b33f4a5d6618fe50e9904e8c140a0557a567ca",
+    "offset": 1847283,
+    "length": 85132
+  },
+  {
+    "id": "pg19-33756",
+    "sets": [
+      "main"
+    ],
+    "title": "Village Life in America 1852-1872 by Caroline Cowles Richards",
+    "url": "http://www.gutenberg.org/ebooks/33756",
+    "text_sha256": "d79054092e2b0502ab46e84b9db36ba01919806fdd65612a4e241b4ce78a2350",
+    "offset": 1932415,
+    "length": 78893
+  },
+  {
+    "id": "pg19-38955",
+    "sets": [
+      "main"
+    ],
+    "title": "Prairie Farmer Vol. 56: No. 12 March 22 1884 by Various",
+    "url": "http://www.gutenberg.org/ebooks/38955",
+    "text_sha256": "cf8c4e40cb08b6a10b52f6a50ebcf769378feb9b45b2832d3bf53964949b6a90",
+    "offset": 2011308,
+    "length": 69757
+  },
+  {
+    "id": "pg19-28444",
+    "sets": [
+      "main"
+    ],
+    "title": "Turn About Eleanor by Ethel M. Kelley",
+    "url": "http://www.gutenberg.org/ebooks/28444",
+    "text_sha256": "93aabe4cc0deae8fef250d66d2f38f24ca136060762148c668e71cc6f928e16a",
+    "offset": 2081065,
+    "length": 80176
+  },
+  {
+    "id": "pg19-28988",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "Jennie Gerhardt by Theodore Dreiser",
+    "url": "http://www.gutenberg.org/ebooks/28988",
+    "text_sha256": "2036f6256b3ecfc33827712395271bd710e35673c956c0fae1797dba956b5d45",
+    "offset": 2161241,
+    "length": 173457
+  },
+  {
+    "id": "pg19-47068",
+    "sets": [
+      "main"
+    ],
+    "title": "The Growth of the English Constitution by Edward A. Freeman",
+    "url": "http://www.gutenberg.org/ebooks/47068",
+    "text_sha256": "aaeec3e010816f2e2bc4d79db9bc09e8f7365c8367614d4133a5015c296fada3",
+    "offset": 2334698,
+    "length": 85379
+  },
+  {
+    "id": "pg19-25773",
+    "sets": [
+      "main"
+    ],
+    "title": "On the Portraits of English Authors on Gardening by Samuel Felton",
+    "url": "http://www.gutenberg.org/ebooks/25773",
+    "text_sha256": "250b5caa1510841cbab001a6c4abb941e473afec9a66584004d56a9587c54d21",
+    "offset": 2420077,
+    "length": 125129
+  },
+  {
+    "id": "pg19-42081",
+    "sets": [
+      "main",
+      "long"
+    ],
+    "title": "The Diary of John Evelyn Volume II (of 2) by John Evelyn",
+    "url": "http://www.gutenberg.org/ebooks/42081",
+    "text_sha256": "54ad637c07ea3c64261c63d704425f1405c073fe0de125a5a7e3d02e37edb29e",
+    "offset": 2545206,
+    "length": 211594
+  },
+  {
+    "id": "pg19-51410",
+    "sets": [
+      "main"
+    ],
+    "title": "Dr. Elsie Inglis by Lady Frances Balfour",
+    "url": "http://www.gutenberg.org/ebooks/51410",
+    "text_sha256": "38952f6459a14b47da3e678614f50aefffd049ea7b540417e8fc3fa0dce3da3e",
+    "offset": 2756800,
+    "length": 81369
+  },
+  {
+    "id": "pg19-10321",
+    "sets": [
+      "main"
+    ],
+    "title": "Dragon's blood by Henry Milner Rideout",
+    "url": "http://www.gutenberg.org/ebooks/10321",
+    "text_sha256": "52c7fc042442f686f808e53a24679aa6f010aac5218874b73f7ea21f49f0df1b",
+    "offset": 2838169,
+    "length": 81680
+  },
+  {
+    "id": "pg19-53345",
+    "sets": [
+      "main"
+    ],
+    "title": "Dan The Newsboy by Horatio Alger Jr.",
+    "url": "http://www.gutenberg.org/ebooks/53345",
+    "text_sha256": "bd64dce080bbd608c7914d8b09f35dce852756758cdf671e2de2f449a9f9ff32",
+    "offset": 2919849,
+    "length": 84358
+  },
+  {
+    "id": "pg19-55339",
+    "sets": [
+      "long"
+    ],
+    "title": "The Lawton Girl by Harold Frederic",
+    "url": "http://www.gutenberg.org/ebooks/55339",
+    "text_sha256": "001d76ec61fcc462be15c5f948a871106bf6e1a5f0949e99e756b51bc13b4989",
+    "offset": 3004207,
+    "length": 154022
+  },
+  {
+    "id": "pg19-30754",
+    "sets": [
+      "long"
+    ],
+    "title": "The Stones of Venice Volume I (of 3) by John Ruskin",
+    "url": "http://www.gutenberg.org/ebooks/30754",
+    "text_sha256": "96b4a09053a9a4df29ca58c42d398553276bbf5820607e7ade88271a2d547077",
+    "offset": 3158229,
+    "length": 216983
+  },
+  {
+    "id": "pg19-42655",
+    "sets": [
+      "long"
+    ],
+    "title": "The Civil War Through the Camera by Henry William Elson",
+    "url": "http://www.gutenberg.org/ebooks/42655",
+    "text_sha256": "eb01e93b64afa774473a4187c1b6c55d798869b91775d47a37ff7d00be9e4569",
+    "offset": 3375212,
+    "length": 205510
+  },
+  {
+    "id": "pg19-5734",
+    "sets": [
+      "long"
+    ],
+    "title": "Life in the Grey Nunnery at Montreal by Sarah J Richardson",
+    "url": "http://www.gutenberg.org/ebooks/5734",
+    "text_sha256": "0b1118aa9d473935037ef7e783f502193301157d9b1e8c4763c3014829af7a97",
+    "offset": 3580722,
+    "length": 138887
+  },
+  {
+    "id": "pg19-7412",
+    "sets": [
+      "long"
+    ],
+    "title": "Coningsby by Benjamin Disraeli",
+    "url": "http://www.gutenberg.org/ebooks/7412",
+    "text_sha256": "9250de47f8d95d3a322ffde4f92f5fa3139736c2021cb5f0af8a97af25f6e5b9",
+    "offset": 3719609,
+    "length": 220200
+  },
+  {
+    "id": "pg19-45313",
+    "sets": [
+      "long"
+    ],
+    "title": "A System of Practical Medicine By American Authors Vol. II by Various",
+    "url": "http://www.gutenberg.org/ebooks/45313",
+    "text_sha256": "30df6125462b19c902a34503fb817462fe4ff72346abbe29907834d04bd57e69",
+    "offset": 3939809,
+    "length": 1153002
+  },
+  {
+    "id": "pg19-4047",
+    "sets": [
+      "long"
+    ],
+    "title": "The Leavenworth Case by Anna Katharine Green",
+    "url": "http://www.gutenberg.org/ebooks/4047",
+    "text_sha256": "57c8a5b737a88c8f0f61bc64f6cb37184a65dd17c0a4857b5f0d2fb49ae00d49",
+    "offset": 5092811,
+    "length": 148984
+  },
+  {
+    "id": "pg19-30312",
+    "sets": [
+      "long"
+    ],
+    "title": "Carmen Ariza by Charles Francis Stocking",
+    "url": "http://www.gutenberg.org/ebooks/30312",
+    "text_sha256": "eae4e704b18083c27ea680a4a41b9ed6ffb3f3263fbbf8127a1b9d17af8b54f0",
+    "offset": 5241795,
+    "length": 596861
+  },
+  {
+    "id": "pg19-55871",
+    "sets": [
+      "long"
+    ],
+    "title": "A History of Architecture in all Countries Volume 1 3rd ed.",
+    "url": "http://www.gutenberg.org/ebooks/55871",
+    "text_sha256": "b121a483d67ff36cd5a19e03f4217c30fdbcb92e5dcf2831be6d9e6b98d7051e",
+    "offset": 5838656,
+    "length": 338619
+  },
+  {
+    "id": "pg19-6941",
+    "sets": [
+      "long"
+    ],
+    "title": "Old Mortality Complete by Sir Walter Scott",
+    "url": "http://www.gutenberg.org/ebooks/6941",
+    "text_sha256": "30aa57d2054534529eafeae4006524c05853e54cbb155cff68e291230cfbc82c",
+    "offset": 6177275,
+    "length": 256591
+  },
+  {
+    "id": "pg19-37702",
+    "sets": [
+      "long"
+    ],
+    "title": "The Life Of Thomas Paine Vol. II. (of II) by Moncure Daniel Conway",
+    "url": "http://www.gutenberg.org/ebooks/37702",
+    "text_sha256": "3e7e41b510b8f18ea27b1de500975f897b069328639b2b3343240cd626406e04",
+    "offset": 6433866,
+    "length": 207984
+  }
+]
