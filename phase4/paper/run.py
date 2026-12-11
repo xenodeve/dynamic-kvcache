@@ -36,7 +36,7 @@ reference row.
 
 Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
 common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
-env}] (a KV-type name, f16/q8_0/q4_0 or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
+env}] (a KV-type name, one of KV_TYPES or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
 ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (required:
 research.md §6's engine_lock.py, acquired with --gpu for the run; there is no dry-run mode, so every run holds it).
 """
@@ -70,7 +70,8 @@ class Refused(Exception):
     pass
 
 
-KV_TYPES = ("f16", "q8_0", "q4_0")
+# the engine's own list (tools/dkv-common/dkv-tool-common.h arm_is_kv_type): an arm named one of these runs that type
+KV_TYPES = ("f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl")
 
 
 def kv_types(arm):

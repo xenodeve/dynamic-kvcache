@@ -1136,3 +1136,14 @@ def test_analysis_refuses_a_dense_row_whose_kv_type_is_not_the_references(kind, 
     target["ctk"], target["ctv"] = bad
     with pytest.raises(ValueError, match="dense"):
         analyze.analyze(rows, CFG)
+
+
+# LOW (a): the runner knows every KV-type arm name the engine knows (dkv-tool-common.h arm_is_kv_type).
+@pytest.mark.parametrize("t", ["f32", "bf16", "q4_1", "q5_0", "q5_1", "iq4_nl"])
+def test_runner_binds_every_engine_kv_type_name(tmp_path, monkeypatch, t):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [{"name": t}])
+    with pytest.raises(ValueError, match="arm"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [{"name": t, "ctk": t, "ctv": t}])
+    run.Runner(plan, prereg_config=tmp_path / "prereg.json")
