@@ -97,6 +97,9 @@ and `tasklist` (§6). Before any live run: the nine-item test report (§5). Ever
 Every Colab session follows `docs/agents/colab.md` (MIP's Colab rules copied verbatim, plus DKV's: race every account, #80).
 Delete data that is no longer needed periodically, and at once under 40 GB free (`docs/agents/research.md` §6, #95).
 Stop a plan at once when it clearly will not meet its goal, then fix the root cause; never run on to the end (§10, #97).
+No unknown variable may move a benchmark (developer, 2026-12-11, #188): a surprising number is diagnosed until every
+factor is proven by a one-variable-at-a-time experiment, each run recorded (ledger + issue); never move a margin or bar
+to absorb an unexplained effect, and no final run while one is open (`AGENTS.md` §5).
 
 ## Routing — `using-t4` is the standing default
 
