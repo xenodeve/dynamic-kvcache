@@ -1402,36 +1402,88 @@ def test_judge_refuses_a_knob_the_engine_does_not_report():
     assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here
 
 
-# #182 prereg: the A/A floor is 0, so the "comparable" margin comes from #114's bar (median per-question KL ratio vs
-# q8_0 <= 1.5), pre-registered as the paired contrast KL(SFA16) - 1.5 * KL(q8_0) per document: "within_bar" only
-# when its bootstrap CI upper bound <= 0. The per-document median ratio is reported beside it, as #114 is written.
-def test_analysis_ratio_bar_contrast_and_median_ratio():
+# #182 prereg: the A/A floor is 0, so the "comparable" bar comes from #114 as written: the median over documents of
+# KL(SFA16)/KL(q8_0) <= 1.5, with a doc-resampling bootstrap CI of the median; "within_bar" only when its upper bound
+# <= 1.5 and n >= min_n. A zero-KL baseline document is an infinite ratio, never dropped (PR #198 review).
+RB = {"baseline": "q8_0", "ratio": 1.5}
+
+
+def _rb(rows, rb=RB, **cfg):
+    return analyze.analyze(rows, dict(CFG, ratio_bar=rb, **cfg))["models"]["m"]["kl"]["1024"]["ratio_bar"]
+
+
+def _set_kl(rows, arm, kls):
+    for r in rows:
+        if r["arm"] == arm and r["phase"] == "final":
+            r["kl_mean"] = kls[int(r["doc"][1:])]
+
+
+def test_analysis_ratio_bar_is_the_median_per_document_ratio():
     rows = synthetic_rows()
-    cfg = dict(CFG, ratio_bar={"baseline": "q8_0", "ratio": 1.5})
-    rb = analyze.analyze(rows, cfg)["models"]["m"]["kl"]["1024"]["ratio_bar"]
     q8 = [0.010 + 0.001 * d for d in range(12)]
-    want = [(q + 0.001) - 1.5 * q for q in q8]
-    assert rb["contrast"]["mean"] == pytest.approx(sum(want) / 12)
-    assert rb["contrast"]["ci"][1] < 0 and rb["verdict"] == "within_bar"
+    rb = _rb(rows)
     ratios = sorted((q + 0.001) / q for q in q8)
     assert rb["median_ratio"] == pytest.approx((ratios[5] + ratios[6]) / 2)
-    assert rb["baseline"] == "q8_0" and rb["ratio"] == 1.5 and rb["n"] == 12
-    md = analyze.markdown(analyze.analyze(rows, cfg))
-    assert "Ratio bar (#114)" in md and "within_bar" in md
-
-
-def test_analysis_ratio_bar_outside_and_absent():
-    rows = synthetic_rows()
-    for r in rows:
-        if r["arm"] == "sfa16" and r["phase"] == "final":
-            r["kl_mean"] *= 3          # SFA16 at ~3x q8_0
-    rb = analyze.analyze(rows, dict(CFG, ratio_bar={"baseline": "q8_0", "ratio": 1.5}))["models"]["m"]["kl"]["1024"]
-    assert rb["ratio_bar"]["verdict"] == "outside_bar"
+    assert ratios[0] <= rb["ci"][0] <= rb["median_ratio"] <= rb["ci"][1] <= ratios[-1]
+    assert rb["verdict"] == "within_bar" and rb["n"] == 12 and rb["n_zero_baseline"] == 0 and rb["arm"] == "sfa16"
+    md = analyze.markdown(analyze.analyze(rows, dict(CFG, ratio_bar=RB)))
+    assert "Ratio bar (#114): median per-document KL(sfa16)/KL(q8_0)" in md and "within_bar" in md
     assert "ratio_bar" not in analyze.analyze(synthetic_rows(), CFG)["models"]["m"]["kl"]["1024"]
 
 
+def test_analysis_ratio_bar_follows_the_median_not_the_mean():
+    # 10 docs at ratio 1.2 plus 2 heavy docs at ratio 4: the median passes although the mean contrast would fail
+    rows = synthetic_rows()
+    q8 = [0.01] * 10 + [1.0] * 2
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", [1.2 * q for q in q8[:10]] + [4.0 * q for q in q8[10:]])
+    rb = _rb(rows)
+    assert rb["median_ratio"] == pytest.approx(1.2) and rb["verdict"] == "within_bar"
+    # 5 docs at ratio 1 plus 7 tiny docs at ratio 2: the median fails although the mean contrast would pass
+    rows = synthetic_rows()
+    q8 = [1.0] * 5 + [0.001] * 7
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", q8[:5] + [2 * q for q in q8[5:]])
+    rb = _rb(rows)
+    assert rb["median_ratio"] == pytest.approx(2.0) and rb["verdict"] == "outside_bar"
+
+
+def test_analysis_ratio_bar_counts_a_zero_baseline_document_as_infinite():
+    rows = synthetic_rows()
+    q8 = [0.0] * 7 + [0.01] * 5
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", [0.0] + [0.001] * 6 + [0.0105] * 5)
+    rb = _rb(rows)
+    assert rb["n"] == 12 and rb["n_zero_baseline"] == 7
+    assert rb["median_ratio"] == math.inf and rb["verdict"] == "outside_bar"
+
+
+def test_analysis_ratio_bar_needs_min_n_and_drops_only_non_finite():
+    rows = synthetic_rows()
+    rows = [r for r in rows if not (r["arm"] == "sfa16" and r["phase"] == "final" and r["doc"] not in ("d0", "d1"))]
+    rb = _rb(rows)
+    assert rb["n"] == 2 and rb["verdict"] == "insufficient_n" and len(rb["dropped"]) == 10
+    rows = synthetic_rows()
+    _set_kl(rows, "sfa16", [float("nan")] + [0.011] * 11)
+    rb = _rb(rows, dict(RB, min_n=11))
+    assert rb["n"] == 11 and rb["dropped"] == ["d0"] and rb["verdict"] == "within_bar"
+
+
+def test_analysis_ratio_bar_at_a_q8_0_reference_length_is_undefined_not_missing():
+    rows = []
+    for d in range(6):
+        q = dict(ref_arm="q8_0", ref_ctk="q8_0", ref_ctv="q8_0")
+        rows += [dict(kl_row("q8_0", "d%d" % d, 131072, None, ref_nll=None), **q),
+                 dict(kl_row("q4_0", "d%d" % d, 131072, 0.03), **q), dict(kl_row("sfa16", "d%d" % d, 131072, 0.002), **q)]
+    k = analyze.analyze(rows, dict(CFG, aa_floor_nats=0.0, ratio_bar=RB))["models"]["m"]["kl"]["131072"]
+    assert k["ratio_bar"]["verdict"] == "baseline_is_the_reference" and k["ratio_bar"]["median_ratio"] is None
+
+
 @pytest.mark.parametrize("bad", [{"baseline": "q8_0"}, {"baseline": "q8_0", "ratio": 0}, {"ratio": 1.5},
-                                 {"baseline": "q8_0", "ratio": "1.5"}])
+                                 {"baseline": "q8_0", "ratio": "1.5"}, {"baseline": "q8_0", "ratio": True},
+                                 {"baseline": "q8_0", "ratio": float("inf")}, {"baseline": "q8_0", "ratio": -1},
+                                 {"baseline": "q8", "ratio": 1.5}, {"baseline": "q8_0", "ratio": 1.5, "min_n": 1},
+                                 {"baseline": "q8_0", "ratio": 1.5, "min_n": 2.5}, 1.5, ["q8_0", 1.5]])
 def test_analysis_refuses_a_malformed_ratio_bar(bad):
     with pytest.raises(ValueError, match="ratio_bar"):
         analyze.analyze(synthetic_rows(), dict(CFG, ratio_bar=bad))
