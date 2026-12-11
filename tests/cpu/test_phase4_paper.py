@@ -1279,3 +1279,25 @@ def test_analysis_dense_kv_type_is_checked_per_length():
     next(r for r in mixed if r["arm"] == "dense")["ctk"] = "q8_0"   # one length, two dense KV types
     with pytest.raises(ValueError, match="dense"):
         analyze.analyze(mixed, CFG)
+
+
+# Resume M1: rows recorded against another engine pin (or none) are not resumed: they would count as done and the run
+# would finish exit 0 with rows analyze refuses (rev 4: check_resumed_engine_commit).
+@pytest.mark.parametrize("old_pin", ["0" * 40, None])
+def test_runner_resume_refuses_rows_of_another_engine_pin(tmp_path, monkeypatch, old_pin):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == 0
+    path = tmp_path / "out" / "final" / "rows.jsonl"
+    rows = common.read_jsonl(path)
+    path.unlink()
+    for r in rows:
+        if old_pin is None:
+            r.pop("pin_commit")
+        else:
+            r["pin_commit"] = old_pin
+        common.append_jsonl(path, r)
+    calls.unlink()
+    with pytest.raises(ValueError, match="pin"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()

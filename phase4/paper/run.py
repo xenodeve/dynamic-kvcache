@@ -292,6 +292,12 @@ class Runner:
         if old_rows and seen != {prereg_sha}:   # one rows file, one pre-registration
             raise ValueError("resume under another prereg config: %s holds prereg_sha256 %s, this run's is %s"
                              % (self.rows_path, sorted(map(str, seen)), prereg_sha))
+        pins = {r.get("pin_commit") for r in old_rows}
+        if old_rows and pins != {self.pin}:   # one rows file, one engine (rev 4: check_resumed_engine_commit)
+            raise ValueError("resume against another engine pin: %s holds rows of pin_commit %s, this run's is %s%s; "
+                             "use a new out_dir" % (self.rows_path, sorted(map(str, pins)), self.pin,
+                                                    "" if None not in pins else " (rows with no pin_commit were never "
+                                                    "pin-checked)"))
         for r in old_rows:
             if r.get("status") in DONE:
                 self.done[r["key"]] = r
