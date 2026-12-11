@@ -91,6 +91,8 @@ if opt("--mode") == "kl":
         else:
             if opt("--ref-write"):
                 ref_status = status.replace("active=0", "active=1") if mode_cfg.get("ref_active") else status
+                if mode_cfg.get("ref_commit"):   # a reference file left by another build
+                    ref_status = ref_status.replace("commit=" + commit, "commit=" + mode_cfg["ref_commit"])
                 open(opt("--ref-write"), "w").write(ref_status + "\n%s %s" % (opt("-ctk"), opt("-ctv")))
             base = 2.0 + (hash(idx[0]["id"]) % 7) / 100.0
             row.update(status="OK", nonfinite=0, nll_mean=base)
@@ -863,7 +865,8 @@ def test_runner_rejects_a_kl_row_with_a_dense_fallback(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode,why", [({"ref_active": True}, "ref_dkv_status"),
-                                      ({"ref_status_missing": True}, "ref_dkv_status")])
+                                      ({"ref_status_missing": True}, "ref_dkv_status"),
+                                      ({"ref_commit": "0123456789"}, "engine pin")])
 def test_runner_rejects_a_kl_row_whose_reference_was_not_dense(tmp_path, monkeypatch, mode, why):
     engine, _ = make_engine(tmp_path, mode, monkeypatch)
     assert run_main(["--plan", str(make_plan(tmp_path, engine))]) == run.EXIT_ERROR
@@ -1339,3 +1342,14 @@ def test_check_pin_reads_every_stamp_of_ref_fork_commit():
     analyze.check_pin([r], PIN)
     with pytest.raises(ValueError, match="ref_fork_commit"):
         analyze.check_pin([dict(r, ref_fork_commit="%s,0123456789" % PIN[:9])], PIN)
+
+
+# review of 7ef0286 (Low 2): libggml-cuda.so -> .so.0 SOVERSION links are the same file; hash it once.
+def test_binary_hashes_skip_soversion_links(tmp_path):
+    (tmp_path / "dkv-paper-eval").write_bytes(b"e")
+    (tmp_path / "libggml-cuda.so.0.9.1").write_bytes(b"lib")
+    try:
+        os.symlink("libggml-cuda.so.0.9.1", tmp_path / "libggml-cuda.so.0")
+    except OSError:
+        pytest.skip("this OS account cannot create symlinks")
+    assert sorted(run.binary_hashes(tmp_path / "dkv-paper-eval")) == ["dkv-paper-eval", "libggml-cuda.so.0.9.1"]

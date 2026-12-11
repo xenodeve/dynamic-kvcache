@@ -144,7 +144,8 @@ def binary_hashes(exe):
     if not exe.exists() or exe.suffix == ".py":
         return {exe.name: common.sha256_file(exe)} if exe.exists() else {}
     out = {exe.name: common.sha256_file(exe)}
-    libs = {p for pat in ("*.dll", "*.so", "*.so.*") for p in exe.parent.glob(pat) if p.is_file()}
+    libs = {p for pat in ("*.dll", "*.so", "*.so.*") for p in exe.parent.glob(pat)
+            if p.is_file() and not p.is_symlink()}   # a SOVERSION alias is the same file, hashed once
     for p in sorted(libs):
         out[p.name] = common.sha256_file(p)
     return out
