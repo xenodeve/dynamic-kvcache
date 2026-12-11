@@ -143,7 +143,8 @@ def check_dense_kv(rows, aa_arm="dense_aa"):
 
 def check_pin(rows, pin):
     """Final claim rows come from the engine pin: ``pin_commit`` recorded as the pin and every stamp in ``fork_commit``
-    naming it (rev 4's commit_matches: a short id or ``<id>-archive``; a dirty or git-less stamp never matches)."""
+    naming it (rev 4's commit_matches: a short id or ``<id>-archive``; a dirty or git-less stamp never matches); a KL
+    row read against a reference (every arm but the reference arm) has a ``ref_fork_commit`` that names it too."""
     for r in rows:
         if r.get("phase", "final") != "final":
             continue
@@ -152,6 +153,10 @@ def check_pin(rows, pin):
             raise ValueError("row %s: fork_commit %r / pin_commit %r is not the engine pin %s"
                              % (r.get("key") or (r.get("arm"), r.get("doc") or r.get("task"), r.get("L")),
                                 r.get("fork_commit"), r.get("pin_commit"), pin))
+        if r.get("kind") == "kl" and r.get("arm") != r.get("ref_arm") \
+                and not common.commit_matches(r.get("ref_fork_commit"), pin):   # its reference is a pin build too
+            raise ValueError("row %s: read against a reference of ref_fork_commit %r, not the engine pin %s"
+                             % (r.get("key") or (r.get("arm"), r.get("doc"), r.get("L")), r.get("ref_fork_commit"), pin))
 
 
 def check_pooling(rows):

@@ -561,7 +561,7 @@ def kl_row(arm, doc, L, kl, nll=2.0, ref_nll=2.0, phase="final", commit=PIN_SHOR
          "nll_mean": nll, "fork_commit": commit, "gguf_sha256": "g",
          "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
     if kl is not None:   # the dense reference row (--ref-write) has no KL fields
-        r.update(kl_mean=kl, kl_p50=kl / 2, kl_p90=kl * 2, kl_p99=kl * 4, ref_nll_mean=ref_nll,
+        r.update(ref_fork_commit=commit, kl_mean=kl, kl_p50=kl / 2, kl_p90=kl * 2, kl_p99=kl * 4, ref_nll_mean=ref_nll,
                  top1_agree=1 - kl if top1 is None else top1)
     return r
 
@@ -1301,3 +1301,15 @@ def test_runner_resume_refuses_rows_of_another_engine_pin(tmp_path, monkeypatch,
     with pytest.raises(ValueError, match="pin"):
         run_main(["--plan", str(plan)])
     assert not calls.exists()
+
+
+# L1: the reference a KL row was read against is also a pin build (ref_fork_commit).
+@pytest.mark.parametrize("value", ["286a86de6", PIN_SHORT + "-dirty.0badc0de", None])
+def test_analysis_refuses_a_kl_row_read_against_a_non_pin_reference(value):
+    rows = synthetic_rows()
+    r = next(x for x in rows if x["arm"] == "sfa16" and x["phase"] == "final")
+    r["ref_fork_commit"] = value
+    if value is None:
+        del r["ref_fork_commit"]
+    with pytest.raises(ValueError, match="ref_fork_commit"):
+        analyze.analyze(rows, CFG)
