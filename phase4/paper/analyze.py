@@ -12,6 +12,9 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
   Q2  paired difference SFA16 - q8_0 and SFA16 - q4_0 in nats of mean KL. "closer" when the CI upper bound < 0;
       "comparable" only when the CI upper bound <= ``margin_nats`` (pre-registered in the config from the A/A
       floor); with no margin in the config there is no "comparable" verdict.
+      ``ratio_bar`` {baseline, ratio} (#114, pre-registered because the A/A floor is 0): per document
+      KL(SFA16) - ratio * KL(baseline), "within_bar" only when its CI upper bound <= 0; the per-document median
+      ratio is reported beside it.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
       Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm);
@@ -57,7 +60,7 @@ def nearest_rank(values, q):
 DEFAULTS = {"seed": 182, "n_boot": 10000, "alpha": 0.05, "reference_arm": "dense", "aa_arm": "dense_aa",
             "sfa16_arm": "sfa16", "sfa16_repeat_arm": "sfa16_rep", "baselines": ["q8_0", "q4_0"],
             "window_arm": "window", "margin_nats": None, "aa_floor_nats": None, "ruler_reference": "dense",
-            "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"]}
+            "ruler_arms": ["dense", "q8_0", "q4_0", "sfa16"], "ratio_bar": None}
 
 
 EXIT_PREREG = 4
@@ -226,9 +229,38 @@ def reference_of(rows, L):
     return arm, {"arm": arm, "ctk": ctk, "ctv": ctv}
 
 
+def ratio_bar_of(cfg):
+    """``ratio_bar`` {baseline, ratio}: #114's bar (KL ratio vs q8_0 <= 1.5) as a pre-registered paired contrast;
+    None when absent."""
+    rb = cfg.get("ratio_bar")
+    if rb is None:
+        return None
+    r = rb.get("ratio") if isinstance(rb, dict) else None
+    if (not isinstance(rb, dict) or not isinstance(rb.get("baseline"), str) or isinstance(r, bool)
+            or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0):
+        raise ValueError("ratio_bar must be {baseline: arm name, ratio: number > 0}, got %r" % (rb,))
+    return rb["baseline"], float(r)
+
+
+def ratio_bar(by, sfa, base, ratio, docs_all, cfg, L):
+    """Per document c = KL(sfa) - ratio * KL(base); "within_bar" only when the paired bootstrap CI upper bound of
+    mean c is <= 0. The per-document median of KL(sfa)/KL(base) is reported beside it (#114's own statistic)."""
+    ds = sorted(d for d in set(by.get(sfa, {})) & set(by.get(base, {}))
+                if common.finite(by[sfa][d].get("kl_mean")) and common.finite(by[base][d].get("kl_mean")))
+    s = summary([by[sfa][d]["kl_mean"] - ratio * by[base][d]["kl_mean"] for d in ds], cfg,
+                "ratio_bar|%s|%s|%s" % (L, sfa, base))
+    ratios = [by[sfa][d]["kl_mean"] / by[base][d]["kl_mean"] for d in ds if by[base][d]["kl_mean"] > 0]
+    hi = s["ci"][1]
+    return {"baseline": base, "ratio": ratio, "contrast": s, "n": len(ds),
+            "dropped": sorted(set(docs_all) - set(ds)),
+            "median_ratio": float(np.median(ratios)) if ratios else None,
+            "verdict": "no_data" if hi is None else ("within_bar" if hi <= 0 else "outside_bar")}
+
+
 def analyze_kl(rows, cfg):
     out = {}
     preregistered_floor(cfg, 0)   # validate up front, even where every length has A/A rows
+    rb = ratio_bar_of(cfg)
     sfa, rep, aa, win = cfg["sfa16_arm"], cfg["sfa16_repeat_arm"], cfg["aa_arm"], cfg["window_arm"]
     margin = cfg.get("margin_nats")
     for L in sorted({r["L"] for r in rows}):
@@ -281,6 +313,8 @@ def analyze_kl(rows, cfg):
             s = paired(by, sfa, b, docs_all, "kl_mean", cfg, "q2|%s|%s" % (L, label))
             s["verdict"] = verdict_q2(s["ci"], margin, floor)
             res["q2"][label] = s
+        if rb is not None:
+            res["ratio_bar"] = ratio_bar(by, sfa, rb[0], rb[1], docs_all, cfg, L)
         if rep in by and sfa in by:
             ds = sorted(set(by[rep]) & set(by[sfa]))
             diff = [max(abs((by[rep][d].get(k) or 0) - (by[sfa][d].get(k) or 0)) for k in ("kl_mean", "nll_mean",
@@ -429,6 +463,11 @@ def markdown(res):
             for label, s in k["q2"].items():
                 out.append("| %s | %s | %d | %s | %s |" % (label, _ci(s), s["n"], ",".join(s["dropped"]) or "-",
                                                           s["verdict"]))
+            if "ratio_bar" in k:
+                rb = k["ratio_bar"]
+                out.append("\nRatio bar (#114): KL(sfa16) - %g x KL(%s) = %s, n=%d, median ratio %s -> **%s**" % (
+                    rb["ratio"], rb["baseline"], _ci(rb["contrast"]), rb["n"],
+                    "-" if rb["median_ratio"] is None else "%.3f" % rb["median_ratio"], rb["verdict"]))
             if "aa" in k:
                 out.append("\nA/A floor: %s, bit-identical: %s%s" % (
                     _ci(k["aa"]["kl_mean"]), k["aa"]["bit_identical"],

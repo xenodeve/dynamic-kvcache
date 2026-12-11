@@ -1400,3 +1400,38 @@ def test_judge_refuses_a_knob_the_engine_does_not_report():
     assert status == "REFUSED" and fields["refusal"] == "knob_unreported:prefill", fields
     status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1}, old)
     assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here
+
+
+# #182 prereg: the A/A floor is 0, so the "comparable" margin comes from #114's bar (median per-question KL ratio vs
+# q8_0 <= 1.5), pre-registered as the paired contrast KL(SFA16) - 1.5 * KL(q8_0) per document: "within_bar" only
+# when its bootstrap CI upper bound <= 0. The per-document median ratio is reported beside it, as #114 is written.
+def test_analysis_ratio_bar_contrast_and_median_ratio():
+    rows = synthetic_rows()
+    cfg = dict(CFG, ratio_bar={"baseline": "q8_0", "ratio": 1.5})
+    rb = analyze.analyze(rows, cfg)["models"]["m"]["kl"]["1024"]["ratio_bar"]
+    q8 = [0.010 + 0.001 * d for d in range(12)]
+    want = [(q + 0.001) - 1.5 * q for q in q8]
+    assert rb["contrast"]["mean"] == pytest.approx(sum(want) / 12)
+    assert rb["contrast"]["ci"][1] < 0 and rb["verdict"] == "within_bar"
+    ratios = sorted((q + 0.001) / q for q in q8)
+    assert rb["median_ratio"] == pytest.approx((ratios[5] + ratios[6]) / 2)
+    assert rb["baseline"] == "q8_0" and rb["ratio"] == 1.5 and rb["n"] == 12
+    md = analyze.markdown(analyze.analyze(rows, cfg))
+    assert "Ratio bar (#114)" in md and "within_bar" in md
+
+
+def test_analysis_ratio_bar_outside_and_absent():
+    rows = synthetic_rows()
+    for r in rows:
+        if r["arm"] == "sfa16" and r["phase"] == "final":
+            r["kl_mean"] *= 3          # SFA16 at ~3x q8_0
+    rb = analyze.analyze(rows, dict(CFG, ratio_bar={"baseline": "q8_0", "ratio": 1.5}))["models"]["m"]["kl"]["1024"]
+    assert rb["ratio_bar"]["verdict"] == "outside_bar"
+    assert "ratio_bar" not in analyze.analyze(synthetic_rows(), CFG)["models"]["m"]["kl"]["1024"]
+
+
+@pytest.mark.parametrize("bad", [{"baseline": "q8_0"}, {"baseline": "q8_0", "ratio": 0}, {"ratio": 1.5},
+                                 {"baseline": "q8_0", "ratio": "1.5"}])
+def test_analysis_refuses_a_malformed_ratio_bar(bad):
+    with pytest.raises(ValueError, match="ratio_bar"):
+        analyze.analyze(synthetic_rows(), dict(CFG, ratio_bar=bad))
