@@ -1,2 +1,2 @@
 dkv_try_setup: dkv SFA16 needs every full-attention layer's KV on one CUDA device (full -ngl, KV offload on); dense fallback
-DKV_STATUS active=0 reason=placement hist_cap=0 n_ubatch=512 tail=0 commit=4d5252a7a-dirty
+DKV_STATUS active=0 reason=placement hist_cap=0 n_ubatch=512 tail=0 commit=4d5252a7a-dirty.5e0c41b7

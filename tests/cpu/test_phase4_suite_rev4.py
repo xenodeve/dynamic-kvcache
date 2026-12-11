@@ -466,7 +466,8 @@ def test_s1_smoke_not_yet_run_is_not_a_recorded_fail(tmp_path):
 # captured output (excerpts kept small):
 #   head_completion_two_contexts.err, smoke_*_f07290a66.txt, g12_ladder.out, q35_rollback.out - fork f07290a66
 #     (C:/Strata-exp/batchA-gpu-1210-2340, C:/Strata-exp/headcheck);
-#   i10_*, i11_*, i6_*, smoke_sfa16_dirty.err - build 4d5252a7a-dirty; i2_* - b8190549d (batchA probes);
+#   i10_*, i11_*, i6_*, smoke_sfa16_dirty.err - build 4d5252a7a, dirty (that engine printed "-dirty"; the stamp
+#     is rewritten to the pinned engine's "-dirty.<8 hex>", ggml/cmake/build-stamp.cmake); i2_* - b8190549d;
 #   legacy_rev3_* - rev-3 suite logs from phase4-runs (no DKV_STATUS line; the "dense fallback" text).
 FIX = Path(__file__).resolve().parent / "fixtures" / "phase4"
 
@@ -479,7 +480,7 @@ def test_parse_dkv_status_reads_every_line():
     lines = M.parse_dkv_status(fixture("i10_ok_then_no_flash_attn.err"))
     assert [(x["active"], x["reason"]) for x in lines] == [(1, "ok"), (0, "no_flash_attn")]
     assert lines[0]["hist_cap"] == 2048 and lines[0]["n_ubatch"] == 512 and lines[0]["tail"] == 1664
-    assert lines[0]["commit"] == "4d5252a7a-dirty"
+    assert lines[0]["commit"] == "4d5252a7a-dirty.5e0c41b7"
     assert len(M.parse_dkv_status(fixture("head_completion_two_contexts.err"))) == 2
 
 
@@ -561,7 +562,7 @@ def test_m12_legacy_record_still_uses_the_text_fallback(tmp_path):
 # A row from a dirty engine build cannot be published as final.
 def test_dirty_engine_commit_makes_the_row_provisional(tmp_path):
     s, rec = _multislot(tmp_path, fixture("smoke_sfa16_dirty.err"))
-    assert rec["status"] == "OK" and rec["engine_commit"] == "4d5252a7a-dirty"
+    assert rec["status"] == "OK" and rec["engine_commit"] == "4d5252a7a-dirty.5e0c41b7"
     row = _sfa_row(s)
     assert row["provisional"] is True and row["provisional_reason"] == "dirty_engine_build", row
     summ = s.build_summary()
@@ -1201,10 +1202,32 @@ def test_ladder_json_row_with_a_dense_fallback_is_error(tmp_path):
 
 # A dirty engine build keeps the existing rule: the row stands, provisional.
 def test_dirty_commit_on_a_bench_row_is_provisional_not_error(tmp_path):
-    dirty = ST1.replace("341adb009", "341adb009-dirty")
+    dirty = ST1.replace("341adb009", "341adb009-dirty.1234abcd")
     s, r = _bench_suite(tmp_path, lambda key: dirty if "sfa16" in key else ST0)
     rec = r["bench:sfa16:d0"]
-    assert rec["status"] == "OK" and rec["provisional"] is True and rec["engine_commit"] == "341adb009-dirty"
+    assert rec["status"] == "OK" and rec["provisional"] is True and rec["engine_commit"] == "341adb009-dirty.1234abcd"
+
+
+# Review B-H1: the engine stamps "<short9>-dirty.<8 hex>" for a dirty tree and "<fallback>-nogit" when it cannot
+# name its source (ggml/cmake/build-stamp.cmake).  Either row is provisional, and so is the run's summary.
+@pytest.mark.parametrize("stamp,reason", [
+    ("341adb009-dirty.1234abcd", "dirty_engine_build"),
+    ("341adb009-dirty.1234abcd stamp_mismatch=1 ggml=341adb009-dirty.1234abcd llama=341adb009-dirty.1234abcd",
+     "dirty_engine_build"),
+    ("unknown-nogit", "untraceable_engine_build"),
+    ("341adb009abc-nogit", "untraceable_engine_build"),
+    ("341adb009", None), ("341adb009abc-archive", None)])
+def test_engine_fields_marks_every_untraceable_stamp_provisional(stamp, reason):
+    f = M.engine_fields(ST1.replace("341adb009", stamp))
+    assert f["provisional"] is (True if reason else None) and f["provisional_reason"] == reason, f
+
+
+def test_nogit_engine_build_makes_the_run_provisional(tmp_path):
+    nogit = ST1.replace("341adb009", "unknown-nogit")
+    s, r = _bench_suite(tmp_path, lambda key: nogit if "sfa16" in key else ST0)
+    assert r["bench:sfa16:d0"]["provisional_reason"] == "untraceable_engine_build", r["bench:sfa16:d0"]
+    summ = s.build_summary()
+    assert summ["provisional"] is True and "untraceable_engine_build" in summ["provisional_reasons"], summ
 
 
 # A run that dies before its context exists prints no DKV_STATUS line: that is a real crash/OOM, not an unproven

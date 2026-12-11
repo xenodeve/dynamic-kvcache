@@ -744,18 +744,26 @@ def sfa16_check(status, text, eval_tool=False, want_commit=None):
 
 
 def engine_fields(text):
-    """DKV_STATUS lines, the engine commit(s) they name, and provisional for a dirty build.
+    """DKV_STATUS lines, the engine commit(s) they name, and provisional for an
+    untraceable build.
 
-    A commit such as ``4d5252a7a-dirty`` is a build from an uncommitted tree:
-    its rows cannot be traced to source, so they are provisional.
+    The engine stamps ``<short>-dirty.<8 hex>`` for a build from an uncommitted
+    tree (older engines printed ``<short>-dirty``) and ``<fallback>-nogit`` when
+    it cannot name its source (ggml/cmake/build-stamp.cmake).  Neither row can
+    be traced to source, so both are provisional.
     """
     lines = parse_dkv_status(text)
     commits = sorted({str(d["commit"]) for d in lines if d.get("commit") is not None})
-    dirty = any(c.endswith("-dirty") for c in commits)
+    if any("-dirty" in c for c in commits):
+        reason = "dirty_engine_build"
+    elif any(c.endswith("-nogit") for c in commits):
+        reason = "untraceable_engine_build"
+    else:
+        reason = None
     return {"dkv_status": lines,
             "engine_commit": ",".join(commits) or None,
-            "provisional": True if dirty else None,
-            "provisional_reason": "dirty_engine_build" if dirty else None}
+            "provisional": True if reason else None,
+            "provisional_reason": reason}
 
 
 def read_engine_commit(build_dir):
@@ -4050,9 +4058,10 @@ class Suite(object):
             reasons.append("g8_unverified")
         if ((self.state.get("gates") or {}).get("G8") or {}).get("status") == "not_run":
             reasons.append("g8_not_run")
-        if any(r.get("provisional_reason") == "dirty_engine_build"
-               for r in (self.state.get("results") or {}).values()):
-            reasons.append("dirty_engine_build")
+        for why in ("dirty_engine_build", "untraceable_engine_build"):
+            if any(r.get("provisional_reason") == why
+                   for r in (self.state.get("results") or {}).values()):
+                reasons.append(why)
         if self.state.get("cut"):
             reasons.append("cut")
         if not self.state.get("terminal"):
