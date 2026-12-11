@@ -1581,3 +1581,15 @@ def test_an_all_digit_commit_stays_text(stamp):
     assert M.parse_dkv_status(line)[0]["commit"] == stamp
     status, f = M.dkv_arm_check("OK", line, 1, want_commit=stamp + "a" * 31)
     assert status == "OK" and f["dkv_check"] == "ok" and f["engine_commit"] == stamp, f
+
+
+# #182: the 14B/12B paper rows run on an L4, so the VM build needs the paper instrument and the tokenizer the corpus
+# and RULER prompts were made with, both required (a missing one stops the setup) and both in the build manifest.
+def test_setup_builds_and_records_the_paper_tools():
+    text = (PHASE4 / "setup_and_build.sh").read_text(encoding="utf-8")
+    assert "for t in llama-bench llama-completion dkv-phase4-eval dkv-paper-eval llama-tokenize; do" in text
+    assert 'PAPER_EVAL_BIN=$(find_bin dkv-paper-eval) || die' in text
+    assert 'TOKENIZE_BIN=$(find_bin llama-tokenize) || die' in text
+    assert '"dkv-paper-eval":' in text and '"llama-tokenize":' in text
+    # a build manifest from before the paper tools must not be reused (it would skip building them)
+    assert 'for need in ("dkv-paper-eval", "llama-tokenize"):' in text

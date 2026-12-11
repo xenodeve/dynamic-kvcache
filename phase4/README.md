@@ -6,7 +6,7 @@ byte-for-byte on 2026-12-10 (#180), and the import commit lists the sha256 of ea
 
 | file | what it does |
 |---|---|
-| `setup_and_build.sh` | on the VM: check the L4, verify the source tarball's sha256, build `llama-bench`, `llama-completion`, `dkv-phase4-eval`, download the GGUF |
+| `setup_and_build.sh` | on the VM: check the L4, verify the source tarball's sha256, build `llama-bench`, `llama-completion`, `dkv-phase4-eval`, and the paper tools `dkv-paper-eval` and `llama-tokenize`, download the GGUF |
 | `run_vm_suite.py` | on the VM: one model's gates (G1, G9, G8), speed and VRAM sweep, KV-ECC ladder, needles, PPL and C1 concurrency, resumable |
 | `bundle.py` | on this PC: pack `C:/Strata-exp/phase4-bundle/` (the plans' upload folder) from this repo, with a hash manifest |
 | `aggregate_phase4.py` | on this PC: merge the pulled run directories into `phase4-aggregate.{json,md}` |

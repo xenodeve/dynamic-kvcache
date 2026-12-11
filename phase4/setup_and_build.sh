@@ -200,6 +200,10 @@ patch_state = ((m.get("build") or {}).get("eval_cache_type_patch") or {}).get("s
 if patch_state not in ("native", "patched", "no", "missing"):
     # A previous build may predate the eval -ctk/-ctv capability check.
     sys.exit(1)
+for need in ("dkv-paper-eval", "llama-tokenize"):
+    if need not in (m.get("binaries") or {}):
+        # built before the paper tools were required
+        sys.exit(1)
 for name, info in (m.get("binaries") or {}).items():
     p = (info or {}).get("path")
     if not p or not os.path.isfile(p):
@@ -311,7 +315,7 @@ PY
   }
 
   REQ_TARGETS=()
-  for t in llama-bench llama-completion dkv-phase4-eval; do
+  for t in llama-bench llama-completion dkv-phase4-eval dkv-paper-eval llama-tokenize; do
     if has_target "$t"; then
       REQ_TARGETS+=("$t")
     else
@@ -372,6 +376,8 @@ find_bin() {   # find_bin NAME [EXTRA_NAME...]
 BENCH_BIN=$(find_bin llama-bench) || die "llama-bench binary not found under $BUILD"
 COMPLETION_BIN=$(find_bin llama-completion) || die "llama-completion binary not found under $BUILD"
 EVAL_BIN=$(find_bin dkv-phase4-eval phase4-eval dkv_phase4_eval) || die "dkv-phase4-eval binary not found under $BUILD"
+PAPER_EVAL_BIN=$(find_bin dkv-paper-eval) || die "dkv-paper-eval binary not found under $BUILD"
+TOKENIZE_BIN=$(find_bin llama-tokenize) || die "llama-tokenize binary not found under $BUILD"
 SERVER_BIN=$(find_bin llama-server server llama_server || true)
 BATCHED_BIN=$(find_bin llama-batched-bench batched-bench llama_batched_bench || true)
 
@@ -379,6 +385,8 @@ log "binaries:"
 log "  llama-bench        = $BENCH_BIN"
 log "  llama-completion   = $COMPLETION_BIN"
 log "  dkv-phase4-eval    = $EVAL_BIN"
+log "  dkv-paper-eval     = $PAPER_EVAL_BIN"
+log "  llama-tokenize     = $TOKENIZE_BIN"
 log "  llama-server       = ${SERVER_BIN:-<missing>}"
 log "  llama-batched-bench= ${BATCHED_BIN:-<missing>}"
 
@@ -408,6 +416,10 @@ export MANIFEST_BUILD="$BUILD"
 export MANIFEST_BENCH="$BENCH_BIN"
 export MANIFEST_COMPLETION="$COMPLETION_BIN"
 export MANIFEST_EVAL="$EVAL_BIN"
+export MANIFEST_PAPER_EVAL="$PAPER_EVAL_BIN"
+export MANIFEST_PAPER_EVAL_SHA=$(sha256sum "$PAPER_EVAL_BIN" | awk '{print $1}')
+export MANIFEST_TOKENIZE="$TOKENIZE_BIN"
+export MANIFEST_TOKENIZE_SHA=$(sha256sum "$TOKENIZE_BIN" | awk '{print $1}')
 export MANIFEST_SERVER="${SERVER_BIN:-}"
 export MANIFEST_BATCHED="${BATCHED_BIN:-}"
 export MANIFEST_BENCH_SHA="$BENCH_SHA"
@@ -446,6 +458,8 @@ binaries = {
     "llama-bench":         {"path": env("MANIFEST_BENCH"),      "sha256": env("MANIFEST_BENCH_SHA")},
     "llama-completion":    {"path": env("MANIFEST_COMPLETION"), "sha256": env("MANIFEST_COMPLETION_SHA")},
     "dkv-phase4-eval":     {"path": env("MANIFEST_EVAL"),       "sha256": env("MANIFEST_EVAL_SHA")},
+    "dkv-paper-eval":      {"path": env("MANIFEST_PAPER_EVAL"), "sha256": env("MANIFEST_PAPER_EVAL_SHA")},
+    "llama-tokenize":      {"path": env("MANIFEST_TOKENIZE"),   "sha256": env("MANIFEST_TOKENIZE_SHA")},
 }
 if env("MANIFEST_SERVER"):
     binaries["llama-server"] = {"path": env("MANIFEST_SERVER"), "sha256": env("MANIFEST_SERVER_SHA")}
