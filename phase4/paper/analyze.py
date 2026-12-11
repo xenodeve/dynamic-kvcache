@@ -16,8 +16,8 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
       Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm).
   A/A the dense-vs-dense arm's KL (the floor) and the SFA16 repeat (determinism). Final rows without an A/A arm
-      take the floor from the pre-registered ``aa_floor_nats`` (the pilot's A/A); with neither, Q2 and the
-      truncation control are "refused_no_aa_floor" (never a floor of 0).
+      take the floor from ``aa_floor_nats`` (pre-registered from the pilot A/A: nats >= 0, or {L: nats}); with
+      neither, Q2 and the truncation control are "refused_no_aa_floor" (never a floor of 0).
   Truncation control: window - SFA16 in mean KL; when its CI lower bound is not above the margin (0 without one),
       the verdict is "tail_only": Q1-Q3 measure only the exact tail and the quality claim must rest on RULER.
 
@@ -169,6 +169,23 @@ def paired(by, a, b, docs_all, key, cfg, label):
     return s
 
 
+def _floor_value(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        raise ValueError("aa_floor_nats must be a finite number >= 0 (or {L: nats}), got %r" % (v,))
+    return float(v)
+
+
+def preregistered_floor(cfg, L):
+    """``aa_floor_nats``: one number for every length, or {L: nats}; None when absent (no floor at L)."""
+    v = cfg.get("aa_floor_nats")
+    if v is None:
+        return None
+    if isinstance(v, dict):
+        vals = {str(k): _floor_value(x) for k, x in v.items()}
+        return vals.get(str(L))
+    return _floor_value(v)
+
+
 def reference_of(rows, L):
     """The arm every KL row at this length was read against (run.py records ``ref_arm``/``ref_ctk``/``ref_ctv``):
     dense f16 normally, q8_0 where dense does not fit (PROTOCOL §5). One reference per length, or refuse."""
@@ -182,6 +199,7 @@ def reference_of(rows, L):
 
 def analyze_kl(rows, cfg):
     out = {}
+    preregistered_floor(cfg, 0)   # validate up front, even where every length has A/A rows
     sfa, rep, aa, win = cfg["sfa16_arm"], cfg["sfa16_repeat_arm"], cfg["aa_arm"], cfg["window_arm"]
     margin = cfg.get("margin_nats")
     for L in sorted({r["L"] for r in rows}):
@@ -223,7 +241,7 @@ def analyze_kl(rows, cfg):
         if aa in by:
             floor, source = res["aa"]["floor"], "aa_rows"
         else:   # the pilot's A/A sets the floor (PROTOCOL §3); the final must carry it pre-registered
-            floor, source = cfg.get("aa_floor_nats"), "config:aa_floor_nats"
+            floor, source = preregistered_floor(cfg, L), "config:aa_floor_nats"
         res["aa_floor"] = {"nats": floor, "source": source}
         for b in cfg["baselines"]:
             label = "%s-%s" % (sfa, b)

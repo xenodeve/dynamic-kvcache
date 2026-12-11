@@ -1172,3 +1172,20 @@ def test_runner_resume_refuses_another_prereg_config(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="prereg"):
         run_main(["--plan", str(plan)])
     assert not calls.exists()
+
+
+# LOW (d): aa_floor_nats is a finite number >= 0, or {L: nats}; a length with no entry has no floor.
+@pytest.mark.parametrize("bad", [-0.01, float("nan"), float("inf"), "0.01", True, {"1024": -1}, {"1024": None}])
+def test_analysis_refuses_an_invalid_aa_floor(bad):
+    rows = [r for r in synthetic_rows() if r["arm"] != "dense_aa"]
+    with pytest.raises(ValueError, match="aa_floor_nats"):
+        analyze.analyze(rows, dict(CFG, aa_floor_nats=bad))
+
+
+def test_analysis_aa_floor_per_length():
+    rows = [r for r in synthetic_rows() if r["arm"] != "dense_aa"]
+    rows += [dict(r, L=2048) for r in rows if r["phase"] == "final"]
+    res = analyze.analyze(rows, dict(CFG, aa_floor_nats={"1024": 0.05}))["models"]["m"]["kl"]
+    assert res["1024"]["q2"]["sfa16-q4_0"]["verdict"] == "tie_within_aa_floor"
+    assert res["1024"]["aa_floor"] == {"nats": 0.05, "source": "config:aa_floor_nats"}
+    assert {v["verdict"] for v in res["2048"]["q2"].values()} == {"refused_no_aa_floor"}
