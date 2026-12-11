@@ -1439,29 +1439,40 @@ def test_analysis_ratio_bar_follows_the_median_not_the_mean():
     _set_kl(rows, "sfa16", [1.2 * q for q in q8[:10]] + [4.0 * q for q in q8[10:]])
     rb = _rb(rows)
     assert rb["median_ratio"] == pytest.approx(1.2) and rb["verdict"] == "within_bar"
-    # 5 docs at ratio 1 plus 7 tiny docs at ratio 2: the median fails although the mean contrast would pass
+    # 2 heavy docs at ratio 1 plus 10 tiny docs at ratio 2: the median fails although the mean contrast would pass
     rows = synthetic_rows()
-    q8 = [1.0] * 5 + [0.001] * 7
+    q8 = [1.0] * 2 + [0.001] * 10
     _set_kl(rows, "q8_0", q8)
-    _set_kl(rows, "sfa16", q8[:5] + [2 * q for q in q8[5:]])
+    _set_kl(rows, "sfa16", q8[:2] + [2 * q for q in q8[2:]])
     rb = _rb(rows)
-    assert rb["median_ratio"] == pytest.approx(2.0) and rb["verdict"] == "outside_bar"
+    assert rb["median_ratio"] == pytest.approx(2.0) and rb["ci"][0] > 1.5 and rb["verdict"] == "outside_bar"
+
+
+def test_analysis_ratio_bar_is_inconclusive_when_the_ci_straddles_the_bar():
+    # 9 docs at 1.2, 3 at 4.0: the point median (1.2) is under the bar but its CI reaches 2.6 -> not a pass
+    rows = synthetic_rows()
+    q8 = [0.01] * 9 + [1.0] * 3
+    _set_kl(rows, "q8_0", q8)
+    _set_kl(rows, "sfa16", [1.2 * q for q in q8[:9]] + [4.0 * q for q in q8[9:]])
+    rb = _rb(rows)
+    assert rb["median_ratio"] == pytest.approx(1.2) and rb["ci"][0] <= 1.5 < rb["ci"][1]
+    assert rb["verdict"] == "inconclusive"
 
 
 def test_analysis_ratio_bar_counts_a_zero_baseline_document_as_infinite():
     rows = synthetic_rows()
-    q8 = [0.0] * 7 + [0.01] * 5
+    q8 = [0.0] * 10 + [0.01] * 2
     _set_kl(rows, "q8_0", q8)
-    _set_kl(rows, "sfa16", [0.0] + [0.001] * 6 + [0.0105] * 5)
+    _set_kl(rows, "sfa16", [0.0] + [0.001] * 9 + [0.0105] * 2)
     rb = _rb(rows)
-    assert rb["n"] == 12 and rb["n_zero_baseline"] == 7
+    assert rb["n"] == 12 and rb["n_zero_baseline"] == 10
     assert rb["median_ratio"] == math.inf and rb["ci"][1] == math.inf and rb["verdict"] == "outside_bar"
     # 4 of 12 zero: the median is finite but the CI upper bound is inf (inverted-CDF quantiles, never nan)
     rows = synthetic_rows()
     _set_kl(rows, "q8_0", [0.0] * 4 + [0.01] * 8)
     _set_kl(rows, "sfa16", [0.001] * 4 + [0.0105] * 8)
     rb = _rb(rows)
-    assert math.isfinite(rb["median_ratio"]) and rb["ci"][1] == math.inf and rb["verdict"] == "outside_bar"
+    assert math.isfinite(rb["median_ratio"]) and rb["ci"][1] == math.inf and rb["verdict"] == "inconclusive"
     text = analyze.to_json(analyze.analyze(rows, dict(CFG, ratio_bar=RB)))
     json.loads(text, parse_constant=lambda c: pytest.fail("non-strict JSON constant %s" % c))
     assert '"inf"' in text

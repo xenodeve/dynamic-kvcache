@@ -14,7 +14,8 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
       floor); with no margin in the config there is no "comparable" verdict.
       ``ratio_bar`` {baseline, ratio, min_n} (#114, pre-registered because the A/A floor is 0): the median over
       documents of KL(SFA16)/KL(baseline), the statistic #114 is written in, with a doc-resampling bootstrap CI;
-      "within_bar" only when the CI upper bound <= ratio and n >= min_n (else "insufficient_n"). A zero-KL baseline
+      "within_bar" when the CI upper bound <= ratio, "outside_bar" when the lower bound > ratio, else
+      "inconclusive"; n < min_n gives "insufficient_n". A zero-KL baseline
       document counts as an infinite ratio (1 when both are 0), never dropped.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
@@ -257,7 +258,8 @@ def doc_ratio(s, b):
 
 def ratio_bar(by, sfa, rb, ref, docs_all, cfg, L):
     """#114 as written: the median over documents of KL(sfa)/KL(base). Its CI is a doc-resampling bootstrap of the
-    median (inverted-CDF quantiles, so inf ratios stay inf); "within_bar" only when the CI upper bound <= ratio."""
+    median (inverted-CDF quantiles, so inf ratios stay inf); "within_bar" when the CI upper bound <= ratio,
+    "outside_bar" when the lower bound > ratio, else "inconclusive" (a point median under the bar is not a pass)."""
     base, ratio, min_n = rb
     out = {"baseline": base, "ratio": ratio, "min_n": min_n, "arm": sfa}
     if base == ref:   # KL here is measured against the baseline itself: the bar is undefined, not missing
@@ -274,7 +276,7 @@ def ratio_bar(by, sfa, rb, ref, docs_all, cfg, L):
         lo, hi = (float(v) for v in np.quantile(meds, [a / 2, 1 - a / 2], method="inverted_cdf"))
         med = float(np.median(x))
     verdict = ("no_data" if hi is None else "insufficient_n" if x.size < min_n
-               else "within_bar" if hi <= ratio else "outside_bar")
+               else "within_bar" if hi <= ratio else "outside_bar" if lo > ratio else "inconclusive")
     return dict(out, median_ratio=med, ci=[lo, hi], n=int(x.size), n_zero_baseline=sum(
         1 for d in ds if by[base][d]["kl_mean"] <= 0), dropped=sorted(set(docs_all) - set(ds)), verdict=verdict)
 
