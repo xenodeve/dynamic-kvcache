@@ -1247,3 +1247,18 @@ def test_analysis_refuses_final_rows_not_built_at_the_pin(field, value):
         r[field] = value
     with pytest.raises(ValueError, match="pin"):
         analyze.analyze(rows, CFG)
+
+
+# M1: mean_over_tasks compares every arm over the same tasks, and the report says how many.
+def test_analysis_mean_over_tasks_uses_tasks_every_arm_scored():
+    rows = []
+    for i in range(6):
+        rows += [ruler_row(a, "vt", 8192, i, 1.0) for a in ("dense", "q8_0", "q4_0", "sfa16")]
+        rows += [ruler_row(a, "cwe", 8192, i, 0.0) for a in ("dense", "q8_0", "sfa16")]   # q4_0 never ran cwe
+    res = analyze.analyze(rows, CFG)
+    r = res["models"]["m"]["ruler"]["8192"]
+    assert r["mean_over_tasks"]["sfa16"]["mean"] == 1.0 and r["mean_over_tasks"]["sfa16"]["tasks"] == ["vt"]
+    assert {a: m["tasks"] for a, m in r["mean_over_tasks"].items()} == {a: ["vt"] for a in ("dense", "q4_0", "q8_0", "sfa16")}
+    assert r["mean_tasks_excluded"] == ["cwe"]
+    md = analyze.markdown(res)
+    assert "Mean over 1 task(s), sfa16" in md and "excluded: cwe" in md

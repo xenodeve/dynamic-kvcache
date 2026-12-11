@@ -14,7 +14,8 @@ the comparison's label (sha256), so adding a comparison never shifts another's C
       floor); with no margin in the config there is no "comparable" verdict.
   Q3  dNLL = NLL(arm) - NLL(dense) of the true next token, and the PPL ratio exp(dNLL).
   Q4  RULER score per task and length (RULER's string match per sample), paired differences vs the reference.
-      Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm).
+      Per-arm scores and the mean over tasks use only samples OK in every ``ruler_arms`` arm (``dropped`` per arm);
+      the mean over tasks uses only tasks every arm at that length was scored on (``mean_tasks_excluded``).
   A/A the dense-vs-dense arm's KL (the floor) and the SFA16 repeat (determinism). Final rows without an A/A arm
       take the floor from ``aa_floor_nats`` (pre-registered from the pilot A/A: nats >= 0, or {L: nats}); with
       neither, Q2 and the truncation control are "refused_no_aa_floor" (never a floor of 0).
@@ -353,8 +354,12 @@ def analyze_ruler(rows, cfg):
         for a in sorted({r["arm"] for r in at_L}):
             res["stops"][a] = dict(sorted(collections.Counter(r.get("stop") for r in at_L
                                                               if r["arm"] == a and r["status"] == "OK").items()))
+        # one task set for every arm at this length: the tasks each arm present here was scored on
+        scored = [set(t) for t in per_arm_task.values()]
+        shared = set.intersection(*scored) if scored else set()
+        res["mean_tasks_excluded"] = sorted(set.union(*scored) - shared) if scored else []
         for a, tasks in sorted(per_arm_task.items()):
-            res["mean_over_tasks"][a] = stratified_mean(tasks, cfg, "rm|%s|%s" % (L, a))
+            res["mean_over_tasks"][a] = stratified_mean({t: tasks[t] for t in shared}, cfg, "rm|%s|%s" % (L, a))
         out[str(L)] = res
     return out
 
@@ -442,7 +447,10 @@ def markdown(res):
                     out.append("| %s | %s | %s | %d/%d | %.3g |" % (task, label, _ci(s, "%.3f"), s["mcnemar_b"],
                                                                    s["mcnemar_c"], s["mcnemar_p"]))
             for arm, s in r["mean_over_tasks"].items():
-                out.append("\nMean over tasks, %s: %s; stops %s" % (arm, _ci(s, "%.3f"), r["stops"].get(arm)))
+                out.append("\nMean over %d task(s), %s: %s; stops %s" % (len(s["tasks"]) if s else 0, arm,
+                                                                         _ci(s, "%.3f"), r["stops"].get(arm)))
+            if r["mean_tasks_excluded"]:
+                out.append("\nMean over tasks excluded: %s (not scored in every arm)" % ", ".join(r["mean_tasks_excluded"]))
     return "\n".join(out) + "\n"
 
 
