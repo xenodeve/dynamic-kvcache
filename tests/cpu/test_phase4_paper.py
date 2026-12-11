@@ -619,7 +619,9 @@ def test_analysis_drops_docs_missing_an_arm_and_reports_them():
 
 
 def ruler_row(arm, task, L, idx, score, stop="eog", status="OK"):
+    kv = arm if arm in ("q8_0", "q4_0") else None if arm.startswith("sfa16") else "f16"
     return {"kind": "ruler", "model": "m", "arm": arm, "task": task, "L": L, "index": idx, "score": score,
+            "ctk": kv, "ctv": kv,
             "status": status, "stop": stop, "phase": "final", "fork_commit": "c314da1b8", "gguf_sha256": "g",
             "binary_sha256": {"dkv-paper-eval.exe": "b"}, "gpu": {"name": "RTX 5060 Ti"}}
 
@@ -1109,3 +1111,28 @@ def test_analysis_ruler_scores_the_arms_that_ran_when_dense_did_not_fit():
     assert t["arms"]["q4_0"]["n"] == 9 and t["arms"]["q4_0"]["mean"] == pytest.approx(6 / 9)   # i = 0 dropped
     assert t["dropped"] == {"q8_0": 1, "q4_0": 1, "sfa16": 0}
     assert r["mean_over_tasks"]["sfa16"]["mean"] == 1.0 and "dense" not in r["mean_over_tasks"]
+
+
+# B-M3: dense* arms are the reference, the A/A arm and the RULER reference: their KV type is declared and shared.
+@pytest.mark.parametrize("arm", [{"name": "dense_aa", "ctk": "q4_0", "ctv": "q4_0"}, {"name": "dense_x"},
+                                 {"name": "dense_aa", "ctk": "f16"}, {"name": "dense_aa", "ctk": "f16", "ctv": "q8_0"},
+                                 {"name": "dense_aa", "sfa16": True}])
+def test_runner_binds_every_dense_arm_to_the_reference_kv_type(tmp_path, monkeypatch, arm):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [arm] + ARMS[2:3])
+    with pytest.raises(ValueError, match="dense"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+@pytest.mark.parametrize("kind", ["kl", "ruler"])
+@pytest.mark.parametrize("bad", [("q4_0", "q4_0"), (None, None)])
+def test_analysis_refuses_a_dense_row_whose_kv_type_is_not_the_references(kind, bad):
+    if kind == "kl":
+        rows = synthetic_rows()
+        target = next(r for r in rows if r["arm"] == "dense_aa")
+    else:
+        rows = [ruler_row(a, "vt", 8192, i, 1.0) for i in range(5) for a in ("dense", "dense_x", "sfa16")]
+        target = next(r for r in rows if r["arm"] == "dense_x")
+    target["ctk"], target["ctv"] = bad
+    with pytest.raises(ValueError, match="dense"):
+        analyze.analyze(rows, CFG)

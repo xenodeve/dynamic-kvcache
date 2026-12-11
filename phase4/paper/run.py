@@ -93,6 +93,10 @@ def check_arm(arm):
             if arm.get("sfa16") or arm.get("ctk") != t or arm.get("ctv") != t:
                 raise ValueError("arm %s: a %s arm runs ctk/ctv %s and no SFA16, got %r/%r sfa16=%r"
                                  % (name, t, t, arm.get("ctk"), arm.get("ctv"), arm.get("sfa16")))
+    if name.startswith("dense"):   # the reference, the A/A arm, the RULER reference: their KV type is declared
+        if arm.get("sfa16") or not arm.get("ctk") or arm.get("ctk") != arm.get("ctv"):
+            raise ValueError("arm %s: a dense arm declares ctk == ctv and no SFA16, got %r/%r sfa16=%r"
+                             % (name, arm.get("ctk"), arm.get("ctv"), arm.get("sfa16")))
     if arm.get("sfa16"):
         if "ctk" in arm or "ctv" in arm or arm.get("window"):
             raise ValueError("arm %s: an SFA16 arm takes no ctk/ctv/window" % name)
@@ -240,6 +244,9 @@ class Runner:
         self.rows_path = self.out / "rows.jsonl"
         for a in self.plan["arms"]:
             check_arm(a)
+        dense_kv = {(a["ctk"], a["ctv"]) for a in self.plan["arms"] if a["name"].startswith("dense")}
+        if len(dense_kv) > 1:
+            raise ValueError("dense arms (reference, A/A) must share one KV type, got %s" % sorted(dense_kv))
         lk = self.plan.get("engine_lock")
         if not isinstance(lk, dict) or not lk.get("script") or lk.get("gpu") is None:
             raise ValueError("the plan needs engine_lock {script, gpu} (research.md §6): every run holds the GPU lock")
