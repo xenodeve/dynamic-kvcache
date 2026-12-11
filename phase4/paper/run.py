@@ -33,7 +33,8 @@ fork, binary, GPU): rows run on another GPU (an L4) are analysed in their own ``
 
 Pin: every row records ``pin_commit`` (third_party/llama.cpp-dkv/pin.json ``fork_commit``, or --engine-commit, 40
 hex); a row whose DKV_STATUS stamps are not one clean build of it (rev 4's build_check: commit_mismatch,
-stamp_mismatch, commit_unproven) is ERROR and stops the run; a dirty or git-less stamp never matches.
+stamp_mismatch; a row with no line is refused first as no_dkv_status) stops the run: a KL row is ERROR (exit 1), a
+RULER row stays REFUSED (exit 3). A dirty or git-less stamp never matches.
 
 Bindings (checked before each half's first call, KL then RULER; ERROR on a mismatch): the PG19 manifest must
 name the plan's GGUF sha256 for the docs' tag and the docs + index files by sha256; the RULER manifest must name
@@ -187,8 +188,9 @@ def own_output(text):
 
 def judge(arm, row, text, pin=None):
     """Apply the refusal rules to one engine row; returns (status, extra fields). ``pin``: every DKV_STATUS line must
-    come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch /
-    commit_unproven)."""
+    come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch). Its third
+    result, commit_unproven (no line at all), cannot come back here: a row with no line is already refused as
+    no_dkv_status above it; the call is kept whole so build_check stays the one rule."""
     full = own_output(text) + "\n" + (row.get("dkv_status") or "")
     lines = common.parse_dkv_status(full)
     fields = common.engine_fields(full)
