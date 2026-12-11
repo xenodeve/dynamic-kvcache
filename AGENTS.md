@@ -45,6 +45,14 @@ stricter rule wins.
 - Respect active workloads on other GPUs: check `CUDA_DEVICE_ORDER=PCI_BUS_ID` and
   pin `CUDA_VISIBLE_DEVICES=0` when GPU 1 is reserved for MIP.
 
+## 5. No unknown variable in a benchmark (HARD RULE)
+
+Developer, 2026-12-11 (#188): "ทำการวินิจฉัยและพิสูจน์ให้ชัด ห้ามมีตัวแปรที่เราไม่รู้ที่ส่งผลต่อผลการ benchmark".
+When a measurement surprises, diagnose it until every variable that moves the number is identified and proven by a
+controlled experiment (one variable changed per arm, everything else pinned; disproof first), and record each run in a
+ledger and on the issue. Never move a margin, threshold or bar to absorb an effect nobody has explained, and never run a
+final measurement while one is open.
+
 ## Thai summary (สรุปภาษาไทย)
 
 **กฎถาวรสำหรับเอเจนต์ทุกตัวที่ทำงานใน repo นี้ผ่าน Antigravity:**
@@ -67,3 +75,7 @@ stricter rule wins.
 4. **ความปลอดภัย GPU (กฎแข็ง)** — เช็ค `nvidia-smi` ก่อนทุกคำสั่ง GPU, เคารพงานที่กำลังรัน
    บน GPU อื่น: ตรวจ `CUDA_DEVICE_ORDER=PCI_BUS_ID` และ pin `CUDA_VISIBLE_DEVICES=0`
    เมื่อ GPU 1 ถูกจองไว้ให้ MIP
+5. **ห้ามมีตัวแปรที่ไม่รู้ใน benchmark (กฎแข็ง, #188)** — ผลวัดผิดคาดต้องวินิจฉัยจนรู้และพิสูจน์ตัวแปร
+   ทุกตัวที่ทำให้ตัวเลขขยับ ด้วยการทดลองที่คุมตัวแปร (เปลี่ยนทีละตัว ที่เหลือ pin ไว้ ลองหักล้างก่อน)
+   บันทึกทุกการรันลง ledger และ issue ห้ามขยับ margin เกณฑ์ หรือ bar เพื่อกลบผลที่ยังอธิบายไม่ได้
+   และห้ามรัน final ระหว่างที่ยังมีข้อสงสัยค้างอยู่
