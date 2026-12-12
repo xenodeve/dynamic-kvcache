@@ -16,7 +16,8 @@ Every row records: fork commit (DKV_STATUS), sha256 of the binary and the DLLs b
 driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVICES, argv, the LLAMA_DKV_* env, the
 DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
 baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
-an SFA16 row whose DKV_STATUS prefill=/umax_fix= is not what the arm's env asked for is REFUSED (#188, knob_mismatch),
+an SFA16 row whose DKV_STATUS prefill=/umax_fix= (and tail_keep=/sink= when the arm names one) is not what the
+arm's env asked for is REFUSED (#188, knob_mismatch),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
 a RULER one stays REFUSED, exit 3). That is the backstop: every call
 passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
@@ -190,11 +191,16 @@ def own_output(text):
                      if not x.lstrip().startswith("REF_") and "reference written by:" not in x)
 
 
-# #188: the SFA16 knobs every DKV_STATUS line reports, the env names that set them and the engine default when neither
-# is set. The runner wants the DIAG_ value whenever the arm sets one; the engine takes it only when valid, so a
+# #188: the SFA16 knobs DKV_STATUS reports (prefill/umax_fix always; tail_keep/sink only when either is named), the
+# env names that set them and the engine default when neither is set. Values compare as strings, so a non-canonical
+# value ("0128") is refused even though the engine reads it as 128: fail closed, write plan values canonically.
+# The runner wants the DIAG_ value whenever the arm sets one; the engine takes it only when valid, so a
 # malformed DIAG_ value is refused here even if a valid production value is in force (fail closed).
 SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "refined"),
-               ("umax_fix", ("LLAMA_DKV_DIAG_UMAX_FIX", "LLAMA_DKV_UMAX_FIX"), "1"))
+               ("umax_fix", ("LLAMA_DKV_DIAG_UMAX_FIX", "LLAMA_DKV_UMAX_FIX"), "1"),
+               # B41 geometry: the engine prints these only when either knob is named (llama.cpp-dkv 1477ae2f6)
+               ("tail_keep", ("LLAMA_DKV_DIAG_TAIL_KEEP",), "1024"),
+               ("sink", ("LLAMA_DKV_DIAG_SINK",), "64"))
 
 
 def knob_mismatch(arm, lines):
