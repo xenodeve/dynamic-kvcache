@@ -1551,3 +1551,32 @@ def test_runner_refuses_a_ruler_arm_the_plan_does_not_define(tmp_path, monkeypat
     p.write_text(json.dumps(plan), encoding="utf-8")
     with pytest.raises(ValueError, match="sfa16_typo"):
         run.Runner(p, pilot=True)
+
+
+# #188 B41: LLAMA_DKV_DIAG_TAIL_KEEP / LLAMA_DKV_DIAG_SINK move the exact/base boundary. The engine prints
+# tail_keep= and sink= in DKV_STATUS when either is named and keeps its default on an invalid value, so the runner
+# refuses a row whose reported geometry is not the arm's, and one from an engine that does not report it.
+def _geom_text(tail_keep=None, sink=None):
+    g = "" if tail_keep is None else " tail_keep=%d sink=%d" % (tail_keep, sink)
+    return ("DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 prefill=refined umax_fix=1%s commit=%s"
+            % (g, PIN_SHORT))
+
+
+@pytest.mark.parametrize("env,tail_keep,sink,want", [
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "128"}, 128, 64, "OK"),
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "1024"}, 1024, 64, "OK"),
+    ({"LLAMA_DKV_DIAG_SINK": "0"}, 1024, 0, "OK"),
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "128", "LLAMA_DKV_DIAG_SINK": "0"}, 128, 0, "OK"),
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "100"}, 1024, 64, "knob_mismatch:tail_keep"),   # invalid value fell back
+    ({"LLAMA_DKV_DIAG_SINK": "8"}, 1024, 64, "knob_mismatch:sink"),
+    ({"LLAMA_DKV_DIAG_SINK": "0"}, 1024, 64, "knob_mismatch:sink"),
+    ({}, 128, 64, "knob_mismatch:tail_keep"),                                       # unset must be the default
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "128"}, None, None, "knob_unreported:tail_keep"),  # engine without the fields
+])
+def test_judge_refuses_an_sfa16_row_whose_geometry_is_not_the_arms(env, tail_keep, sink, want):
+    arm = {"name": "sfa16_geom", "sfa16": True, "env": env}
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _geom_text(tail_keep, sink))
+    if want == "OK":
+        assert status == "OK", fields
+    else:
+        assert status == "REFUSED" and fields["refusal"].startswith(want), fields

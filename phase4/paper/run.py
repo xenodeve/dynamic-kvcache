@@ -194,7 +194,10 @@ def own_output(text):
 # is set. The runner wants the DIAG_ value whenever the arm sets one; the engine takes it only when valid, so a
 # malformed DIAG_ value is refused here even if a valid production value is in force (fail closed).
 SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "refined"),
-               ("umax_fix", ("LLAMA_DKV_DIAG_UMAX_FIX", "LLAMA_DKV_UMAX_FIX"), "1"))
+               ("umax_fix", ("LLAMA_DKV_DIAG_UMAX_FIX", "LLAMA_DKV_UMAX_FIX"), "1"),
+               # B41 geometry: the engine prints these only when either knob is named (llama.cpp-dkv 1477ae2f6)
+               ("tail_keep", ("LLAMA_DKV_DIAG_TAIL_KEEP",), "1024"),
+               ("sink", ("LLAMA_DKV_DIAG_SINK",), "64"))
 
 
 def knob_mismatch(arm, lines):
