@@ -17,12 +17,14 @@ driver + used MiB of every card (nvidia-smi, before the call), CUDA_VISIBLE_DEVI
 DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm that is not ``sfa16_confirmed`` and a
 baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
 an SFA16 row whose DKV_STATUS prefill=/umax_fix= (and tail_keep=/sink= when the arm names one) is not what the
-arm's env asked for is REFUSED (#188, knob_mismatch),
+arm's env asked for is REFUSED (#188, knob_mismatch), any row whose DKV_STATUS float_matmul= is not the arm's
+LLAMA_DKV_DIAG_FLOAT_MATMUL is REFUSED (#188 B54, float_matmul_mismatch),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
 a RULER one stays REFUSED, exit 3). That is the backstop: every call
 passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
 1 on a mismatch and the row is ERROR. A KL row is also ERROR when it counted a dense fallback (``dense_fallbacks`` > 0
-or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer; rows carry
+or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer or names another
+matmul path (float_matmul=); rows carry
 ``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
 A length dense does not fit (PROTOCOL §5, e.g. 8B at 128K on 16 GB) is its own plan whose first arm is
@@ -221,6 +223,28 @@ def knob_mismatch(arm, lines):
     return None
 
 
+def float_matmul_of(lines):
+    """The matmul path DKV_STATUS reports: "0" or "1" when every line agrees (an engine that predates the knob, or a
+    run without it, prints no field: "0"), else "mixed"."""
+    got = {str(d.get("float_matmul", 0)) for d in lines} or {"0"}
+    return got.pop() if len(got) == 1 else "mixed"
+
+
+def arm_float_matmul(arm):
+    """The arm's LLAMA_DKV_DIAG_FLOAT_MATMUL as the engine receives it (arm_env passes str(v)); unset is "0"."""
+    return str((arm.get("env") or {}).get("LLAMA_DKV_DIAG_FLOAT_MATMUL", "0"))
+
+
+def float_matmul_mismatch(arm, lines):
+    """None when the rows' matmul path is the arm's (#188 B54: LLAMA_DKV_DIAG_FLOAT_MATMUL=1 lowers the KL floor
+    ~400x, so the two paths are different instruments). The engine keeps the default path on an invalid value."""
+    want = arm_float_matmul(arm)
+    if want not in ("0", "1"):
+        return "float_matmul_invalid:%r" % want
+    got = float_matmul_of(lines)
+    return None if got == want else "float_matmul_mismatch:%s!=%s" % (got, want)
+
+
 def judge(arm, row, text, pin=None):
     """Apply the refusal rules to one engine row; returns (status, extra fields). ``pin``: every DKV_STATUS line must
     come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch). Its third
@@ -232,7 +256,7 @@ def judge(arm, row, text, pin=None):
     fields["fork_commit"] = fields.get("engine_commit")
     if not lines:
         return "REFUSED", dict(fields, refusal="no_dkv_status")
-    bad = common.build_check(lines, pin)
+    bad = common.build_check(lines, pin) or float_matmul_mismatch(arm, lines)
     if bad:
         return "REFUSED", dict(fields, refusal=bad)
     if arm.get("sfa16"):
@@ -262,6 +286,10 @@ def kl_provenance_error(row, ref_read, pin=None):
             bad = common.build_check(lines, pin)
             if bad:
                 return "reference not built at the engine pin (%s): %r" % (bad, row.get("ref_dkv_status"))
+        ref_fm = float_matmul_of(lines)
+        row_fm = float_matmul_of(common.parse_dkv_status(row.get("dkv_status") or ""))
+        if ref_fm != row_fm or "mixed" in (ref_fm, row_fm):
+            return "reference written with float_matmul=%s, row has float_matmul=%s" % (ref_fm, row_fm)
     return None
 
 
@@ -323,6 +351,12 @@ class Runner:
         if not pilot and not prereg_config:
             raise ValueError("a final run needs --prereg-config: the analysis config whose margin it is run under")
         self.arms = {a["name"]: a for a in self.plan["arms"]}
+        ref_fm = arm_float_matmul(self.plan["arms"][0])
+        for a in self.plan["arms"]:   # RULER reads no reference: only this rule keeps one plan on one instrument
+            if arm_float_matmul(a) != ref_fm:
+                raise ValueError("arm %s runs LLAMA_DKV_DIAG_FLOAT_MATMUL=%s, the reference arm %s runs %s: every arm "
+                                 "of a plan takes one matmul path (float_matmul, #188 B54)"
+                                 % (a["name"], arm_float_matmul(a), self.plan["arms"][0]["name"], ref_fm))
         self.ref_arm = self.plan["arms"][0]["name"]
         ref = self.arms[self.ref_arm]
         if ref.get("sfa16") or ref.get("window"):
