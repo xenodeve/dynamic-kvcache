@@ -1572,6 +1572,11 @@ def _geom_text(tail_keep=None, sink=None):
     ({"LLAMA_DKV_DIAG_SINK": "0"}, 1024, 64, "knob_mismatch:sink"),
     ({}, 128, 64, "knob_mismatch:tail_keep"),                                       # unset must be the default
     ({"LLAMA_DKV_DIAG_TAIL_KEEP": "128"}, None, None, "knob_unreported:tail_keep"),  # engine without the fields
+    ({"LLAMA_DKV_DIAG_SINK": "0"}, None, None, "knob_unreported:sink"),
+    ({}, None, None, "OK"),                                                          # stock: nothing named, no fields
+    ({}, 1024, 64, "OK"),
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "128", "LLAMA_DKV_DIAG_SINK": "0"}, 128, 64, "knob_mismatch:sink"),
+    ({"LLAMA_DKV_DIAG_TAIL_KEEP": "0128"}, 128, 64, "knob_mismatch:tail_keep"),     # non-canonical: fail closed
 ])
 def test_judge_refuses_an_sfa16_row_whose_geometry_is_not_the_arms(env, tail_keep, sink, want):
     arm = {"name": "sfa16_geom", "sfa16": True, "env": env}
