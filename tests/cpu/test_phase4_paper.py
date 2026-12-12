@@ -1585,3 +1585,73 @@ def test_judge_refuses_an_sfa16_row_whose_geometry_is_not_the_arms(env, tail_kee
         assert status == "OK", fields
     else:
         assert status == "REFUSED" and fields["refusal"].startswith(want), fields
+
+
+# #188 B54: LLAMA_DKV_DIAG_FLOAT_MATMUL=1 moves the KL floor ~400x, so a row measured on the other matmul path is a
+# different instrument. The engine prints float_matmul=1 in DKV_STATUS (dense contexts too) and keeps the default path
+# on an invalid value; an absent field means 0. judge() refuses a row whose path is not the arm's, on every arm.
+def _fm_text(active, fm):
+    if active:
+        head = "active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 prefill=refined umax_fix=1"
+    else:
+        head = "active=0 reason=not_wanted hist_cap=0 n_ubatch=512 tail=0 prefill=none umax_fix=0"
+    return "DKV_STATUS %s%s commit=%s" % (head, " float_matmul=1" if fm else "", PIN_SHORT)
+
+
+@pytest.mark.parametrize("sfa16", [False, True])
+@pytest.mark.parametrize("env,fm,want", [
+    ({}, False, "OK"),
+    ({"LLAMA_DKV_DIAG_FLOAT_MATMUL": "1"}, True, "OK"),
+    ({"LLAMA_DKV_DIAG_FLOAT_MATMUL": "0"}, False, "OK"),
+    ({"LLAMA_DKV_DIAG_FLOAT_MATMUL": "1"}, False, "float_matmul_mismatch"),   # engine without the knob, or ignored
+    ({}, True, "float_matmul_mismatch"),                                       # knob leaked in from the environment
+    ({"LLAMA_DKV_DIAG_FLOAT_MATMUL": "true"}, False, "float_matmul_invalid"),  # engine warns and stays off
+])
+def test_judge_refuses_a_row_from_the_other_matmul_path(sfa16, env, fm, want):
+    arm = {"name": "a", "sfa16": sfa16, "env": env}
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": int(sfa16)}, _fm_text(int(sfa16), fm))
+    if want == "OK":
+        assert status == "OK", fields
+    else:
+        assert status == "REFUSED" and fields["refusal"].startswith(want), fields
+
+
+@pytest.mark.parametrize("row_fm,ref_fm,bad", [(False, False, False), (True, True, False),
+                                               (True, False, True), (False, True, True)])
+def test_kl_row_read_against_a_reference_from_the_other_matmul_path_is_an_error(row_fm, ref_fm, bad):
+    row = {"dense_fallbacks": 0, "dkv_status": _fm_text(0, row_fm), "ref_dkv_status": _fm_text(0, ref_fm)}
+    err = run.kl_provenance_error(row, True, pin=PIN)
+    assert (err is not None and "float_matmul" in err) if bad else err is None, err
+
+
+# Review of #188 float_matmul (code-review): a plan value given as a JSON int is the value the engine runs with
+# (arm_env passes str(v)); a reference with mixed lines is refused like a row; and a plan may not mix matmul paths
+# across arms at all (RULER reads no reference, so nothing would catch it at run time).
+def test_judge_takes_an_int_float_matmul_value_as_its_string():
+    arm = {"name": "a", "sfa16": False, "env": {"LLAMA_DKV_DIAG_FLOAT_MATMUL": 1}}
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 0}, _fm_text(0, True))
+    assert status == "OK", fields
+
+
+def test_kl_row_read_against_a_reference_with_mixed_matmul_lines_is_an_error():
+    row = {"dense_fallbacks": 0, "dkv_status": _fm_text(0, True),
+           "ref_dkv_status": _fm_text(0, True) + "\n" + _fm_text(0, False)}
+    err = run.kl_provenance_error(row, True, pin=PIN)
+    assert err is not None and "float_matmul" in err, err
+
+
+@pytest.mark.parametrize("ref_fm,other_fm,ok", [(None, None, True), ("1", "1", True), ("1", None, False),
+                                               (None, "1", False), ("0", None, True), ("1", 1, True)])
+def test_runner_refuses_a_plan_that_mixes_matmul_paths(tmp_path, monkeypatch, ref_fm, other_fm, ok):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    arms = [dict(a) for a in ARMS[:3]]
+    for i, a in enumerate(arms):
+        v = ref_fm if i == 0 else other_fm
+        if v is not None:
+            a["env"] = dict(a.get("env") or {}, LLAMA_DKV_DIAG_FLOAT_MATMUL=v)
+    plan = make_plan(tmp_path, engine, arms=arms)
+    if ok:
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+    else:
+        with pytest.raises(ValueError, match="float_matmul"):
+            run.Runner(plan, prereg_config=tmp_path / "prereg.json")
