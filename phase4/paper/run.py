@@ -223,6 +223,9 @@ def knob_mismatch(arm, lines):
     return None
 
 
+FM_VALUES = ("0", "1")   # LLAMA_DKV_DIAG_FLOAT_MATMUL: anything else the engine warns about and runs the default path
+
+
 def float_matmul_of(lines):
     """The matmul path DKV_STATUS reports: "0" or "1" when every line agrees (an engine that predates the knob, or a
     run without it, prints no field: "0"), else "mixed"."""
@@ -239,7 +242,7 @@ def float_matmul_mismatch(arm, lines):
     """None when the rows' matmul path is the arm's (#188 B54: LLAMA_DKV_DIAG_FLOAT_MATMUL=1 lowers the KL floor
     ~400x, so the two paths are different instruments). The engine keeps the default path on an invalid value."""
     want = arm_float_matmul(arm)
-    if want not in ("0", "1"):
+    if want not in FM_VALUES:
         return "float_matmul_invalid:%r" % want
     got = float_matmul_of(lines)
     return None if got == want else "float_matmul_mismatch:%s!=%s" % (got, want)
@@ -353,10 +356,13 @@ class Runner:
         self.arms = {a["name"]: a for a in self.plan["arms"]}
         ref_fm = arm_float_matmul(self.plan["arms"][0])
         for a in self.plan["arms"]:   # RULER reads no reference: only this rule keeps one plan on one instrument
-            if arm_float_matmul(a) != ref_fm:
+            fm = arm_float_matmul(a)
+            if fm not in FM_VALUES:
+                raise ValueError("arm %s: LLAMA_DKV_DIAG_FLOAT_MATMUL=%r is not 0 or 1 (float_matmul)" % (a["name"], fm))
+            if fm != ref_fm:
                 raise ValueError("arm %s runs LLAMA_DKV_DIAG_FLOAT_MATMUL=%s, the reference arm %s runs %s: every arm "
                                  "of a plan takes one matmul path (float_matmul, #188 B54)"
-                                 % (a["name"], arm_float_matmul(a), self.plan["arms"][0]["name"], ref_fm))
+                                 % (a["name"], fm, self.plan["arms"][0]["name"], ref_fm))
         self.ref_arm = self.plan["arms"][0]["name"]
         ref = self.arms[self.ref_arm]
         if ref.get("sfa16") or ref.get("window"):
@@ -384,6 +390,15 @@ class Runner:
                                                     "pin-checked)"))
         for r in old_rows:
             if r.get("status") in DONE:
+                # a plan flipped to the other matmul path must not keep the old path's rows as done (#188, #200)
+                lines = common.parse_dkv_status(r.get("dkv_status_text") or "")
+                if not lines:   # judge() never keeps such a row: it was edited or written elsewhere
+                    raise ValueError("resume: %s holds done row %s with no DKV_STATUS line; use a new out_dir"
+                                     % (self.rows_path, r.get("key")))
+                if float_matmul_of(lines) != ref_fm:
+                    raise ValueError("resume on the other matmul path: %s holds row %s with float_matmul=%s, this "
+                                     "plan runs %s; use a new out_dir"
+                                     % (self.rows_path, r.get("key"), float_matmul_of(lines), ref_fm))
                 self.done[r["key"]] = r
                 if self.arms.get(r.get("arm"), {}).get("sfa16"):
                     self.tail = status_tail(r.get("dkv_status_text")) or self.tail

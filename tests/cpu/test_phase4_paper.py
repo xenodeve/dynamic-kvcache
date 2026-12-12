@@ -1655,3 +1655,64 @@ def test_runner_refuses_a_plan_that_mixes_matmul_paths(tmp_path, monkeypatch, re
     else:
         with pytest.raises(ValueError, match="float_matmul"):
             run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+# Scrutinize of #200: a plan flipped to the other matmul path and resumed in the same out_dir would keep the old
+# path's rows as done beside new ones (RULER has no reference to catch it); and an invalid value must be refused at
+# plan load, before a GPU run, not by judge() afterwards.
+def test_runner_resume_refuses_rows_from_the_other_matmul_path(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == 0
+    p = json.loads(Path(plan).read_text(encoding="utf-8"))
+    for a in p["arms"]:
+        a["env"] = dict(a.get("env") or {}, LLAMA_DKV_DIAG_FLOAT_MATMUL="1")
+    Path(plan).write_text(json.dumps(p), encoding="utf-8")
+    calls.unlink()
+    with pytest.raises(ValueError, match="other matmul path"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("bad", ["true", True, "2", ""])
+def test_runner_refuses_an_invalid_float_matmul_value_at_plan_load(tmp_path, monkeypatch, bad):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    arms = [dict(a, env=dict(a.get("env") or {}, LLAMA_DKV_DIAG_FLOAT_MATMUL=bad)) for a in ARMS[:3]]
+    plan = make_plan(tmp_path, engine, arms=arms)
+    with pytest.raises(ValueError, match="float_matmul"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+def _rewrite_rows(path, edit):
+    rows = common.read_jsonl(path)
+    path.unlink()
+    for r in rows:
+        edit(r)
+        common.append_jsonl(path, r)
+
+
+def test_runner_resume_on_the_same_matmul_path_with_an_added_length_still_resumes(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == 0
+    p = json.loads(Path(plan).read_text(encoding="utf-8"))
+    p["kl"]["lengths"] = [20, 30]
+    Path(plan).write_text(json.dumps(p), encoding="utf-8")
+    assert run_main(["--plan", str(plan)]) == 0
+
+
+@pytest.mark.parametrize("edit", ["mixed", "no_text"])
+def test_runner_resume_refuses_a_done_row_with_mixed_or_no_matmul_proof(tmp_path, monkeypatch, edit):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == 0
+
+    def bad(r):
+        if r.get("status") in run.DONE:
+            t = r.get("dkv_status_text") or ""
+            r["dkv_status_text"] = t + "\n" + t.replace(" commit=", " float_matmul=1 commit=") if edit == "mixed" else ""
+    _rewrite_rows(tmp_path / "out" / "final" / "rows.jsonl", bad)
+    calls.unlink()
+    with pytest.raises(ValueError, match="other matmul path|no DKV_STATUS"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()
