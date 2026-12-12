@@ -40,6 +40,9 @@ active = 1 if (sfa and not mode_cfg.get("sfa16_inactive")) or (not sfa and mode_
 commit = mode_cfg.get("commit", "@PIN_SHORT@")
 status = "DKV_STATUS active=%d reason=%s hist_cap=0 n_ubatch=512 tail=256 commit=%s" % (
     active, "ok" if active else "disabled", commit)
+# llama.cpp-dkv diag/188-float-matmul: the knob's DKV_STATUS field (an engine without the knob prints nothing)
+if os.environ.get("LLAMA_DKV_DIAG_FLOAT_MATMUL") == "1" and not mode_cfg.get("ignore_float_matmul"):
+    status = status.replace(" commit=", " float_matmul=1 commit=")
 if mode_cfg.get("no_status"):
     status = ""
 else:
@@ -1716,3 +1719,25 @@ def test_runner_resume_refuses_a_done_row_with_mixed_or_no_matmul_proof(tmp_path
     with pytest.raises(ValueError, match="other matmul path|no DKV_STATUS"):
         run_main(["--plan", str(plan)])
     assert not calls.exists()
+
+
+# Scrutinize of #200 (minor): the float_matmul refusals end to end, through call -> kl_call -> judge, with an engine
+# that honours the knob (the run completes on one path) and one that ignores it (the first row is refused).
+def _knob_plan(tmp_path, engine):
+    arms = [dict(a, env=dict(a.get("env") or {}, LLAMA_DKV_DIAG_FLOAT_MATMUL="1")) for a in ARMS[:1] + ARMS[2:3]]
+    return make_plan(tmp_path, engine, arms=arms, lengths=(20,))
+
+
+def test_float_matmul_plan_runs_end_to_end_on_an_engine_that_honours_it(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    assert run_main(["--plan", str(_knob_plan(tmp_path, engine))]) == 0
+    rows = [r for r in common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl") if r.get("status") == "OK"]
+    assert rows and all("float_matmul=1" in r["dkv_status_text"] for r in rows)
+
+
+def test_float_matmul_plan_is_refused_end_to_end_on_an_engine_without_the_knob(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch, mode={"ignore_float_matmul": True})
+    assert run_main(["--plan", str(_knob_plan(tmp_path, engine))]) == run.EXIT_ERROR
+    rows = common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl")
+    assert not any(r.get("status") == "OK" for r in rows)
+    assert any("float_matmul" in str(r.get("refusal") or r.get("reason") or "") for r in rows), rows
