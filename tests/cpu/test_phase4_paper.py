@@ -177,8 +177,8 @@ def make_docs(tmp_path, lengths=(40, 40, 10), sets=(["pilot"], ["main"], ["main"
 
 ARMS = [{"name": "dense", "ctk": "f16", "ctv": "f16"},
         {"name": "dense_aa", "ctk": "f16", "ctv": "f16"},
-        {"name": "q8_0", "ctk": "q8_0", "ctv": "q8_0"},
-        {"name": "q4_0", "ctk": "q4_0", "ctv": "q4_0"},
+        {"name": "q8_0", "ctk": "q8_0", "ctv": "q8_0", "env": {"LLAMA_ATTN_ROT_DISABLE": "1"}},   # the plain bar
+        {"name": "q4_0", "ctk": "q4_0", "ctv": "q4_0", "env": {"LLAMA_ATTN_ROT_DISABLE": "1"}},
         {"name": "sfa16", "sfa16": True},
         {"name": "window", "window": "tail"}]
 
@@ -1190,7 +1190,8 @@ def test_runner_binds_every_engine_kv_type_name(tmp_path, monkeypatch, t):
     plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [{"name": t}])
     with pytest.raises(ValueError, match="arm"):
         run.Runner(plan, prereg_config=tmp_path / "prereg.json")
-    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [{"name": t, "ctk": t, "ctv": t}])
+    rot = {"env": {"LLAMA_ATTN_ROT_DISABLE": "1"}} if t in run.QUANT_KV_TYPES else {}   # the name's rotation (#188)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + [dict({"name": t, "ctk": t, "ctv": t}, **rot)])
     run.Runner(plan, prereg_config=tmp_path / "prereg.json")
 
 
@@ -1789,7 +1790,7 @@ def test_arm_env_still_refuses_any_other_non_dkv_switch():
 # #188 B61-B67: an arm runs its prefill batched (default) or one token per decode ("prefill_one": true ->
 # --prefill-one), and the two are different attention paths (FA kernel). The row must say it ran the arm's path;
 # an engine that predates the field (no prefill_one in the row) cannot prove a prefill-one arm.
-def _po_arm(po, sfa16=False):
+def _prefill_arm(po, sfa16=False):
     arm = {"name": "a", "sfa16": True} if sfa16 else {"name": "a", "ctk": "f16", "ctv": "f16"}
     if po is not None:
         arm["prefill_one"] = po
@@ -1806,7 +1807,7 @@ def test_judge_refuses_a_row_whose_prefill_path_is_not_the_arms(sfa16, arm_po, r
     row = {"status": "OK", "dkv_active": int(sfa16)}
     if row_po != "absent":
         row["prefill_one"] = row_po
-    status, fields = run.judge(_po_arm(arm_po, sfa16), row, _fm_text(int(sfa16), False))
+    status, fields = run.judge(_prefill_arm(arm_po, sfa16), row, _fm_text(int(sfa16), False))
     if want == "OK":
         assert status == "OK", fields
     else:
@@ -1868,22 +1869,22 @@ def _path_text(active, fa_vec=False, rot_off=False):
 
 
 def _path_judge(env, row_extra, sfa16=False, po=None, **text):
-    arm = dict(_po_arm(po, sfa16), env=env)
+    arm = dict(_prefill_arm(po, sfa16), env=env)
     row = dict({"status": "OK", "dkv_active": int(sfa16), "prefill_one": bool(po), "cublas_compute": "",
                 "fa_prefill": {"mma_f16": 8, "vec": 0, "tile": 0, "other": 0}}, **row_extra)
     return run.judge(arm, row, _path_text(int(sfa16), **text))
 
 
-CLEAN = {"fa_prefill": {"mma_f16": 0, "vec": 8, "tile": 0, "other": 0}}
+CLEAN_COUNTS = {"fa_prefill": {"mma_f16": 0, "vec": 8, "tile": 0, "other": 0}}
 
 
 @pytest.mark.parametrize("sfa16", [False, True])
 @pytest.mark.parametrize("env,row_extra,po,text,want", [
     ({}, {}, None, {}, "OK"),
-    ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, CLEAN, None, {"fa_vec": True}, "OK"),
-    ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, CLEAN, None, {}, "fa_vec_mismatch"),             # engine without the knob
+    ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, CLEAN_COUNTS, None, {"fa_vec": True}, "OK"),
+    ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, CLEAN_COUNTS, None, {}, "fa_vec_mismatch"),             # engine without the knob
     ({}, {}, None, {"fa_vec": True}, "fa_vec_mismatch"),                               # knob the arm did not ask for
-    ({"LLAMA_DKV_DIAG_FA_VEC": "true"}, CLEAN, None, {}, "fa_vec_invalid"),
+    ({"LLAMA_DKV_DIAG_FA_VEC": "true"}, CLEAN_COUNTS, None, {}, "fa_vec_invalid"),
     ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, {}, None, {"fa_vec": True}, "fa_path_unclean"),   # MMA-F16 ran anyway
     ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, {"fa_prefill": None}, None, {"fa_vec": True}, "fa_path_unclean"),
     ({"LLAMA_DKV_DIAG_FA_VEC": "1"}, {}, True, {"fa_vec": True}, "OK"),                # prefill-one: count not proof
@@ -1942,12 +1943,15 @@ def test_kl_row_read_against_a_reference_from_another_attention_path_is_an_error
     assert (err is not None and bad in err) if bad else err is None, err
 
 
+CLEAN_ENV = {"LLAMA_DKV_DIAG_FA_VEC": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32"}   # the B67 clean path
+
+
 def test_clean_path_plan_runs_end_to_end_with_a_prefill_one_reference(tmp_path, monkeypatch):
     # the B67 instrument: reference prefill-one, arms batched on FA_VEC + cuBLAS f32, q8_0 with and without rotation
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    clean = {"LLAMA_DKV_DIAG_FA_VEC": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32"}
+    clean = CLEAN_ENV
     arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=dict(clean, LLAMA_ATTN_ROT_DISABLE="1")),
-            dict(ARMS[2], name="q8_0_rot", env=clean), dict(ARMS[4], env=clean)]
+            dict(ARMS[2], name="q8_0_rot", env=dict(clean)), dict(ARMS[4], env=clean)]
     assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == 0
     rows = {r["arm"]: r for r in common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl") if r["status"] == "OK"}
     assert set(rows) == {"dense", "q8_0", "q8_0_rot", "sfa16"}
@@ -1958,7 +1962,7 @@ def test_clean_path_plan_runs_end_to_end_with_a_prefill_one_reference(tmp_path, 
 
 def test_clean_path_plan_stops_at_a_row_that_took_mma_f16(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch, mode={"mma_arm": "sfa16"})
-    clean = {"LLAMA_DKV_DIAG_FA_VEC": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32"}
+    clean = CLEAN_ENV
     arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[4], env=clean)]
     assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == run.EXIT_ERROR
     rows = common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl")
@@ -1968,8 +1972,9 @@ def test_clean_path_plan_stops_at_a_row_that_took_mma_f16(tmp_path, monkeypatch)
 def test_clean_path_plan_keeps_a_short_document_as_skip(tmp_path, monkeypatch):
     # dkv-paper-eval writes a SKIP row before any scored run: no prefill_one / fa_prefill / cublas_compute in it
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    clean = {"LLAMA_DKV_DIAG_FA_VEC": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32"}
-    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=clean), dict(ARMS[2], name="q8_0_po", prefill_one=True)]
+    clean = CLEAN_ENV
+    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=dict(clean, LLAMA_ATTN_ROT_DISABLE="1")),
+            dict(ARMS[2], name="q8_0_po", prefill_one=True)]
     assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == 0   # b2 has 10 tokens
     rows = common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl")
     assert {r["status"] for r in rows if r["doc"] == "b2"} == {"SKIP"}
@@ -1981,8 +1986,8 @@ def test_clean_path_plan_keeps_a_short_document_as_skip(tmp_path, monkeypatch):
 @pytest.mark.parametrize("flip", ["prefill_one", "fa_vec", "cublas", "rot"])
 def test_runner_resume_refuses_rows_from_another_attention_path(tmp_path, monkeypatch, flip):
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
-    clean = {"LLAMA_DKV_DIAG_FA_VEC": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32"}
-    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=dict(clean))]
+    clean = CLEAN_ENV
+    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=dict(clean, LLAMA_ATTN_ROT_DISABLE="1"))]
     plan = make_plan(tmp_path, engine, arms=arms, lengths=(20,))
     assert run_main(["--plan", str(plan)]) == 0
     p = json.loads(Path(plan).read_text(encoding="utf-8"))
@@ -1993,8 +1998,8 @@ def test_runner_resume_refuses_rows_from_another_attention_path(tmp_path, monkey
         q8["env"].pop("LLAMA_DKV_DIAG_FA_VEC")
     elif flip == "cublas":
         q8["env"].pop("GGML_CUDA_CUBLAS_COMPUTE_TYPE")
-    else:
-        q8["env"]["LLAMA_ATTN_ROT_DISABLE"] = "1"
+    else:   # the f16 reference: the cache warns (and the row records it) whatever the KV type
+        p["arms"][0]["env"] = {"LLAMA_ATTN_ROT_DISABLE": "1"}
     Path(plan).write_text(json.dumps(p), encoding="utf-8")
     calls.unlink()
     with pytest.raises(ValueError, match="another attention path"):
@@ -2004,8 +2009,9 @@ def test_runner_resume_refuses_rows_from_another_attention_path(tmp_path, monkey
 
 def test_runner_resume_on_the_same_attention_path_still_resumes(tmp_path, monkeypatch):
     engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
-    clean = {"LLAMA_DKV_DIAG_FA_VEC": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32", "LLAMA_ATTN_ROT_DISABLE": "1"}
-    plan = make_plan(tmp_path, engine, arms=[dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=clean)], lengths=(20,))
+    clean = CLEAN_ENV
+    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[2], env=dict(clean, LLAMA_ATTN_ROT_DISABLE="1"))]
+    plan = make_plan(tmp_path, engine, arms=arms, lengths=(20,))
     assert run_main(["--plan", str(plan)]) == 0
     calls.unlink()
     assert run_main(["--plan", str(plan)]) == 0
@@ -2016,7 +2022,73 @@ def test_runner_resume_on_the_same_attention_path_still_resumes(tmp_path, monkey
 def test_runner_refuses_a_ruler_arm_on_a_path_generate_mode_cannot_prove(tmp_path, monkeypatch, env):
     # dkv-paper-eval --mode generate rows carry no fa_prefill / cublas_compute (tools/dkv-paper-eval/main.cpp)
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    arms = [ARMS[0], dict(ARMS[2], env=env), ARMS[4]]
+    arms = [ARMS[0], dict(ARMS[2], env=dict(ARMS[2]["env"], **env)), ARMS[4]]
     plan = make_plan(tmp_path, engine, arms=arms, ruler_dir=tmp_path / "ruler")
     with pytest.raises(ValueError, match="generate mode"):
         run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+# Review of the attention-path refusals (code-review + scrutinize, #188): the plan values are checked before a GPU
+# run, an arm's name carries its rotation (q8_0 = rotation off, the primary bar; q8_0_rot = the upstream default),
+# a batched FA_VEC dense row must show the VEC kernel ran, no inherited GGML_* / LLAMA_* switch reaches an arm, and a
+# row from before the rotation proof is named as such on resume.
+@pytest.mark.parametrize("key,bad", [("LLAMA_DKV_DIAG_FA_VEC", "2"), ("LLAMA_DKV_DIAG_FA_VEC", True),
+                                     ("LLAMA_ATTN_ROT_DISABLE", "yes"), ("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "fp33"),
+                                     ("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "")])
+def test_check_arm_refuses_a_path_switch_value_the_engine_would_ignore(key, bad):
+    env = {key: bad}
+    if key != "LLAMA_ATTN_ROT_DISABLE":
+        env["LLAMA_ATTN_ROT_DISABLE"] = "1"
+    with pytest.raises(ValueError, match=key):
+        run.check_arm({"name": "q8_0", "ctk": "q8_0", "ctv": "q8_0", "env": env})
+
+
+@pytest.mark.parametrize("value", ["f32", "FP32", "f16", "fp16", "bf16", "auto"])
+def test_check_arm_takes_every_cublas_type_ggml_accepts(value):
+    run.check_arm({"name": "dense", "ctk": "f16", "ctv": "f16", "env": {"GGML_CUDA_CUBLAS_COMPUTE_TYPE": value}})
+
+
+@pytest.mark.parametrize("name,env,ok", [
+    ("q8_0", {"LLAMA_ATTN_ROT_DISABLE": "1"}, True),
+    ("q8_0", {}, False),                                   # would run rotated under the plain q8_0 label
+    ("q8_0", {"LLAMA_ATTN_ROT_DISABLE": "0"}, False),
+    ("q8_0_rot", {}, True), ("q8_0_rot", {"LLAMA_ATTN_ROT_DISABLE": "0"}, True),
+    ("q8_0_rot", {"LLAMA_ATTN_ROT_DISABLE": "1"}, False),
+    ("q8_0_po", {"LLAMA_ATTN_ROT_DISABLE": "1"}, True), ("q8_0_rot_po", {}, True),
+    ("q4_0", {}, False), ("q4_0", {"LLAMA_ATTN_ROT_DISABLE": "1"}, True),
+    ("bf16_po", {}, True),                                 # not quantized: the rotation never applies
+])
+def test_check_arm_binds_a_quantized_arms_name_to_its_rotation(name, env, ok):
+    t = name.split("_rot")[0].rsplit("_po", 1)[0]
+    arm = {"name": name, "ctk": t, "ctv": t, "env": env}
+    if ok:
+        run.check_arm(arm)
+    else:
+        with pytest.raises(ValueError, match="rot"):
+            run.check_arm(arm)
+
+
+def test_judge_refuses_a_batched_fa_vec_dense_row_where_no_vec_dispatch_ran():
+    # -fa off (or a build without the CUDA FA path) counts nothing at all: mma_f16 == 0 is not proof of VEC
+    zero = {"fa_prefill": {"mma_f16": 0, "vec": 0, "tile": 0, "other": 0}}
+    status, fields = _path_judge({"LLAMA_DKV_DIAG_FA_VEC": "1"}, zero, fa_vec=True)
+    assert status == "REFUSED" and fields["refusal"].startswith("fa_path_unclean"), fields
+
+
+@pytest.mark.parametrize("name", ["GGML_CUDA_FORCE_MMQ", "GGML_CUDA_FORCE_CUBLAS", "LLAMA_ARG_FLASH_ATTN",
+                                  "LLAMA_ARG_N_GPU_LAYERS"])
+def test_arm_env_strips_every_inherited_ggml_and_llama_switch(monkeypatch, name):
+    monkeypatch.setenv(name, "1")
+    env, _ = run.arm_env({"name": "dense", "ctk": "f16", "ctv": "f16"}, "1")
+    assert name not in env
+
+
+def test_runner_resume_names_a_row_from_before_the_rotation_proof(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = make_plan(tmp_path, engine, arms=ARMS[:1] + ARMS[2:3], lengths=(20,))
+    assert run_main(["--plan", str(plan)]) == 0
+    _rewrite_rows(tmp_path / "out" / "final" / "rows.jsonl", lambda r: r.pop("attn_rot_disabled", None))
+    calls.unlink()
+    with pytest.raises(ValueError, match="predates the rotation proof"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()

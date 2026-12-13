@@ -19,11 +19,12 @@ baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS 
 an SFA16 row whose DKV_STATUS prefill=/umax_fix= (and tail_keep=/sink= when the arm names one) is not what the
 arm's env asked for is REFUSED (#188, knob_mismatch), any row whose DKV_STATUS float_matmul= is not the arm's
 LLAMA_DKV_DIAG_FLOAT_MATMUL is REFUSED (#188 B54, float_matmul_mismatch), and so is any row that did not run the
-arm's attention path (#188 B61-B67, path_mismatch): the row's prefill_one is not the arm's "prefill_one"
+arm's attention path (#188 B61-B67; the refusal names the rule): the row's prefill_one is not the arm's "prefill_one"
 (prefill_one_mismatch), DKV_STATUS fa_vec= is not the arm's LLAMA_DKV_DIAG_FA_VEC (fa_vec_mismatch), a batched
 FA_VEC row counted an MMA-F16 prefill dispatch (fa_path_unclean), the row's cublas_compute is not the arm's
 GGML_CUDA_CUBLAS_COMPUTE_TYPE (cublas_mismatch), or the KV cache's rotation-off warning does not match the arm's
-LLAMA_ATTN_ROT_DISABLE (rot_mismatch; q8_0 is rotation off, q8_0+rot the upstream default). A SKIP row is judged on
+LLAMA_ATTN_ROT_DISABLE (rot_mismatch). A quantized arm's name carries its rotation (check_arm): q8_0 / q8_0_* run
+LLAMA_ATTN_ROT_DISABLE=1 (the plain bar), q8_0_rot / q8_0_rot_* the upstream default (744c0c731). A SKIP row is judged on
 its DKV_STATUS and the warning only (the engine writes it before any scored run),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
 a RULER one stays REFUSED, exit 3). That is the backstop: every call
@@ -61,9 +62,9 @@ plan as it is now) stops the resume: use a new out_dir.
 
 Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
 common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
-prefill_one, env}] (env: LLAMA_DKV_* plus the path switches LLAMA_ATTN_ROT_DISABLE / GGML_CUDA_CUBLAS_COMPUTE_TYPE,
-which are never inherited; prefill_one, FA_VEC and the cuBLAS type: KL arms only) (a KV-type name, one of KV_TYPES or
-<type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
+prefill_one, env}] (env: LLAMA_DKV_* plus the path switches LLAMA_ATTN_ROT_DISABLE / GGML_CUDA_CUBLAS_COMPUTE_TYPE;
+no LLAMA_* / GGML_* switch is inherited; prefill_one, FA_VEC and the cuBLAS type: KL arms only) (a KV-type name, one of
+KV_TYPES or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
 ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (required:
 research.md §6's engine_lock.py, acquired with --gpu for the run; there is no dry-run mode, so every run holds it).
 """
@@ -109,6 +110,18 @@ def kv_types(arm):
     return ctk, arm.get("ctv", ctk)
 
 
+SWITCH_VALUES = ("0", "1")   # LLAMA_DKV_DIAG_FLOAT_MATMUL / _FA_VEC, LLAMA_ATTN_ROT_DISABLE: the engine ignores the rest
+# ggml-cuda.cu (ggml_cuda_mul_mat_cublas): every other value warns and runs the default GEMM, so it proves nothing
+CUBLAS_TYPES = ("f32", "fp32", "f16", "fp16", "bf16", "auto")
+# the KV types the KV cache rotates (src/llama-kv-cache.cpp: ggml_is_quantized); the name says which bar the row is
+QUANT_KV_TYPES = tuple(t for t in KV_TYPES if t not in ("f16", "bf16", "f32"))
+
+
+def arm_switch(arm, key, absent="0"):
+    """The arm's env value for ``key`` as the engine receives it (arm_env passes str(v)); ``absent`` when unset."""
+    return str((arm.get("env") or {}).get(key, absent))
+
+
 def check_arm(arm):
     """An arm's name is bound to what it runs: a name that is a KV type (or ``<type>_...``) must carry exactly that
     ``ctk`` and ``ctv``; an SFA16 arm says ``"sfa16": true`` and passes no -ctk/-ctv; a name with ``sfa16`` in it
@@ -118,6 +131,19 @@ def check_arm(arm):
         raise ValueError("arm %s: sfa16 must be true or false, got %r" % (name, arm.get("sfa16")))
     if "prefill_one" in arm and type(arm["prefill_one"]) is not bool:
         raise ValueError("arm %s: prefill_one must be true or false, got %r" % (name, arm["prefill_one"]))
+    for key in ("LLAMA_DKV_DIAG_FA_VEC", "LLAMA_ATTN_ROT_DISABLE"):   # refused before a GPU run, not after (#188)
+        if arm_switch(arm, key) not in SWITCH_VALUES:
+            raise ValueError("arm %s: %s=%r is not 0 or 1" % (name, key, arm_switch(arm, key)))
+    env = arm.get("env") or {}
+    if "GGML_CUDA_CUBLAS_COMPUTE_TYPE" in env and arm_switch(arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE").lower() not in CUBLAS_TYPES:
+        raise ValueError("arm %s: GGML_CUDA_CUBLAS_COMPUTE_TYPE=%r is not one of %s (ggml runs the default GEMM)"
+                         % (name, env["GGML_CUDA_CUBLAS_COMPUTE_TYPE"], "/".join(CUBLAS_TYPES)))
+    for t in QUANT_KV_TYPES:   # q8_0 is rotation off (the plain bar), q8_0_rot the upstream default (744c0c731)
+        if name == t or name.startswith(t + "_"):
+            want = "0" if "rot" in name[len(t):].split("_") else "1"
+            if arm_switch(arm, "LLAMA_ATTN_ROT_DISABLE") != want:
+                raise ValueError("arm %s: a %s arm %s the KV rotation, so LLAMA_ATTN_ROT_DISABLE must be %s"
+                                 % (name, t, "keeps" if want == "0" else "turns off", want))
     for t in KV_TYPES:
         if name == t or name.startswith(t + "_"):
             if arm.get("sfa16") or arm.get("ctk") != t or arm.get("ctv") != t:
@@ -184,11 +210,9 @@ PATH_SWITCHES = ("LLAMA_ATTN_ROT_DISABLE", "GGML_CUDA_CUBLAS_COMPUTE_TYPE")
 
 
 def arm_env(arm, cuda_visible_devices):
-    """Process env: inherited LLAMA_DKV_* / cache-type / path switches stripped, then the arm's own; returns
-    (env, recorded)."""
-    env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("LLAMA_DKV_") or k.startswith("LLAMA_ARG_CACHE_TYPE_") or k == "GGML_CUDA_DISABLE_GRAPHS"
-                   or k in PATH_SWITCHES)}
+    """Process env: every inherited LLAMA_* / GGML_* switch stripped (#188: no unknown variable may move a row), then the
+    arm's own; returns (env, recorded)."""
+    env = {k: v for k, v in os.environ.items() if not (k.startswith("LLAMA_") or k.startswith("GGML_"))}
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     if cuda_visible_devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
@@ -243,9 +267,6 @@ def knob_mismatch(arm, lines):
     return None
 
 
-FM_VALUES = ("0", "1")   # LLAMA_DKV_DIAG_FLOAT_MATMUL: anything else the engine warns about and runs the default path
-
-
 def stamp_of(lines, key, absent="0"):
     """A DKV_STATUS field's value when every line agrees, else "mixed"; ``absent`` when no line carries it (an engine
     or run without the knob prints no field)."""
@@ -261,14 +282,14 @@ def float_matmul_of(lines):
 
 def arm_float_matmul(arm):
     """The arm's LLAMA_DKV_DIAG_FLOAT_MATMUL as the engine receives it (arm_env passes str(v)); unset is "0"."""
-    return str((arm.get("env") or {}).get("LLAMA_DKV_DIAG_FLOAT_MATMUL", "0"))
+    return arm_switch(arm, "LLAMA_DKV_DIAG_FLOAT_MATMUL")
 
 
 def float_matmul_mismatch(arm, lines):
     """None when the rows' matmul path is the arm's (#188 B54: LLAMA_DKV_DIAG_FLOAT_MATMUL=1 lowers the KL floor
     ~400x, so the two paths are different instruments). The engine keeps the default path on an invalid value."""
     want = arm_float_matmul(arm)
-    if want not in FM_VALUES:
+    if want not in SWITCH_VALUES:
         return "float_matmul_invalid:%r" % want
     got = float_matmul_of(lines)
     return None if got == want else "float_matmul_mismatch:%s!=%s" % (got, want)
@@ -285,42 +306,48 @@ def prefill_one_mismatch(arm, row):
 def fa_vec_mismatch(arm, lines):
     """None when DKV_STATUS fa_vec= is the arm's LLAMA_DKV_DIAG_FA_VEC (#188 B64: the knob moves the prefill off the
     MMA-F16 FlashAttention kernel). The engine warns and keeps the default dispatch on an invalid value."""
-    want = str((arm.get("env") or {}).get("LLAMA_DKV_DIAG_FA_VEC", "0"))
-    if want not in FM_VALUES:
-        return "fa_vec_invalid:%r" % want
+    want = arm_switch(arm, "LLAMA_DKV_DIAG_FA_VEC")
+    if want not in SWITCH_VALUES:
+        return "fa_vec_invalid:%s" % want
     got = stamp_of(lines, "fa_vec")
     return None if got == want else "fa_vec_mismatch:%s!=%s" % (got, want)
 
 
 def fa_path_unclean(arm, row):
     """A batched FA_VEC arm must count no MMA-F16 prefill dispatch (#188 B66: an lse-carrying chunked prefill or a K
-    view that is not a multiple of 256 still takes it under the knob). A prefill-one row runs no batched prefill
-    and its 0 is not proof (graph replay), so it is not judged here."""
-    if str((arm.get("env") or {}).get("LLAMA_DKV_DIAG_FA_VEC", "0")) != "1" or arm.get("prefill_one"):
+    view that is not a multiple of 256 still takes it under the knob), and a dense one must count VEC dispatches
+    (all zero is FlashAttention off, not VEC). SFA16's own prefill returns before the counter (dkv-adapter.cu), so
+    its VEC count may be 0. A prefill-one row runs no batched prefill and its 0 is not proof (graph replay), so it is
+    not judged here."""
+    if arm_switch(arm, "LLAMA_DKV_DIAG_FA_VEC") != "1" or arm.get("prefill_one"):
         return None
-    fa = row.get("fa_prefill")
-    n = fa.get("mma_f16") if isinstance(fa, dict) else None
-    return None if n == 0 else "fa_path_unclean:mma_f16=%s" % n
+    fa = row.get("fa_prefill") if isinstance(row.get("fa_prefill"), dict) else {}
+    mma, vec = fa.get("mma_f16"), fa.get("vec")
+    if mma != 0 or (not arm.get("sfa16") and not (isinstance(vec, int) and vec > 0)):
+        return "fa_path_unclean:mma_f16=%s,vec=%s" % (mma, vec)
+    return None
 
 
 def cublas_mismatch(arm, row):
     """None when the row's cuBLAS compute type (the engine lower-cases GGML_CUDA_CUBLAS_COMPUTE_TYPE; "" unset) is the
-    arm's. An engine without the field cannot prove an arm that sets it."""
-    want = str((arm.get("env") or {}).get("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "")).lower()
+    arm's (#188 B63: the GEMM precision moves KL). An engine without the field cannot prove an arm that sets it; the
+    value itself is checked at plan load (CUBLAS_TYPES), since the engine echoes even one ggml ignores."""
+    want = arm_switch(arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE", "").lower()
     got = row.get("cublas_compute", "" if not want else None)
-    return None if got == want else "cublas_mismatch:%r!=%r" % (got, want)
+    return None if got == want else "cublas_mismatch:%s!=%s" % (got, want)
 
 
 ROT_WARNING = "attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)"   # src/llama-kv-cache.cpp
 
 
 def rot_mismatch(arm, rot_disabled):
-    """None when the quantized-KV rotation was off exactly when the arm's LLAMA_ATTN_ROT_DISABLE asks (the KV cache
-    reads it with atoi and warns when it turns the rotation off; that warning is the only proof)."""
-    want = str((arm.get("env") or {}).get("LLAMA_ATTN_ROT_DISABLE", "0"))
-    if want not in FM_VALUES:
-        return "rot_invalid:%r" % want
-    return None if rot_disabled == (want == "1") else "rot_mismatch:disabled=%s!=%s" % (rot_disabled, want == "1")
+    """None when the quantized-KV rotation was off exactly when the arm's LLAMA_ATTN_ROT_DISABLE asks (#188, upstream
+    744c0c731: the KV cache reads it with atoi and warns when it turns the rotation off; that warning is the only
+    proof, and it shows the env took effect, not that a rotation ran: the cache rotates quantized types only)."""
+    want = arm_switch(arm, "LLAMA_ATTN_ROT_DISABLE")
+    if want not in SWITCH_VALUES:
+        return "rot_invalid:%s" % want
+    return None if rot_disabled == (want == "1") else "rot_mismatch:%s!=%s" % (int(bool(rot_disabled)), want)
 
 
 def path_mismatch(arm, row, lines, rot_disabled):
@@ -363,11 +390,11 @@ def judge(arm, row, text, pin=None):
 
 def ref_path_mismatch(ref_arm, lines):
     """Why a reference header (dkv-paper-eval stamps prefill_one=1 and cublas_compute=<type>; fa_vec=1 is the
-    writer's DKV_STATUS) is not the reference arm's attention path (#188), or None."""
-    env = ref_arm.get("env") or {}
+    writer's DKV_STATUS) is not the reference arm's attention path (#188 B61-B67), or None. The header carries no
+    rotation stamp; the reference arm's own row is judged for it (rot_mismatch) when it is written."""
     want = (("prefill_one", "1" if ref_arm.get("prefill_one") else "0", stamp_of(lines, "prefill_one")),
-            ("fa_vec", str(env.get("LLAMA_DKV_DIAG_FA_VEC", "0")), stamp_of(lines, "fa_vec")),
-            ("cublas_compute", str(env.get("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "")).lower(),
+            ("fa_vec", arm_switch(ref_arm, "LLAMA_DKV_DIAG_FA_VEC"), stamp_of(lines, "fa_vec")),
+            ("cublas_compute", arm_switch(ref_arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE", "").lower(),
              stamp_of(lines, "cublas_compute", "")))
     for key, w, got in want:
         if got != w:
@@ -459,7 +486,7 @@ class Runner:
         ref_fm = arm_float_matmul(self.plan["arms"][0])
         for a in self.plan["arms"]:   # RULER reads no reference: only this rule keeps one plan on one instrument
             fm = arm_float_matmul(a)
-            if fm not in FM_VALUES:
+            if fm not in SWITCH_VALUES:
                 raise ValueError("arm %s: LLAMA_DKV_DIAG_FLOAT_MATMUL=%r is not 0 or 1 (float_matmul)" % (a["name"], fm))
             if fm != ref_fm:
                 raise ValueError("arm %s runs LLAMA_DKV_DIAG_FLOAT_MATMUL=%s, the reference arm %s runs %s: every arm "
@@ -477,8 +504,8 @@ class Runner:
                 raise ValueError("ruler arm %s is a window arm; RULER has no truncation path" % a)
             if self.arms[a].get("prefill_one"):   # the engine: "--prefill-one applies to --mode kl only"
                 raise ValueError("ruler arm %s is a prefill_one arm; --prefill-one applies to --mode kl only" % a)
-            env = self.arms[a].get("env") or {}
-            if str(env.get("LLAMA_DKV_DIAG_FA_VEC", "0")) != "0" or "GGML_CUDA_CUBLAS_COMPUTE_TYPE" in env:
+            arm = self.arms[a]
+            if arm_switch(arm, "LLAMA_DKV_DIAG_FA_VEC") != "0" or arm_switch(arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE", ""):
                 # generate-mode rows carry no fa_prefill / cublas_compute, so judge() could not prove the path
                 raise ValueError("ruler arm %s sets LLAMA_DKV_DIAG_FA_VEC or GGML_CUDA_CUBLAS_COMPUTE_TYPE; generate mode "
                                  "records neither, so the path is unprovable" % a)
@@ -509,6 +536,9 @@ class Runner:
                                      "plan runs %s; use a new out_dir"
                                      % (self.rows_path, r.get("key"), float_matmul_of(lines), ref_fm))
                 arm = self.arms.get(r.get("arm"))
+                if arm and not r.get("not_run") and "attn_rot_disabled" not in r:
+                    raise ValueError("resume: %s holds row %s that predates the rotation proof (no attn_rot_disabled); "
+                                     "use a new out_dir" % (self.rows_path, r.get("key")))
                 # a not_run row (reference SKIP) ran no process: it carries the reference row's status, not its own
                 bad = arm and not r.get("not_run") and path_mismatch(arm, r, lines, r.get("attn_rot_disabled"))
                 if bad:   # the same rule judge() applied when the row was written, against the plan as it is now
