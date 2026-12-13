@@ -44,10 +44,13 @@ commit = mode_cfg.get("commit", "@PIN_SHORT@")
 status = "DKV_STATUS active=%d reason=%s hist_cap=0 n_ubatch=512 tail=256 commit=%s" % (
     active, "ok" if active else "disabled", commit)
 # llama.cpp-dkv diag/188-float-matmul: the knob's DKV_STATUS field (an engine without the knob prints nothing)
-# dkv-adapter.cu: an active context prints hist_cap = min(its history rows, LLAMA_DKV_HIST_CAP or 32768); the fake's
-# history is short, so an applied cap above it prints the cap itself
-if active and os.environ.get("LLAMA_DKV_HIST_CAP") and not mode_cfg.get("ignore_hist_cap"):
-    status = status.replace(" hist_cap=0 ", " hist_cap=%s " % os.environ["LLAMA_DKV_HIST_CAP"])
+# dkv-adapter.cu:574-580: an active context prints hist_cap = min(its history rows (the context rounded up to 128),
+# LLAMA_DKV_HIST_CAP or the default 32768); "fake_hist_cap" forces a printed value (an engine that ignored the knob)
+if active:
+    ctx = int(opt("-c") or max(int(x) for x in (opt("--lengths") or "0").split(",")))
+    cap = int(os.environ.get("LLAMA_DKV_HIST_CAP") or 32768)
+    shown = mode_cfg.get("fake_hist_cap", min(-(-ctx // 128) * 128, cap))
+    status = status.replace(" hist_cap=0 ", " hist_cap=%d " % shown)
 if os.environ.get("LLAMA_DKV_DIAG_FLOAT_MATMUL") == "1" and not mode_cfg.get("ignore_float_matmul"):
     status = status.replace(" commit=", " float_matmul=1 commit=")
 # llama.cpp-dkv diag/188-ref-provenance (e77e1b1cd): fa_vec=1 when LLAMA_DKV_DIAG_FA_VEC=1, rows carry prefill_one,
@@ -1440,7 +1443,7 @@ def _sfa16_text(prefill="refined", umax=1):
 ])
 def test_judge_refuses_an_sfa16_row_whose_knobs_are_not_the_arms(env, prefill, umax, ok):
     arm = {"name": "sfa16", "sfa16": True, "env": env}
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sfa16_text(prefill, umax))
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _sfa16_text(prefill, umax))
     if ok:
         assert status == "OK", fields
     else:
@@ -1450,9 +1453,9 @@ def test_judge_refuses_an_sfa16_row_whose_knobs_are_not_the_arms(env, prefill, u
 def test_judge_refuses_a_knob_the_engine_does_not_report():
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_PREFILL": "3bit"}}
     old = "DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 commit=%s" % PIN_SHORT
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, old)
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, old)
     assert status == "REFUSED" and fields["refusal"] == "knob_unreported:prefill", fields
-    status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1},
+    status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "L": 16384, "dkv_active": 1},
                           old + DEFAULT_DIAG)
     assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here
 
@@ -1622,7 +1625,7 @@ def _geom_text(tail_keep=None, sink=None):
 ])
 def test_judge_refuses_an_sfa16_row_whose_geometry_is_not_the_arms(env, tail_keep, sink, want):
     arm = {"name": "sfa16_geom", "sfa16": True, "env": env}
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _geom_text(tail_keep, sink))
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _geom_text(tail_keep, sink))
     if want == "OK":
         assert status == "OK", fields
     else:
@@ -1651,7 +1654,7 @@ def _fm_text(active, fm):
 ])
 def test_judge_refuses_a_row_from_the_other_matmul_path(sfa16, env, fm, want):
     arm = {"name": "a", "sfa16": sfa16, "env": env}
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": int(sfa16)}, _fm_text(int(sfa16), fm))
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": int(sfa16)}, _fm_text(int(sfa16), fm))
     if want == "OK":
         assert status == "OK", fields
     else:
@@ -1671,7 +1674,7 @@ def test_kl_row_read_against_a_reference_from_the_other_matmul_path_is_an_error(
 # across arms at all (RULER reads no reference, so nothing would catch it at run time).
 def test_judge_takes_an_int_float_matmul_value_as_its_string():
     arm = {"name": "a", "sfa16": False, "env": {"LLAMA_DKV_DIAG_FLOAT_MATMUL": 1}}
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 0}, _fm_text(0, True))
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 0}, _fm_text(0, True))
     assert status == "OK", fields
 
 
@@ -1821,7 +1824,7 @@ def _prefill_arm(po, sfa16=False):
     (None, True, "prefill_one_mismatch"), (False, True, "prefill_one_mismatch"),
 ])
 def test_judge_refuses_a_row_whose_prefill_path_is_not_the_arms(sfa16, arm_po, row_po, want):
-    row = {"status": "OK", "dkv_active": int(sfa16)}
+    row = {"status": "OK", "L": 16384, "dkv_active": int(sfa16)}
     if row_po != "absent":
         row["prefill_one"] = row_po
     status, fields = run.judge(_prefill_arm(arm_po, sfa16), row, _fm_text(int(sfa16), False))
@@ -1887,7 +1890,7 @@ def _path_text(active, fa_vec=False, rot_off=False):
 
 def _path_judge(env, row_extra, sfa16=False, po=None, **text):
     arm = dict(_prefill_arm(po, sfa16), env=env)
-    row = dict({"status": "OK", "dkv_active": int(sfa16), "prefill_one": bool(po), "cublas_compute": "",
+    row = dict({"status": "OK", "L": 16384, "dkv_active": int(sfa16), "prefill_one": bool(po), "cublas_compute": "",
                 "fa_prefill": {"mma_f16": 8, "vec": 0, "tile": 0, "other": 0}}, **row_extra)
     return run.judge(arm, row, _path_text(int(sfa16), **text))
 
@@ -2136,7 +2139,7 @@ DIAG = "DKV_DIAG active=1 umax_fix=1 sel_units=%s sel_mode=%s ring_units=1056 pr
 ])
 def test_judge_refuses_an_sfa16_row_whose_selection_budget_is_not_the_arms(sel, diag, want):
     arm = {"name": "sfa16", "sfa16": True, "env": {} if sel is None else {"LLAMA_DKV_DIAG_SEL_UNITS": sel}}
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(diag))
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _sel_text(diag))
     if want == "OK":
         assert status == "OK", fields
     else:
@@ -2145,14 +2148,14 @@ def test_judge_refuses_an_sfa16_row_whose_selection_budget_is_not_the_arms(sel, 
 
 def test_judge_records_the_sfa16_rows_budget():
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "384"}}
-    _, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
+    _, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
     assert fields["sel_mode"] == "count" and fields["sel_units"] == 384
 
 
 def test_judge_needs_vec_dispatches_on_a_batched_fa_vec_sfa16_row_too():
     # B66/B67: batched SFA16 under FA_VEC counts its dense-dispatch prefill (vec 248 at 16385), so 0/0 is FA off
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_FA_VEC": "1"}}
-    row = {"status": "OK", "dkv_active": 1, "prefill_one": False, "cublas_compute": "",
+    row = {"status": "OK", "L": 16384, "dkv_active": 1, "prefill_one": False, "cublas_compute": "",
            "fa_prefill": {"mma_f16": 0, "vec": 0, "tile": 0, "other": 0}}
     text = _sel_text(DIAG % (128, "default", PIN_SHORT)).replace(" commit=", " fa_vec=1 commit=", 1)
     status, fields = run.judge(arm, row, text)
@@ -2238,7 +2241,7 @@ def test_check_arm_takes_a_budget_the_engine_parser_accepts(ok):
 
 def test_judge_takes_a_zero_padded_count_as_the_engine_reads_it():
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "0384"}}
-    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
     assert status == "OK", fields
 
 
@@ -2255,7 +2258,8 @@ def test_runner_refuses_a_dkv_knob_no_row_proves_at_plan_load(tmp_path, monkeypa
 
 @pytest.mark.parametrize("bad", ["abc", "0", "-5", " 131072", "1e5"])
 def test_runner_refuses_an_invalid_hist_cap_at_plan_load(tmp_path, monkeypatch, bad):
-    # the engine's atoll keeps its default on these, silently
+    # the engine's atoll keeps its default on "abc"/"0"/"-5", reads "1e5" as a cap of 1; " 131072" is refused for a
+    # strict, engine-independent spelling
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
     arms = [dict(a, env=dict(a.get("env") or {}, LLAMA_DKV_HIST_CAP=bad)) if a.get("sfa16") else a for a in ARMS[:5]]
     plan = make_plan(tmp_path, engine, arms=arms)
@@ -2265,8 +2269,11 @@ def test_runner_refuses_an_invalid_hist_cap_at_plan_load(tmp_path, monkeypatch, 
 
 def test_runner_accepts_every_knob_a_row_proves(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    ok = {"LLAMA_DKV_HIST_CAP": "131072", "LLAMA_DKV_DIAG_SEL_UNITS": "all", "LLAMA_DKV_PREFILL": "refined",
-          "LLAMA_DKV_UMAX_FIX": "1"}
+    valid = {"LLAMA_DKV_HIST_CAP": "131072", "LLAMA_DKV_DIAG_SEL_UNITS": "all", "LLAMA_DKV_DIAG_PREFILL": "refined",
+             "LLAMA_DKV_PREFILL": "refined", "LLAMA_DKV_DIAG_TAIL_KEEP": "1024", "LLAMA_DKV_DIAG_SINK": "64",
+             "LLAMA_DKV_DIAG_FLOAT_MATMUL": "0"}   # 1 on one arm only is refused: one matmul path per plan
+    ok = {k: valid.get(k, "1") for k in run.PROVEN_KNOBS}
+    assert len(ok) == 10
     arms = [dict(a, env=dict(a.get("env") or {}, **ok)) if a.get("sfa16") else a for a in ARMS[:5]]
     run.Runner(make_plan(tmp_path, engine, arms=arms), prereg_config=tmp_path / "prereg.json")
 
@@ -2281,7 +2288,7 @@ def test_clean_path_plan_proves_an_applied_hist_cap(tmp_path, monkeypatch):
 
 def test_clean_path_plan_stops_at_a_row_whose_hist_cap_the_engine_ignored(tmp_path, monkeypatch):
     # #188 B66: above the history cap the chunked prefill forces MMA-F16; the cap is half of the clean path
-    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch, mode={"ignore_hist_cap": True})
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch, mode={"fake_hist_cap": 4})   # below L: not applied
     arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[4], env=dict(CLEAN_ENV, LLAMA_DKV_HIST_CAP="131072"))]
     assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == run.EXIT_ERROR
     rows = common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl")
@@ -2297,4 +2304,12 @@ def test_hist_cap_mismatch_reads_the_cap_the_engine_applied(printed, L, want):
     lines = [{"active": 1, "hist_cap": int(printed)}]   # parse_dkv_status gives ints
     got = run.hist_cap_mismatch(arm, {"L": L}, lines)
     assert (got is None) if want is None else (want in (got or "")), got
-    assert run.hist_cap_mismatch({"name": "sfa16", "sfa16": True}, {"L": L}, lines) is None
+
+
+@pytest.mark.parametrize("printed,L,want", [("32768", 65537, None), ("16896", 16385, None),
+                                            ("131072", 65537, "hist_cap_mismatch"), (None, 16385, "hist_cap_mismatch")])
+def test_hist_cap_mismatch_holds_an_arm_without_the_knob_to_the_default_cap(printed, L, want):
+    # a row written under HIST_CAP=131072 must not pass as a default-cap row after the plan drops the knob (resume)
+    line = {"active": 1} if printed is None else {"active": 1, "hist_cap": int(printed)}
+    got = run.hist_cap_mismatch({"name": "sfa16", "sfa16": True}, {"L": L}, [{"active": 0, "hist_cap": 0}, line])
+    assert (got is None) if want is None else (want in (got or "")), got

@@ -261,8 +261,8 @@ SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "ref
                ("tail_keep", ("LLAMA_DKV_DIAG_TAIL_KEEP",), "1024"),
                ("sink", ("LLAMA_DKV_DIAG_SINK",), "64"))
 # The LLAMA_DKV_* knobs an arm may set: each leaves a stamp a row is judged on (SFA16_KNOBS: knob_mismatch; FA_VEC:
-# fa_vec_mismatch + the FA dispatch counts; FLOAT_MATMUL: float_matmul; SEL_UNITS: the DKV_DIAG line) or, for
-# HIST_CAP, a path the FA dispatch counts prove (above the cap the chunked prefill forces MMA-F16, B66). Any other
+# fa_vec_mismatch + the FA dispatch counts; FLOAT_MATMUL: float_matmul; SEL_UNITS: the DKV_DIAG line; HIST_CAP:
+# DKV_STATUS hist_cap, hist_cap_mismatch). Any other
 # (ROT_V_UNQUANT, REFINE, ECC_*, NO_REUSE, ...) changes a run without a trace, so it is refused (#188).
 PROVEN_KNOBS = frozenset([n for _, names, _ in SFA16_KNOBS for n in names]
                          + ["LLAMA_DKV_DIAG_FA_VEC", "LLAMA_DKV_DIAG_FLOAT_MATMUL", "LLAMA_DKV_DIAG_SEL_UNITS",
@@ -409,14 +409,15 @@ def sel_mismatch(arm, text):
     return None
 
 
+DEFAULT_HIST_CAP = 32768
+
+
 def hist_cap_mismatch(arm, row, lines):
-    """None unless the arm sets LLAMA_DKV_HIST_CAP and an active DKV_STATUS line shows the engine did not apply it. The
-    engine prints min(its history rows, the cap): the cap itself, or below it the context's rows, which hold all
-    ``L`` tokens. A default cap (32768) below L, a value above the cap, or no length to judge by cannot prove it."""
-    cap = (arm.get("env") or {}).get("LLAMA_DKV_HIST_CAP")
-    if cap is None:
-        return None
-    cap, n = int(cap), row.get("L")
+    """None when every active DKV_STATUS line shows the history cap the arm asks for (LLAMA_DKV_HIST_CAP, unset: the
+    engine's default 32768, dkv-adapter.cu:96). The engine prints min(its history rows, the cap): the cap itself, or
+    below it the context's rows, which hold all ``L`` tokens. An ignored knob (the default below L), a value above the
+    cap (a row written under another plan, on resume), or no field cannot prove it."""
+    cap, n = int((arm.get("env") or {}).get("LLAMA_DKV_HIST_CAP", DEFAULT_HIST_CAP)), row.get("L")
     for d in lines:
         if str(d.get("active")) != "1":
             continue
@@ -743,7 +744,7 @@ class Runner:
             raise Refused("%s: %s" % (row["key"], row.get("refusal")))
 
     def _engine_row(self, base, arm, eng, text):
-        status, fields = judge(arm, eng, text, self.pin)
+        status, fields = judge(arm, dict(eng, L=base.get("L", eng.get("L"))), text, self.pin)   # hist_cap: the length
         row = dict(base, **{k: v for k, v in eng.items() if k not in ("argv", "dkv_status", "arm", "id")})
         row.update(fields, status=status, engine_argv=eng.get("argv"), engine_dkv_status=eng.get("dkv_status"))
         return row
