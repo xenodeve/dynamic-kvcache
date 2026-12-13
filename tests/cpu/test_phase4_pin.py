@@ -74,17 +74,23 @@ def test_pin_is_the_reviewed_engine_with_build_provenance():
     assert "## Pin: Phase 4 rev 4" in readme and "## History: Phase 4 rev 3" in readme
 
 
-def test_pin_is_the_188_engine_with_refined_prefill_and_umax_fix():
-    # #188: the engine whose SFA16 defaults are the refined prefill and the umax fix (fork main fast-forwarded to
-    # e1e3b769). The first rev 4 engine 3fabecc49 stays rebuildable: its patch is kept and its section is history.
+def test_pin_is_the_188_engine_with_diag_provenance():
+    # #188: fork main fast-forwarded to aee8db5b9: e1e3b7690 plus diagnostic knobs (all off by default), FA dispatch
+    # counts and reference provenance stamps. Default identity with e1e3b7690 is measured (B71) and aee8db5b9 equals
+    # the measured e77e1b1cd build byte-for-byte (B73). e1e3b7690 and 3fabecc49 stay rebuildable as history.
     pin = _pin()
-    assert pin["fork_commit"] == "e1e3b769009f6471b89004b466db533c7d9208a5"
-    assert pin["patch"] == "phase4-rev4-188.patch"
-    assert (PIN_DIR / "phase4-rev4.patch").is_file()
+    assert pin["fork_commit"] == "aee8db5b905ec4eec87260153f15f086c4ca2a69"
+    assert pin["patch"] == "phase4-rev4-188b.patch"
+    assert (PIN_DIR / "phase4-rev4.patch").is_file() and (PIN_DIR / "phase4-rev4-188.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
     assert "## History: Phase 4 rev 4, first engine (3fabecc49)" in readme
-    assert "3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63" in readme
-    for knob in ("LLAMA_DKV_PREFILL", "LLAMA_DKV_UMAX_FIX"):
+    assert "## History: Phase 4 rev 4, engine update #188 (e1e3b7690)" in readme
+    for sha in ("3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63", "e1e3b769009f6471b89004b466db533c7d9208a5"):
+        assert sha in readme, sha
+    rebuild = readme.split("## Rebuild", 1)[1].split("```", 2)[1]   # the commands someone copies
+    assert "git checkout %s" % pin["fork_commit"] in rebuild and pin["patch"] in rebuild, rebuild
+    for knob in ("LLAMA_DKV_PREFILL", "LLAMA_DKV_UMAX_FIX", "LLAMA_DKV_DIAG_FA_VEC", "LLAMA_DKV_DIAG_FLOAT_MATMUL",
+                 "LLAMA_DKV_DIAG_ROT_V_UNQUANT", "fa_prefill"):
         assert knob in readme, knob
 
 

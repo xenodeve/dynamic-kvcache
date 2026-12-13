@@ -5,13 +5,42 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, engine update #188 (the engine for the re-measure)
+## Pin: Phase 4 rev 4, engine update #188 with diagnostic provenance (the engine for the re-measure)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `aee8db5b905ec4eec87260153f15f086c4ca2a69` (fork `main` fast-forwarded from `e1e3b7690` to the reviewed branch `diag/188-ref-provenance`, fork PR #4, so the pinned commit is the one built and measured) |
+| patch | `phase4-rev4-188b.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `4fd5cd96e19e5703fad1f8005804bd294ad4105a`, equal to the fork commit's tree (checked 2026-12-13) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `eceb52f3b653fe0dedd3977fcd1f091ab331f164fba28ad86dd67ac1efa63363` with git 2.54.0.windows.1 |
+
+**What changed from `e1e3b7690` (#188).** Nothing in the default path. The fork adds diagnostic knobs, all off by
+default, and provenance stamps:
+- `LLAMA_DKV_DIAG_TAIL_KEEP` / `DIAG_SINK` (exact-tail and exact-sink lengths; DKV_STATUS `tail_keep=` / `sink=`);
+- `LLAMA_DKV_DIAG_FLOAT_MATMUL` (quantized-weight matmuls go to f32 cuBLAS; DKV_STATUS `float_matmul=1`; a KL reader
+  refuses a reference written on the other matmul path);
+- `LLAMA_DKV_DIAG_ROT_V_UNQUANT` (rotates an unquantized V; it leaves no stamp, so the paper runner refuses arms that
+  set it, #208);
+- `LLAMA_DKV_DIAG_FA_VEC` (batched FlashAttention goes to the VEC kernel; DKV_STATUS `fa_vec=1`);
+- reference headers stamp `prefill_one=1` and `cublas_compute=`;
+- rows count FlashAttention dispatches per kernel (`fa_prefill` / `fa_decode`: mma_f16 / vec / tile / other; lower
+  bounds, a 0 is reliable only for the batched prefill).
+
+With every diagnostic knob unset, `e1e3b7690` and `e77e1b1cd` give byte-identical per-token KL files (4B F16 weights,
+pg19-22424: dense, q8_0 and SFA16 at 16385; dense and SFA16 at 65537, above the default history cap; #188 B71), and
+`aee8db5b9`, which differs from `e77e1b1cd` by a comment, gives byte-identical files to the `e77e1b1cd` build at 16385
+(dense, SFA16 knobs unset, SFA16 all units on the clean batched path; B73). The paper runner ran on `e77e1b1cd` in
+#188 B70 (15/15 rows OK, every row proving its attention path); B73 carries that to this build. Evidence: fork PR #4,
+#188 ledger B60–B73 (B71 and B73 results: issue comments), [`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-31, DKV-32.
+
+## History: Phase 4 rev 4, engine update #188 (e1e3b7690)
 
 | field | value |
 |---|---|
 | upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
 | fork | `xenodeve/llama.cpp-dkv` branch `main` @ `e1e3b769009f6471b89004b466db533c7d9208a5` (fork `main` fast-forwarded from `3fabecc49` to the reviewed branch `fix/188-refined-prefill`, so the pinned commit is the one built and measured) |
-| patch | `phase4-rev4-188.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| patch | `phase4-rev4-188.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 `53ec4389dbde036352aa8d6e8cc9a2d17d14d818333258eaa045ec4d7f9e05d5`) |
 | tree after apply | `009128c28a4d71f55a7159ab0234939ccd88807b`, equal to the fork commit's tree (checked 2026-12-11) |
 | suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `677f4f3d3d0f0f030e7e8a7134750fb0f22a60be3235ba41d0a296645fa4e255` with git 2.54.0.windows.1 |
 
@@ -84,10 +113,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout e1e3b769009f6471b89004b466db533c7d9208a5
+git checkout aee8db5b905ec4eec87260153f15f086c4ca2a69
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-188.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-188b.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run
