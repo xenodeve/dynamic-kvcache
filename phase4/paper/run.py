@@ -76,6 +76,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -373,7 +374,8 @@ def arm_sel(arm):
     v = arm_switch(arm, "LLAMA_DKV_DIAG_SEL_UNITS")
     if v == "all":
         return "all", None
-    return ("count", int(v)) if v.isdigit() else ("invalid", v)
+    # dkv-policy.h diag_env: "all" exactly or ASCII digits up to 2^24; anything else warns and keeps the default
+    return ("count", int(v)) if re.fullmatch(r"[0-9]+", v) and int(v) <= 1 << 24 else ("invalid", v)
 
 
 def sel_mismatch(arm, text):
@@ -426,7 +428,7 @@ def judge(arm, row, text, pin=None):
         bad = knob_mismatch(arm, lines) or sel_mismatch(arm, full)
         if bad:
             return "REFUSED", dict(fields, refusal=bad)
-        d = diag_lines(full)[0]
+        d = [x for x in diag_lines(full) if x.get("active") == "1"][0]
         fields.update(sel_mode=d.get("sel_mode"), sel_units=int(d["sel_units"]) if d.get("sel_units", "").isdigit()
                       else d.get("sel_units"))
     elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
@@ -587,6 +589,11 @@ class Runner:
                                      "use a new out_dir" % (self.rows_path, r.get("key")))
                 # a not_run row (reference SKIP) ran no process: it carries the reference row's status, not its own
                 bad = arm and not r.get("not_run") and path_mismatch(arm, r, lines, r.get("attn_rot_disabled"))
+                if not bad and arm and arm.get("sfa16") and not r.get("not_run"):   # the budget proof (#188)
+                    if "dkv_diag_text" not in r:
+                        raise ValueError("resume: %s holds SFA16 row %s that predates the budget proof (no "
+                                         "dkv_diag_text); use a new out_dir" % (self.rows_path, r.get("key")))
+                    bad = sel_mismatch(arm, r["dkv_diag_text"])
                 if bad:   # the same rule judge() applied when the row was written, against the plan as it is now
                     raise ValueError("resume on another attention path: %s holds row %s that does not match arm %s "
                                      "now (%s); use a new out_dir" % (self.rows_path, r.get("key"), arm["name"], bad))
@@ -692,7 +699,8 @@ class Runner:
                     argv_str=common.shell_join(argv), env=recorded, started=started, wall_s=round(wall, 3),
                     returncode=res.returncode,
                     dkv_status=common.parse_dkv_status(text), fork_commit=commit_of(text),
-                    dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x))
+                    dkv_status_text="\n".join(x for x in text.splitlines() if "DKV_STATUS" in x),
+                    dkv_diag_text="\n".join(dict.fromkeys(x.strip() for x in text.splitlines() if "DKV_DIAG active=" in x)))
         return res.returncode, text, meta
 
     def emit(self, row):

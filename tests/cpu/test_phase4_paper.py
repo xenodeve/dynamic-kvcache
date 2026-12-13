@@ -65,8 +65,10 @@ diag_on = os.environ.get("LLAMA_DKV_DIAG") == "1" or any(k.startswith("LLAMA_DKV
 if sfa and active and diag_on and not mode_cfg.get("no_diag"):
     sel = "" if mode_cfg.get("ignore_sel") else os.environ.get("LLAMA_DKV_DIAG_SEL_UNITS", "")
     mode, units = ("all", 1056) if sel == "all" else ("count", int(sel)) if sel else ("default", 128)
-    sys.stderr.write("DKV_DIAG active=1 umax_fix=1 sel_units=%d sel_mode=%s ring_units=1056 prefill=refined "
-                     "counters=1 ecc=0 commit=%s\n" % (units, mode, commit))
+    diag = ("DKV_DIAG active=1 umax_fix=1 sel_units=%d sel_mode=%s ring_units=1056 prefill=refined counters=1 ecc=0 "
+            "commit=%s" % (units, mode, commit))
+    sys.stderr.write(diag + "\n")   # the adapter's log line; main.cpp echoes it on stdout too
+    print(diag)
 if mode_cfg.get("no_status"):
     status = ""
 else:
@@ -2176,3 +2178,61 @@ def test_budget_plan_end_to_end(tmp_path, monkeypatch, mode, want):
         assert rows and all(r["sel_mode"] == "count" and r["sel_units"] == 384 for r in rows if r["status"] == "OK")
     else:
         assert any("sel_" in str(r.get("reason") or "") for r in rows), rows
+
+
+# Review of the selection-budget proof: a resume re-checks it like the attention path (the DKV_DIAG line is kept in
+# the row), rows from before the proof are named, and the value check matches the engine's parser (ASCII digits,
+# at most 2^24, "all" exactly).
+def _sel_plan(tmp_path, engine, sel):
+    arms = [ARMS[0], dict(ARMS[4], name="sfa16_b", env={"LLAMA_DKV_DIAG_SEL_UNITS": sel})]
+    return make_plan(tmp_path, engine, arms=arms, lengths=(20,))
+
+
+def test_runner_resume_refuses_an_sfa16_row_from_another_budget(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = _sel_plan(tmp_path, engine, "384")
+    assert run_main(["--plan", str(plan)]) == 0
+    p = json.loads(Path(plan).read_text(encoding="utf-8"))
+    p["arms"][1]["env"]["LLAMA_DKV_DIAG_SEL_UNITS"] = "512"
+    Path(plan).write_text(json.dumps(p), encoding="utf-8")
+    calls.unlink()
+    with pytest.raises(ValueError, match="sel_mismatch"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()
+
+
+def test_runner_resume_names_an_sfa16_row_from_before_the_budget_proof(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = _sel_plan(tmp_path, engine, "384")
+    assert run_main(["--plan", str(plan)]) == 0
+    _rewrite_rows(tmp_path / "out" / "final" / "rows.jsonl", lambda r: r.pop("dkv_diag_text", None))
+    calls.unlink()
+    with pytest.raises(ValueError, match="predates the budget proof"):
+        run_main(["--plan", str(plan)])
+    assert not calls.exists()
+
+
+def test_runner_resume_on_the_same_budget_still_resumes(tmp_path, monkeypatch):
+    engine, calls = make_engine(tmp_path, monkeypatch=monkeypatch)
+    plan = _sel_plan(tmp_path, engine, "384")
+    assert run_main(["--plan", str(plan)]) == 0
+    calls.unlink()
+    assert run_main(["--plan", str(plan)]) == 0
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("bad", ["\u00b3", "16777217", "+384", " 384"])
+def test_check_arm_refuses_a_budget_the_engine_parser_rejects(bad):
+    with pytest.raises(ValueError, match="SEL_UNITS"):
+        run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": bad}})
+
+
+@pytest.mark.parametrize("ok", ["0", "0384", "16777216", "all"])
+def test_check_arm_takes_a_budget_the_engine_parser_accepts(ok):
+    run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": ok}})
+
+
+def test_judge_takes_a_zero_padded_count_as_the_engine_reads_it():
+    arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "0384"}}
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
+    assert status == "OK", fields
