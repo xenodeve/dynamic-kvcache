@@ -23,7 +23,9 @@ arm's attention path (#188 B61-B67; the refusal names the rule): the row's prefi
 (prefill_one_mismatch), DKV_STATUS fa_vec= is not the arm's LLAMA_DKV_DIAG_FA_VEC (fa_vec_mismatch), a batched
 FA_VEC row counted an MMA-F16 prefill dispatch (fa_path_unclean), the row's cublas_compute is not the arm's
 GGML_CUDA_CUBLAS_COMPUTE_TYPE (cublas_mismatch), or the KV cache's rotation-off warning does not match the arm's
-LLAMA_ATTN_ROT_DISABLE (rot_mismatch). A quantized arm's name carries its rotation (check_arm): q8_0 / q8_0_* run
+LLAMA_ATTN_ROT_DISABLE (rot_mismatch). An SFA16 row must carry a DKV_DIAG line (the runner sets LLAMA_DKV_DIAG=1)
+whose sel_mode / sel_units, read back from the core, are the arm's LLAMA_DKV_DIAG_SEL_UNITS (sel_mismatch,
+sel_unproven); rows record sel_mode and sel_units. A quantized arm's name carries its rotation (check_arm): q8_0 / q8_0_* run
 LLAMA_ATTN_ROT_DISABLE=1 (the plain bar), q8_0_rot / q8_0_rot_* the upstream default (744c0c731). A SKIP row is judged on
 its DKV_STATUS and the warning only (the engine writes it before any scored run),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
@@ -134,6 +136,8 @@ def check_arm(arm):
     for key in ("LLAMA_DKV_DIAG_FA_VEC", "LLAMA_ATTN_ROT_DISABLE"):   # refused before a GPU run, not after (#188)
         if arm_switch(arm, key) not in SWITCH_VALUES:
             raise ValueError("arm %s: %s=%r is not 0 or 1" % (name, key, arm_switch(arm, key)))
+    if arm_sel(arm)[0] == "invalid":   # the engine warns and keeps the default budget
+        raise ValueError("arm %s: LLAMA_DKV_DIAG_SEL_UNITS=%r is not all or a unit count" % (name, arm_sel(arm)[1]))
     env = arm.get("env") or {}
     if "GGML_CUDA_CUBLAS_COMPUTE_TYPE" in env and arm_switch(arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE").lower() not in CUBLAS_TYPES:
         raise ValueError("arm %s: GGML_CUDA_CUBLAS_COMPUTE_TYPE=%r is not one of %s (ggml runs the default GEMM)"
@@ -220,6 +224,7 @@ def arm_env(arm, cuda_visible_devices):
         # a declined DKV context is a context-creation error, not a dense row under an SFA16 label
         env["LLAMA_DKV_SFA16"] = "1"
         env["LLAMA_DKV_REQUIRE"] = "1"
+        env["LLAMA_DKV_DIAG"] = "1"   # the DKV_DIAG line proves the selection budget (sel_mismatch, #188)
     for k, v in (arm.get("env") or {}).items():
         if not (k.startswith("LLAMA_DKV_") or k in PATH_SWITCHES):
             raise ValueError("arm %s: only LLAMA_DKV_* env and %s are allowed, got %s"
@@ -315,15 +320,15 @@ def fa_vec_mismatch(arm, lines):
 
 def fa_path_unclean(arm, row):
     """A batched FA_VEC arm must count no MMA-F16 prefill dispatch (#188 B66: an lse-carrying chunked prefill or a K
-    view that is not a multiple of 256 still takes it under the knob), and a dense one must count VEC dispatches
-    (all zero is FlashAttention off, not VEC). SFA16's own prefill returns before the counter (dkv-adapter.cu), so
-    its VEC count may be 0. A prefill-one row runs no batched prefill and its 0 is not proof (graph replay), so it is
-    not judged here."""
+    view that is not a multiple of 256 still takes it under the knob), and every one must count VEC dispatches
+    (all zero is FlashAttention off, not VEC). That holds for SFA16 too: its batched prefill materializes the history
+    and returns to the dense dispatch, which counts (B66/B67: vec 248 at 16385). A prefill-one row runs no batched
+    prefill and its 0 is not proof (graph replay), so it is not judged here."""
     if arm_switch(arm, "LLAMA_DKV_DIAG_FA_VEC") != "1" or arm.get("prefill_one"):
         return None
     fa = row.get("fa_prefill") if isinstance(row.get("fa_prefill"), dict) else {}
     mma, vec = fa.get("mma_f16"), fa.get("vec")
-    if mma != 0 or (not arm.get("sfa16") and not (isinstance(vec, int) and vec > 0)):
+    if mma != 0 or not (isinstance(vec, int) and vec > 0):
         return "fa_path_unclean:mma_f16=%s,vec=%s" % (mma, vec)
     return None
 
@@ -348,6 +353,44 @@ def rot_mismatch(arm, rot_disabled):
     if want not in SWITCH_VALUES:
         return "rot_invalid:%s" % want
     return None if rot_disabled == (want == "1") else "rot_mismatch:%s!=%s" % (int(bool(rot_disabled)), want)
+
+
+def diag_lines(text):
+    """Every DKV_DIAG line (one per DKV context; dkv-policy.h format_diag_line) as a dict; DKV_DIAG_STATS is not one."""
+    out = []
+    for line in (text or "").splitlines():
+        i = line.find("DKV_DIAG active=")
+        if i >= 0:
+            out.append(dict(tok.partition("=")[::2] for tok in line[i + len("DKV_DIAG "):].split()))
+    return out
+
+
+def arm_sel(arm):
+    """(sel_mode, sel_units or None) the arm's LLAMA_DKV_DIAG_SEL_UNITS asks for: unset is the engine default (its K
+    is recorded, not checked), "all" every eligible unit, N a count of N units."""
+    if "LLAMA_DKV_DIAG_SEL_UNITS" not in (arm.get("env") or {}):
+        return "default", None
+    v = arm_switch(arm, "LLAMA_DKV_DIAG_SEL_UNITS")
+    if v == "all":
+        return "all", None
+    return ("count", int(v)) if v.isdigit() else ("invalid", v)
+
+
+def sel_mismatch(arm, text):
+    """None when an SFA16 row's DKV_DIAG line (values read back from the core) is the arm's selection budget (#188:
+    the budget is the budget run's independent variable; the engine warns and keeps the default on an invalid value,
+    and clamps a count above the ring). No line, mixed lines or a clamp cannot prove it."""
+    mode, units = arm_sel(arm)
+    lines = [d for d in diag_lines(text) if d.get("active") == "1"]
+    if not lines:
+        return "sel_unproven:no DKV_DIAG line"
+    got = {(d.get("sel_mode"), d.get("sel_units"), d.get("clamp")) for d in lines}
+    if len(got) != 1:
+        return "sel_mismatch:mixed %s" % sorted(map(str, got))
+    g_mode, g_units, clamp = got.pop()
+    if clamp or g_mode != mode or (units is not None and g_units != str(units)):
+        return "sel_mismatch:%s/%s%s!=%s/%s" % (g_mode, g_units, " clamp" if clamp else "", mode, units)
+    return None
 
 
 def path_mismatch(arm, row, lines, rot_disabled):
@@ -380,9 +423,12 @@ def judge(arm, row, text, pin=None):
         if not ok or row.get("dkv_active") != 1:
             return "REFUSED", dict(fields, sfa16_confirmed=False, refusal="sfa16_not_confirmed:" + why)
         fields["sfa16_confirmed"] = True
-        knob = knob_mismatch(arm, lines)
-        if knob:
-            return "REFUSED", dict(fields, refusal=knob)
+        bad = knob_mismatch(arm, lines) or sel_mismatch(arm, full)
+        if bad:
+            return "REFUSED", dict(fields, refusal=bad)
+        d = diag_lines(full)[0]
+        fields.update(sel_mode=d.get("sel_mode"), sel_units=int(d["sel_units"]) if d.get("sel_units", "").isdigit()
+                      else d.get("sel_units"))
     elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
         return "REFUSED", dict(fields, refusal="baseline_dkv_active")
     return row.get("status") or "ERROR", fields

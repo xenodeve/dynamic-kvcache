@@ -23,6 +23,9 @@ from phase4.paper import analyze, common, corpus, ruler, run
 PIN = json.loads((Path(__file__).resolve().parents[2] / "third_party" / "llama.cpp-dkv" / "pin.json")
                  .read_text(encoding="utf-8"))["fork_commit"]
 PIN_SHORT = PIN[:9]
+# the DKV_DIAG line an SFA16 context prints at the default budget (dkv-policy.h format_diag_line; #188 sel proof)
+DEFAULT_DIAG = ("\nDKV_DIAG active=1 umax_fix=1 sel_units=128 sel_mode=default ring_units=1056 prefill=refined "
+                "counters=1 ecc=0 commit=%s" % PIN_SHORT)
 
 # ---------------------------------------------------------------------------
 # fake engine
@@ -57,6 +60,13 @@ mma = 0 if (fa_vec or prefill_one) else 8
 if mode_cfg.get("mma_arm") == arm:
     mma = 1
 fa_prefill = {"mma_f16": mma, "vec": 0 if mma == 8 else 8, "tile": 0, "other": 0}
+# dkv-policy.h format_diag_line: one DKV_DIAG line per DKV context when LLAMA_DKV_DIAG=1 or a diag knob is set
+diag_on = os.environ.get("LLAMA_DKV_DIAG") == "1" or any(k.startswith("LLAMA_DKV_DIAG_") for k in os.environ)
+if sfa and active and diag_on and not mode_cfg.get("no_diag"):
+    sel = "" if mode_cfg.get("ignore_sel") else os.environ.get("LLAMA_DKV_DIAG_SEL_UNITS", "")
+    mode, units = ("all", 1056) if sel == "all" else ("count", int(sel)) if sel else ("default", 128)
+    sys.stderr.write("DKV_DIAG active=1 umax_fix=1 sel_units=%d sel_mode=%s ring_units=1056 prefill=refined "
+                     "counters=1 ecc=0 commit=%s\n" % (units, mode, commit))
 if mode_cfg.get("no_status"):
     status = ""
 else:
@@ -1410,7 +1420,7 @@ def test_tokenize_argv_uses_only_flags_llama_tokenize_accepts():
 # is not what the arm's env asked for (a DIAG_ name wins, as in the engine; unset = refined / 1).
 def _sfa16_text(prefill="refined", umax=1):
     return ("DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 prefill=%s umax_fix=%d commit=%s"
-            % (prefill, umax, PIN_SHORT))
+            % (prefill, umax, PIN_SHORT)) + DEFAULT_DIAG
 
 
 @pytest.mark.parametrize("env,prefill,umax,ok", [
@@ -1436,7 +1446,8 @@ def test_judge_refuses_a_knob_the_engine_does_not_report():
     old = "DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 commit=%s" % PIN_SHORT
     status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, old)
     assert status == "REFUSED" and fields["refusal"] == "knob_unreported:prefill", fields
-    status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1}, old)
+    status, _ = run.judge({"name": "sfa16", "sfa16": True, "env": {}}, {"status": "OK", "dkv_active": 1},
+                          old + DEFAULT_DIAG)
     assert status == "OK"                     # no knob asked for: an engine without the fields is not refused here
 
 
@@ -1584,7 +1595,7 @@ def test_runner_refuses_a_ruler_arm_the_plan_does_not_define(tmp_path, monkeypat
 def _geom_text(tail_keep=None, sink=None):
     g = "" if tail_keep is None else " tail_keep=%d sink=%d" % (tail_keep, sink)
     return ("DKV_STATUS active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 prefill=refined umax_fix=1%s commit=%s"
-            % (g, PIN_SHORT))
+            % (g, PIN_SHORT)) + DEFAULT_DIAG
 
 
 @pytest.mark.parametrize("env,tail_keep,sink,want", [
@@ -1620,7 +1631,7 @@ def _fm_text(active, fm):
         head = "active=1 reason=ok hist_cap=16640 n_ubatch=512 tail=1664 prefill=refined umax_fix=1"
     else:
         head = "active=0 reason=not_wanted hist_cap=0 n_ubatch=512 tail=0 prefill=none umax_fix=0"
-    return "DKV_STATUS %s%s commit=%s" % (head, " float_matmul=1" if fm else "", PIN_SHORT)
+    return "DKV_STATUS %s%s commit=%s" % (head, " float_matmul=1" if fm else "", PIN_SHORT) + (DEFAULT_DIAG if active else "")
 
 
 @pytest.mark.parametrize("sfa16", [False, True])
@@ -2092,3 +2103,76 @@ def test_runner_resume_names_a_row_from_before_the_rotation_proof(tmp_path, monk
     with pytest.raises(ValueError, match="predates the rotation proof"):
         run_main(["--plan", str(plan)])
     assert not calls.exists()
+
+
+# #188 advisor after B69: the selection budget is the budget run's independent variable, so an SFA16 row must prove
+# it. The engine prints one DKV_DIAG line per context (LLAMA_DKV_DIAG=1 or any diag knob) with the values read back
+# from the core: sel_mode=default|count|all and sel_units=K (dkv-policy.h format_diag_line); a clamped request
+# carries clamp=. An SFA16 row with no DKV_DIAG line cannot prove its budget.
+def _sel_text(diag):
+    t = _fm_text(1, False).replace(DEFAULT_DIAG, "")
+    return t + ("\n" + diag if diag else "")
+
+
+DIAG = "DKV_DIAG active=1 umax_fix=1 sel_units=%s sel_mode=%s ring_units=1056 prefill=refined counters=1 ecc=0 commit=%s"
+
+
+@pytest.mark.parametrize("sel,diag,want", [
+    (None, DIAG % (128, "default", PIN_SHORT), "OK"),
+    ("all", DIAG % (1056, "all", PIN_SHORT), "OK"),
+    ("384", DIAG % (384, "count", PIN_SHORT), "OK"),
+    (384, DIAG % (384, "count", PIN_SHORT), "OK"),
+    ("384", DIAG % (128, "default", PIN_SHORT), "sel_mismatch"),     # an engine that ignored the knob
+    (None, DIAG % (1056, "all", PIN_SHORT), "sel_mismatch"),         # a knob the arm did not ask for
+    ("384", DIAG % (512, "count", PIN_SHORT), "sel_mismatch"),
+    ("4096", DIAG % (1056, "count", PIN_SHORT) + " clamp=sel_units:4096->1056", "sel_mismatch"),
+    ("all", None, "sel_unproven"),
+])
+def test_judge_refuses_an_sfa16_row_whose_selection_budget_is_not_the_arms(sel, diag, want):
+    arm = {"name": "sfa16", "sfa16": True, "env": {} if sel is None else {"LLAMA_DKV_DIAG_SEL_UNITS": sel}}
+    status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(diag))
+    if want == "OK":
+        assert status == "OK", fields
+    else:
+        assert status == "REFUSED" and fields["refusal"].startswith(want), fields
+
+
+def test_judge_records_the_sfa16_rows_budget():
+    arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "384"}}
+    _, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
+    assert fields["sel_mode"] == "count" and fields["sel_units"] == 384
+
+
+def test_judge_needs_vec_dispatches_on_a_batched_fa_vec_sfa16_row_too():
+    # B66/B67: batched SFA16 under FA_VEC counts its dense-dispatch prefill (vec 248 at 16385), so 0/0 is FA off
+    arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_FA_VEC": "1"}}
+    row = {"status": "OK", "dkv_active": 1, "prefill_one": False, "cublas_compute": "",
+           "fa_prefill": {"mma_f16": 0, "vec": 0, "tile": 0, "other": 0}}
+    text = _sel_text(DIAG % (128, "default", PIN_SHORT)).replace(" commit=", " fa_vec=1 commit=", 1)
+    status, fields = run.judge(arm, row, text)
+    assert status == "REFUSED" and fields["refusal"].startswith("fa_path_unclean"), fields
+
+
+@pytest.mark.parametrize("bad", ["128x", "-1", "ALL", ""])
+def test_check_arm_refuses_a_selection_budget_the_engine_would_ignore(bad):
+    with pytest.raises(ValueError, match="SEL_UNITS"):
+        run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": bad}})
+
+
+def test_runner_sets_llama_dkv_diag_on_sfa16_arms_only():
+    env, recorded = run.arm_env({"name": "sfa16", "sfa16": True}, "1")
+    assert env["LLAMA_DKV_DIAG"] == "1" and recorded["LLAMA_DKV_DIAG"] == "1"
+    env, _ = run.arm_env({"name": "dense", "ctk": "f16", "ctv": "f16"}, "1")
+    assert "LLAMA_DKV_DIAG" not in env
+
+
+@pytest.mark.parametrize("mode,want", [({}, 0), ({"ignore_sel": True}, run.EXIT_ERROR), ({"no_diag": True}, run.EXIT_ERROR)])
+def test_budget_plan_end_to_end(tmp_path, monkeypatch, mode, want):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch, mode=mode)
+    arms = [ARMS[0], dict(ARMS[4], name="sfa16_sel384", env={"LLAMA_DKV_DIAG_SEL_UNITS": "384"})]
+    assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == want
+    rows = [r for r in common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl") if r["arm"] == "sfa16_sel384"]
+    if want == 0:
+        assert rows and all(r["sel_mode"] == "count" and r["sel_units"] == 384 for r in rows if r["status"] == "OK")
+    else:
+        assert any("sel_" in str(r.get("reason") or "") for r in rows), rows
