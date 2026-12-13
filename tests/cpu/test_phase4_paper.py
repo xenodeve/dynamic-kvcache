@@ -2245,27 +2245,21 @@ def test_judge_takes_a_zero_padded_count_as_the_engine_reads_it():
     assert status == "OK", fields
 
 
-@pytest.mark.parametrize("knob", ["LLAMA_DKV_DIAG_ROT_V_UNQUANT", "LLAMA_DKV_REFINE", "LLAMA_DKV_NO_REUSE",
-                                  "LLAMA_DKV_ECC_S1", "LLAMA_DKV_SFA16", "LLAMA_DKV_DIAG"])
-def test_runner_refuses_a_dkv_knob_no_row_proves_at_plan_load(tmp_path, monkeypatch, knob):
-    # #188: a knob that leaves no stamp in the row would make two rows that ran differently look alike
-    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    arms = [dict(a, env=dict(a.get("env") or {}, **{knob: "1"})) if a.get("sfa16") else a for a in ARMS[:5]]
-    plan = make_plan(tmp_path, engine, arms=arms)
-    with pytest.raises(ValueError, match="no row proves"):
-        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+def _sfa16_env(**extra):
+    """ARMS[:5] with ``extra`` added to every SFA16 arm's env."""
+    return [dict(a, env=dict(a.get("env") or {}, **extra)) if a.get("sfa16") else a for a in ARMS[:5]]
 
 
-@pytest.mark.parametrize("bad", ["abc", "0", "-5", " 131072", "1e5"])
-def test_runner_refuses_an_invalid_hist_cap_at_plan_load(tmp_path, monkeypatch, bad):
-    # the engine's atoll keeps its default on "abc"/"0"/"-5", reads "1e5" as a cap of 1; " 131072" is refused for a
-    # strict, engine-independent spelling
-    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
-    arms = [dict(a, env=dict(a.get("env") or {}, LLAMA_DKV_HIST_CAP=bad)) if a.get("sfa16") else a for a in ARMS[:5]]
-    plan = make_plan(tmp_path, engine, arms=arms)
-    with pytest.raises(ValueError, match="LLAMA_DKV_HIST_CAP"):
-        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
-
+# #188: a knob that leaves no stamp in the row would make two rows that ran differently look alike; HIST_CAP must be a
+# plain positive integer (the engine's atoll keeps its default on "abc"/"0"/"-5" and reads "1e5" as a cap of 1;
+# " 131072" is refused for a strict, engine-independent spelling)
+@pytest.mark.parametrize("env,match", [({k: "1"}, "no row proves") for k in (
+    "LLAMA_DKV_DIAG_ROT_V_UNQUANT", "LLAMA_DKV_REFINE", "LLAMA_DKV_NO_REUSE", "LLAMA_DKV_ECC_S1", "LLAMA_DKV_SFA16",
+    "LLAMA_DKV_DIAG")] + [({"LLAMA_DKV_HIST_CAP": v}, "LLAMA_DKV_HIST_CAP") for v in ("abc", "0", "-5", " 131072", "1e5")])
+def test_check_arm_refuses_a_knob_no_row_proves(env, match):
+    with pytest.raises(ValueError, match=match):
+        run.check_arm({"name": "sfa16", "sfa16": True, "env": env})
 
 def test_runner_accepts_every_knob_a_row_proves(tmp_path, monkeypatch):
     engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
@@ -2274,7 +2268,7 @@ def test_runner_accepts_every_knob_a_row_proves(tmp_path, monkeypatch):
              "LLAMA_DKV_DIAG_FLOAT_MATMUL": "0"}   # 1 on one arm only is refused: one matmul path per plan
     ok = {k: valid.get(k, "1") for k in run.PROVEN_KNOBS}
     assert len(ok) == 10
-    arms = [dict(a, env=dict(a.get("env") or {}, **ok)) if a.get("sfa16") else a for a in ARMS[:5]]
+    arms = _sfa16_env(**ok)
     run.Runner(make_plan(tmp_path, engine, arms=arms), prereg_config=tmp_path / "prereg.json")
 
 

@@ -144,7 +144,7 @@ def check_arm(arm):
         if k.startswith("LLAMA_DKV_") and k not in PROVEN_KNOBS:
             raise ValueError("arm %s: %s is a DKV knob no row proves (allowed: %s)"
                              % (name, k, ", ".join(sorted(PROVEN_KNOBS))))
-    if "LLAMA_DKV_HIST_CAP" in env and not re.fullmatch(r"[1-9][0-9]*", str(env["LLAMA_DKV_HIST_CAP"])):
+    if "LLAMA_DKV_HIST_CAP" in env and not re.fullmatch(r"[1-9][0-9]*", arm_switch(arm, "LLAMA_DKV_HIST_CAP")):
         raise ValueError("arm %s: LLAMA_DKV_HIST_CAP=%r is not a positive integer (the engine's atoll would keep "
                          "its default or read a prefix)" % (name, env["LLAMA_DKV_HIST_CAP"]))
     if "GGML_CUDA_CUBLAS_COMPUTE_TYPE" in env and arm_switch(arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE").lower() not in CUBLAS_TYPES:
@@ -417,9 +417,9 @@ def hist_cap_mismatch(arm, row, lines):
     engine's default 32768, dkv-adapter.cu:96). The engine prints min(its history rows, the cap): the cap itself, or
     below it the context's rows, which hold all ``L`` tokens. An ignored knob (the default below L), a value above the
     cap (a row written under another plan, on resume), or no field cannot prove it."""
-    cap, n = int((arm.get("env") or {}).get("LLAMA_DKV_HIST_CAP", DEFAULT_HIST_CAP)), row.get("L")
+    cap, n = int(arm_switch(arm, "LLAMA_DKV_HIST_CAP", DEFAULT_HIST_CAP)), row.get("L")
     for d in lines:
-        if str(d.get("active")) != "1":
+        if d.get("active") != 1:
             continue
         got = int(d.get("hist_cap", -1))
         if got > cap or (got < cap and (n is None or got < n)):
@@ -744,7 +744,7 @@ class Runner:
             raise Refused("%s: %s" % (row["key"], row.get("refusal")))
 
     def _engine_row(self, base, arm, eng, text):
-        status, fields = judge(arm, dict(eng, L=base.get("L", eng.get("L"))), text, self.pin)   # hist_cap: the length
+        status, fields = judge(arm, dict(eng, L=base["L"]), text, self.pin)   # hist_cap: the length
         row = dict(base, **{k: v for k, v in eng.items() if k not in ("argv", "dkv_status", "arm", "id")})
         row.update(fields, status=status, engine_argv=eng.get("argv"), engine_dkv_status=eng.get("dkv_status"))
         return row
