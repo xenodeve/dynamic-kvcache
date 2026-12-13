@@ -87,6 +87,8 @@ def test_pin_is_the_188_engine_with_diag_provenance():
     assert "## History: Phase 4 rev 4, engine update #188 (e1e3b7690)" in readme
     for sha in ("3fabecc49cc9d4ad95ad60d9f97c62fc0901cf63", "e1e3b769009f6471b89004b466db533c7d9208a5"):
         assert sha in readme, sha
+    rebuild = readme.split("## Rebuild", 1)[1].split("```", 2)[1]   # the commands someone copies
+    assert "git checkout %s" % pin["fork_commit"] in rebuild and pin["patch"] in rebuild, rebuild
     for knob in ("LLAMA_DKV_PREFILL", "LLAMA_DKV_UMAX_FIX", "LLAMA_DKV_DIAG_FA_VEC", "LLAMA_DKV_DIAG_FLOAT_MATMUL",
                  "LLAMA_DKV_DIAG_ROT_V_UNQUANT", "fa_prefill"):
         assert knob in readme, knob

@@ -27,11 +27,12 @@ default, and provenance stamps:
 - rows count FlashAttention dispatches per kernel (`fa_prefill` / `fa_decode`: mma_f16 / vec / tile / other; lower
   bounds, a 0 is reliable only for the batched prefill).
 
-With no `LLAMA_*` / `GGML_*` env, `e1e3b7690` and `e77e1b1cd` give byte-identical per-token KL files (4B F16 weights,
+With every diagnostic knob unset, `e1e3b7690` and `e77e1b1cd` give byte-identical per-token KL files (4B F16 weights,
 pg19-22424: dense, q8_0 and SFA16 at 16385; dense and SFA16 at 65537, above the default history cap; #188 B71), and
-`aee8db5b9`, which differs from `e77e1b1cd` by a comment, gives byte-identical files to the `e77e1b1cd` build (B73).
-The paper runner on this engine: #188 B70 (15/15 rows OK, every row proving its attention path). Evidence: fork PR #4,
-#188 ledger B60–B73, [`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-31, DKV-32.
+`aee8db5b9`, which differs from `e77e1b1cd` by a comment, gives byte-identical files to the `e77e1b1cd` build at 16385
+(dense, SFA16 knobs unset, SFA16 all units on the clean batched path; B73). The paper runner ran on `e77e1b1cd` in
+#188 B70 (15/15 rows OK, every row proving its attention path); B73 carries that to this build. Evidence: fork PR #4,
+#188 ledger B60–B73 (B71 and B73 results: issue comments), [`docs/ERRATA.md`](../../docs/ERRATA.md) DKV-31, DKV-32.
 
 ## History: Phase 4 rev 4, engine update #188 (e1e3b7690)
 
@@ -112,10 +113,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout e1e3b769009f6471b89004b466db533c7d9208a5
+git checkout aee8db5b905ec4eec87260153f15f086c4ca2a69
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-188.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-188b.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run
