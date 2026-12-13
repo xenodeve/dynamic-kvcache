@@ -18,13 +18,20 @@ DKV_STATUS lines, wall time. Refusals (rev 4's proof, imported): an SFA16 arm th
 baseline arm with any DKV_STATUS active=1 are REFUSED, a row with no DKV_STATUS line is REFUSED (it names no build),
 an SFA16 row whose DKV_STATUS prefill=/umax_fix= (and tail_keep=/sink= when the arm names one) is not what the
 arm's env asked for is REFUSED (#188, knob_mismatch), any row whose DKV_STATUS float_matmul= is not the arm's
-LLAMA_DKV_DIAG_FLOAT_MATMUL is REFUSED (#188 B54, float_matmul_mismatch),
+LLAMA_DKV_DIAG_FLOAT_MATMUL is REFUSED (#188 B54, float_matmul_mismatch), and so is any row that did not run the
+arm's attention path (#188 B61-B67, path_mismatch): the row's prefill_one is not the arm's "prefill_one"
+(prefill_one_mismatch), DKV_STATUS fa_vec= is not the arm's LLAMA_DKV_DIAG_FA_VEC (fa_vec_mismatch), a batched
+FA_VEC row counted an MMA-F16 prefill dispatch (fa_path_unclean), the row's cublas_compute is not the arm's
+GGML_CUDA_CUBLAS_COMPUTE_TYPE (cublas_mismatch), or the KV cache's rotation-off warning does not match the arm's
+LLAMA_ATTN_ROT_DISABLE (rot_mismatch; q8_0 is rotation off, q8_0+rot the upstream default). A SKIP row is judged on
+its DKV_STATUS and the warning only (the engine writes it before any scored run),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
 a RULER one stays REFUSED, exit 3). That is the backstop: every call
 passes ``--expect-dkv 0|1`` and the SFA16 arm runs with ``LLAMA_DKV_REQUIRE=1``, so the engine (llama.cpp-dkv#1) exits
 1 on a mismatch and the row is ERROR. A KL row is also ERROR when it counted a dense fallback (``dense_fallbacks`` > 0
 or absent) or, read against a reference, when ``ref_dkv_status`` is not a dense (active=0) writer or names another
-matmul path (float_matmul=); rows carry
+matmul path (float_matmul=) or, against the reference arm, another prefill_one / fa_vec / cublas_compute stamp in
+the reference header; rows carry
 ``fork_commit`` and, for ``--ref-read`` rows, ``ref_fork_commit``.
 
 A length dense does not fit (PROTOCOL §5, e.g. 8B at 128K on 16 GB) is its own plan whose first arm is
@@ -47,13 +54,16 @@ shas.
 
 Resume: rows are append-only JSONL with fsync; a key whose row is OK or SKIP is done and never re-run. A group whose
 reference row is done but whose ref file is gone regenerates the ref (logged in ``ref_regen.jsonl``) without a second
-reference row.
+reference row. A done row that no longer matches its arm's path (the float_matmul and path_mismatch rules against the
+plan as it is now) stops the resume: use a new out_dir.
 
   python -m phase4.paper.run --plan plan.json (--prereg-config prereg.json | --pilot) [--only kl|ruler]
 
 Plan (JSON): model, gguf, engine (argv prefix, e.g. ["C:/.../dkv-paper-eval.exe"]), out_dir, cuda_visible_devices,
 common_args (e.g. ["-ngl", "99"]), timeout_s, kl {docs, index, lengths, score}, arms [{name, ctk, ctv, sfa16, window,
-env}] (a KV-type name, one of KV_TYPES or <type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
+prefill_one, env}] (env: LLAMA_DKV_* plus the path switches LLAMA_ATTN_ROT_DISABLE / GGML_CUDA_CUBLAS_COMPUTE_TYPE,
+which are never inherited; prefill_one, FA_VEC and the cuBLAS type: KL arms only) (a KV-type name, one of KV_TYPES or
+<type>_..., must equal its ctk and ctv; SFA16 arms say "sfa16": true),
 ruler {prompts_dir, pilot_prompts_dir, arms, ctx_margin}, engine_lock {python, script, gpu, owner} (required:
 research.md §6's engine_lock.py, acquired with --gpu for the run; there is no dry-run mode, so every run holds it).
 """
@@ -106,6 +116,8 @@ def check_arm(arm):
     name = arm["name"]
     if arm.get("sfa16") not in (None, False, True):
         raise ValueError("arm %s: sfa16 must be true or false, got %r" % (name, arm.get("sfa16")))
+    if "prefill_one" in arm and type(arm["prefill_one"]) is not bool:
+        raise ValueError("arm %s: prefill_one must be true or false, got %r" % (name, arm["prefill_one"]))
     for t in KV_TYPES:
         if name == t or name.startswith(t + "_"):
             if arm.get("sfa16") or arm.get("ctk") != t or arm.get("ctv") != t:
@@ -166,10 +178,17 @@ def cached_sha256(path, cache_path):
     return cache[key]
 
 
+# Non-DKV switches that change a row's numbers (#188): the quantized-KV rotation (upstream 744c0c731, default on) and
+# the cuBLAS compute type of the clean attention path. Never inherited; an arm may set them.
+PATH_SWITCHES = ("LLAMA_ATTN_ROT_DISABLE", "GGML_CUDA_CUBLAS_COMPUTE_TYPE")
+
+
 def arm_env(arm, cuda_visible_devices):
-    """Process env: inherited LLAMA_DKV_* / cache-type switches stripped, then the arm's own; returns (env, recorded)."""
+    """Process env: inherited LLAMA_DKV_* / cache-type / path switches stripped, then the arm's own; returns
+    (env, recorded)."""
     env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("LLAMA_DKV_") or k.startswith("LLAMA_ARG_CACHE_TYPE_") or k == "GGML_CUDA_DISABLE_GRAPHS")}
+           if not (k.startswith("LLAMA_DKV_") or k.startswith("LLAMA_ARG_CACHE_TYPE_") or k == "GGML_CUDA_DISABLE_GRAPHS"
+                   or k in PATH_SWITCHES)}
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     if cuda_visible_devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
@@ -178,10 +197,11 @@ def arm_env(arm, cuda_visible_devices):
         env["LLAMA_DKV_SFA16"] = "1"
         env["LLAMA_DKV_REQUIRE"] = "1"
     for k, v in (arm.get("env") or {}).items():
-        if not k.startswith("LLAMA_DKV_"):
-            raise ValueError("arm %s: only LLAMA_DKV_* env is allowed, got %s" % (arm["name"], k))
+        if not (k.startswith("LLAMA_DKV_") or k in PATH_SWITCHES):
+            raise ValueError("arm %s: only LLAMA_DKV_* env and %s are allowed, got %s"
+                             % (arm["name"], "/".join(PATH_SWITCHES), k))
         env[k] = str(v)
-    recorded = {k: v for k, v in env.items() if k.startswith("LLAMA_DKV_") or k.startswith("CUDA_")}
+    recorded = {k: v for k, v in env.items() if k.startswith("LLAMA_DKV_") or k.startswith("CUDA_") or k in PATH_SWITCHES}
     return env, recorded
 
 
@@ -226,11 +246,17 @@ def knob_mismatch(arm, lines):
 FM_VALUES = ("0", "1")   # LLAMA_DKV_DIAG_FLOAT_MATMUL: anything else the engine warns about and runs the default path
 
 
+def stamp_of(lines, key, absent="0"):
+    """A DKV_STATUS field's value when every line agrees, else "mixed"; ``absent`` when no line carries it (an engine
+    or run without the knob prints no field)."""
+    got = {str(d.get(key, absent)) for d in lines} or {absent}
+    return got.pop() if len(got) == 1 else "mixed"
+
+
 def float_matmul_of(lines):
     """The matmul path DKV_STATUS reports: "0" or "1" when every line agrees (an engine that predates the knob, or a
     run without it, prints no field: "0"), else "mixed"."""
-    got = {str(d.get("float_matmul", 0)) for d in lines} or {"0"}
-    return got.pop() if len(got) == 1 else "mixed"
+    return stamp_of(lines, "float_matmul")
 
 
 def arm_float_matmul(arm):
@@ -248,6 +274,65 @@ def float_matmul_mismatch(arm, lines):
     return None if got == want else "float_matmul_mismatch:%s!=%s" % (got, want)
 
 
+def prefill_one_mismatch(arm, row):
+    """None when the row ran the arm's prefill path (#188 B61-B67: batched and one-token-per-decode prefill take
+    different FlashAttention kernels). A prefill-one arm needs the row to say so; an engine without the field cannot."""
+    want = arm.get("prefill_one") is True
+    got = row.get("prefill_one")
+    return None if (got is True) == want else "prefill_one_mismatch:%s!=%s" % (got, want)
+
+
+def fa_vec_mismatch(arm, lines):
+    """None when DKV_STATUS fa_vec= is the arm's LLAMA_DKV_DIAG_FA_VEC (#188 B64: the knob moves the prefill off the
+    MMA-F16 FlashAttention kernel). The engine warns and keeps the default dispatch on an invalid value."""
+    want = str((arm.get("env") or {}).get("LLAMA_DKV_DIAG_FA_VEC", "0"))
+    if want not in FM_VALUES:
+        return "fa_vec_invalid:%r" % want
+    got = stamp_of(lines, "fa_vec")
+    return None if got == want else "fa_vec_mismatch:%s!=%s" % (got, want)
+
+
+def fa_path_unclean(arm, row):
+    """A batched FA_VEC arm must count no MMA-F16 prefill dispatch (#188 B66: an lse-carrying chunked prefill or a K
+    view that is not a multiple of 256 still takes it under the knob). A prefill-one row runs no batched prefill
+    and its 0 is not proof (graph replay), so it is not judged here."""
+    if str((arm.get("env") or {}).get("LLAMA_DKV_DIAG_FA_VEC", "0")) != "1" or arm.get("prefill_one"):
+        return None
+    fa = row.get("fa_prefill")
+    n = fa.get("mma_f16") if isinstance(fa, dict) else None
+    return None if n == 0 else "fa_path_unclean:mma_f16=%s" % n
+
+
+def cublas_mismatch(arm, row):
+    """None when the row's cuBLAS compute type (the engine lower-cases GGML_CUDA_CUBLAS_COMPUTE_TYPE; "" unset) is the
+    arm's. An engine without the field cannot prove an arm that sets it."""
+    want = str((arm.get("env") or {}).get("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "")).lower()
+    got = row.get("cublas_compute", "" if not want else None)
+    return None if got == want else "cublas_mismatch:%r!=%r" % (got, want)
+
+
+ROT_WARNING = "attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)"   # src/llama-kv-cache.cpp
+
+
+def rot_mismatch(arm, rot_disabled):
+    """None when the quantized-KV rotation was off exactly when the arm's LLAMA_ATTN_ROT_DISABLE asks (the KV cache
+    reads it with atoi and warns when it turns the rotation off; that warning is the only proof)."""
+    want = str((arm.get("env") or {}).get("LLAMA_ATTN_ROT_DISABLE", "0"))
+    if want not in FM_VALUES:
+        return "rot_invalid:%r" % want
+    return None if rot_disabled == (want == "1") else "rot_mismatch:disabled=%s!=%s" % (rot_disabled, want == "1")
+
+
+def path_mismatch(arm, row, lines, rot_disabled):
+    """Why the row did not run the arm's attention path (#188), or None. Used on a fresh row and on a resumed one.
+    A SKIP row (dkv-paper-eval writes it before any scored run) carries no prefill_one / fa_prefill / cublas_compute,
+    so only its process-level proof (DKV_STATUS, the rotation warning) is judged."""
+    scored = row.get("status") != "SKIP"
+    return (float_matmul_mismatch(arm, lines) or fa_vec_mismatch(arm, lines) or rot_mismatch(arm, rot_disabled)
+            or (scored and (prefill_one_mismatch(arm, row) or fa_path_unclean(arm, row) or cublas_mismatch(arm, row)))
+            or None)
+
+
 def judge(arm, row, text, pin=None):
     """Apply the refusal rules to one engine row; returns (status, extra fields). ``pin``: every DKV_STATUS line must
     come from one clean build of the pinned commit (rev 4's build_check: commit_mismatch / stamp_mismatch). Its third
@@ -259,7 +344,8 @@ def judge(arm, row, text, pin=None):
     fields["fork_commit"] = fields.get("engine_commit")
     if not lines:
         return "REFUSED", dict(fields, refusal="no_dkv_status")
-    bad = common.build_check(lines, pin) or float_matmul_mismatch(arm, lines)
+    fields["attn_rot_disabled"] = ROT_WARNING in full
+    bad = common.build_check(lines, pin) or path_mismatch(arm, row, lines, fields["attn_rot_disabled"])
     if bad:
         return "REFUSED", dict(fields, refusal=bad)
     if arm.get("sfa16"):
@@ -275,7 +361,21 @@ def judge(arm, row, text, pin=None):
     return row.get("status") or "ERROR", fields
 
 
-def kl_provenance_error(row, ref_read, pin=None):
+def ref_path_mismatch(ref_arm, lines):
+    """Why a reference header (dkv-paper-eval stamps prefill_one=1 and cublas_compute=<type>; fa_vec=1 is the
+    writer's DKV_STATUS) is not the reference arm's attention path (#188), or None."""
+    env = ref_arm.get("env") or {}
+    want = (("prefill_one", "1" if ref_arm.get("prefill_one") else "0", stamp_of(lines, "prefill_one")),
+            ("fa_vec", str(env.get("LLAMA_DKV_DIAG_FA_VEC", "0")), stamp_of(lines, "fa_vec")),
+            ("cublas_compute", str(env.get("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "")).lower(),
+             stamp_of(lines, "cublas_compute", "")))
+    for key, w, got in want:
+        if got != w:
+            return "reference written with %s=%s, the reference arm %s runs %s" % (key, got, ref_arm["name"], w)
+    return None
+
+
+def kl_provenance_error(row, ref_read, pin=None, ref_arm=None):
     """Why a KL engine row must not be kept, or None: a dense fallback, or (``ref_read``) a reference that was not
     written by a dense context (``ref_dkv_status`` must say active=0) or, with ``pin``, not by one clean build of it."""
     n = row.get("dense_fallbacks")
@@ -293,6 +393,8 @@ def kl_provenance_error(row, ref_read, pin=None):
         row_fm = float_matmul_of(common.parse_dkv_status(row.get("dkv_status") or ""))
         if ref_fm != row_fm or "mixed" in (ref_fm, row_fm):
             return "reference written with float_matmul=%s, row has float_matmul=%s" % (ref_fm, row_fm)
+        if ref_arm is not None:
+            return ref_path_mismatch(ref_arm, lines)
     return None
 
 
@@ -373,6 +475,13 @@ class Runner:
                 raise ValueError("ruler arm %s is not one of the plan's arms" % a)
             if self.arms[a].get("window"):   # generate mode has no --context-window path: it would run full dense
                 raise ValueError("ruler arm %s is a window arm; RULER has no truncation path" % a)
+            if self.arms[a].get("prefill_one"):   # the engine: "--prefill-one applies to --mode kl only"
+                raise ValueError("ruler arm %s is a prefill_one arm; --prefill-one applies to --mode kl only" % a)
+            env = self.arms[a].get("env") or {}
+            if str(env.get("LLAMA_DKV_DIAG_FA_VEC", "0")) != "0" or "GGML_CUDA_CUBLAS_COMPUTE_TYPE" in env:
+                # generate-mode rows carry no fa_prefill / cublas_compute, so judge() could not prove the path
+                raise ValueError("ruler arm %s sets LLAMA_DKV_DIAG_FA_VEC or GGML_CUDA_CUBLAS_COMPUTE_TYPE; generate mode "
+                                 "records neither, so the path is unprovable" % a)
         self.engine = list(self.plan["engine"])
         self.done = {}
         self.tail = None
@@ -399,6 +508,12 @@ class Runner:
                     raise ValueError("resume on the other matmul path: %s holds row %s with float_matmul=%s, this "
                                      "plan runs %s; use a new out_dir"
                                      % (self.rows_path, r.get("key"), float_matmul_of(lines), ref_fm))
+                arm = self.arms.get(r.get("arm"))
+                # a not_run row (reference SKIP) ran no process: it carries the reference row's status, not its own
+                bad = arm and not r.get("not_run") and path_mismatch(arm, r, lines, r.get("attn_rot_disabled"))
+                if bad:   # the same rule judge() applied when the row was written, against the plan as it is now
+                    raise ValueError("resume on another attention path: %s holds row %s that does not match arm %s "
+                                     "now (%s); use a new out_dir" % (self.rows_path, r.get("key"), arm["name"], bad))
                 self.done[r["key"]] = r
                 if self.arms.get(r.get("arm"), {}).get("sfa16"):
                     self.tail = status_tail(r.get("dkv_status_text")) or self.tail
@@ -475,6 +590,8 @@ class Runner:
         ctk, ctv = kv_types(arm)
         if ctk is not None:
             argv += ["-ctk", ctk, "-ctv", ctv]
+        if arm.get("prefill_one"):
+            argv += ["--prefill-one"]
         argv += ["--expect-dkv", "1" if arm.get("sfa16") else "0"]   # the engine exits 1 on a mismatch
         gpu = self.gpu_fields()
         retries = 0
@@ -597,7 +714,7 @@ class Runner:
         base = dict(meta, kind="kl", key=self.kl_key(d["id"], L, a), arm=a, doc=d["id"], L=L,
                     sets=d.get("sets") or [d.get("set")], ref_arm=self.ref_arm, ref_ctk=rk, ref_ctv=rv)
         ref_read = "--ref-read" in args
-        bad = kl_provenance_error(rows[0], ref_read, self.pin) if len(rows) == 1 else None
+        bad = kl_provenance_error(rows[0], ref_read, self.pin, self.arms[self.ref_arm]) if len(rows) == 1 else None
         if ref_read and len(rows) == 1:
             base["ref_fork_commit"] = commit_of(rows[0].get("ref_dkv_status"))
         if bad:   # checked before rc: the engine writes its rows, then exits 1 on a dense fallback
