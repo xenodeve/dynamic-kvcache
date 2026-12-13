@@ -44,6 +44,10 @@ commit = mode_cfg.get("commit", "@PIN_SHORT@")
 status = "DKV_STATUS active=%d reason=%s hist_cap=0 n_ubatch=512 tail=256 commit=%s" % (
     active, "ok" if active else "disabled", commit)
 # llama.cpp-dkv diag/188-float-matmul: the knob's DKV_STATUS field (an engine without the knob prints nothing)
+# dkv-adapter.cu: an active context prints hist_cap = min(its history rows, LLAMA_DKV_HIST_CAP or 32768); the fake's
+# history is short, so an applied cap above it prints the cap itself
+if active and os.environ.get("LLAMA_DKV_HIST_CAP") and not mode_cfg.get("ignore_hist_cap"):
+    status = status.replace(" hist_cap=0 ", " hist_cap=%s " % os.environ["LLAMA_DKV_HIST_CAP"])
 if os.environ.get("LLAMA_DKV_DIAG_FLOAT_MATMUL") == "1" and not mode_cfg.get("ignore_float_matmul"):
     status = status.replace(" commit=", " float_matmul=1 commit=")
 # llama.cpp-dkv diag/188-ref-provenance (e77e1b1cd): fa_vec=1 when LLAMA_DKV_DIAG_FA_VEC=1, rows carry prefill_one,
@@ -2236,3 +2240,61 @@ def test_judge_takes_a_zero_padded_count_as_the_engine_reads_it():
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "0384"}}
     status, fields = run.judge(arm, {"status": "OK", "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))
     assert status == "OK", fields
+
+
+@pytest.mark.parametrize("knob", ["LLAMA_DKV_DIAG_ROT_V_UNQUANT", "LLAMA_DKV_REFINE", "LLAMA_DKV_NO_REUSE",
+                                  "LLAMA_DKV_ECC_S1", "LLAMA_DKV_SFA16", "LLAMA_DKV_DIAG"])
+def test_runner_refuses_a_dkv_knob_no_row_proves_at_plan_load(tmp_path, monkeypatch, knob):
+    # #188: a knob that leaves no stamp in the row would make two rows that ran differently look alike
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    arms = [dict(a, env=dict(a.get("env") or {}, **{knob: "1"})) if a.get("sfa16") else a for a in ARMS[:5]]
+    plan = make_plan(tmp_path, engine, arms=arms)
+    with pytest.raises(ValueError, match="no row proves"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", " 131072", "1e5"])
+def test_runner_refuses_an_invalid_hist_cap_at_plan_load(tmp_path, monkeypatch, bad):
+    # the engine's atoll keeps its default on these, silently
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    arms = [dict(a, env=dict(a.get("env") or {}, LLAMA_DKV_HIST_CAP=bad)) if a.get("sfa16") else a for a in ARMS[:5]]
+    plan = make_plan(tmp_path, engine, arms=arms)
+    with pytest.raises(ValueError, match="LLAMA_DKV_HIST_CAP"):
+        run.Runner(plan, prereg_config=tmp_path / "prereg.json")
+
+
+def test_runner_accepts_every_knob_a_row_proves(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    ok = {"LLAMA_DKV_HIST_CAP": "131072", "LLAMA_DKV_DIAG_SEL_UNITS": "all", "LLAMA_DKV_PREFILL": "refined",
+          "LLAMA_DKV_UMAX_FIX": "1"}
+    arms = [dict(a, env=dict(a.get("env") or {}, **ok)) if a.get("sfa16") else a for a in ARMS[:5]]
+    run.Runner(make_plan(tmp_path, engine, arms=arms), prereg_config=tmp_path / "prereg.json")
+
+
+def test_clean_path_plan_proves_an_applied_hist_cap(tmp_path, monkeypatch):
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch)
+    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[4], env=dict(CLEAN_ENV, LLAMA_DKV_HIST_CAP="131072"))]
+    assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == 0
+    rows = [r for r in common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl") if r["arm"] == "sfa16"]
+    assert any(r["status"] == "OK" for r in rows) and not any(r["status"] in ("REFUSED", "ERROR") for r in rows), rows
+
+
+def test_clean_path_plan_stops_at_a_row_whose_hist_cap_the_engine_ignored(tmp_path, monkeypatch):
+    # #188 B66: above the history cap the chunked prefill forces MMA-F16; the cap is half of the clean path
+    engine, _ = make_engine(tmp_path, monkeypatch=monkeypatch, mode={"ignore_hist_cap": True})
+    arms = [dict(ARMS[0], prefill_one=True), dict(ARMS[4], env=dict(CLEAN_ENV, LLAMA_DKV_HIST_CAP="131072"))]
+    assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == run.EXIT_ERROR
+    rows = common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl")
+    assert any("hist_cap_mismatch" in str(r.get("reason") or "") for r in rows), rows
+
+
+@pytest.mark.parametrize("printed,L,want", [("131072", 65537, None), ("65792", 65537, None), ("16896", 16385, None),
+                                            ("32768", 65537, "hist_cap_mismatch"), ("262144", 65537, "hist_cap_mismatch"),
+                                            ("0", 20, "hist_cap_mismatch")])
+def test_hist_cap_mismatch_reads_the_cap_the_engine_applied(printed, L, want):
+    # applied: the cap itself, or below it the context's own history rows (>= L); anything else is the default
+    arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_HIST_CAP": "131072"}}
+    lines = [{"active": 1, "hist_cap": int(printed)}]   # parse_dkv_status gives ints
+    got = run.hist_cap_mismatch(arm, {"L": L}, lines)
+    assert (got is None) if want is None else (want in (got or "")), got
+    assert run.hist_cap_mismatch({"name": "sfa16", "sfa16": True}, {"L": L}, lines) is None

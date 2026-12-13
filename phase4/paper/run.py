@@ -140,6 +140,13 @@ def check_arm(arm):
     if arm_sel(arm)[0] == "invalid":   # the engine warns and keeps the default budget
         raise ValueError("arm %s: LLAMA_DKV_DIAG_SEL_UNITS=%r is not all or a unit count" % (name, arm_sel(arm)[1]))
     env = arm.get("env") or {}
+    for k in env:   # #188: a knob without a stamp in the row would let two rows that ran differently look alike
+        if k.startswith("LLAMA_DKV_") and k not in PROVEN_KNOBS:
+            raise ValueError("arm %s: %s is a DKV knob no row proves (allowed: %s)"
+                             % (name, k, ", ".join(sorted(PROVEN_KNOBS))))
+    if "LLAMA_DKV_HIST_CAP" in env and not re.fullmatch(r"[1-9][0-9]*", str(env["LLAMA_DKV_HIST_CAP"])):
+        raise ValueError("arm %s: LLAMA_DKV_HIST_CAP=%r is not a positive integer (the engine's atoll would keep "
+                         "its default or read a prefix)" % (name, env["LLAMA_DKV_HIST_CAP"]))
     if "GGML_CUDA_CUBLAS_COMPUTE_TYPE" in env and arm_switch(arm, "GGML_CUDA_CUBLAS_COMPUTE_TYPE").lower() not in CUBLAS_TYPES:
         raise ValueError("arm %s: GGML_CUDA_CUBLAS_COMPUTE_TYPE=%r is not one of %s (ggml runs the default GEMM)"
                          % (name, env["GGML_CUDA_CUBLAS_COMPUTE_TYPE"], "/".join(CUBLAS_TYPES)))
@@ -253,6 +260,13 @@ SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "ref
                # B41 geometry: the engine prints these only when either knob is named (llama.cpp-dkv 1477ae2f6)
                ("tail_keep", ("LLAMA_DKV_DIAG_TAIL_KEEP",), "1024"),
                ("sink", ("LLAMA_DKV_DIAG_SINK",), "64"))
+# The LLAMA_DKV_* knobs an arm may set: each leaves a stamp a row is judged on (SFA16_KNOBS: knob_mismatch; FA_VEC:
+# fa_vec_mismatch + the FA dispatch counts; FLOAT_MATMUL: float_matmul; SEL_UNITS: the DKV_DIAG line) or, for
+# HIST_CAP, a path the FA dispatch counts prove (above the cap the chunked prefill forces MMA-F16, B66). Any other
+# (ROT_V_UNQUANT, REFINE, ECC_*, NO_REUSE, ...) changes a run without a trace, so it is refused (#188).
+PROVEN_KNOBS = frozenset([n for _, names, _ in SFA16_KNOBS for n in names]
+                         + ["LLAMA_DKV_DIAG_FA_VEC", "LLAMA_DKV_DIAG_FLOAT_MATMUL", "LLAMA_DKV_DIAG_SEL_UNITS",
+                            "LLAMA_DKV_HIST_CAP"])
 
 
 def knob_mismatch(arm, lines):
@@ -395,12 +409,30 @@ def sel_mismatch(arm, text):
     return None
 
 
+def hist_cap_mismatch(arm, row, lines):
+    """None unless the arm sets LLAMA_DKV_HIST_CAP and an active DKV_STATUS line shows the engine did not apply it. The
+    engine prints min(its history rows, the cap): the cap itself, or below it the context's rows, which hold all
+    ``L`` tokens. A default cap (32768) below L, a value above the cap, or no length to judge by cannot prove it."""
+    cap = (arm.get("env") or {}).get("LLAMA_DKV_HIST_CAP")
+    if cap is None:
+        return None
+    cap, n = int(cap), row.get("L")
+    for d in lines:
+        if str(d.get("active")) != "1":
+            continue
+        got = int(d.get("hist_cap", -1))
+        if got > cap or (got < cap and (n is None or got < n)):
+            return "hist_cap_mismatch:%s!=%s" % (d.get("hist_cap"), cap)
+    return None
+
+
 def path_mismatch(arm, row, lines, rot_disabled):
     """Why the row did not run the arm's attention path (#188), or None. Used on a fresh row and on a resumed one.
     A SKIP row (dkv-paper-eval writes it before any scored run) carries no prefill_one / fa_prefill / cublas_compute,
     so only its process-level proof (DKV_STATUS, the rotation warning) is judged."""
     scored = row.get("status") != "SKIP"
     return (float_matmul_mismatch(arm, lines) or fa_vec_mismatch(arm, lines) or rot_mismatch(arm, rot_disabled)
+            or hist_cap_mismatch(arm, row, lines)
             or (scored and (prefill_one_mismatch(arm, row) or fa_path_unclean(arm, row) or cublas_mismatch(arm, row)))
             or None)
 
