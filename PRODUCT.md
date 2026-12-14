@@ -21,6 +21,7 @@ Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weigh
 
 **Status (2026-12-08):**
 - **Phase -1A quality & memory gates PASSED on held-out (`#121`, `#132`, `#147`, `#137`):** confirmed design **`SFA16`** achieved median KL **`1.016×` plain `q8_0`** (`0.126×` plain `q4_0`, `18/18` wins vs `q4_0`), **`100.0%` (`96/96`)** on RULER free-running decode at `65–136K`, KV VRAM max **`0.2456`** (incl. metadata, strictly below `q4_0`), and **VRAM + RAM max `0.4920`** (below `q8_0`, `0%` SSD).
+  - Its memory figures are #147's layout. The engine as built (Qwen3.5-4B, `aee8db5b9`) computes above `q4_0`'s VRAM at every length to 128K when every allocation it makes is counted (`docs/ERRATA.md` DKV-34).
   - This is the offline replay. On the engine the design point has not been shown to reproduce it: a diagnostic clean-path run (4B F16 weights, 12 PG-19 books) puts it at 2.18× [1.67, 2.83] plain `q8_0` at 16K and 4.93× [3.87, 6.26] at 64K (per-doc geometric mean on PG-19, not the #114 median per question; `docs/ERRATA.md` DKV-33).
 - **Phase 0–3 engine & Roofline kernels BUILT and VERIFIED (PR `#165`, 2026-12-08; ADR 0003 primary engine = `llama.cpp`, `Qwen3.5-4B` Q4_K_M, `-ngl 99 -fa 1`):**
   - `dkv_core` @ 131K: Tensor-Core MMA K2 **`5.50–5.88 ms`**, 8-layer decode **`6.58–7.02 ms`** (up to **`707×`** vs naive `4,658 ms`), `0` spills (`sm_89` + `sm_120`), `O(1)` Epoch-Stamped Rollback **`0.000e+00`**, `SELFTEST/STRESS: PASS`.
@@ -64,6 +65,7 @@ Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weigh
 
 **สถานะ (2026-12-08):**
 - **ผ่านเกณฑ์คุณภาพและหน่วยความจำ Phase -1A บนชุด held-out ครบแล้ว (`#121`, `#132`, `#147`, `#137`):** จุดออกแบบ **`SFA16`** ทำ median KL **`1.016×` ของ `q8_0` ล้วน** (`0.126×` ของ `q4_0`, ชนะ 18/18 แถว), ได้ **`100.0%` (`96/96`)** บน RULER free-running ที่ `65–136K`, KV VRAM max **`0.2456`** (รวม metadata, ต่ำกว่า `q4_0`) และ **VRAM + RAM max `0.4920`** (ต่ำกว่า `q8_0`, ไม่ใช้ SSD)
+  - ค่าหน่วยความจำนี้เป็นของ layout ใน #147 เมื่อนับทุก allocation ที่ engine จอง engine ที่สร้างอยู่ตอนนี้ (Qwen3.5-4B, `aee8db5b9`)คำนวณได้ VRAM สูงกว่า `q4_0` ทุกความยาวจนถึง 128K (`docs/ERRATA.md` DKV-34)
   - ผลนี้มาจาก replay แบบออฟไลน์ บน engine ยังไม่มีหลักฐานว่าจุดออกแบบให้ผลนี้ซ้ำได้: รอบวินิจฉัยบนเส้นทาง clean (4B น้ำหนัก F16, หนังสือ PG-19 12 เล่ม) วัดได้ 2.18× [1.67, 2.83] ของ `q8_0` ล้วนที่ 16K และ 4.93× [3.87, 6.26] ที่ 64K (เป็นค่าเฉลี่ยเรขาคณิตรายเล่มบน PG-19 ไม่ใช่ค่ามัธยฐานรายคำถามตาม #114; `docs/ERRATA.md` DKV-33)
 - **สร้างและยืนยัน Engine + Roofline Kernel Phase 0–3 ครบแล้ว (PR `#165`, 2026-12-08; ADR 0003 engine หลัก = `llama.cpp`, `Qwen3.5-4B` Q4_K_M, `-ngl 99 -fa 1`):**
   - `dkv_core` @ 131K: Tensor-Core MMA K2 **`5.50–5.88 ms`**, decode 8 ชั้น **`6.58–7.02 ms`** (เร็วกว่า naive `4,658 ms` สูงสุด **`707×`**), `0` spills (`sm_89` + `sm_120`), `O(1)` Epoch-Stamped Rollback **`0.000e+00`**, `SELFTEST/STRESS: PASS`

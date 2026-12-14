@@ -10,7 +10,8 @@ exists: Phase 0–3 kernels run in standalone `dkv_core/` and in `llama.cpp` (fo
 `third_party/llama.cpp-dkv/`), but its kernel numerics are not independently verified (`docs/ERRATA.md` DKV-25).
 - **The design point is SFA16 (#147):** a 3-bit KVarN shadow of every token in VRAM, a nested `+4`-bit refinement in
   pinned host RAM (no SSD), and a Delta-Page Ring Buffer at C = 64. KV VRAM max 0.2456 and `mem_total` (VRAM + RAM, scale
-  metadata included) 0.492 are **computed** from bit widths, not measured. #147 re-read the 18 held-out rows #121 had
+  metadata included) 0.492 are **computed** from bit widths, not measured, for #147's layout; the engine does not run that layout,
+  and its own allocations compute above q4_0's 0.28125 at every length to 128K (`docs/ERRATA.md` DKV-34). #147 re-read the 18 held-out rows #121 had
   already read, and its run is archive-only, so its confirmation is weak (DKV-26). On the engine's clean path (diagnostic,
   4B F16 weights) the design point is 2.18× plain q8_0 at 16K and 4.93× at 64K
   (per-doc geometric mean on PG-19, not the #114 statistic): it fails the KL reading there (DKV-33).

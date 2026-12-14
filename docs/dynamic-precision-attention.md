@@ -63,6 +63,8 @@ Nothing is dropped at any step, and **no SSD is required in Phase 1**: total VRA
 | `A16R` (3-bit + 5-bit res) | `1.087` | `0.127` | `0.0049` | `0.2471` | `0.5551` | `0` |
 | **`SFA16` (3-bit KVarN + `+4` nested)** | **`1.016`** | **`0.126`** | **`0.0049`** | **`0.2456`** | **`0.4920`** | **`0`** |
 
+The `SFA16` memory figures are #147's layout (ring C = 64). The engine does not run it; its own allocations compute above `q4_0`'s VRAM at every length to 128K (`docs/ERRATA.md` DKV-34).
+
 **RAM miss-fetch latency (local microbenchmark, `#132`):**
 - Measured on **RTX 5060 Ti** installed in a **chipset-routed PCIe 4.0 x4 slot (ASUS TUF GAMING B760M-PLUS WIFI, B760 PCH / DMI — not direct CPU x16; contiguous H2D ceiling `7.0 GB/s`)**, uniform random unit IDs at `T = 131,072`:
   - **`SFA16` zero-copy GPU gather (~486 unit misses, `1.99 MB/token`):** **`0.391 ms` (p50) / `0.473 ms` (p99)** (8 per-layer launches: `0.430 / 0.502 ms`) — ~3–4% of a 12.2 ms decode step even over a constrained PCH x4 link.
