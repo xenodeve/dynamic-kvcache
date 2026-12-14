@@ -36,7 +36,7 @@ Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per
 
 ## Acknowledgements
 
-This project is supported by **ThaiSC, the NSTDA Supercomputer Center** (National Science and Technology Development Agency, Thailand), which provides computing resources on the **LANTA supercomputer** under the POC R&D project **pc701123 (MIPDKV)**, "POC-High-Efficiency LLM Inference Architecture with Mid-Stream Token Intervention and Dynamic Tiered KV-Cache" (2026-12-14 to 2027-02-11).
+This project is supported by **ThaiSC, the NSTDA Supercomputer Center** (National Science and Technology Development Agency, Thailand), which provides computing resources on the **LANTA supercomputer** under the POC R&D project **pc701123 (MIPDKV)**, "POC-High-Efficiency LLM Inference Architecture with Mid-Stream Token Intervention and Dynamic Tiered KV-Cache" (2026-12-14 to 2027-02-11). Results recorded before 2026-12-14 were run on local GPUs and Google Colab, not on LANTA; every result names the machine it ran on.
 
 ---
 
@@ -77,4 +77,4 @@ This project is supported by **ThaiSC, the NSTDA Supercomputer Center** (Nationa
 
 ## กิตติกรรมประกาศ
 
-โครงการนี้ได้รับการสนับสนุนจาก **ThaiSC ศูนย์ทรัพยากรคอมพิวเตอร์เพื่อการคำนวณขั้นสูง สำนักงานพัฒนาวิทยาศาสตร์และเทคโนโลยีแห่งชาติ (สวทช.)** (NSTDA Supercomputer Center) ซึ่งให้ใช้ทรัพยากรการคำนวณบน**ซูเปอร์คอมพิวเตอร์ LANTA** ภายใต้โครงการ POC R&D **pc701123 (MIPDKV)** "POC-High-Efficiency LLM Inference Architecture with Mid-Stream Token Intervention and Dynamic Tiered KV-Cache" (2026-12-14 ถึง 2027-02-11)
+โครงการนี้ได้รับการสนับสนุนจาก **ThaiSC ศูนย์ทรัพยากรคอมพิวเตอร์เพื่อการคำนวณขั้นสูง** (NSTDA Supercomputer Center) สำนักงานพัฒนาวิทยาศาสตร์และเทคโนโลยีแห่งชาติ (สวทช.) ซึ่งสนับสนุนทรัพยากรการคำนวณบน**ซูเปอร์คอมพิวเตอร์ LANTA** ภายใต้โครงการ POC R&D รหัส **pc701123 (MIPDKV)** "POC-High-Efficiency LLM Inference Architecture with Mid-Stream Token Intervention and Dynamic Tiered KV-Cache" (2026-12-14 ถึง 2027-02-11) ผลที่บันทึกก่อนวันที่ 2026-12-14 รันบน GPU ในเครื่องและ Google Colab ไม่ได้รันบน LANTA และทุกผลระบุเครื่องที่ใช้รันไว้
