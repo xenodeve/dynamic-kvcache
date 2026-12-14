@@ -11,7 +11,8 @@ exists: Phase 0–3 kernels run in standalone `dkv_core/` and in `llama.cpp` (fo
 - **The design point is SFA16 (#147):** a 3-bit KVarN shadow of every token in VRAM, a nested `+4`-bit refinement in
   pinned host RAM (no SSD), and a Delta-Page Ring Buffer at C = 64. KV VRAM max 0.2456 and `mem_total` (VRAM + RAM, scale
   metadata included) 0.492 are **computed** from bit widths, not measured. #147 re-read the 18 held-out rows #121 had
-  already read, and its run is archive-only, so its confirmation is weak (DKV-26).
+  already read, and its run is archive-only, so its confirmation is weak (DKV-26). On the engine's clean path (diagnostic,
+  4B F16 weights) the design point is 2.18× plain q8_0 at 16K and 4.93× at 64K: it fails the KL reading there (DKV-33).
 - **History: A16 (#121, 2026-12-06).** Phase -1A (offline trace replay) passed on held-out with A16, the earlier
   design-selection result: median KL **1.064× plain q8_0 (E2)**, the convention papers use, and 1.126× E2S (q8_0 with
   sink and tail bf16). Lead with the common convention, then the stricter bar: `docs/measurement-strictness.md`.
