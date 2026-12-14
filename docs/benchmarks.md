@@ -398,7 +398,7 @@ llama.cpp fork changes stay in the local `wt-llamacpp-dkv` (`feat/dkv-sfa16`).
   **3,144 / 73.5**, @65K **2,303 / 61.8**, @131K **1,553 / 51.28 (+63 % vs Phase 2; beats both f16 49.4 and
   q4_0 50.8)**, @262K **942.5 / 38.64 (+76 % vs Phase 2; f16 31.6 +22 %, q4_0 33.9 +14 %, q8_0 35.3 +9.5 %**).
   Peak VRAM (0 MiB idle): @131K **4,790 MiB** (−132 MiB vs q4_0 4,922, −2.89 GiB vs f16 7,678); @262K
-  **5,640 MiB** (−1,074 MiB/1.05 GiB vs q4_0 6,714, −3.05 GiB vs q8_0 8,766, −6.0 GiB vs f16 11,774).
+  **5,640 MiB** (−1,074 MiB/1.05 GiB vs q4_0 6,714, −3.05 GiB vs q8_0 8,766, −6.0 GiB vs f16 11,774). These are production-path peaks, which include runtime temporaries: at 128K dense `q4_0`'s FlashAttention path holds 184 MiB more than with the VEC kernel, and DKV's full-attention layers do not use it. The pin reproduces the sign (Qwen3.5-4B F16 weights, `aee8db5b9`, 128K: SFA16 126 MiB below `q4_0`), while the KV state the engine allocates is above `q4_0` (`docs/ERRATA.md` DKV-34).
 - **Correctness / needles:** smoke `-n 64` Graph ON == Graph OFF == dense f32-KV byte-identical (SHA
   `68264f56…`); 220-token cross-encode Graph ON == Graph OFF byte-identical across the 1152-token boundary
   (SHA `5375c3b1…` / `D1CAD9FE…`); needles **3/3 PASS** — 24K ZX-4471 (24,049 tok), 65K QK-8829 (65,056 tok,
