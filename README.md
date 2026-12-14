@@ -1,5 +1,7 @@
 # Dynamic KVCache (DKV): Dynamic Precision Attention Engine for Consumer PCs
 
+> **Supported by [ThaiSC, the NSTDA Supercomputer Center](https://thaisc.io/)** (สวทช.) on the **LANTA supercomputer**, POC R&D project **pc701123 (MIPDKV)**, 2026-12-14 to 2027-02-11 ([Acknowledgements](#acknowledgements)).
+
 **A KV cache architecture to solve VRAM scarcity on consumer PCs.** VRAM is scarce and should be reserved for model **weights** (and hot experts) — especially on **Dense models**, where weight offloading is impractical. Instead of forcing long-context KV onto lossy Q4 quantization or keeping a duplicate full-precision copy in RAM/SSD, DKV's confirmed design (**`SFA16`**) splits a **7-bit nested KVarN representation** across VRAM (`3-bit` resident shadow for every token + `bf16` sink/tail + `C=64` ring cache) and pinned Host RAM (`+4-bit` refinement only, `0%` SSD in Phase 1). **Target:** `q8_0`-grade quality at **less VRAM than `q4_0`** and **less total memory (VRAM + RAM) than dense `q8_0`**, with speed near native `q4`/`q8` on consumer PCIe.
 
 How it works ([`docs/dynamic-precision-attention.md`](docs/dynamic-precision-attention.md)): on every decode step, the current query scores all `T` tokens in VRAM using the `bf16` sink/tail + 3-bit KVarN shadow, selects the top 128 16-token units per KV head, fetches only ring-cache misses' nested `+4`-bit refinement from pinned Host RAM via a zero-copy GPU gather kernel (in-step, `0.391 ms` p50 on PCIe 4.0 x4 PCH), and runs one dense softmax over all `T` tokens (`bf16` sink/tail + 7-bit refined selected units + 3-bit shadow for the rest). Nothing is evicted or dropped. Wider RFC v3.0 mechanisms (Axis 2 N-gram index, KV-ECC, Phase 2 NVMe overflow tier, `O(1)` Epoch-Stamped Rollback) remain documented in [`docs/master-plan.md`](docs/master-plan.md) as Phase 0–2 engine mechanics or evidence-gated candidates.
@@ -41,6 +43,8 @@ This project is supported by **ThaiSC, the NSTDA Supercomputer Center** (Nationa
 ---
 
 ## ภาษาไทย
+
+> **ได้รับการสนับสนุนจาก [ThaiSC ศูนย์ทรัพยากรคอมพิวเตอร์เพื่อการคำนวณขั้นสูง สวทช.](https://thaisc.io/)** บน**ซูเปอร์คอมพิวเตอร์ LANTA** โครงการ POC R&D รหัส **pc701123 (MIPDKV)** ระยะเวลา 2026-12-14 ถึง 2027-02-11 ([กิตติกรรมประกาศ](#กิตติกรรมประกาศ))
 
 **สถาปัตยกรรม KV cache เพื่อแก้ปัญหา VRAM ไม่พอบนเครื่องผู้ใช้งานทั่วไป** โดยสงวน VRAM ไว้ให้ **Model Weights** (และ hot experts) — โดยเฉพาะบน **Dense Model** ที่ offload weight ไม่ได้จริง แทนที่จะบังคับบีบ KV เป็น Q4 หรือเก็บสำเนาเต็มซ้ำใน RAM/SSD จุดออกแบบที่ยืนยันแล้วของ DKV (**`SFA16`**) ผ่า **7-bit nested KVarN** ข้ามชั้นระหว่าง VRAM (`3-bit` shadow ทุก token + `bf16` sink/tail + ring cache `C=64`) กับ pinned Host RAM (`+4-bit` ส่วนเติมอย่างเดียว, ใช้ SSD `0%` ใน Phase 1) **เป้าหมาย:** คุณภาพระดับ `q8_0` โดย **กิน VRAM น้อยกว่า `q4_0`** และ **กิน VRAM + RAM รวมน้อยกว่า `q8_0` ล้วน** ด้วยความเร็วใกล้เคียง native `q4`/`q8` บน PCIe เครื่องบ้าน
 
