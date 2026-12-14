@@ -34,6 +34,10 @@ What MIP needs from DKV before any MIP result runs on it:
 
 Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per slot, while the mip-research PC layer runs `-kvu` (one KV pool for every slot); "21.5 KB/token measured" had no record; it is corrected to 17.4 KB/token at `q8_0`, computed from `config.json`, and "np 13 = 73 GB" becomes 13 × 4.56 GB = 59.3 GB with a window per slot (`docs/ERRATA.md` DKV-07).
 
+## Acknowledgements
+
+This project is supported by **ThaiSC, the NSTDA Supercomputer Center** (National Science and Technology Development Agency, Thailand), which provides computing resources on the **LANTA supercomputer** under the POC R&D project **pc701123 (MIPDKV)**, "POC-High-Efficiency LLM Inference Architecture with Mid-Stream Token Intervention and Dynamic Tiered KV-Cache" (2026-12-14 to 2027-02-11).
+
 ---
 
 ## ภาษาไทย
@@ -70,3 +74,7 @@ Premises to check before they are repeated: "np 13 = 73 GB" assumes a window per
 4. ที่มาของค่าคงที่ทุกตัว (P = 64, 75/25, <= 8 หน้าต่อ step ต่อชั้น, reuse >= 85%, delta-PPL 0.05) ตั้งก่อนเห็นข้อมูล
 
 ต้องตรวจก่อนอ้าง: "np 13 = 73 GB" สมมติ window ต่อ slot แต่ PC layer ของ mip-research ใช้ `-kvu` (KV pool เดียวทุก slot) และ "21.5 KB/token ที่วัดได้" ไม่มี record จึงแก้เป็น 17.4 KB/token ที่ `q8_0` ซึ่งคำนวณจาก `config.json` และ "np 13 = 73 GB" กลายเป็น 13 × 4.56 GB = 59.3 GB ถ้าคิด window ต่อ slot (`docs/ERRATA.md` DKV-07)
+
+## กิตติกรรมประกาศ
+
+โครงการนี้ได้รับการสนับสนุนจาก **ThaiSC ศูนย์ทรัพยากรคอมพิวเตอร์เพื่อการคำนวณขั้นสูง สำนักงานพัฒนาวิทยาศาสตร์และเทคโนโลยีแห่งชาติ (สวทช.)** (NSTDA Supercomputer Center) ซึ่งให้ใช้ทรัพยากรการคำนวณบน**ซูเปอร์คอมพิวเตอร์ LANTA** ภายใต้โครงการ POC R&D **pc701123 (MIPDKV)** "POC-High-Efficiency LLM Inference Architecture with Mid-Stream Token Intervention and Dynamic Tiered KV-Cache" (2026-12-14 ถึง 2027-02-11)
