@@ -69,8 +69,11 @@ is `reference-official-guide.md` beside it). **The skill is the single source of
    difference; a difference is diagnosed under §5 before any LANTA result is read.
 3. Each LANTA job is also recorded in DKV's own records: the issue it serves and `C:/Strata-exp/dkv-p1/RESUME.md`.
 4. **Model-written code** (the skill, §0 rule 5): "Model-written code is not run on LANTA until the developer rules on it."
-   DKV's engine fork and runners are agent-written, so no DKV job runs on LANTA, free partition included, until the developer
-   has ruled; the ruling is recorded here when given.
+   **Ruled (developer, 2026-12-15):** "ก็ถ้าทดสอบผ่านตามขั้นตอนหมดแล้วก็สามารถส่งไป run บน Lanta ได้เลยไง" (translated: "if it
+   has passed every test step, it can be sent to run on LANTA"). Read as (agent's reading of "every test step"): runners merged
+   to `main` after `verify`, `code-review` and `scrutinize`; the engine only at a pinned commit whose tests and pin gate passed;
+   every job records the commits and binary hashes it ran. The pin gate ran on the PC build: the A100 (sm_80) rebuild is another
+   binary, so item 2's identity check must pass on it before any LANTA result is read.
 
 ## Thai summary (สรุปภาษาไทย)
 
@@ -102,4 +105,6 @@ is `reference-official-guide.md` beside it). **The skill is the single source of
 6. **LANTA (กฎแข็ง, #217)** — งานบน LANTA ทุกอย่างโหลด skill `lanta` ก่อนและทำตามทั้งหมด skill เป็นแหล่งกฎแหล่งเดียว
    (ไม่คัดลอกมาไว้ที่นี่ จะได้ไม่คลาดกัน) สิ่งที่ DKV เพิ่ม: เขียนเฉพาะใต้ `dkv/`; ตัวเลขจาก LANTA ระบุเครื่อง `LANTA A100` และไม่รวม
    กับผลจาก PC หรือ Colab จนกว่า identity check ของ build เดียวกันจะไม่พบความต่าง; บันทึกทุก job ใน issue และ RESUME ของ DKV ด้วย;
-   โค้ดที่ agent เขียน (engine fork และ runner ของ DKV) ห้ามรันบน LANTA จนกว่า developer จะตัดสิน รวมถึงบน partition ฟรีด้วย
+   โค้ดที่ agent เขียน (engine fork และ runner ของ DKV) รันบน LANTA ได้เมื่อผ่านทุกขั้นตอนทดสอบของ repo แล้ว (developer ตัดสิน
+   2026-12-15; ตีความว่า: runner ที่ merge เข้า `main` หลัง verify, code-review และ scrutinize, engine เฉพาะ commit ที่ pin และผ่าน test
+   กับ pin gate แล้ว) บันทึก commit และ hash ของ binary ทุก job; binary ที่ build ใหม่บน A100 ต้องผ่าน identity check ก่อนอ่านผล
