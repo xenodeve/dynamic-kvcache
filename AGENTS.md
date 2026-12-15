@@ -53,6 +53,25 @@ controlled experiment (one variable changed per arm, everything else pinned; dis
 ledger and on the issue. Never move a margin, threshold or bar to absorb an effect nobody has explained, and never run a
 final measurement while one is open.
 
+## 6. LANTA (HARD RULE, #217)
+
+Developer, 2026-12-15: "เขียน skill การใช้งาน Lanta ด้วยแล้วบังคับใช้ทั้งใน MIP และ DKV", and the same day, from the MIP session,
+"ทำการ handoff เพื่อให้ DKV ใช้หลักการใช้ lanta เดียวกันด้วย" (translated: "hand off so that DKV uses the same LANTA principles").
+Any work on the LANTA supercomputer (ThaiSC, project pc701123, 108 SHr shared by DKV and MIP) loads the `lanta` skill first and
+follows all of it (`C:\Users\xenod\.agents\skills\lanta\SKILL.md`; Claude Code: skill `lanta`; the official guide, checked live,
+is `reference-official-guide.md` beside it). **The skill is the single source of the rules** (the cycle, free partitions through
+`free-sbatch` and the live billing check, per-job OK for SHr jobs, the password file, the OTP, the shared shell, the ledger
+`/project/pc701123-mipdkv/ledger.tsv`, CPU and memory per GPU); they are not restated here, so they cannot drift. What DKV adds:
+
+1. DKV writes only under `/project/pc701123-mipdkv/dkv/` (plus `models/` and the ledger) and never touches MIP's files.
+2. Every LANTA number names the machine (`LANTA A100`) and is never pooled with PC or Colab numbers until the same build's
+   identity check (the skill's greedy-token comparison; for DKV also the KL rows of the dense, q8_0 and sfa16 arms) shows no
+   difference; a difference is diagnosed under §5 before any LANTA result is read.
+3. Each LANTA job is also recorded in DKV's own records: the issue it serves and `C:/Strata-exp/dkv-p1/RESUME.md`.
+4. **Model-written code** (the skill, §0 rule 5): "Model-written code is not run on LANTA until the developer rules on it."
+   DKV's engine fork and runners are agent-written, so no DKV job runs on LANTA, free partition included, until the developer
+   has ruled; the ruling is recorded here when given.
+
 ## Thai summary (สรุปภาษาไทย)
 
 **กฎถาวรสำหรับเอเจนต์ทุกตัวที่ทำงานใน repo นี้ผ่าน Antigravity:**
@@ -79,3 +98,8 @@ final measurement while one is open.
    ทุกตัวที่ทำให้ตัวเลขขยับ ด้วยการทดลองที่คุมตัวแปร (เปลี่ยนทีละตัว ที่เหลือ pin ไว้ ลองหักล้างก่อน)
    บันทึกทุกการรันลง ledger และ issue ห้ามขยับ margin เกณฑ์ หรือ bar เพื่อกลบผลที่ยังอธิบายไม่ได้
    และห้ามรัน final ระหว่างที่ยังมีข้อสงสัยค้างอยู่
+
+6. **LANTA (กฎแข็ง, #217)** — งานบน LANTA ทุกอย่างโหลด skill `lanta` ก่อนและทำตามทั้งหมด skill เป็นแหล่งกฎแหล่งเดียว
+   (ไม่คัดลอกมาไว้ที่นี่ จะได้ไม่คลาดกัน) สิ่งที่ DKV เพิ่ม: เขียนเฉพาะใต้ `dkv/`; ตัวเลขจาก LANTA ระบุเครื่อง `LANTA A100` และไม่รวม
+   กับผลจาก PC หรือ Colab จนกว่า identity check ของ build เดียวกันจะไม่พบความต่าง; บันทึกทุก job ใน issue และ RESUME ของ DKV ด้วย;
+   โค้ดที่ agent เขียน (engine fork และ runner ของ DKV) ห้ามรันบน LANTA จนกว่า developer จะตัดสิน รวมถึงบน partition ฟรีด้วย

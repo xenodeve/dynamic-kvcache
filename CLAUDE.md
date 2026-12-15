@@ -194,6 +194,11 @@ The five default triage roles plus the T4 Type / Severity / Lifecycle groups. Se
 
 Single-context: root `CONTEXT.md` + `UBIQUITOUS_LANGUAGE.md` + `docs/adr/`. See `docs/agents/domain.md`.
 
+### LANTA
+
+Any work on LANTA loads the `lanta` skill first and follows all of it; DKV's additions (write scope, machine label and identity
+check, records, and no agent-written code on LANTA until the developer rules) are in `AGENTS.md` §6.
+
 ## Session end
 
 Report each skill rule that did not hold this session as a `skill-feedback` issue on
