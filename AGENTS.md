@@ -76,8 +76,10 @@ is `reference-official-guide.md` beside it). **The skill is the single source of
    binary, so item 2's identity check must pass on it before any LANTA result is read.
 5. **Where work runs (developer, 2026-12-16, #220):** "เขียน claude และ agent ด้วยว่าเราจะเริ่มใช้ lanta มากขึ้นตามแผน แต่ถ้าผมไม่อยู่หน้าจอใส่ 2FA
    ไม่ได้ให้สลับมาใช้ PC ก่อน" (translated: "write in claude and agent that we will start using LANTA more, per the plan; but if I am
-   not at the screen to enter 2FA, switch to the PC first"). Measurement runs (controls, RULER, finals, memory and speed
-   instruments) go to LANTA; engine development, tests, smokes and analysis stay on the PC ("สิ่งที่ยังต้องทำบนเครื่องก็ทำบนเครื่อง").
+   not at the screen to enter 2FA, switch to the PC first"). Earlier the same morning: "สิ่งที่ยังต้องทำบนเครื่องก็ทำบนเครื่องสิ เช่นพัฒนา
+   Inference Engine เพื่อใช้ DKV ก่อนงี้" (translated: "what still has to be done on the machine, do on the machine, e.g. develop the
+   inference engine for DKV first"). Read as (agent's reading): measurement runs (controls, RULER, finals, memory and speed
+   instruments) go to LANTA; engine development, tests, smokes and analysis stay on the PC.
    When no LANTA session is live and the developer is not there to type the Authenticator code, do not wait: continue on
    the PC. PC results keep their machine label and are never pooled with LANTA rows (item 2).
 
@@ -114,6 +116,8 @@ is `reference-official-guide.md` beside it). **The skill is the single source of
    โค้ดที่ agent เขียน (engine fork และ runner ของ DKV) รันบน LANTA ได้เมื่อผ่านทุกขั้นตอนทดสอบของ repo แล้ว (developer ตัดสิน
    2026-12-15; ตีความว่า: runner ที่ merge เข้า `main` หลัง verify, code-review และ scrutinize, engine เฉพาะ commit ที่ pin และผ่าน test
    กับ pin gate แล้ว) บันทึก commit และ hash ของ binary ทุก job; binary ที่ build ใหม่บน A100 ต้องผ่าน identity check ก่อนอ่านผล
-   งานวัดผล (ชุดควบคุม, RULER, finals, เครื่องมือวัด memory และความเร็ว) ทำบน LANTA ส่วนการพัฒนา engine, test, smoke และการวิเคราะห์
-   ทำบน PC (developer 2026-12-16, #220) ถ้าไม่มี session LANTA ที่เปิดอยู่และผู้พัฒนาไม่อยู่หน้าจอใส่ 2FA ให้ทำต่อบน PC แทนการรอ
-   ผลจาก PC ยังระบุเครื่องและไม่รวมกับผลจาก LANTA
+   ที่ทำงาน (developer 2026-12-16, #220): "เขียน claude และ agent ด้วยว่าเราจะเริ่มใช้ lanta มากขึ้นตามแผน แต่ถ้าผมไม่อยู่หน้าจอใส่ 2FA
+   ไม่ได้ให้สลับมาใช้ PC ก่อน" และก่อนหน้านั้นในเช้าเดียวกัน "สิ่งที่ยังต้องทำบนเครื่องก็ทำบนเครื่องสิ เช่นพัฒนา Inference Engine เพื่อใช้ DKV
+   ก่อนงี้" ตีความว่า (agent ตีความ): งานวัดผล (ชุดควบคุม, RULER, finals, เครื่องมือวัด memory และความเร็ว) ทำบน LANTA ส่วนการพัฒนา
+   engine, test, smoke และการวิเคราะห์ทำบน PC ถ้าไม่มี session LANTA ที่เปิดอยู่และผู้พัฒนาไม่อยู่หน้าจอใส่ 2FA ให้ทำต่อบน PC แทนการรอ
+   ผลจาก PC ยังระบุเครื่องและไม่รวมกับผลจาก LANTA (ข้อ 2)

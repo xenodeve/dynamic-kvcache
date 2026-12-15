@@ -33,7 +33,7 @@ Every number in the RFC is a target or a premise until a record measures it. Nev
 figure as a measured fact; `README.md` names two premises that are already in doubt.
 
 **The worth-it bar (developer, 2026-12-05, #114).** A design is worth building only when it has all three: KL close to
-dense q8_0 (median per-question KL ratio vs E2 ≤ 1.5, not merely better than q4); VRAM below q4 (`vram_frac` < 0.28125);
+dense q8_0 (median per-question KL ratio vs E2 ≤ 1.5, not merely better than q4); VRAM below q4 (`vram_frac` < 0.28125; a target, not a gate, since 2026-12-16: see below);
 and total memory (VRAM + RAM, `mem_total`) about q8_0 dense or less (≤ 0.60, E2 is 0.53). A full q8_0 copy in RAM beside a
 sub-q4 VRAM shadow (A12, `mem_total` ≈ 0.80) fails the third. Report `mem_total` and KL vs E2 for every arm; prefer designs
 that remove redundancy (#113 Amendment 1, A20). Because DKV pays more total memory than dense KV, push KL as low as the
@@ -41,9 +41,10 @@ design allows: among arms that meet the bar, the lowest KL wins (#116). The Phas
 on the NVMe tier (`mem_total_nvme`, `phase1a/ablation.py:233`) while this text states VRAM + RAM; which tier rules
 is an open developer decision.
 **Amended (developer, 2026-12-16, #114, #220):** the VRAM clause is a target, not a gate: q4_0's KV VRAM (0.28125) is the
-budget to match or go below, and the objective is the lowest KL vs q8_0 inside it. The **steady-state** definition
-(decode, prefill-only buffers freed) sets the cap; prefill peak (max-over-run) and format are reported as rows. The
-`mem_total` and KL clauses are unchanged.
+budget to match or go below, and the objective is the lowest KL vs q8_0 inside that budget. The **steady-state** definition
+(decode, prefill-only buffers freed) is the one held to the budget; the prefill peak (max-over-run) and the format
+(bit-width) figure are reported as rows. The `mem_total` and KL clauses are unchanged: the agent's stated working default,
+to which the developer answered "เอาตามนั้น" ("go with that"); no separate ruling on #114.
 
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 
