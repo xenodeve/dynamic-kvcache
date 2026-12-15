@@ -40,6 +40,10 @@ that remove redundancy (#113 Amendment 1, A20). Because DKV pays more total memo
 design allows: among arms that meet the bar, the lowest KL wins (#116). The Phase -1A harness gates the third clause
 on the NVMe tier (`mem_total_nvme`, `phase1a/ablation.py:233`) while this text states VRAM + RAM; which tier rules
 is an open developer decision.
+**Amended (developer, 2026-12-16, #114, #220):** the VRAM clause is a target, not a gate: q4_0's KV VRAM (0.28125) is the
+budget to match or go below, and the objective is the lowest KL vs q8_0 inside it. The **steady-state** definition
+(decode, prefill-only buffers freed) sets the cap; prefill peak (max-over-run) and format are reported as rows. The
+`mem_total` and KL clauses are unchanged.
 
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 
@@ -198,6 +202,8 @@ Single-context: root `CONTEXT.md` + `UBIQUITOUS_LANGUAGE.md` + `docs/adr/`. See 
 
 Any work on LANTA loads the `lanta` skill first and follows all of it; DKV's additions (write scope, machine label and identity
 check, records, and agent-written code only after it passed every test step, as the developer ruled 2026-12-15) are in `AGENTS.md` §6.
+Measurement runs go to LANTA and development stays on the PC; when the developer is not there to type the Authenticator
+code, work switches to the PC instead of waiting (developer, 2026-12-16, #220; `AGENTS.md` §6 item 5).
 
 ## Session end
 
