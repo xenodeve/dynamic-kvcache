@@ -55,11 +55,30 @@ final measurement while one is open.
 
 ## 6. LANTA (HARD RULE)
 
-Developer, 2026-12-15: "เขียน skill การใช้งาน Lanta ด้วยแล้วบังคับใช้ทั้งใน MIP และ DKV". Any work on the LANTA
-supercomputer (ThaiSC, project pc701123, shared by DKV and MIP) follows the `lanta` skill
-(`C:\Users\xenod\.agents\skills\lanta\SKILL.md`; Claude Code: skill `lanta`): no Slurm job without the developer's OK
-for that job (nine-item report + expected SHr), never open the password file `C:\Users\xenod\.lanta.env`, never get around
-the OTP, every job written in `/project/pc701123-mipdkv/ledger.tsv`, DKV writes only under `dkv/` (plus `models/`, ledger).
+Developer, 2026-12-15: "เขียน skill การใช้งาน Lanta ด้วยแล้วบังคับใช้ทั้งใน MIP และ DKV", and the same day, from the MIP session,
+"ทำการ handoff เพื่อให้ DKV ใช้หลักการใช้ lanta เดียวกันด้วย" (translated: "hand off so that DKV uses the same LANTA principles").
+Any work on the LANTA supercomputer (ThaiSC, project pc701123, 108 SHr shared by DKV and MIP) loads the `lanta` skill first
+(`C:\Users\xenod\.agents\skills\lanta\SKILL.md`; Claude Code: skill `lanta`; full official guide, checked live:
+`reference-official-guide.md` beside it). The principles, the same for DKV and MIP:
+
+1. **The cycle** (developer, 2026-12-15): fast development and test loops on the PC; **Colab only when in a hurry, SHr not
+   wanted and the PC not free** (no queue, the L4 cheap; a job that needs an A100 goes to LANTA first); once a result is stable
+   or good enough (DKV: its own gate for the measurement in hand), the benchmark runs on LANTA. LANTA queues, so it is never the
+   fast loop. LANTA results name the machine (`LANTA A100`, A100-SXM4-40GB) and are never pooled with PC or Colab numbers.
+2. **Free partitions need no OK; SHr does** (developer, 2026-12-15: "ถ้าฝั่ง Lanta ใช้งานในส่วนไม่เสีย SHr ได้โดยไม่ต้องรอผมอนุมัติ").
+   `gpu-limited`, `compute-limited`, `memory-limited` bill 0 (A100s free, 1 day per job, 4 nodes per job); a job there needs no
+   developer OK, but a report to the developer before it and a ledger line. A job on `gpu`, `gpu-devel`, `compute`, `memory`
+   costs SHr (1 A100-hour = 0.75 SHr, a GPU node-hour = 3) and needs the developer's OK for that job, with the expected SHr; SHr
+   is for final benchmark results.
+3. **Check every time that it is free** (developer, 2026-12-15: "ให้เช็คให้แน่ใจก่อนทุกครั้งว่าไม่เสีย SHr นะเพราะมันอาจมีการ
+   เปลี่ยนแปลงได้"): submit free jobs only through `/project/pc701123-mipdkv/bin/free-sbatch dkv '<purpose>' <script>`, which reads
+   the partition's billing weights live and refuses unless all are 0, records the balance and writes the ledger; after the job
+   starts, `AllocTRES` has no billing term; after it ends, `sbill -j <id>` and `sbalance` show nothing spent.
+4. Never open the password file `C:\Users\xenod\.lanta.env`; never get around the OTP (the developer types it); one persistent
+   shell, `~/.lanta/lanta.sh`, shared with MIP (keep each command short).
+5. Every job in `/project/pc701123-mipdkv/ledger.tsv`; DKV writes only under `/project/pc701123-mipdkv/dkv/` (plus `models/`, the
+   ledger); always `-t`; at most 16 CPUs per GPU; nodes have no internet (weights via `transfer.lanta.nstda.or.th`); `scancel` as
+   soon as the question is answered.
 
 ## Thai summary (สรุปภาษาไทย)
 
@@ -88,6 +107,7 @@ the OTP, every job written in `/project/pc701123-mipdkv/ledger.tsv`, DKV writes 
    บันทึกทุกการรันลง ledger และ issue ห้ามขยับ margin เกณฑ์ หรือ bar เพื่อกลบผลที่ยังอธิบายไม่ได้
    และห้ามรัน final ระหว่างที่ยังมีข้อสงสัยค้างอยู่
 
-6. **LANTA (กฎบังคับ, 2026-12-15)** — งานบน LANTA ทุกอย่างทำตาม skill `lanta` (`C:\Users\xenod\.agents\skills\lanta\SKILL.md`):
-   ห้ามส่ง job โดยไม่ได้ OK จาก developer สำหรับ job นั้น, ห้ามเปิดไฟล์รหัสผ่าน `.lanta.env`, ห้ามข้าม OTP,
-   ทุก job ลง `ledger.tsv` บน LANTA, DKV เขียนเฉพาะใต้ `dkv/` (กับ `models/` และ ledger)
+6. **LANTA (กฎบังคับ, 2026-12-15)** — ใช้หลักเดียวกับ MIP ตาม skill `lanta`: พัฒนา/ทดสอบรอบเร็วบน PC, Colab เฉพาะตอนรีบ
+   + ไม่อยากใช้ SHr + PC ไม่ว่าง (งานที่ต้องใช้ A100 ไป LANTA ก่อน), benchmark บน LANTA; partition ฟรี (`-limited`) ใช้ได้
+   ไม่ต้องรอ OK แต่ต้องส่งผ่าน `free-sbatch` ที่เช็กทุกครั้งว่าไม่เสีย SHr; job ที่เสีย SHr ต้องได้ OK ทีละ job; ห้ามเปิด
+   `.lanta.env`, ห้ามข้าม OTP, ทุก job ลง ledger, DKV เขียนเฉพาะใต้ `dkv/`
