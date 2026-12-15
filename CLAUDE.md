@@ -197,7 +197,7 @@ Single-context: root `CONTEXT.md` + `UBIQUITOUS_LANGUAGE.md` + `docs/adr/`. See 
 ### LANTA
 
 Any work on LANTA loads the `lanta` skill first and follows all of it; DKV's additions (write scope, machine label and identity
-check, records, and no agent-written code on LANTA until the developer rules) are in `AGENTS.md` §6.
+check, records, and agent-written code only after it passed every test step, as the developer ruled 2026-12-15) are in `AGENTS.md` §6.
 
 ## Session end
 
