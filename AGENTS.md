@@ -79,6 +79,9 @@ Any work on the LANTA supercomputer (ThaiSC, project pc701123, 108 SHr shared by
 5. Every job in `/project/pc701123-mipdkv/ledger.tsv`; DKV writes only under `/project/pc701123-mipdkv/dkv/` (plus `models/`, the
    ledger); always `-t`; at most 16 CPUs per GPU; nodes have no internet (weights via `transfer.lanta.nstda.or.th`); `scancel` as
    soon as the question is answered.
+6. **Model-written code** (the `lanta` skill, rule 5): "Model-written code is not run on LANTA until the developer rules on it."
+   DKV's engine fork and its runners are agent-written, so no DKV job runs on LANTA, free partition included, until the
+   developer has ruled; the ruling is recorded here when given.
 
 ## Thai summary (สรุปภาษาไทย)
 
@@ -110,4 +113,5 @@ Any work on the LANTA supercomputer (ThaiSC, project pc701123, 108 SHr shared by
 6. **LANTA (กฎบังคับ, 2026-12-15)** — ใช้หลักเดียวกับ MIP ตาม skill `lanta`: พัฒนา/ทดสอบรอบเร็วบน PC, Colab เฉพาะตอนรีบ
    + ไม่อยากใช้ SHr + PC ไม่ว่าง (งานที่ต้องใช้ A100 ไป LANTA ก่อน), benchmark บน LANTA; partition ฟรี (`-limited`) ใช้ได้
    ไม่ต้องรอ OK แต่ต้องส่งผ่าน `free-sbatch` ที่เช็กทุกครั้งว่าไม่เสีย SHr; job ที่เสีย SHr ต้องได้ OK ทีละ job; ห้ามเปิด
-   `.lanta.env`, ห้ามข้าม OTP, ทุก job ลง ledger, DKV เขียนเฉพาะใต้ `dkv/`
+   `.lanta.env`, ห้ามข้าม OTP, ทุก job ลง ledger, DKV เขียนเฉพาะใต้ `dkv/`; โค้ดที่ agent เขียน (engine fork และ runner ของ DKV)
+   ห้ามรันบน LANTA จนกว่า developer จะตัดสิน รวมถึงบน partition ฟรีด้วย

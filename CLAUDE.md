@@ -200,7 +200,8 @@ Any work on LANTA (ThaiSC, project pc701123, shared with MIP) loads the `lanta` 
 MIP (developer, 2026-12-15; `AGENTS.md` §6): fast loop on the PC, benchmark on LANTA, Colab only when in a hurry + no SHr + PC
 busy; free partitions (`-limited`, billing 0) need no OK but go through `/project/pc701123-mipdkv/bin/free-sbatch`, which checks
 live that nothing is billed; SHr jobs need the developer's OK per job; never open `C:\Users\xenod\.lanta.env`, never get around
-the OTP, every job in the LANTA ledger, DKV writes only under `/project/pc701123-mipdkv/dkv/`.
+the OTP, every job in the LANTA ledger, DKV writes only under `/project/pc701123-mipdkv/dkv/`. Agent-written code (DKV's engine
+fork and runners) does not run on LANTA, free partitions included, until the developer rules on it (skill rule 5).
 
 ## Session end
 
