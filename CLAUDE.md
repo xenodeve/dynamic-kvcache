@@ -194,6 +194,12 @@ The five default triage roles plus the T4 Type / Severity / Lifecycle groups. Se
 
 Single-context: root `CONTEXT.md` + `UBIQUITOUS_LANGUAGE.md` + `docs/adr/`. See `docs/agents/domain.md`.
 
+### LANTA
+
+Any work on LANTA (ThaiSC, project pc701123, shared with MIP) loads the `lanta` skill first and keeps its five rules
+(developer, 2026-12-15; `AGENTS.md` §6): no job without the developer's OK, never open `C:\Users\xenod\.lanta.env`, never
+get around the OTP, every job in the LANTA ledger, DKV writes only under `/project/pc701123-mipdkv/dkv/`.
+
 ## Session end
 
 Report each skill rule that did not hold this session as a `skill-feedback` issue on

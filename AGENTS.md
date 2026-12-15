@@ -53,6 +53,14 @@ controlled experiment (one variable changed per arm, everything else pinned; dis
 ledger and on the issue. Never move a margin, threshold or bar to absorb an effect nobody has explained, and never run a
 final measurement while one is open.
 
+## 6. LANTA (HARD RULE)
+
+Developer, 2026-12-15: "เขียน skill การใช้งาน Lanta ด้วยแล้วบังคับใช้ทั้งใน MIP และ DKV". Any work on the LANTA
+supercomputer (ThaiSC, project pc701123, shared by DKV and MIP) follows the `lanta` skill
+(`C:\Users\xenod\.agents\skills\lanta\SKILL.md`; Claude Code: skill `lanta`): no Slurm job without the developer's OK
+for that job (nine-item report + expected SHr), never open the password file `C:\Users\xenod\.lanta.env`, never get around
+the OTP, every job written in `/project/pc701123-mipdkv/ledger.tsv`, DKV writes only under `dkv/` (plus `models/`, ledger).
+
 ## Thai summary (สรุปภาษาไทย)
 
 **กฎถาวรสำหรับเอเจนต์ทุกตัวที่ทำงานใน repo นี้ผ่าน Antigravity:**
@@ -79,3 +87,7 @@ final measurement while one is open.
    ทุกตัวที่ทำให้ตัวเลขขยับ ด้วยการทดลองที่คุมตัวแปร (เปลี่ยนทีละตัว ที่เหลือ pin ไว้ ลองหักล้างก่อน)
    บันทึกทุกการรันลง ledger และ issue ห้ามขยับ margin เกณฑ์ หรือ bar เพื่อกลบผลที่ยังอธิบายไม่ได้
    และห้ามรัน final ระหว่างที่ยังมีข้อสงสัยค้างอยู่
+
+6. **LANTA (กฎบังคับ, 2026-12-15)** — งานบน LANTA ทุกอย่างทำตาม skill `lanta` (`C:\Users\xenod\.agents\skills\lanta\SKILL.md`):
+   ห้ามส่ง job โดยไม่ได้ OK จาก developer สำหรับ job นั้น, ห้ามเปิดไฟล์รหัสผ่าน `.lanta.env`, ห้ามข้าม OTP,
+   ทุก job ลง `ledger.tsv` บน LANTA, DKV เขียนเฉพาะใต้ `dkv/` (กับ `models/` และ ledger)
