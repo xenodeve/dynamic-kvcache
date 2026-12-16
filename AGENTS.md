@@ -82,6 +82,13 @@ is `reference-official-guide.md` beside it). **The skill is the single source of
    instruments) go to LANTA; engine development, tests, smokes and analysis stay on the PC.
    When no LANTA session is live and the developer is not there to type the Authenticator code, do not wait: continue on
    the PC. PC results keep their machine label and are never pooled with LANTA rows (item 2).
+6. **Download on LANTA, do not upload from the PC (developer, 2026-12-16, #217):** "ถ้าอันไหนไม่ต้อง upload จาก pc ให้
+   หลีกเลี่ยงการ upload จาก pc แล้วไป lanta download จากแหล่งอื่น" (translated: "whatever need not be uploaded from the PC, avoid
+   uploading it from the PC and download it on LANTA from another source"). Before any transfer, each file is sorted: already on
+   LANTA (`/project/common/LLM`, the project's `models/`) is used in place; public (Hugging Face, GitHub, datasets) is downloaded
+   on the transfer node at a pinned revision with its sha256 checked, and a file DKV derived from a public one is rebuilt there
+   in a job and its hash compared; only data DKV made itself (corpora, refs, results) goes up from the PC, after `myquota`.
+   A gated model's Hugging Face token never goes to LANTA (the skill, §0 rule 5): a non-gated mirror, or ask the developer.
 
 ## Thai summary (สรุปภาษาไทย)
 
@@ -121,3 +128,8 @@ is `reference-official-guide.md` beside it). **The skill is the single source of
    ก่อนงี้" ตีความว่า (agent ตีความ): งานวัดผล (ชุดควบคุม, RULER, finals, เครื่องมือวัด memory และความเร็ว) ทำบน LANTA ส่วนการพัฒนา
    engine, test, smoke และการวิเคราะห์ทำบน PC ถ้าไม่มี session LANTA ที่เปิดอยู่และผู้พัฒนาไม่อยู่หน้าจอใส่ 2FA ให้ทำต่อบน PC แทนการรอ
    ผลจาก PC ยังระบุเครื่องและไม่รวมกับผลจาก LANTA (ข้อ 2)
+   ไฟล์ที่ไม่ต้อง upload จาก PC ให้ไปดาวน์โหลดบน LANTA (developer 2026-12-16, #217): "ถ้าอันไหนไม่ต้อง upload จาก pc ให้หลีกเลี่ยง
+   การ upload จาก pc แล้วไป lanta download จากแหล่งอื่น" ก่อนส่งไฟล์ใดก็ตาม ใช้ของที่มีบน LANTA แล้วก่อน (`/project/common/LLM`,
+   `models/` ของโปรเจกต์); ของสาธารณะดาวน์โหลดบน transfer node โดยระบุ revision และเช็ค sha256 ไฟล์ที่ DKV แปลงจากของสาธารณะ
+   ให้สร้างใหม่บน LANTA ใน job แล้วเทียบ hash; upload จาก PC เฉพาะข้อมูลที่ DKV สร้างเอง (corpus, ref, ผล) หลังเช็ค `myquota`;
+   token ของโมเดล gated ห้ามขึ้น LANTA ใช้ mirror ที่ไม่ gated หรือถามผู้พัฒนา
