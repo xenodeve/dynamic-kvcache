@@ -389,16 +389,30 @@ def diag_lines(text):
 DECIMAL = r"(?:[0-9]+|[0-9]*\.[0-9]+)"
 
 
+def _engine_decimal(x):
+    """dkv-policy.h parse_decimal: the mantissa may not pass 2^40 before a digit is added; None when it refuses."""
+    if not re.fullmatch(DECIMAL, x):
+        return None
+    m = 0
+    for c in x.replace(".", ""):
+        if m > 1 << 40:
+            return None
+        m = m * 10 + int(c)
+    return float(x)
+
+
 def parse_sel_rule(v):
-    """LLAMA_DKV_SEL_RULE=a,p[,lo] as dkv-policy.h parses it (#227), printed as the DKV_DIAG line's rule= (C %g);
-    None when the engine would warn and refuse it."""
+    """LLAMA_DKV_SEL_RULE=a,p[,lo] as dkv-policy.h parses it (#227); the knob as typed (the DKV_DIAG line echoes it
+    verbatim) or None when the engine would warn and refuse it."""
     parts = v.split(",")
-    if len(parts) not in (2, 3) or not all(re.fullmatch(DECIMAL, x) for x in parts[:2]):
+    if len(parts) not in (2, 3):
+        return None
+    a, p = _engine_decimal(parts[0]), _engine_decimal(parts[1])
+    if a is None or p is None or not (a > 0 and 0 <= p <= 2):
         return None
     if len(parts) == 3 and not (re.fullmatch(r"[0-9]+", parts[2]) and int(parts[2]) <= 1 << 24):
         return None
-    a, p, lo = float(parts[0]), float(parts[1]), int(parts[2]) if len(parts) == 3 else 0
-    return "%g,%g,%d" % (a, p, lo) if a > 0 and 0 <= p <= 2 else None
+    return v
 
 
 def arm_rule(arm):

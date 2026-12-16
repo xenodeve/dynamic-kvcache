@@ -75,7 +75,7 @@ if sfa and active and diag_on and not mode_cfg.get("no_diag"):
     mode, units = ("all", 1056) if sel == "all" else ("count", int(sel)) if sel else ("count", 1476) if rule \
         else ("default", 128)
     diag = ("DKV_DIAG active=1 umax_fix=1 sel_units=%d sel_mode=%s ring_units=1056 prefill=refined counters=1 ecc=0 "
-            "%scommit=%s" % (units, mode, "rule=252,0.85,0 " if rule and not sel else "", commit))
+            "%scommit=%s" % (units, mode, "rule=%s " % rule if rule and not sel else "", commit))
     sys.stderr.write(diag + "\n")   # the adapter's log line; main.cpp echoes it on stdout too
     print(diag)
 if mode_cfg.get("no_status"):
@@ -2314,16 +2314,17 @@ def test_hist_cap_mismatch_holds_an_arm_without_the_knob_to_the_default_cap(prin
 
 
 # #227 LLAMA_DKV_SEL_RULE=a,p[,lo]: the refine count follows the context. The engine's DKV_DIAG line says
-# sel_mode=count (the device mode), sel_units=<the cap> and rule=<a>,<p>,<lo> (printf %g); the row must prove it.
+# sel_mode=count (the device mode), sel_units=<the cap> and rule=<the knob as typed>; the row must prove it.
 RULE_DIAG = DIAG % (1476, "count", PIN_SHORT) + " rule=%s"
 
 
 @pytest.mark.parametrize("rule,line_rule,want", [
-    ("252,0.85", "252,0.85,0", "OK"),
+    ("252,0.85", "252,0.85", "OK"),
     ("252,0.85,64", "252,0.85,64", "OK"),
-    ("252.0,0.850", "252,0.85,0", "OK"),                   # the same numbers, printed by %g
-    ("252,0.85", "252,0.9,0", "sel_mismatch"),
-    ("252,0.85,64", "252,0.85,0", "sel_mismatch"),
+    ("252.0,0.850", "252.0,0.850", "OK"),                  # echoed as typed
+    ("252.0000001,0", "252,0", "sel_mismatch"),            # review D2: %g printed these alike; K differs (253 vs 252)
+    ("252,0.85", "252,0.9", "sel_mismatch"),
+    ("252,0.85,64", "252,0.85", "sel_mismatch"),
 ])
 def test_judge_proves_an_sfa16_rows_budget_rule(rule, line_rule, want):
     arm = {"name": "sfa16_rule", "sfa16": True, "env": {"LLAMA_DKV_SEL_RULE": rule}}
@@ -2341,12 +2342,21 @@ def test_judge_refuses_a_rule_row_that_ran_a_count_and_the_reverse():
     assert status == "REFUSED" and fields["refusal"].startswith("sel_mismatch"), fields
     count_arm = {"name": "sfa16_b", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "1476"}}
     status, fields = run.judge(count_arm, {"status": "OK", "L": 16384, "dkv_active": 1},
-                               _sel_text(RULE_DIAG % "252,0.85,0"))
+                               _sel_text(RULE_DIAG % "252,0.85"))
+    assert status == "REFUSED" and fields["refusal"].startswith("sel_mismatch"), fields
+
+
+def test_judge_refuses_a_rule_whose_floor_no_head_can_hold():
+    # review D3: lo above the units a head holds -> the engine runs no rule and its line says sel_mode=default
+    arm = {"name": "sfa16_rule", "sfa16": True, "env": {"LLAMA_DKV_SEL_RULE": "1,0,100000"}}
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1},
+                               _sel_text(DIAG % (128, "default", PIN_SHORT) + " rule=1,0,100000"))
     assert status == "REFUSED" and fields["refusal"].startswith("sel_mismatch"), fields
 
 
 @pytest.mark.parametrize("bad", ["", "252", "abc,1", "-1,0.5", "0,0.5", "252,-0.1", "252,2.5", "252,0.85,-1",
-                                 "252,0.85,1,2", "252,0.85x", "252,,1", "1e3,0.5", "252,0.85, 1"])
+                                 "252,0.85,1,2", "252,0.85x", "252,,1", "1e3,0.5", "252,0.85, 1",
+                                 "2,2.0000000000000001", "1,0.12345678901234"])   # review D1: mantissa > 2^40
 def test_check_arm_refuses_a_rule_the_engine_parser_rejects(bad):
     with pytest.raises(ValueError, match=r"SEL_RULE=.* is not a,p\[,lo\]"):
         run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_SEL_RULE": bad}})
@@ -2358,7 +2368,8 @@ def test_check_arm_refuses_a_rule_beside_a_count():
                        "env": {"LLAMA_DKV_SEL_RULE": "252,0.85", "LLAMA_DKV_DIAG_SEL_UNITS": "384"}})
 
 
-@pytest.mark.parametrize("ok", ["252,0.85", "300,0,64", "1,2", ".5,0.85", "252,0"])
+@pytest.mark.parametrize("ok", ["252,0.85", "300,0,64", "1,2", ".5,0.85", "252,0",
+                                "1,0.1234567890123"])
 def test_check_arm_takes_a_rule_the_engine_parser_accepts(ok):
     run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_SEL_RULE": ok}})
 
@@ -2368,4 +2379,4 @@ def test_budget_rule_plan_end_to_end(tmp_path, monkeypatch):
     arms = [ARMS[0], dict(ARMS[4], name="sfa16_rule", env={"LLAMA_DKV_SEL_RULE": "252,0.85"})]
     assert run_main(["--plan", str(make_plan(tmp_path, engine, arms=arms, lengths=(20,)))]) == 0
     rows = [r for r in common.read_jsonl(tmp_path / "out" / "final" / "rows.jsonl") if r["arm"] == "sfa16_rule"]
-    assert rows and all(r["sel_mode"] == "count" and r["sel_rule"] == "252,0.85,0" for r in rows if r["status"] == "OK")
+    assert rows and all(r["sel_mode"] == "count" and r["sel_rule"] == "252,0.85" for r in rows if r["status"] == "OK")
