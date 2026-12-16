@@ -5,7 +5,47 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, engine update #188 with diagnostic provenance (the engine for the re-measure)
+## Pin: Phase 4 rev 4, prefill buffers freed on decode (#222) and the per-step refine count (#227)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `a12c169a12c80c724640e610f9d55535dad6a3e3` (fork `main` fast-forwarded from `aee8db5b9` to the reviewed branch `feat/227-sel-rule`, fork PR #5, so the pinned commit is the one built and measured) |
+| patch | `phase4-rev4-227.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `170d5bf27b2354a751e9fa8126de55c21054722a`, equal to the fork commit's tree (checked 2026-12-16) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `18898ecf652c47b31057e1ce29767c842441abfd802e88db911c13abae63e0ef` with git 2.54.0.windows.1 |
+
+**What changed from `aee8db5b9`.** No change to the per-token output with the #222/#227 knobs unset. By default the engine now frees VRAM on decode and logs it. Two changes, then a note on memory:
+- **#222 step 1 (`3e59a9d46`, `a12c169a1`).** The engine frees the FP16 prefill history (`k_hist`/`v_hist`) and the merge
+  scratch on the first single-token batch and allocates them again on the next multi-token batch. Steady-state (decode)
+  VRAM drops; the prefill peak does not. `LLAMA_DKV_DIAG_HOLD_PREFILL=1` keeps the old footprint (the message of
+  `3e59a9d46` calls it `LLAMA_DKV_HOLD_PREFILL`; the code reads the `DIAG_` name). A failed re-allocation fails that
+  batch (`llama_decode` returns an error) rather than ending the process. Steps 2 and 3 of #222 (the duplicate exact
+  tail, `ws_k1`/`stage_shift`) are not in this pin.
+- **#227 (`3bad1ab86`, `06f07648d`).** The refine count can change every decode step (`dkv_set_step_sel`), and
+  `LLAMA_DKV_SEL_RULE=a,p[,lo]` sets it from the context length: `min(cap, max(ceil(a·(units/1024)^p), lo))` with
+  `units = t_end/16`. The knob is off by default. DKV_DIAG echoes it as typed (`rule=`). A floor above the units runs no rule.
+- The ring is sized for the rule at capacity (padded `n_ctx`/16; B85 G2b), which sets its VRAM. The rule is refused beside
+  `LLAMA_DKV_DIAG_SEL_UNITS`.
+
+**Memory note.** The measured VRAM drop depends on `LLAMA_DKV_HIST_CAP`. memprobe6 read −648 MiB at 128K and −332 MiB at
+  64K with `LLAMA_DKV_HIST_CAP=131072` (sel 1728, RTX 5060 Ti, peak unchanged), on the slim build of `3e59a9d46` with its
+  review fixes. `a12c169a1` changes only the failure path. At the default cap (32768) the history has the same size at both
+  lengths, so the drop is expected (computed, not measured) to be about equal there. Quote the cap with the number.
+
+Evidence (4B F16 weights, RTX 5060 Ti; DKV LEDGER and #227 comments):
+- With the #222/#227 knobs unset (each arm keeps its own clean-path and budget knobs), per-token KL files are
+  byte-identical to `aee8db5b9` for dense, q8_0, q4_0, f16 window+tail, sfa16, sfa16 sel768 and sfa16 with every unit
+  refined on the clean path, on pg19-22424 (B84, `3e59a9d46`) and pg19-9931 (B84c,
+  `06f07648d`), at 16385.
+- B85e (`a12c169a1`) repeats sfa16 and sfa16 sel768 identical to B84.
+- #227's gates: B85, B85d, B85e.
+
+Known and not fixed: with `LLAMA_GRAPH_SLOTS=1` on CUDA, a reused prefill graph's views can keep a pointer to a freed
+buffer struct (the data pointer is right; only debug asserts read it). Batches that alternate between one token and many
+free and allocate each time. Neither occurs in the paper runner (one prefill, then decode).
+
+## History: Phase 4 rev 4, engine update #188 with diagnostic provenance (aee8db5b9)
 
 | field | value |
 |---|---|
@@ -113,10 +153,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout aee8db5b905ec4eec87260153f15f086c4ca2a69
+git checkout a12c169a12c80c724640e610f9d55535dad6a3e3
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-188b.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-227.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run
