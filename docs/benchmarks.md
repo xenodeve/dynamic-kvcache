@@ -473,13 +473,13 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   - A per-head coverage threshold (τ) is worse in the mean than a fixed count of the same average size.
 - **B81, instrument controls at the finals configuration (6 books at 64K, pre-registered checks).**
   Runner `6fe811b`, engine `aee8db5b9`. Arms: `f16_aa` (a second dense run), `q8_0` (plain, rotation off), `q4_0` (plain, rotation off), `sfa16_sel1728`,
-  `f16_window_tail` (only the tail kept). **5 of 6 books done** (run in progress; this list is updated when it ends).
-  - A/A: KL **0.0** on every book done (the dense run repeats bit for bit).
-  - Positive control: plain `q4_0` is 145–155× plain `q8_0` and 167–486× sel 1728 on every book done.
-  - Truncation control: the window-only arm is 6,351–15,928× sel 1728 on every book done (the bar is >= 10×), so the
+  `f16_window_tail` (only the tail kept). **6 of 6 books, all three checks PASS** ([#188][c188-b81]).
+  - A/A: KL **0.0** on 6 of 6 books (the dense run repeats bit for bit).
+  - Positive control: plain `q4_0` is 138–155× plain `q8_0` and 167–486× sel 1728 on every book.
+  - Truncation control: the window-only arm is 6,351–15,928× sel 1728 on every book (the bar is >= 10×), so the
     scored text needs the far context.
   - sel 1728 vs plain `q8_0` (data from a controls run, not the design point: at 64K this count is over `q4_0`'s
-    VRAM): 0.514, 0.547, 0.780, 0.306, 0.913.
+    VRAM): 0.514, 0.547, 0.780, 0.306, 0.913, 0.495 (geometric mean 0.559).
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972
@@ -521,3 +521,4 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
 [c105-am1]: https://github.com/xenodeve/dynamic-kvcache/issues/105#issuecomment-7411521085
 [c105]: https://github.com/xenodeve/dynamic-kvcache/issues/105#issuecomment-7415076312
 [c105-add]: https://github.com/xenodeve/dynamic-kvcache/issues/105#issuecomment-7415154417
+[c188-b81]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7756613447
