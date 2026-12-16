@@ -407,6 +407,84 @@ llama.cpp fork changes stay in the local `wt-llamacpp-dkv` (`feat/dkv-sfa16`).
   + Pass 2 A-operand construction at 2 blocks/SM (47.4 KB smem); further gains need a **4-bit aligned format**
   or a **multi-slot / 14B–32B Phase 4** scale-up, not a tuning pass.
 
+### Phase 4 engine: refine budget against context length, 16K to 128K (#188, 2026-12-14 to 16)
+
+**Label: Qwen3.5-4B F16 weights (`ac9f52a5…`, converted from Q4_K_M) × engine pin `aee8db5b9` × RTX 5060 Ti (`sm_120`)
+× clean path (dense `--prefill-one` reference; arms with the FA VEC kernel and f32 cuBLAS, rotation off for plain
+`q8_0`/`q4_0`) × PG-19 dev books (not the #182 held-out set) × KL against the dense F16 reference over the last 512
+tokens.** The statistic is the geometric mean of per-book KL ratios against plain `q8_0` with a 95% t-interval. It is
+not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Strata-exp/diag-sfa16-length/LEDGER.md`.
+`sel` is the refine budget: the units per KV head per layer that are refined to 3 + 4 bits each decode step.
+
+- **B72–B75: a fixed budget loses quality as context grows** (ERRATA DKV-33).
+  - The default SFA16 (sel 128) is 2.18× [1.67, 2.83] at 16K and 4.93× [3.87, 6.26] at 64K.
+  - sel 512 is 0.49× at 16K and 1.55× [1.27, 1.89] at 64K.
+  - With the scored text held fixed (B75), going from 16K to 64K context multiplies the ratio by 2.00 [1.79, 2.23]
+    at sel 128 and by 2.82 [2.21, 3.61] at sel 512.
+- **B76, 64K budget bracket (12 books, pre-registered, [#188][c188-b76]).**
+  - sel 512: 1.554 [1.274, 1.895]
+  - sel 768: **1.058 [0.875, 1.278]** (PASS on KL)
+  - sel 1024: 0.816 [0.684, 0.974]
+  - Decode is 45.3 / 52.1 / 60.6 ms per token, against `q8_0` 27.1.
+- **B77, 128K total context (65,024 own-book tokens + 65,536 tokens of unrelated text; 12 books; pre-registered,
+  [#188][c188-b77]).**
+  - **sel 1728: 0.683× [0.558, 0.836]** of plain `q8_0`. It is better than `q8_0` on 11 of 12 books (min 0.357,
+    max 1.099).
+  - sel 768: 1.266 [1.047, 1.531].
+  - The repeat run is bit-identical, with no dense fallback.
+  - At the same count of 768, 64K of unrelated context costs 1.197× [1.083, 1.323] against B76, while `q8_0` does
+    not move (1.092 [0.996, 1.197]). A fixed count is diluted by context.
+  - Decode is 91.3 ms per token, against `q8_0` 31.1. Speed is the next stage (kernel tuning with quality held), not
+    part of this reading.
+- **Memory at B77's point (computed with `engine_mem.py`; measured peaks match it within 6–8 MiB, DKV-34).**
+
+  | | KV VRAM (steady state) | VRAM + RAM (`mem_total`) |
+  |---|---|---|
+  | sel 1728 @ 128K | 0.2791 | 0.529 |
+  | `q4_0` | 0.28125 | 0.28125 |
+  | `q8_0` | 0.53125 | 0.53125 |
+
+  - The steady state is decode with the prefill-only buffers freed. It is the definition that sets the cap
+    (developer, 2026-12-16, #220).
+  - The engine as built does not free them yet: it sits at 0.413 / 0.663 at 128K. Engine slimming is #222.
+  - The 0.25 of `mem_total` above VRAM is the +4-bit refine held in pinned host RAM.
+- **Holding KV VRAM at `q4_0`'s level** (the sizing used until 2026-12-16 ~09:00) leaves room for about 593 units at 64K
+  and 1797 at 128K (steady state, computed; about 528–544 at 64K after the instrument margin).
+  - At 64K, interpolating B76 puts that budget at about 1.35–1.5× `q8_0`. This is an estimate, not a run.
+  - At 128K it is B77's measured 0.683×.
+  - Below about 32K the shadow and the fixed buffers fill `q4_0`'s VRAM by themselves.
+  - That sizing refines about 50% / 14% / 22% of the units at 16K / 64K / 128K, so quality dips at 64K. The developer's
+    rule since 2026-12-16 ([#114][c114-rule]): **the refine budget scales with context; VRAM is secondary** (reported,
+    minimised by #222). The share is chosen on dev data before the finals.
+- **Our finding: KL falls inversely with the refine budget.** At 64K, KL vs `q8_0` goes as about sel^-0.95
+  (512 / 768 / 1024 = 1.554 / 1.058 / 0.816) and saturates near 0.41–0.48 when every unit is refined. A fixed budget
+  loses quality as context grows (B75). At 128K a 21% share (0.683) beats a 25% share at 64K (0.816). Related work:
+  The Sparse Frontier (arXiv 2504.17768), Twilight (2502.02770), Ada-KV (2407.11550), MiKV (2402.18096),
+  ZipCache (2405.14256).
+- **B80, coverage curves (exploratory, [#188][c188-b80], [correction][c188-b80c]).** This is the uncovered shadow mass
+  per step, per layer and per KV head, at budgets 32–1728. It was taken on the B77 128K rows, whose `nll_mean`
+  values are bit-equal to B77 on 12 of 12 books, and on 6 books at 64K.
+  - Mean uncovered mass at 768 units is 0.2055 at 128K and 0.1797 at 64K. Restoring 64K's coverage at 128K takes
+    1024 units.
+  - Pooling the budget across the KV heads of a layer gives 0.2034; pooling across all 32 heads of a step (an
+    oracle) gives 0.1994. The tail (p99 at 768 units, 128K) improves more under oracle pooling: from 0.4975 to 0.4438 (64K: 0.4324 to 0.3298).
+  - A per-head coverage threshold (τ) is worse in the mean than a fixed count of the same average size.
+- **B81, instrument controls at the finals configuration (6 books at 64K, pre-registered checks).**
+  Runner `6fe811b`, engine `aee8db5b9`. Arms: `f16_aa` (a second dense run), `q4_0` (plain, rotation off), `sfa16_sel1728`,
+  `f16_window_tail` (only the tail kept). **5 of 6 books done** (run in progress; this list is updated when it ends).
+  - A/A: KL **0.0** on every book done (the dense run repeats bit for bit).
+  - Positive control: plain `q4_0` is 145–155× plain `q8_0` and 167–486× sel 1728 on every book done.
+  - Truncation control: the window-only arm is 6,351–15,928× sel 1728 on every book done (the bar is >= 10×), so the
+    scored text needs the far context.
+  - sel 1728 vs plain `q8_0` (data from a controls run, not the design point: at 64K this count is over `q4_0`'s
+    VRAM): 0.514, 0.547, 0.780, 0.306, 0.913.
+
+[c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
+[c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972
+[c188-b80]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7749037242
+[c188-b80c]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7749134326
+[c114-rule]: https://github.com/xenodeve/dynamic-kvcache/issues/114#issuecomment-7755908470
+
 ## Not yet proven
 
 | Claim | State | Where |

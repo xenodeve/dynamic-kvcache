@@ -45,6 +45,10 @@ budget to match or go below, and the objective is the lowest KL vs q8_0 inside t
 (decode, prefill-only buffers freed) is the one held to the budget; the prefill peak (max-over-run) and the format
 (bit-width) figure are reported as rows. The `mem_total` and KL clauses are unchanged: the agent's stated working default,
 to which the developer answered "เอาตามนั้น" ("go with that"); no separate ruling on #114.
+**Rule (developer, 2026-12-16, #114 comment 7755908470):** "ตั้งเป็นกฎไว้ซะว่างบ refine ต้องสัมพันธ์กับ context ส่วนเป้าหมาย VRAM
+เป็นเรื่องรอง" (translated: "make it a rule that the refine budget is tied to context; the VRAM target is secondary"). The
+refine budget is a share of the context's units, not the count that fits q4_0's VRAM; VRAM is reported and minimised
+(#222), and does not set the budget.
 
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 
