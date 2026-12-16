@@ -436,7 +436,8 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
     not move (1.092 [0.996, 1.197]). A fixed count is diluted by context.
   - Decode is 91.3 ms per token, against `q8_0` 31.1. Speed is the next stage (kernel tuning with quality held), not
     part of this reading.
-- **Memory at B77's point (computed with `engine_mem.py`; measured peaks match it within 6–8 MiB, DKV-34).**
+- **Memory at B77's point (computed with `engine_mem.py` for the #222 layout, which is not built yet; the calculator
+  matches measured peaks of the as-built engine within 6–8 MiB, DKV-34).**
 
   | | KV VRAM (steady state) | VRAM + RAM (`mem_total`) |
   |---|---|---|
@@ -450,10 +451,11 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   - The 0.25 of `mem_total` above VRAM is the +4-bit refine held in pinned host RAM.
 - **Holding KV VRAM at `q4_0`'s level** (the sizing used until 2026-12-16 ~09:00) leaves room for about 593 units at 64K
   and 1797 at 128K (steady state, computed; about 528–544 at 64K after the instrument margin).
-  - At 64K, interpolating B76 puts that budget at about 1.35–1.5× `q8_0`. This is an estimate, not a run.
+  - At 64K, interpolating B76 puts that budget at about 1.35–1.51× `q8_0`. This is an estimate, not a run.
   - At 128K it is B77's measured 0.683×.
   - Below about 32K the shadow and the fixed buffers fill `q4_0`'s VRAM by themselves.
-  - That sizing refines about 50% / 14% / 22% of the units at 16K / 64K / 128K, so quality dips at 64K. The developer's
+  - That sizing refines about 14% / 22% of the units at 64K / 128K, while 16K runs the ring minimum (512 units, 50%,
+    over `q4_0`'s VRAM), so quality dips at 64K. The developer's
     rule since 2026-12-16 ([#114][c114-rule]): **the refine budget scales with context; VRAM is secondary** (reported,
     minimised by #222). The share is chosen on dev data before the finals.
 - **Our finding: KL falls inversely with the refine budget.** At 64K, KL vs `q8_0` goes as about sel^-0.95
@@ -461,16 +463,16 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   loses quality as context grows (B75). At 128K a 21% share (0.683) beats a 25% share at 64K (0.816). Related work:
   The Sparse Frontier (arXiv 2504.17768), Twilight (2502.02770), Ada-KV (2407.11550), MiKV (2402.18096),
   ZipCache (2405.14256).
-- **B80, coverage curves (exploratory, [#188][c188-b80], [correction][c188-b80c]).** This is the uncovered shadow mass
+- **B80, coverage curves (binary: fork `ec532c25a` with a diagnostic knob, not the pin; exploratory, [#188][c188-b80], [correction][c188-b80c]).** This is the uncovered shadow mass
   per step, per layer and per KV head, at budgets 32–1728. It was taken on the B77 128K rows, whose `nll_mean`
   values are bit-equal to B77 on 12 of 12 books, and on 6 books at 64K.
   - Mean uncovered mass at 768 units is 0.2055 at 128K and 0.1797 at 64K. Restoring 64K's coverage at 128K takes
-    1024 units.
+    1024 units (on the same 6 books).
   - Pooling the budget across the KV heads of a layer gives 0.2034; pooling across all 32 heads of a step (an
     oracle) gives 0.1994. The tail (p99 at 768 units, 128K) improves more under oracle pooling: from 0.4975 to 0.4438 (64K: 0.4324 to 0.3298).
   - A per-head coverage threshold (τ) is worse in the mean than a fixed count of the same average size.
 - **B81, instrument controls at the finals configuration (6 books at 64K, pre-registered checks).**
-  Runner `6fe811b`, engine `aee8db5b9`. Arms: `f16_aa` (a second dense run), `q4_0` (plain, rotation off), `sfa16_sel1728`,
+  Runner `6fe811b`, engine `aee8db5b9`. Arms: `f16_aa` (a second dense run), `q8_0` (plain, rotation off), `q4_0` (plain, rotation off), `sfa16_sel1728`,
   `f16_window_tail` (only the tail kept). **5 of 6 books done** (run in progress; this list is updated when it ends).
   - A/A: KL **0.0** on every book done (the dense run repeats bit for bit).
   - Positive control: plain `q4_0` is 145–155× plain `q8_0` and 167–486× sel 1728 on every book done.

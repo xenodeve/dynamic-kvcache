@@ -48,7 +48,8 @@ to which the developer answered "เอาตามนั้น" ("go with that"
 **Rule (developer, 2026-12-16, #114 comment 7755908470):** "ตั้งเป็นกฎไว้ซะว่างบ refine ต้องสัมพันธ์กับ context ส่วนเป้าหมาย VRAM
 เป็นเรื่องรอง" (translated: "make it a rule that the refine budget is tied to context; the VRAM target is secondary"). The
 refine budget is a share of the context's units, not the count that fits q4_0's VRAM; VRAM is reported and minimised
-(#222), and does not set the budget.
+(#222), and does not set the budget. This supersedes the "lowest KL inside that budget" clause above; #220's steady-state
+definition stays the one VRAM is reported under, against q4_0's 0.28125 as the target.
 
 DKV is an **engine feature**, not a MIP module. MIP (`xenodeve/mip-research`) is a user of the engine.
 
