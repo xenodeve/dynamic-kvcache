@@ -140,6 +140,12 @@ def check_arm(arm):
     if arm_sel(arm)[0] == "invalid":   # the engine warns and keeps the default budget
         raise ValueError("arm %s: LLAMA_DKV_DIAG_SEL_UNITS=%r is not all or a unit count" % (name, arm_sel(arm)[1]))
     env = arm.get("env") or {}
+    if "LLAMA_DKV_SEL_RULE" in env:   # #227: the engine warns and refuses the rule in both cases
+        if "LLAMA_DKV_DIAG_SEL_UNITS" in env:
+            raise ValueError("arm %s: LLAMA_DKV_SEL_RULE is refused beside LLAMA_DKV_DIAG_SEL_UNITS" % name)
+        if arm_rule(arm) is None:
+            raise ValueError("arm %s: LLAMA_DKV_SEL_RULE=%r is not a,p[,lo] (a > 0, 0 <= p <= 2, plain decimals)"
+                             % (name, env["LLAMA_DKV_SEL_RULE"]))
     for k in env:   # #188: a knob without a stamp in the row would let two rows that ran differently look alike
         if k.startswith("LLAMA_DKV_") and k not in PROVEN_KNOBS:
             raise ValueError("arm %s: %s is a DKV knob no row proves (allowed: %s)"
@@ -262,11 +268,11 @@ SFA16_KNOBS = (("prefill", ("LLAMA_DKV_DIAG_PREFILL", "LLAMA_DKV_PREFILL"), "ref
                ("sink", ("LLAMA_DKV_DIAG_SINK",), "64"))
 # The LLAMA_DKV_* knobs an arm may set: each leaves a stamp a row is judged on (SFA16_KNOBS: knob_mismatch; FA_VEC:
 # fa_vec_mismatch + the FA dispatch counts; FLOAT_MATMUL: float_matmul; SEL_UNITS: the DKV_DIAG line; HIST_CAP:
-# DKV_STATUS hist_cap, hist_cap_mismatch). Any other
+# DKV_STATUS hist_cap, hist_cap_mismatch; SEL_RULE: the DKV_DIAG line's rule=, #227). Any other
 # (ROT_V_UNQUANT, REFINE, ECC_*, NO_REUSE, ...) changes a run without a trace, so it is refused (#188).
 PROVEN_KNOBS = frozenset([n for _, names, _ in SFA16_KNOBS for n in names]
                          + ["LLAMA_DKV_DIAG_FA_VEC", "LLAMA_DKV_DIAG_FLOAT_MATMUL", "LLAMA_DKV_DIAG_SEL_UNITS",
-                            "LLAMA_DKV_HIST_CAP"])
+                            "LLAMA_DKV_HIST_CAP", "LLAMA_DKV_SEL_RULE"])
 
 
 def knob_mismatch(arm, lines):
@@ -380,9 +386,52 @@ def diag_lines(text):
     return out
 
 
+DECIMAL = r"(?:[0-9]+|[0-9]*\.[0-9]+)"
+
+
+def _engine_decimal(x):
+    """dkv-policy.h parse_decimal: the mantissa may not pass 2^40 before a digit is added; None when it refuses."""
+    if not re.fullmatch(DECIMAL, x):
+        return None
+    m = 0
+    for c in x.replace(".", ""):
+        if m > 1 << 40:
+            return None
+        m = m * 10 + int(c)
+    d = 1.0
+    for _ in range(len(x.partition(".")[2])):   # the engine's d *= 10.0 loop: inf past 10^308, so a 0 value
+        d *= 10.0
+    return m / d
+
+
+def parse_sel_rule(v):
+    """LLAMA_DKV_SEL_RULE=a,p[,lo] as dkv-policy.h parses it (#227); the knob as typed (the DKV_DIAG line echoes it
+    verbatim) or None when the engine would warn and refuse it."""
+    parts = v.split(",")
+    if len(parts) not in (2, 3):
+        return None
+    a, p = _engine_decimal(parts[0]), _engine_decimal(parts[1])
+    if a is None or p is None or not (a > 0 and 0 <= p <= 2):
+        return None
+    if len(parts) == 3 and not (re.fullmatch(r"[0-9]+", parts[2]) and int(parts[2]) <= 1 << 24):
+        return None
+    return v
+
+
+def arm_rule(arm):
+    """The DKV_DIAG rule= value the arm's LLAMA_DKV_SEL_RULE must produce (#227), None when unset or refused."""
+    env = arm.get("env") or {}
+    if "LLAMA_DKV_SEL_RULE" not in env or "LLAMA_DKV_DIAG_SEL_UNITS" in env:
+        return None
+    return parse_sel_rule(arm_switch(arm, "LLAMA_DKV_SEL_RULE"))
+
+
 def arm_sel(arm):
-    """(sel_mode, sel_units or None) the arm's LLAMA_DKV_DIAG_SEL_UNITS asks for: unset is the engine default (its K
-    is recorded, not checked), "all" every eligible unit, N a count of N units."""
+    """(sel_mode, sel_units or None) the arm's LLAMA_DKV_DIAG_SEL_UNITS / LLAMA_DKV_SEL_RULE asks for: unset is the
+    engine default (its K is recorded, not checked), "all" every eligible unit, N a count of N units; a rule runs
+    as a count whose K follows the context (#227: its cap is recorded, not checked; arm_rule is checked)."""
+    if arm_rule(arm):
+        return "count", None
     if "LLAMA_DKV_DIAG_SEL_UNITS" not in (arm.get("env") or {}):
         return "default", None
     v = arm_switch(arm, "LLAMA_DKV_DIAG_SEL_UNITS")
@@ -400,12 +449,13 @@ def sel_mismatch(arm, text):
     lines = [d for d in diag_lines(text) if d.get("active") == "1"]
     if not lines:
         return "sel_unproven:no DKV_DIAG line"
-    got = {(d.get("sel_mode"), d.get("sel_units"), d.get("clamp")) for d in lines}
+    got = {(d.get("sel_mode"), d.get("sel_units"), d.get("clamp"), d.get("rule")) for d in lines}
     if len(got) != 1:
         return "sel_mismatch:mixed %s" % sorted(map(str, got))
-    g_mode, g_units, clamp = got.pop()
-    if clamp or g_mode != mode or (units is not None and g_units != str(units)):
-        return "sel_mismatch:%s/%s%s!=%s/%s" % (g_mode, g_units, " clamp" if clamp else "", mode, units)
+    g_mode, g_units, clamp, g_rule = got.pop()
+    if clamp or g_mode != mode or (units is not None and g_units != str(units)) or g_rule != arm_rule(arm):
+        return "sel_mismatch:%s/%s%s rule=%s!=%s/%s rule=%s" % (g_mode, g_units, " clamp" if clamp else "", g_rule,
+                                                               mode, units, arm_rule(arm))
     return None
 
 
@@ -464,6 +514,8 @@ def judge(arm, row, text, pin=None):
         d = [x for x in diag_lines(full) if x.get("active") == "1"][0]
         fields.update(sel_mode=d.get("sel_mode"), sel_units=int(d["sel_units"]) if d.get("sel_units", "").isdigit()
                       else d.get("sel_units"))
+        if d.get("rule"):
+            fields["sel_rule"] = d["rule"]
     elif any(d.get("active") == 1 for d in lines) or row.get("dkv_active") == 1:
         return "REFUSED", dict(fields, refusal="baseline_dkv_active")
     return row.get("status") or "ERROR", fields
