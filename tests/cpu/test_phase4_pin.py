@@ -104,8 +104,8 @@ def test_phase4_readme_says_which_check_proves_the_pin():
 def test_pin_is_the_222_227_engine():
     # #222 + #227: fork main fast-forwarded to a12c169a1: aee8db5b9 plus the prefill-buffer release on decode (#222 step 1,
     # LLAMA_DKV_DIAG_HOLD_PREFILL=1 restores the old footprint) and the per-step refine count path with the knob-gated
-    # LLAMA_DKV_SEL_RULE (#227). Default output byte-identical to aee8db5b9 on 2 docs x 7 arms (B84, B84c) and after the
-    # review fix (B85e). aee8db5b9 stays rebuildable as history.
+    # LLAMA_DKV_SEL_RULE (#227). Per-token output byte-identical to aee8db5b9 on 2 docs x 7 arms (B84 on 3e59a9d46, B84c
+    # on 06f07648d) and on 2 arms after the review fix (B85e on a12c169a1). aee8db5b9 stays rebuildable as history.
     pin = _pin()
     assert pin["fork_commit"] == "a12c169a12c80c724640e610f9d55535dad6a3e3"
     assert pin["patch"] == "phase4-rev4-227.patch"

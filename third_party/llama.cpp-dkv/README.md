@@ -15,7 +15,7 @@ its own directory here (#180).
 | tree after apply | `170d5bf27b2354a751e9fa8126de55c21054722a`, equal to the fork commit's tree (checked 2026-12-16) |
 | suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `18898ecf652c47b31057e1ce29767c842441abfd802e88db911c13abae63e0ef` with git 2.54.0.windows.1 |
 
-**What changed from `aee8db5b9`.** Nothing in the default output. Three changes:
+**What changed from `aee8db5b9`.** No change to the per-token output with the #222/#227 knobs unset. By default the engine now frees VRAM on decode and logs it. Two changes, then a note on memory:
 - **#222 step 1 (`3e59a9d46`, `a12c169a1`).** The engine frees the FP16 prefill history (`k_hist`/`v_hist`) and the merge
   scratch on the first single-token batch and allocates them again on the next multi-token batch. Steady-state (decode)
   VRAM drops; the prefill peak does not. `LLAMA_DKV_DIAG_HOLD_PREFILL=1` keeps the old footprint (the message of
@@ -25,13 +25,18 @@ its own directory here (#180).
 - **#227 (`3bad1ab86`, `06f07648d`).** The refine count can change every decode step (`dkv_set_step_sel`), and
   `LLAMA_DKV_SEL_RULE=a,p[,lo]` sets it from the context length: `min(cap, max(ceil(a·(units/1024)^p), lo))` with
   `units = t_end/16`. The knob is off by default. DKV_DIAG echoes it as typed (`rule=`). A floor above the units runs no rule.
-- The measured VRAM drop depends on `LLAMA_DKV_HIST_CAP`: memprobe6 read −648 MiB at 128K and −332 MiB at 64K with
-  `LLAMA_DKV_HIST_CAP=131072` (sel 1728, RTX 5060 Ti, peak unchanged). At the default cap (32768) the history has the same
-  size at both lengths, so the drop is about equal there. Quote the cap with the number.
+- The ring is sized for the rule at capacity (padded `n_ctx`/16; B85 G2b), which sets its VRAM. The rule is refused beside
+  `LLAMA_DKV_DIAG_SEL_UNITS`.
+
+**Memory note.** The measured VRAM drop depends on `LLAMA_DKV_HIST_CAP`. memprobe6 read −648 MiB at 128K and −332 MiB at
+  64K with `LLAMA_DKV_HIST_CAP=131072` (sel 1728, RTX 5060 Ti, peak unchanged), on the slim build of `3e59a9d46` with its
+  review fixes. `a12c169a1` changes only the failure path. At the default cap (32768) the history has the same size at both
+  lengths, so the drop is expected (computed, not measured) to be about equal there. Quote the cap with the number.
 
 Evidence (4B F16 weights, RTX 5060 Ti; DKV LEDGER and #227 comments):
-- With every knob unset, per-token KL files are byte-identical to `aee8db5b9` for dense, q8_0, q4_0, f16 window+tail,
-  sfa16, sfa16 sel768 and sfa16 on the clean batched path, on pg19-22424 (B84, `3e59a9d46`) and pg19-9931 (B84c,
+- With the #222/#227 knobs unset (each arm keeps its own clean-path and budget knobs), per-token KL files are
+  byte-identical to `aee8db5b9` for dense, q8_0, q4_0, f16 window+tail, sfa16, sfa16 sel768 and sfa16 with every unit
+  refined on the clean path, on pg19-22424 (B84, `3e59a9d46`) and pg19-9931 (B84c,
   `06f07648d`), at 16385.
 - B85e (`a12c169a1`) repeats sfa16 and sfa16 sel768 identical to B84.
 - #227's gates: B85, B85d, B85e.
