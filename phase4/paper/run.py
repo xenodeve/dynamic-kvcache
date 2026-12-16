@@ -398,7 +398,10 @@ def _engine_decimal(x):
         if m > 1 << 40:
             return None
         m = m * 10 + int(c)
-    return float(x)
+    d = 1.0
+    for _ in range(len(x.partition(".")[2])):   # the engine's d *= 10.0 loop: inf past 10^308, so a 0 value
+        d *= 10.0
+    return m / d
 
 
 def parse_sel_rule(v):

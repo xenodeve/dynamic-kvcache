@@ -2356,7 +2356,8 @@ def test_judge_refuses_a_rule_whose_floor_no_head_can_hold():
 
 @pytest.mark.parametrize("bad", ["", "252", "abc,1", "-1,0.5", "0,0.5", "252,-0.1", "252,2.5", "252,0.85,-1",
                                  "252,0.85,1,2", "252,0.85x", "252,,1", "1e3,0.5", "252,0.85, 1",
-                                 "2,2.0000000000000001", "1,0.12345678901234"])   # review D1: mantissa > 2^40
+                                 "2,2.0000000000000001", "1,0.12345678901234",   # review D1: mantissa > 2^40
+                                 "0." + "0" * 309 + "1,1"])   # the engine's 10^frac overflows to inf -> a = 0
 def test_check_arm_refuses_a_rule_the_engine_parser_rejects(bad):
     with pytest.raises(ValueError, match=r"SEL_RULE=.* is not a,p\[,lo\]"):
         run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_SEL_RULE": bad}})
