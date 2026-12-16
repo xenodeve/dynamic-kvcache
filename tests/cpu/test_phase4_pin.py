@@ -79,8 +79,7 @@ def test_pin_is_the_188_engine_with_diag_provenance():
     # counts and reference provenance stamps. Default identity with e1e3b7690 is measured (B71) and aee8db5b9 equals
     # the measured e77e1b1cd build byte-for-byte (B73). e1e3b7690 and 3fabecc49 stay rebuildable as history.
     pin = _pin()
-    assert pin["fork_commit"] == "aee8db5b905ec4eec87260153f15f086c4ca2a69"
-    assert pin["patch"] == "phase4-rev4-188b.patch"
+    assert (PIN_DIR / "phase4-rev4-188b.patch").is_file()   # #227 moved the pin on; 188b stays as history
     assert (PIN_DIR / "phase4-rev4.patch").is_file() and (PIN_DIR / "phase4-rev4-188.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
     assert "## History: Phase 4 rev 4, first engine (3fabecc49)" in readme
@@ -100,3 +99,20 @@ def test_phase4_readme_says_which_check_proves_the_pin():
     assert "the commit it read from the tarball" in text
     assert "`aggregate_phase4.py` checks every row against `pin.json` `fork_commit`" in text
     assert "`not-pinned`" in text
+
+
+def test_pin_is_the_222_227_engine():
+    # #222 + #227: fork main fast-forwarded to a12c169a1: aee8db5b9 plus the prefill-buffer release on decode (#222 step 1,
+    # LLAMA_DKV_DIAG_HOLD_PREFILL=1 restores the old footprint) and the per-step refine count path with the knob-gated
+    # LLAMA_DKV_SEL_RULE (#227). Default output byte-identical to aee8db5b9 on 2 docs x 7 arms (B84, B84c) and after the
+    # review fix (B85e). aee8db5b9 stays rebuildable as history.
+    pin = _pin()
+    assert pin["fork_commit"] == "a12c169a12c80c724640e610f9d55535dad6a3e3"
+    assert pin["patch"] == "phase4-rev4-227.patch"
+    assert pin["tree_after_apply"] == "170d5bf27b2354a751e9fa8126de55c21054722a"
+    assert (PIN_DIR / "phase4-rev4-188b.patch").is_file()
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## History: Phase 4 rev 4, engine update #188 with diagnostic provenance (aee8db5b9)" in readme
+    assert "aee8db5b905ec4eec87260153f15f086c4ca2a69" in readme
+    for knob in ("LLAMA_DKV_DIAG_HOLD_PREFILL", "LLAMA_DKV_SEL_RULE", "HIST_CAP"):
+        assert knob in readme, knob
