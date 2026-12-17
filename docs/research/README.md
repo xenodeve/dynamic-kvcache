@@ -7,4 +7,5 @@ Reading notes on prior art and external measurements. Status: `LIVING` · `SNAPS
 
 | File | Status | What it is |
 |------|--------|-----------|
+| [`paper-motivation.md`](paper-motivation.md) | LIVING | Paper introduction framing: consumer PCs with a dedicated GPU, the research gap, computed 128K KV sizes (#231) |
 | [`2026-12-06-prior-art-dynamic-precision.md`](2026-12-06-prior-art-dynamic-precision.md) | SNAPSHOT | Prior-art search for Dynamic Precision Attention (~80 methods; SpeCache, StrataFlux, QAQ, ReadKV match) + #132/#147 `SFA16` comparison & trade-offs |

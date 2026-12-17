@@ -23,6 +23,8 @@ _Avoid_: sparse attention or selective attention (as a name for DKV), DPA
 
 An inference-engine feature (initial build target: `Strata-xeno` with `Qwen3.5-4B` NVFP4 W4A8 on one consumer GPU, ADR 0001), in the same layer as KV quantization, the attention kernel, and the PCIe DMA / zero-copy gather path. It does not read or write model hidden state and does not pass through MIP's token channel (on Hybrid models it invokes only the optional **Recurrent-State Checkpoint** hook at rollback/fork points; No-op on Pure Transformers). Weight quantization is explicitly outside DKV's scope. MIP is a beneficiary: more concurrent slots and longer context per card.
 
+**Design target (developer, 2026-12-17, #231):** consumer PCs and local AI with a dedicated GPU (separate VRAM, system RAM over PCIe), the largest part of the local AI community; unified-memory and specialised hardware (RTX Spark, DGX Spark, Apple Mac machines) are not the target. Rationale and paper framing: `PRODUCT.md`, `docs/research/paper-motivation.md`.
+
 ### Active Data Flow (`SFA16`)
 
 ```
@@ -82,6 +84,8 @@ _ไม่ควรใช้_: sparse attention หรือ selective attention
 ### ขอบเขต
 
 ฟีเจอร์ระดับ inference engine (เป้าหมายแรก: `Strata-xeno` ด้วย `Qwen3.5-4B` NVFP4 W4A8 บนการ์ดจอเครื่องบ้านใบเดียว, ADR 0001) อยู่ชั้นเดียวกับ KV quantization, attention kernel และเส้นทาง PCIe DMA / zero-copy gather ไม่อ่านหรือเขียน hidden state ของโมเดล และไม่ผ่าน token channel ของ MIP (บนโมเดล Hybrid เรียกใช้เฉพาะ hook **Recurrent-State Checkpoint** ณ จุด rollback/fork; No-op บน Pure Transformer) การ quantize Weight อยู่นอกขอบเขตของ DKV โดย MIP เป็นผู้รับผลประโยชน์ด้าน slot และความยาว context
+
+**เป้าหมายการออกแบบ (นักพัฒนา, 2026-12-17, #231):** Consumer PC และ Local AI ที่ใช้ Dedicated GPU (VRAM แยก, RAM ของระบบผ่าน PCIe) ซึ่งเป็นส่วนที่ใหญ่ที่สุดของวงการ Local AI ส่วนเครื่อง Unified Memory และ Hardware เฉพาะทาง (RTX Spark, DGX Spark, เครื่อง Mac ต่าง ๆ) ไม่ใช่เป้าหมาย เหตุผลและกรอบสำหรับ paper: `PRODUCT.md`, `docs/research/paper-motivation.md`
 
 ### การไหลของข้อมูล (`SFA16`)
 

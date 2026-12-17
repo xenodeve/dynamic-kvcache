@@ -9,6 +9,8 @@
 
 **Primary:** an inference engine serving long-context, multi-slot workloads on a single consumer GPU (16–24 GB VRAM), and the people running it. **Secondary:** MIP (`xenodeve/mip-research`), which uses the engine and needs more slots and longer context per card — and which has stated requirements of its own (`README.md`).
 
+**Scope: consumer PCs and local AI, by design (developer, 2026-12-17, #231).** DKV is researched specifically for consumer PCs and local AI, not for datacenter serving. Its developers are part of the local AI community and built it around that community's main pain point: resources, VRAM above all, are far more limited than in a datacenter. DKV aims to free VRAM for the weights and other uses, or to give a user who can only afford `q4_0`-sized KV much better KV quality at about the same VRAM. **The design target is a system with a dedicated GPU**: separate VRAM, with system RAM reached over PCIe. That is the largest part of the local AI community; most users do not run unified memory or specialised hardware (RTX Spark, DGX Spark, Apple Mac machines), and those are not the design target. Research that targets consumer PCs is much rarer than datacenter work, because local AI earns less money and so gets less attention; DKV is aimed at that gap (paper framing: [`docs/research/paper-motivation.md`](docs/research/paper-motivation.md)).
+
 ## Product Purpose
 
 Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weights** and **hot experts** — especially on **Dense models**, where weight offloading is impractical — while splitting a **7-bit nested KVarN** KV representation across VRAM (`3-bit` base) and Host RAM (`+4-bit` refinement, `0%` SSD in Phase 1; NVMe reserved for Phase 2 overflow/paused sessions).
@@ -52,6 +54,8 @@ Address VRAM scarcity on consumer PCs by reserving costly VRAM for model **weigh
 ## ผู้ใช้
 
 **หลัก:** inference engine ที่ให้บริการงาน context ยาวหลาย slot บนการ์ดจอเครื่องบ้านระดับ 16–24 GB ใบเดียว และคนที่รัน engine นั้น **รอง:** MIP (`xenodeve/mip-research`) ซึ่งใช้ engine และต้องการ slot มากขึ้นกับ context ยาวขึ้นต่อการ์ด
+
+**ขอบเขต: ทำมาเพื่อ Consumer PC และ Local AI โดยเฉพาะ (นักพัฒนา, 2026-12-17, #231)** DKV วิจัยมาเพื่อเครื่องผู้ใช้งานทั่วไปและ Local AI โดยเฉพาะ ไม่ได้ทำเพื่อการให้บริการใน Data Center ผู้พัฒนาเป็นคนในวงการ Local AI และออกแบบโดยเน้น Pain Point หลักของวงการนี้ คือทรัพยากร โดยเฉพาะ VRAM มีจำกัดกว่า Data Center มาก DKV จึงตั้งใจคืน VRAM ให้ weight และงานอื่น หรือให้คนที่ใช้ KV ได้แค่ขนาด `q4_0` ได้คุณภาพ KV ดีขึ้นมากที่ VRAM ใกล้เดิม **เป้าหมายการออกแบบคือระบบที่ใช้ Dedicated GPU** คือ VRAM แยก และเข้าถึง RAM ของระบบผ่าน PCIe ซึ่งเป็นส่วนที่ใหญ่ที่สุดของวงการ Local AI คนส่วนใหญ่ไม่ได้ใช้ Unified Memory หรือ Hardware เฉพาะทาง (RTX Spark, DGX Spark, เครื่อง Mac ต่าง ๆ) และเครื่องเหล่านั้นไม่ใช่เป้าหมายการออกแบบ งานวิจัยที่เน้น Consumer PC มีน้อยกว่างาน Data Center มาก เพราะ Local AI สร้างรายได้น้อยกว่าจึงได้รับความสนใจน้อยกว่า DKV ตั้งใจเติมช่องว่างนั้น (กรอบสำหรับ paper: [`docs/research/paper-motivation.md`](docs/research/paper-motivation.md))
 
 ## เป้าหมายของผลิตภัณฑ์
 
