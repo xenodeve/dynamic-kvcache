@@ -150,6 +150,46 @@ _display_cmd() {
   printf '%s' "${v:-(no verify configured)}"
 }
 
+# --- verify-worktree hygiene (dynamic-kvcache#237, LOCAL) ----------------------
+# Each run checks the PR head out under `mktemp -d` and `uv run` builds a ~0.9 GB .venv
+# there. The cleanup used to be inline after verify, so a gate ENDED from outside -- the
+# harness's hook timeout, measured at ~10 min -- never reached it: 29 trees, ~26 GB in
+# %TEMP% by 2026-12-18. And the mktemp parent was never removed even on a clean exit.
+# Now: (1) a trap removes the tree and its parent on every exit this shell can see;
+# (2) the gate writes its pid beside the tree, and every later gate sweeps trees whose
+# gate is dead -- an uncatchable kill is cleaned up by the next merge, not by nobody.
+_T4_WT=""
+_t4_rm_tree() {  # $1 = <parent>/t4-verify
+  git worktree remove --force "$1" >/dev/null 2>&1
+  rm -rf "$1" "${1%/t4-verify}" 2>/dev/null
+}
+_t4_cleanup() { [ -n "$_T4_WT" ] && _t4_rm_tree "$_T4_WT"; _T4_WT=""; }
+trap _t4_cleanup EXIT
+trap '_t4_cleanup; exit 130' INT
+trap '_t4_cleanup; exit 143' TERM HUP
+
+# Removes trees an EARLIER gate left. Never one whose gate is alive: a marker with a live
+# pid younger than 2 h is kept. A tree with no marker predates this fix and is removed
+# only once it is older than 1 h (no verify outlives the hook's 1200 s timeout).
+_t4_sweep() {
+  local p parent pid now age
+  now="$(date +%s)"
+  git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
+    case "$p" in */tmp.*/t4-verify) ;; *) continue ;; esac
+    parent="${p%/t4-verify}"
+    if [ -f "$parent/t4-gate.pid" ]; then
+      pid="$(tr -dc '0-9' < "$parent/t4-gate.pid")"
+      age=$(( now - $(stat -c %Y "$parent/t4-gate.pid" 2>/dev/null || echo "$now") ))
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$age" -lt 7200 ]; then continue; fi
+    else
+      age=$(( now - $(stat -c %Y "$parent" 2>/dev/null || echo "$now") ))
+      [ "$age" -ge 3600 ] || continue
+    fi
+    _t4_rm_tree "$p"
+  done
+  git worktree prune >/dev/null 2>&1
+}
+
 run_verify() {
   local vcmd lcmd rc
 
@@ -170,7 +210,10 @@ run_verify() {
   if [ -n "$head" ]; then
     # A path that does not exist yet: `git worktree add` refuses an existing directory,
     # and `mktemp -d` creates one.
+    _t4_sweep
     wt="$(mktemp -d)/t4-verify"
+    _T4_WT="$wt"
+    printf '%s\n' "$$" > "${wt%/t4-verify}/t4-gate.pid"
     if git worktree add --detach "$wt" "$head" >/dev/null 2>&1; then
       # AND THE COMMAND COMES FROM THE HEAD TOO, not from local disk. `.claude/t4.json`
       # is a TRACKED file, so an UNCOMMITTED edit to it changes what the ship gate
@@ -197,7 +240,7 @@ run_verify() {
       # exploit rather than prevent it.
       lcmd="$(_verify_cmd_from .claude/t4.json)"
       if [ "$vcmd" != "$lcmd" ]; then
-        git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"
+        _t4_cleanup
         deny "T4 gate: the PR head's verify command differs from this repo's, so it was not run. The head commit is evidence, not instructions - a pull request does not get to choose what the ship gate executes on your machine. Reconcile .claude/t4.json between the two, then merge.
 --- local (.claude/t4.json) ---
 $(_display_cmd "$lcmd")
@@ -209,7 +252,7 @@ $(_display_cmd "$vcmd")"
         # -- so there is nothing to run and nothing to disagree about. A head that
         # REMOVES verify while the local config still has one is a mismatch and was
         # denied above; before #246 it returned 0 here and disarmed the gate silently.
-        git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"
+        _t4_cleanup
         return 0
       fi
       if command -v timeout >/dev/null 2>&1; then
@@ -217,13 +260,13 @@ $(_display_cmd "$vcmd")"
       else
         VERIFY_OUTPUT="$(cd "$wt" && bash -c "$vcmd" 2>&1)"; rc=$?
       fi
-      git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"
+      _t4_cleanup
       return "$rc"
     fi
     # A head was resolved and could not be checked out. That is a real failure, not a
     # missing capability, so it denies rather than quietly falling back to the tree
     # that happens to be here -- falling back is the bug.
-    rm -rf "$wt"
+    _t4_cleanup
     VERIFY_OUTPUT="could not check out PR head $head to verify it"
     return 1
   fi
