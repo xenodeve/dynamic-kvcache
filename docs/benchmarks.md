@@ -480,6 +480,25 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
     scored text needs the far context.
   - sel 1728 vs plain `q8_0` (data from a controls run, not the design point: at 64K this count is over `q4_0`'s
     VRAM): 0.514, 0.547, 0.780, 0.306, 0.913, 0.495 (geometric mean 0.559).
+- **D1, realtime refine-count controller (binary: fork `76ba2d132`, branch `feat/227-sel-ctrl`, diagnostic knob
+  `LLAMA_DKV_SEL_CTRL`, not the pin; LANTA A100; 12 held-out books, Qwen3.5-4B BF16, clean path; pre-registered,
+  [#227][c227-d1], [correction][c227-d1c]).** Per step and per (layer, KV head) the count is the units covering 92% of
+  the shadow attention mass, times a gain from the measured shadow share (`ctrl`; `cov` is coverage alone). No context
+  length enters the formula; in these runs the count was capped at a ring of 2× `rule2`. Against the measured `rule2`
+  (a fixed count per length) on all 12 books, KL ratio [95% CI]:
+  - 64K: `cov` **0.919 [0.868, 0.972]** at 0.98× the count, `ctrl` **0.858 [0.799, 0.924]** at 1.14×.
+  - 128K: `cov` 0.983 [0.925, 1.036] at 0.92× the count, `ctrl` **0.903 [0.838, 0.969]** at 1.11×.
+  - Registered rule (G vs the fixed-count curve at equal count): `cov` adopt (0.926 / 0.947; CI spans 0.95), `ctrl`
+    parity (0.946 / 0.970).
+  - Decode is 1.11–1.31× `rule2`. Against a fixed count of the same size (cross-job timings) the controller arms are
+    1.13–1.20× slower; for `cov` at 64K the ring size costs no time (0.999), for `ctrl` 1.035 [0.999, 1.083]. Not the
+    copies: K3 copies the same units per refined unit in every arm (D2, `ring_copies` readout, 64K, 3 books;
+    record `C:\Strata-exp\paper-runs\d2-ring\PREREG-D2.md`).
+  - Memory (computed): the 2× ring adds 0.082 / 0.073 of dense f16 KV over `rule2` at 64K / 128K; steady-state
+    `vram_frac` is 0.434 / 0.384 and `mem_total` 0.684 / 0.634 (`rule2` 0.352 / 0.312 and 0.602 / 0.562), all above
+    `q4_0`'s 0.28125, and the 2× ring moves 128K `mem_total` past 0.60.
+  - Without a cap at 64K, `cov` moves its count ×1.0004 and KL ×0.9993. The hardest book (pg19-38214) gains about 5%
+    for twice the count, tested up to 2672 / 3556 units only (no every-unit row; exploratory).
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972
@@ -522,3 +541,5 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
 [c105]: https://github.com/xenodeve/dynamic-kvcache/issues/105#issuecomment-7415076312
 [c105-add]: https://github.com/xenodeve/dynamic-kvcache/issues/105#issuecomment-7415154417
 [c188-b81]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7756613447
+[c227-d1]: https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7824768785
+[c227-d1c]: https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7824810285
