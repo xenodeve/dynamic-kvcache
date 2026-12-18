@@ -22,18 +22,19 @@ its own directory here (#180).
   fitted on (diagnostic). The knob is refused beside `LLAMA_DKV_SEL_RULE`.
 - **#227 D2-D4 (fork PR #7).**
   - `ring_copies` (DKV_DIAG_STATS, paper-eval JSON) counts the refine units K3 copies into the ring.
-  - `LLAMA_DKV_DIAG_RING_SHARED=1` uses one refine ring for all layers; K3 always copies. Ring memory is 1/L.
+  - `LLAMA_DKV_DIAG_RING_SHARED=1` uses one refine ring for all layers; K3 always copies. The ring takes 1/L of the per-layer rings' memory.
   - `LLAMA_DKV_SEL_CTRL` alone (no `LLAMA_DKV_DIAG_SEL_UNITS`) plans a shared ring of every eligible unit. The count is
     then bounded by the context alone; ring plus slot arrays are 0.033 of dense f16 KV at every length (computed).
   - Alone, tau must be < 1. Beside `SEL_UNITS` the D1 diagnostic path is unchanged.
 - The default output gains one field: DKV_DIAG_STATS lines and the paper-eval JSON carry `ring_copies`.
 
 Evidence (4B F16 weights; #227 comments; records `C:\Strata-exp\paper-runs\d1-engine\`, `d2-ring\`, `d3-shared-ring\`, `d4-real-knob\`, `pin-8b8e\`):
-- Default path, RTX 5060 Ti, a build of the same tree: sfa16 and sfa16 sel768 per-token byte-identical to B84 slim on
-  pg19-22424 at 16385 (the gate B85e used for `a12c169a1`).
+- No #227 knob set, RTX 5060 Ti, a clean build of `8b8e81079` (DKV_STATUS `commit=8b8e81079`): sfa16 (default path)
+  and sfa16 sel768 (diag `LLAMA_DKV_DIAG_SEL_UNITS=768`) per-token byte-identical to B84 slim on pg19-22424 at 16385,
+  the gate B85e used for `a12c169a1`.
 - Shared ring byte-identical to per-layer rings on the PC (16K) and on LANTA A100 for 3 books × 64K/128K (6/6).
 - `LLAMA_DKV_SEL_CTRL` alone byte-identical to the every-unit diag run on the same 6 (K2).
-- Decode time with no ceiling ×0.978–1.006 against the capped per-layer ring.
+- Decode time with no ceiling ×0.978–1.006 against the capped per-layer ring (one run per cell, no repeats).
 - Held-out quality of the controller: `docs/benchmarks.md` (#227 D1).
 
 ## History: Phase 4 rev 4, prefill buffers freed on decode (#222) and the per-step refine count (#227)
