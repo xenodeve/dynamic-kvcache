@@ -6,6 +6,20 @@
 
 ---
 
+## Engine re-pinned to 7594a4469: the default controller falls back to the fixed K when its ring does not fit (2026-12-19), #239
+
+**Goal:** a default context that runs short of VRAM keeps running DKV instead of declining to dense.
+
+- **Engine (fork PR #9).** On `DKV_ENOMEM` for the default controller's shared ring, `dkv_init` is retried once with the
+  fixed K plan when that ring is smaller (about 64K tokens and up); DKV_STATUS `ctrl_fallback=fixed_k`. An explicit
+  `LLAMA_DKV_SEL_CTRL` never falls back. A failed controller buffer declines as `ctrl_alloc`.
+- **Runner.** `phase4/paper/run.py` refuses an SFA16 row whose DKV_STATUS names `ctrl_fallback`.
+- **Validated.** Policy tests 8283142 checks, 0 failures (5 new, red first); PREREG-B239 G1-G3 on `a3658e7c5`: the
+  injected fallback is byte-identical to `SEL_CTRL=off`, the default byte-identical to `04a141260`, an explicit setting
+  declines. Pin tests red then green; patch applied to upstream gives tree `790b6901`.
+- **Not covered.** The real free-VRAM pre-check (the gate injects the failure); the fixed-K core is rebuilt for every
+  new context after a fallback. Decode cost is #241 (D7: K3 copies every refined unit each step).
+
 ## Engine re-pinned to 04a141260: the refine-count controller is the SFA16 default (2026-12-18), #227 D6
 
 **Goal:** the refine count follows the attention data and the context by default, not a fixed 128 (developer ruling,

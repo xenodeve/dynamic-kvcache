@@ -5,7 +5,38 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, the refine-count controller is the default (#227 D6)
+## Pin: Phase 4 rev 4, the default controller falls back to the fixed K (#239)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `7594a44692e319c96384f64278c2edea0db09715` (merge of fork PR #9 `fix/239-ctrl-fallback`; its tree equals the reviewed branch head `e47e44559`, a comment-only commit on top of `a3658e7c5`, the commit built and gated) |
+| patch | `phase4-rev4-239.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `790b690129c243b5378d3a9fc7db820f9cdb39a2`, equal to the fork commit's tree (checked 2026-12-19) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `c4a8f04cdcbb50f41225157bb62ac2e1d68d4055a722a2330feb9d7592013792` with git 2.54.0.windows.1 |
+
+**What changed from `04a141260`. The default output does not change when the controller's ring fits.** When
+`dkv_init` reports out of memory for the **default** controller's shared ring, the context retries once with the fixed
+K plan (128 units, ring 512), provided that ring is the smaller one (from about 64K tokens up). It then runs as
+`LLAMA_DKV_SEL_CTRL=off` instead of declining to dense, and DKV_STATUS carries `ctrl_fallback=fixed_k`.
+- An explicit `LLAMA_DKV_SEL_CTRL` never falls back: it declines (`reason=init_failed`).
+- Below about 64K tokens the fixed ring is the larger one, so an out-of-memory default context still declines to dense.
+- A failed controller-buffer allocation now declines with `reason=ctrl_alloc` (was `diag_alloc`).
+- `LLAMA_DKV_TEST_CTRL_INIT_ENOMEM=1` is test-only fault injection: it reports out of memory for the controller's ring
+  without allocating, so the retry runs. Never set in a measurement.
+- The phase4 paper runner refuses an SFA16 row whose DKV_STATUS names `ctrl_fallback` (`refusal=ctrl_fallback:fixed_k`).
+
+Evidence (records `C:\Strata-exp\paper-runs\b239-fallback\PREREG-B239.md`,
+[#239](https://github.com/xenodeve/dynamic-kvcache/issues/239#issuecomment-7848232539)): policy tests 8283142 checks, 0
+failures (the 5 new checks red against stubs first). Gates on `a3658e7c5`, PC RTX 5060 Ti, 4B F16 weights, pg19-22424 at
+65537 tokens:
+- G1: the injected default runs with `ctrl_fallback=fixed_k` and is per-token byte-identical to `LLAMA_DKV_SEL_CTRL=off`.
+- G2: the default (no injection) is per-token byte-identical to `04a141260` and prints no `ctrl_fallback`.
+- G3: an explicit `LLAMA_DKV_SEL_CTRL` plus the injection declines (`active=0 reason=init_failed`).
+- Not tested: the real free-VRAM pre-check (the gate injects the failure before it); the fixed plan skips that pre-check,
+  so a real squeeze could overcommit, as before this pin.
+
+## History: Phase 4 rev 4, the refine-count controller is the default (#227 D6)
 
 | field | value |
 |---|---|
@@ -26,8 +57,8 @@ not a fixed 128.
   `8b8e81079` (G3 checks `SEL_UNITS` at runtime; `SEL_RULE` is checked by code path only, PREREG-D6 Deviation).
   A malformed one is warned and keeps the fixed K; it never becomes the controller silently.
 - **Memory.** The default ring grows with `max_ctx`; the computed sizes are in `docs/ERRATA.md` DKV-34 (amended
-  2026-12-18). When free VRAM is short the context declines to dense rather than falling back to the fixed K; that
-  fallback is open in #239.
+  2026-12-18). When free VRAM was short the context declined to dense; #239 (the pin above) added the fixed-K
+  fallback.
 - **Rows before this pin ran the old default.** Any SFA16 row with no selection variable, measured on `8b8e81079` or
   earlier, is the fixed K 128 / ring 512 arm. On this pin the same arm is `LLAMA_DKV_SEL_CTRL=off`.
 
@@ -224,10 +255,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout 04a14126008a716c34140bca816cfe9c2e30aea5
+git checkout 7594a44692e319c96384f64278c2edea0db09715
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-227e.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-239.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run
