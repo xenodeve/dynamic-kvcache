@@ -417,7 +417,7 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
 `sel` is the refine budget: the units per KV head per layer that are refined to 3 + 4 bits each decode step.
 
 - **B72–B75: a fixed budget loses quality as context grows** (ERRATA DKV-33).
-  - The default SFA16 (sel 128) is 2.18× [1.67, 2.83] at 16K and 4.93× [3.87, 6.26] at 64K.
+  - The default SFA16 of that pin (sel 128; `LLAMA_DKV_SEL_CTRL=off` since pin `04a141260`) is 2.18× [1.67, 2.83] at 16K and 4.93× [3.87, 6.26] at 64K.
   - sel 512 is 0.49× at 16K and 1.55× [1.27, 1.89] at 64K.
   - With the scored text held fixed (B75), going from 16K to 64K context multiplies the ratio by 2.00 [1.79, 2.23]
     at sel 128 and by 2.82 [2.21, 3.61] at sel 512.
@@ -499,7 +499,7 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
     `q4_0`'s 0.28125, and the 2× ring moves 128K `mem_total` past 0.60.
   - Without a cap at 64K, `cov` moves its count ×1.0004 and KL ×0.9993. The hardest book (pg19-38214) gains about 5%
     for twice the count, tested up to 2672 / 3556 units only (no every-unit row; exploratory).
-- **D5, the controller as a knob alone (binary: the pin, fork `8b8e81079`; `LLAMA_DKV_SEL_CTRL` with no other selection
+- **D5, the controller as a knob alone (binary: the pin at the time, fork `8b8e81079`; `LLAMA_DKV_SEL_CTRL` with no other selection
   knob, so one shared ring of every unit and no length-set ceiling; LANTA A100; the same 12 held-out books, Qwen3.5-4B
   BF16, clean path; pre-registered, [#227][c227-d5]).** Gates: the same-job `rule2` equals B101 on 24/24, all 72 timing
   repeats are byte-identical to their first run, and every book is within 0.966–1.015 of D1's capped run.
@@ -516,7 +516,14 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   - Registered reading (lowest KL among arms that meet the bar, at equal layout too): `ctrl` (`0.92,1.79,0.5717,0.9`) at both lengths. It
     refines 18–20% more than `rule2` for 11–15% lower KL. `cov` refines fewer units (−0.4% / −7%) at lower geo and median KL, but a
     worse worst book (1.545 vs 1.406 at 64K, one book over 1.5; 3.072 vs 2.894 at 128K).
-  - pg19-38214 stays about 3× `q8_0rot` at 128K in every arm. Not decided: the knob as the engine default.
+  - pg19-38214 stays about 3× `q8_0rot` at 128K in every arm.
+- **D6, the controller is the engine default (pin `04a141260`, fork PR #8; developer ruling 2026-12-18, [#227](https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7842554987)).** With no
+  selection variable set, SFA16 runs `ctrl` (`0.92,1.79,0.5717,0.9`); `LLAMA_DKV_SEL_CTRL=off` is the old fixed K (128
+  units, ring 512). Gates (RTX 5060 Ti, pg19-22424, 4B F16 weights, record `C:\Strata-exp\paper-runs\d6-ctrl-default\PREREG-D6.md`):
+  the default is byte-identical to the explicit `ctrl` at 16385 and 65537, and `off` to B84 slim sfa16. No new quality
+  row: D5 is the evidence for the setting. **Every SFA16 row above with no selection variable, on `8b8e81079` or
+  earlier, is the fixed K 128 / ring 512 arm**, which on this pin is `LLAMA_DKV_SEL_CTRL=off`. Not measured: 16K, 32K and
+  above 128K.
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972

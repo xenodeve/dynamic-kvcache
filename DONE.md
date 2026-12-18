@@ -6,6 +6,20 @@
 
 ---
 
+## Engine re-pinned to 04a141260: the refine-count controller is the SFA16 default (2026-12-18), #227 D6
+
+**Goal:** the refine count follows the attention data and the context by default, not a fixed 128 (developer ruling,
+[#227](https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7842554987)).
+
+- Fork PR xenodeve/llama.cpp-dkv#8 merged as `04a141260` (tree `437c9685` = the gated `2b498890e`); `pin.json`,
+  `phase4-rev4-227e.patch`; `8b8e81079` kept as history. Default = `ctrl` `0.92,1.79,0.5717,0.9`;
+  `LLAMA_DKV_SEL_CTRL=off` = the old fixed K 128 / ring 512.
+- Evidence: PREREG-D6 G1–G4 byte-identical (16385, 65537; RTX 5060 Ti); D5 held-out quality (`docs/benchmarks.md`).
+- The paper runner proves the controller per row (`LLAMA_DKV_SEL_CTRL` in `PROVEN_KNOBS`, DKV_DIAG `ctrl=`), or
+  every default SFA16 row would have been refused as `sel_mismatch` on this pin.
+- Open: #239 (short-VRAM fallback), decode cost, quality at 16K/32K and above 128K (LANTA closed).
+
+
 ## Engine re-pinned to e1e3b7690: refined prefill + K2a umax fix (2026-12-11), #188
 
 **Goal:** pin the engine whose SFA16 no longer prefills over a 3-bit-only history (DKV-29) and whose decode selection

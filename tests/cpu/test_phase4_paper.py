@@ -24,8 +24,11 @@ PIN = json.loads((Path(__file__).resolve().parents[2] / "third_party" / "llama.c
                  .read_text(encoding="utf-8"))["fork_commit"]
 PIN_SHORT = PIN[:9]
 # the DKV_DIAG line an SFA16 context prints at the default budget (dkv-policy.h format_diag_line; #188 sel proof)
-DEFAULT_DIAG = ("\nDKV_DIAG active=1 umax_fix=1 sel_units=128 sel_mode=default ring_units=1056 prefill=refined "
-                "counters=1 ecc=0 commit=%s" % PIN_SHORT)
+# #227 D6: with no selection variable set the engine runs the refine-count controller at its default setting, one
+# shared ring of every eligible unit, and the DKV_DIAG line says sel_mode=count and ctrl=<the setting>
+CTRL_DEFAULT = "0.92,1.79,0.5717,0.9"   # an independent copy of run.CTRL_DEFAULT and the fake engine's (test oracle)
+DEFAULT_DIAG = ("\nDKV_DIAG active=1 umax_fix=1 sel_units=1056 sel_mode=count ring_units=1056 prefill=refined "
+                "counters=1 ecc=0 ring_shared=1 ctrl=%s commit=%s" % (CTRL_DEFAULT, PIN_SHORT))
 
 # ---------------------------------------------------------------------------
 # fake engine
@@ -72,10 +75,17 @@ diag_on = os.environ.get("LLAMA_DKV_DIAG") == "1" or any(k.startswith("LLAMA_DKV
 if sfa and active and diag_on and not mode_cfg.get("no_diag"):
     sel = "" if mode_cfg.get("ignore_sel") else os.environ.get("LLAMA_DKV_DIAG_SEL_UNITS", "")
     rule = "" if mode_cfg.get("ignore_sel") else os.environ.get("LLAMA_DKV_SEL_RULE", "")
+    # #227 D6: the controller is the default when no selection variable is present; "off" is the old fixed K
+    ctrl = "" if mode_cfg.get("ignore_sel") else os.environ.get("LLAMA_DKV_SEL_CTRL")
+    if ctrl is None:
+        ctrl = "" if sel or rule else "0.92,1.79,0.5717,0.9"
+    elif ctrl == "off":
+        ctrl = ""
     mode, units = ("all", 1056) if sel == "all" else ("count", int(sel)) if sel else ("count", 1476) if rule \
-        else ("default", 128)
+        else ("count", 1056) if ctrl else ("default", 128)
     diag = ("DKV_DIAG active=1 umax_fix=1 sel_units=%d sel_mode=%s ring_units=1056 prefill=refined counters=1 ecc=0 "
-            "%scommit=%s" % (units, mode, "rule=%s " % rule if rule and not sel else "", commit))
+            "%s%scommit=%s" % (units, mode, "rule=%s " % rule if rule and not sel else "",
+                               "ctrl=%s " % ctrl if ctrl else "", commit))
     sys.stderr.write(diag + "\n")   # the adapter's log line; main.cpp echoes it on stdout too
     print(diag)
 if mode_cfg.get("no_status"):
@@ -2126,10 +2136,12 @@ def _sel_text(diag):
 
 
 DIAG = "DKV_DIAG active=1 umax_fix=1 sel_units=%s sel_mode=%s ring_units=1056 prefill=refined counters=1 ecc=0 commit=%s"
+CTRL_DIAG = DIAG % (1056, "count", PIN_SHORT) + " ctrl=%s"   # #227 D6: the controller alone
 
 
 @pytest.mark.parametrize("sel,diag,want", [
-    (None, DIAG % (128, "default", PIN_SHORT), "OK"),
+    (None, CTRL_DIAG % CTRL_DEFAULT, "OK"),   # #227 D6: the default
+    (None, DIAG % (128, "default", PIN_SHORT), "sel_mismatch"),     # an engine before D6 ran the fixed K
     ("all", DIAG % (1056, "all", PIN_SHORT), "OK"),
     ("384", DIAG % (384, "count", PIN_SHORT), "OK"),
     (384, DIAG % (384, "count", PIN_SHORT), "OK"),
@@ -2159,7 +2171,7 @@ def test_judge_needs_vec_dispatches_on_a_batched_fa_vec_sfa16_row_too():
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_FA_VEC": "1"}}
     row = {"status": "OK", "L": 16384, "dkv_active": 1, "prefill_one": False, "cublas_compute": "",
            "fa_prefill": {"mma_f16": 0, "vec": 0, "tile": 0, "other": 0}}
-    text = _sel_text(DIAG % (128, "default", PIN_SHORT)).replace(" commit=", " fa_vec=1 commit=", 1)
+    text = _sel_text(CTRL_DIAG % CTRL_DEFAULT).replace(" commit=", " fa_vec=1 commit=", 1)
     status, fields = run.judge(arm, row, text)
     assert status == "REFUSED" and fields["refusal"].startswith("fa_path_unclean"), fields
 
@@ -2269,10 +2281,13 @@ def test_runner_accepts_every_knob_a_row_proves(tmp_path, monkeypatch):
              "LLAMA_DKV_PREFILL": "refined", "LLAMA_DKV_DIAG_TAIL_KEEP": "1024", "LLAMA_DKV_DIAG_SINK": "64",
              "LLAMA_DKV_DIAG_FLOAT_MATMUL": "0"}   # 1 on one arm only is refused: one matmul path per plan
     # LLAMA_DKV_SEL_RULE is refused beside DIAG_SEL_UNITS, so it rides its own arm (#227)
-    ok = {k: valid.get(k, "1") for k in run.PROVEN_KNOBS if k != "LLAMA_DKV_SEL_RULE"}
-    assert len(ok) == 10 and len(run.PROVEN_KNOBS) == 11
+    # LLAMA_DKV_SEL_CTRL needs a unit count beside DIAG_SEL_UNITS ("all" here), so it rides its own arm (#227 D6)
+    ok = {k: valid.get(k, "1") for k in run.PROVEN_KNOBS if k not in ("LLAMA_DKV_SEL_RULE", "LLAMA_DKV_SEL_CTRL")}
+    assert len(ok) == 10 and len(run.PROVEN_KNOBS) == 12
     arms = _sfa16_env(**ok) + [dict(ARMS[4], name="sfa16_rule", env=dict(ARMS[4].get("env") or {},
-                                                                        LLAMA_DKV_SEL_RULE="252,0.85"))]
+                                                                        LLAMA_DKV_SEL_RULE="252,0.85")),
+                               dict(ARMS[4], name="sfa16_cov", env=dict(ARMS[4].get("env") or {},
+                                                                       LLAMA_DKV_SEL_CTRL="0.92,0,0.5717,0.9"))]
     run.Runner(make_plan(tmp_path, engine, arms=arms), prereg_config=tmp_path / "prereg.json")
 
 
@@ -2361,6 +2376,67 @@ def test_judge_refuses_a_rule_whose_floor_no_head_can_hold():
 def test_check_arm_refuses_a_rule_the_engine_parser_rejects(bad):
     with pytest.raises(ValueError, match=r"SEL_RULE=.* is not a,p\[,lo\]"):
         run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_SEL_RULE": bad}})
+
+
+# #227 D6 LLAMA_DKV_SEL_CTRL=tau,gamma,m0,alpha: the refine-count controller. It is the engine default when no selection
+# variable is present (CTRL_DEFAULT); "off" restores the fixed K (sel_mode=default, no ctrl=). The DKV_DIAG line
+# echoes the setting as ctrl=<as typed>; the row must prove it.
+@pytest.mark.parametrize("env,diag,want", [
+    ({}, CTRL_DIAG % CTRL_DEFAULT, "OK"),
+    ({}, CTRL_DIAG % "0.92,0,0.5717,0.9", "sel_mismatch"),
+    ({}, DIAG % (1056, "count", PIN_SHORT), "sel_mismatch"),                          # a count, not the controller
+    ({"LLAMA_DKV_SEL_CTRL": "off"}, DIAG % (128, "default", PIN_SHORT), "OK"),
+    ({"LLAMA_DKV_SEL_CTRL": "off"}, CTRL_DIAG % CTRL_DEFAULT, "sel_mismatch"),
+    ({"LLAMA_DKV_SEL_CTRL": "0.92,0,0.5717,0.9"}, CTRL_DIAG % "0.92,0,0.5717,0.9", "OK"),
+    ({"LLAMA_DKV_SEL_CTRL": "0.92,0,0.5717,0.9"}, DIAG % (128, "default", PIN_SHORT), "sel_mismatch"),   # ignored
+    ({"LLAMA_DKV_SEL_CTRL": "0.92,0,0.5717,0.9", "LLAMA_DKV_DIAG_SEL_UNITS": "1728"},
+     DIAG % (1728, "count", PIN_SHORT) + " ctrl=0.92,0,0.5717,0.9", "OK"),            # D1: the controller in a set ring
+    ({"LLAMA_DKV_DIAG_SEL_UNITS": "384"}, DIAG % (384, "count", PIN_SHORT), "OK"),    # a count: no default controller
+    ({"LLAMA_DKV_DIAG_SEL_UNITS": "384"}, DIAG % (384, "count", PIN_SHORT) + " ctrl=" + CTRL_DEFAULT, "sel_mismatch"),
+    ({"LLAMA_DKV_SEL_RULE": "252,0.85"}, RULE_DIAG % "252,0.85", "OK"),               # a rule: no default controller
+])
+def test_judge_proves_an_sfa16_rows_refine_controller(env, diag, want):
+    arm = {"name": "sfa16", "sfa16": True, "env": env}
+    run.check_arm(arm)
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _sel_text(diag))
+    if want == "OK":
+        assert status == "OK", fields
+    else:
+        assert status == "REFUSED" and fields["refusal"].startswith(want), fields
+
+
+def test_judge_records_the_sfa16_rows_controller_setting():
+    _, fields = run.judge({"name": "sfa16", "sfa16": True}, {"status": "OK", "L": 16384, "dkv_active": 1},
+                          _sel_text(CTRL_DIAG % CTRL_DEFAULT))
+    assert fields["sel_ctrl"] == CTRL_DEFAULT and fields["sel_mode"] == "count", fields
+
+
+@pytest.mark.parametrize("bad", ["", "OFF", "0.92", "0.92,1.79,0.5717", "0.92,1.79,0.5717,0.9,1", "a,b,c,d",
+                                 "0.92,1.79,0.5717,0.9 ", "1e-1,1,1,1",
+                                 # dkv-policy.h ranges: tau (0,1], gamma [0,4], m0 (0,1], alpha [0,1); alone tau < 1
+                                 "1,1.79,0.5717,0.9", "0,1.79,0.5717,0.9", "0.92,4.5,0.5717,0.9", "0.92,1.79,0,0.9",
+                                 "0.92,1.79,1.5,0.9", "0.92,1.79,0.5717,1", "0.92,1.79,0.5717,0.12345678901234"])
+def test_check_arm_refuses_a_controller_setting_the_engine_parser_rejects(bad):
+    with pytest.raises(ValueError, match="SEL_CTRL="):
+        run.check_arm({"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_SEL_CTRL": bad}})
+
+
+@pytest.mark.parametrize("units,ok", [("1728", True), ("all", False), ("0", False)])
+def test_check_arm_takes_tau_1_and_needs_a_unit_count_beside_sel_units(units, ok):
+    # D1 diagnostic path: under a SEL_UNITS ring tau may be 1; the engine needs a positive count there, not "all"
+    arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_SEL_CTRL": "1,1.79,0.5717,0.9",
+                                                    "LLAMA_DKV_DIAG_SEL_UNITS": units}}
+    if ok:
+        run.check_arm(arm)
+    else:
+        with pytest.raises(ValueError, match="SEL_CTRL"):
+            run.check_arm(arm)
+
+
+def test_check_arm_refuses_the_controller_beside_a_rule():
+    with pytest.raises(ValueError, match="SEL_CTRL.* beside "):
+        run.check_arm({"name": "sfa16", "sfa16": True,
+                       "env": {"LLAMA_DKV_SEL_CTRL": CTRL_DEFAULT, "LLAMA_DKV_SEL_RULE": "252,0.85"}})
 
 
 def test_check_arm_refuses_a_rule_beside_a_count():

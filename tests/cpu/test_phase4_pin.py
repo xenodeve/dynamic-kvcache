@@ -112,15 +112,26 @@ def test_222_227_pin_stays_as_history():
         assert knob in readme, knob
 
 
-def test_pin_is_the_227_controller_engine():
-    # #227 D1-D4: fork main = merge of fork PR #6 (controller, coverage curve) and #7 (ring_copies readout, shared ring,
-    # LLAMA_DKV_SEL_CTRL alone with no length-set ceiling). Default path: sfa16 and sfa16_sel768 per-token byte-identical
-    # to B84 slim on pg19-22424 16385 (the B85e gate), run on a build of the same tree.
-    pin = _pin()
-    assert pin["fork_commit"] == "8b8e8107965d5f61ca075a9a85e393c5a63f6a78"
-    assert pin["patch"] == "phase4-rev4-227d.patch"
-    assert pin["tree_after_apply"] == "b8a45fce461495229dcc120c776f96ee479b2714"
+def test_227_controller_knob_pin_stays_as_history():
+    # #227 D1-D4: 8b8e81079 (controller as an opt-in knob, shared ring) was the pin until D6 made the controller the
+    # default; its patch stays rebuildable.
+    assert (PIN_DIR / "phase4-rev4-227d.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
-    assert "## Pin: Phase 4 rev 4, realtime refine-count controller (#227 D1-D4)" in readme
-    for knob in ("LLAMA_DKV_SEL_CTRL", "LLAMA_DKV_DIAG_RING_SHARED", "ring_copies", "LLAMA_DKV_DIAG_COV_CURVE"):
+    assert "## History: Phase 4 rev 4, realtime refine-count controller as a knob (#227 D1-D4)" in readme
+    assert "8b8e8107965d5f61ca075a9a85e393c5a63f6a78" in readme
+    for knob in ("LLAMA_DKV_DIAG_RING_SHARED", "ring_copies", "LLAMA_DKV_DIAG_COV_CURVE"):
         assert knob in readme, knob
+
+
+def test_pin_is_the_227_controller_default_engine():
+    # #227 D6: fork main = merge of fork PR #8. With no selection variable set the controller runs at D5's ctrl
+    # setting; LLAMA_DKV_SEL_CTRL=off restores the fixed K (128 units, ring 512). PREREG-D6 G1-G4 passed on a clean
+    # build of 2b498890e, whose tree the merge commit carries.
+    pin = _pin()
+    assert pin["fork_commit"] == "04a14126008a716c34140bca816cfe9c2e30aea5"
+    assert pin["patch"] == "phase4-rev4-227e.patch"
+    assert pin["tree_after_apply"] == "437c9685bdd80b5f36856eda180089d8c11bcf98"
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## Pin: Phase 4 rev 4, the refine-count controller is the default (#227 D6)" in readme
+    for text in ("LLAMA_DKV_SEL_CTRL=off", "0.92,1.79,0.5717,0.9", "#239"):
+        assert text in readme, text
