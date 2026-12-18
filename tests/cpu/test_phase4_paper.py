@@ -2160,6 +2160,14 @@ def test_judge_refuses_an_sfa16_row_whose_selection_budget_is_not_the_arms(sel, 
         assert status == "REFUSED" and fields["refusal"].startswith(want), fields
 
 
+def test_judge_refuses_a_default_sfa16_row_that_fell_back_to_the_fixed_k():
+    # #239: the default controller's ring did not fit VRAM, so the engine ran the fixed K: not a controller row
+    arm = {"name": "sfa16", "sfa16": True, "env": {}}
+    text = _sel_text(DIAG % (128, "default", PIN_SHORT)).replace(" commit=", " ctrl_fallback=fixed_k commit=", 1)
+    status, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, text)
+    assert status == "REFUSED" and fields["refusal"] == "ctrl_fallback:fixed_k", fields
+
+
 def test_judge_records_the_sfa16_rows_budget():
     arm = {"name": "sfa16", "sfa16": True, "env": {"LLAMA_DKV_DIAG_SEL_UNITS": "384"}}
     _, fields = run.judge(arm, {"status": "OK", "L": 16384, "dkv_active": 1}, _sel_text(DIAG % (384, "count", PIN_SHORT)))

@@ -25,7 +25,9 @@ FA_VEC row counted an MMA-F16 prefill dispatch (fa_path_unclean), the row's cubl
 GGML_CUDA_CUBLAS_COMPUTE_TYPE (cublas_mismatch), or the KV cache's rotation-off warning does not match the arm's
 LLAMA_ATTN_ROT_DISABLE (rot_mismatch). An SFA16 row must carry a DKV_DIAG line (the runner sets LLAMA_DKV_DIAG=1)
 whose sel_mode / sel_units, read back from the core, are the arm's LLAMA_DKV_DIAG_SEL_UNITS (sel_mismatch,
-sel_unproven); rows record sel_mode and sel_units. A quantized arm's name carries its rotation (check_arm): q8_0 / q8_0_* run
+sel_unproven), and one whose DKV_STATUS names ctrl_fallback= (#239: the default controller's ring did not fit VRAM, so
+the engine ran the fixed K) is REFUSED as ctrl_fallback; rows record sel_mode and sel_units.
+A quantized arm's name carries its rotation (check_arm): q8_0 / q8_0_* run
 LLAMA_ATTN_ROT_DISABLE=1 (the plain bar), q8_0_rot / q8_0_rot_* the upstream default (744c0c731). A SKIP row is judged on
 its DKV_STATUS and the warning only (the engine writes it before any scored run),
 and the run stops at the first refusal instead of burning every document (a KL refusal is an ERROR row, exit 1;
@@ -548,6 +550,10 @@ def judge(arm, row, text, pin=None):
         if not ok or row.get("dkv_active") != 1:
             return "REFUSED", dict(fields, sfa16_confirmed=False, refusal="sfa16_not_confirmed:" + why)
         fields["sfa16_confirmed"] = True
+        # #239: the default controller's ring did not fit VRAM and the engine ran the fixed K instead
+        fell_back = stamp_of(lines, "ctrl_fallback", "")
+        if fell_back:
+            return "REFUSED", dict(fields, refusal="ctrl_fallback:" + fell_back)
         bad = knob_mismatch(arm, lines) or sel_mismatch(arm, full)
         if bad:
             return "REFUSED", dict(fields, refusal=bad)

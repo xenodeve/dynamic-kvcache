@@ -123,15 +123,23 @@ def test_227_controller_knob_pin_stays_as_history():
         assert knob in readme, knob
 
 
-def test_pin_is_the_227_controller_default_engine():
-    # #227 D6: fork main = merge of fork PR #8. With no selection variable set the controller runs at D5's ctrl
-    # setting; LLAMA_DKV_SEL_CTRL=off restores the fixed K (128 units, ring 512). PREREG-D6 G1-G4 passed on a clean
-    # build of 2b498890e, whose tree the merge commit carries.
-    pin = _pin()
-    assert pin["fork_commit"] == "04a14126008a716c34140bca816cfe9c2e30aea5"
-    assert pin["patch"] == "phase4-rev4-227e.patch"
-    assert pin["tree_after_apply"] == "437c9685bdd80b5f36856eda180089d8c11bcf98"
+def test_227_controller_default_pin_stays_as_history():
+    # #227 D6: 04a141260 made the controller the default; #239 replaced it as the pin. Its patch stays rebuildable.
+    assert (PIN_DIR / "phase4-rev4-227e.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
-    assert "## Pin: Phase 4 rev 4, the refine-count controller is the default (#227 D6)" in readme
-    for text in ("LLAMA_DKV_SEL_CTRL=off", "0.92,1.79,0.5717,0.9", "#239"):
+    assert "## History: Phase 4 rev 4, the refine-count controller is the default (#227 D6)" in readme
+    for text in ("04a14126008a716c34140bca816cfe9c2e30aea5", "LLAMA_DKV_SEL_CTRL=off", "0.92,1.79,0.5717,0.9"):
+        assert text in readme, text
+
+
+def test_pin_is_the_239_controller_fallback_engine():
+    # #239: fork main = merge of fork PR #9. A default context whose controller ring does not fit VRAM retries with the
+    # fixed K and says so on DKV_STATUS (ctrl_fallback=fixed_k); PREREG-B239 G1-G3 passed on a3658e7c5.
+    pin = _pin()
+    assert pin["fork_commit"] == "7594a44692e319c96384f64278c2edea0db09715"
+    assert pin["patch"] == "phase4-rev4-239.patch"
+    assert pin["tree_after_apply"] == "790b690129c243b5378d3a9fc7db820f9cdb39a2"
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## Pin: Phase 4 rev 4, the default controller falls back to the fixed K (#239)" in readme
+    for text in ("ctrl_fallback=fixed_k", "ctrl_alloc", "LLAMA_DKV_TEST_CTRL_INIT_ENOMEM"):
         assert text in readme, text
