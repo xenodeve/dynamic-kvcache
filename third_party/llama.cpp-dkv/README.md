@@ -17,29 +17,31 @@ its own directory here (#180).
 
 **What changed from `8b8e81079`. The default output changes.** With no selection variable set (`LLAMA_DKV_SEL_CTRL`,
 `LLAMA_DKV_SEL_RULE`, `LLAMA_DKV_DIAG_SEL_UNITS` all unset), SFA16 now runs the refine-count controller at D5's `ctrl`
-setting, `0.92,1.79,0.5717,0.9` (developer ruling 2026-12-18: a base feature of DKV, switch now, setting ctrl). It
+setting, `0.92,1.79,0.5717,0.9` (developer ruling 2026-12-18, recorded in [#227](https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7842554987): a base feature of DKV, switch now, setting ctrl). It
 plans one shared ring of every eligible unit (D4), so the count per step follows the attention data and the context,
 not a fixed 128.
 - The default is not a diagnostic knob: it turns on no DKV_DIAG line and no counters by itself.
 - `LLAMA_DKV_SEL_CTRL=off` restores the old default exactly: fixed K, 128 units per KV head per layer, ring 512.
-- `LLAMA_DKV_SEL_RULE`, `LLAMA_DKV_DIAG_SEL_UNITS` and an explicit `LLAMA_DKV_SEL_CTRL` behave as in `8b8e81079`.
+- `LLAMA_DKV_SEL_RULE`, `LLAMA_DKV_DIAG_SEL_UNITS` and an explicit `LLAMA_DKV_SEL_CTRL` take the same code paths as in
+  `8b8e81079` (G3 checks `SEL_UNITS` at runtime; `SEL_RULE` is checked by code path only, PREREG-D6 Deviation).
   A malformed one is warned and keeps the fixed K; it never becomes the controller silently.
-- **Memory.** The default ring grows with `max_ctx`. Computed for Qwen3.5-4B, not measured: about 64 MiB at ~64K (the old
-  ring's size), 134 MiB at 128K, 1.05 GiB at 1M, against 64 MiB for the old default at every length. When free VRAM is
-  short the context declines to dense rather than falling back to the fixed K; that fallback is open in #239.
-  `docs/ERRATA.md` DKV-34 carries the note.
+- **Memory.** The default ring grows with `max_ctx`; the computed sizes are in `docs/ERRATA.md` DKV-34 (amended
+  2026-12-18). When free VRAM is short the context declines to dense rather than falling back to the fixed K; that
+  fallback is open in #239.
 - **Rows before this pin ran the old default.** Any SFA16 row with no selection variable, measured on `8b8e81079` or
   earlier, is the fixed K 128 / ring 512 arm. On this pin the same arm is `LLAMA_DKV_SEL_CTRL=off`.
 
 Evidence (4B F16 weights, RTX 5060 Ti, pg19-22424; records `C:\Strata-exp\paper-runs\d6-ctrl-default\PREREG-D6.md`,
-#227 comments). Unit tests were red first and then green: `test-dkv-policy` 8283132 checks, `test-dkv-paper-eval` 126. Gates on a clean build of `2b498890e`
+[#227 D6](https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7842554987)). The review-fix unit tests were red against `862933c76` (3 of 8283132 checks) and then green;
+`test-dkv-paper-eval` 126 checks. Gates on a clean build of `2b498890e`
 (DKV_DIAG `commit=2b498890e`):
 - G1: the default is per-token byte-identical to the explicit `ctrl` setting at 16385 and 65537, with no DKV_DIAG line.
 - G2: `LLAMA_DKV_SEL_CTRL=off` is byte-identical to B84 slim sfa16 (the old default) at 16385.
 - G3: `LLAMA_DKV_DIAG_SEL_UNITS=768` is byte-identical to B84 slim sfa16 sel768 at 16385.
 - G4: the 65537 default runs, all values finite.
-- Quality of the `ctrl` setting on 12 held-out books (LANTA A100): `docs/benchmarks.md` (#227 D5).
-  At 64K and 128K it is below `q8_0+rot`, 0.861 and 0.992.
+- Quality of the `ctrl` setting on 12 held-out books (LANTA A100): `docs/benchmarks.md` (#227 D5). At 64K and 128K
+  the median KL/`q8_0` is 0.56–0.83 in every arm; against `q8_0+rot` the geometric mean is 0.861 and 0.992 (point
+  estimates), with pg19-38214 about 3× `q8_0+rot` at 128K.
   At 16K and 32K, and above 128K, it is not measured.
 
 ## History: Phase 4 rev 4, realtime refine-count controller as a knob (#227 D1-D4)
