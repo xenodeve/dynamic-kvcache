@@ -261,8 +261,11 @@ $(_display_cmd "$vcmd")"
         _t4_cleanup
         return 0
       fi
+      # LOCAL (dynamic-kvcache#237, developer 2026-12-18): 1500 s, not 600 -- this repo's verify takes
+      # ~13-15 min (fresh .venv + 1976 CPU tests). The hook timeout in settings.json is 1800 s, above it,
+      # so the gate reaches its own decision instead of being ended (which merged unverified: fail-open).
       if command -v timeout >/dev/null 2>&1; then
-        VERIFY_OUTPUT="$(cd "$wt" && timeout 600 bash -c "$vcmd" 2>&1)"; rc=$?
+        VERIFY_OUTPUT="$(cd "$wt" && timeout 1500 bash -c "$vcmd" 2>&1)"; rc=$?
       else
         VERIFY_OUTPUT="$(cd "$wt" && bash -c "$vcmd" 2>&1)"; rc=$?
       fi
@@ -284,7 +287,7 @@ $(_display_cmd "$vcmd")"
   vcmd="$(_verify_cmd_from .claude/t4.json)"
   [ -n "$vcmd" ] || return 0
   if command -v timeout >/dev/null 2>&1; then
-    VERIFY_OUTPUT="$(timeout 600 bash -c "$vcmd" 2>&1)"; rc=$?
+    VERIFY_OUTPUT="$(timeout 1500 bash -c "$vcmd" 2>&1)"; rc=$?
   else
     VERIFY_OUTPUT="$(bash -c "$vcmd" 2>&1)"; rc=$?
   fi
