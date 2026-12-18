@@ -490,10 +490,14 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   - 128K: `cov` 0.983 [0.925, 1.036] at 0.92× the count, `ctrl` **0.903 [0.838, 0.969]** at 1.11×.
   - Registered rule (G vs the fixed-count curve at equal count): `cov` adopt (0.926 / 0.947; CI spans 0.95), `ctrl`
     parity (0.946 / 0.970).
-  - Decode is 1.11–1.31× `rule2`; the controller's own work is +13–19% over a fixed count of the same size, and the ring
-    size costs nothing. The 2× ring adds about 0.08 of dense f16 KV (computed).
-  - Without a cap at 64K, `cov` moves its count ×1.0004 and KL ×0.9993. The hardest book (pg19-38214) barely
-    improves with more refine (about 5% for twice the count).
+  - Decode is 1.11–1.31× `rule2`. Against a fixed count of the same size (cross-job timings) the controller arms are
+    1.13–1.20× slower; for `cov` at 64K the ring size costs no time (0.999), for `ctrl` 1.035 [0.999, 1.083]. Not the
+    copies: K3 copies the same units per refined unit in every arm (D2, below).
+  - Memory (computed): the 2× ring adds 0.082 / 0.073 of dense f16 KV over `rule2` at 64K / 128K; steady-state
+    `vram_frac` is 0.434 / 0.384 and `mem_total` 0.684 / 0.634 (`rule2` 0.352 / 0.312 and 0.602 / 0.562), all above
+    `q4_0`'s 0.28125, and the 2× ring moves 128K `mem_total` past 0.60.
+  - Without a cap at 64K, `cov` moves its count ×1.0004 and KL ×0.9993. The hardest book (pg19-38214) gains about 5%
+    for twice the count, tested up to 2672 / 3556 units only (no every-unit row; exploratory).
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972
