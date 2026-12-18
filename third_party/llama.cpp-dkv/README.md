@@ -5,7 +5,44 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, realtime refine-count controller (#227 D1-D4)
+## Pin: Phase 4 rev 4, the refine-count controller is the default (#227 D6)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `04a14126008a716c34140bca816cfe9c2e30aea5` (merge of fork PR #8 `feat/227-ctrl-default`; its tree equals the reviewed branch head `2b498890e`, the commit built and gated) |
+| patch | `phase4-rev4-227e.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `437c9685bdd80b5f36856eda180089d8c11bcf98`, equal to the fork commit's tree (checked 2026-12-18) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `031be3290cd498d42f3afa170e3c06ebb0f085f8347329004df9eaa049d2baf3` with git 2.54.0.windows.1 |
+
+**What changed from `8b8e81079`. The default output changes.** With no selection variable set (`LLAMA_DKV_SEL_CTRL`,
+`LLAMA_DKV_SEL_RULE`, `LLAMA_DKV_DIAG_SEL_UNITS` all unset), SFA16 now runs the refine-count controller at D5's `ctrl`
+setting, `0.92,1.79,0.5717,0.9` (developer ruling 2026-12-18: a base feature of DKV, switch now, setting ctrl). It
+plans one shared ring of every eligible unit (D4), so the count per step follows the attention data and the context,
+not a fixed 128.
+- The default is not a diagnostic knob: it turns on no DKV_DIAG line and no counters by itself.
+- `LLAMA_DKV_SEL_CTRL=off` restores the old default exactly: fixed K, 128 units per KV head per layer, ring 512.
+- `LLAMA_DKV_SEL_RULE`, `LLAMA_DKV_DIAG_SEL_UNITS` and an explicit `LLAMA_DKV_SEL_CTRL` behave as in `8b8e81079`.
+  A malformed one is warned and keeps the fixed K; it never becomes the controller silently.
+- **Memory.** The default ring grows with `max_ctx`. Computed for Qwen3.5-4B, not measured: about 64 MiB at ~64K (the old
+  ring's size), 134 MiB at 128K, 1.05 GiB at 1M, against 64 MiB for the old default at every length. When free VRAM is
+  short the context declines to dense rather than falling back to the fixed K; that fallback is open in #239.
+  `docs/ERRATA.md` DKV-34 carries the note.
+- **Rows before this pin ran the old default.** Any SFA16 row with no selection variable, measured on `8b8e81079` or
+  earlier, is the fixed K 128 / ring 512 arm. On this pin the same arm is `LLAMA_DKV_SEL_CTRL=off`.
+
+Evidence (4B F16 weights, RTX 5060 Ti, pg19-22424; records `C:\Strata-exp\paper-runs\d6-ctrl-default\PREREG-D6.md`,
+#227 comments). Unit tests were red first and then green: `test-dkv-policy` 8283132 checks, `test-dkv-paper-eval` 126. Gates on a clean build of `2b498890e`
+(DKV_DIAG `commit=2b498890e`):
+- G1: the default is per-token byte-identical to the explicit `ctrl` setting at 16385 and 65537, with no DKV_DIAG line.
+- G2: `LLAMA_DKV_SEL_CTRL=off` is byte-identical to B84 slim sfa16 (the old default) at 16385.
+- G3: `LLAMA_DKV_DIAG_SEL_UNITS=768` is byte-identical to B84 slim sfa16 sel768 at 16385.
+- G4: the 65537 default runs, all values finite.
+- Quality of the `ctrl` setting on 12 held-out books (LANTA A100): `docs/benchmarks.md` (#227 D5).
+  At 64K and 128K it is below `q8_0+rot`, 0.861 and 0.992.
+  At 16K and 32K, and above 128K, it is not measured.
+
+## History: Phase 4 rev 4, realtime refine-count controller as a knob (#227 D1-D4)
 
 | field | value |
 |---|---|
@@ -185,10 +222,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout 8b8e8107965d5f61ca075a9a85e393c5a63f6a78
+git checkout 04a14126008a716c34140bca816cfe9c2e30aea5
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-227d.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-227e.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run

@@ -516,7 +516,14 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   - Registered reading (lowest KL among arms that meet the bar, at equal layout too): `ctrl` (`0.92,1.79,0.5717,0.9`) at both lengths. It
     refines 18–20% more than `rule2` for 11–15% lower KL. `cov` refines fewer units (−0.4% / −7%) at lower geo and median KL, but a
     worse worst book (1.545 vs 1.406 at 64K, one book over 1.5; 3.072 vs 2.894 at 128K).
-  - pg19-38214 stays about 3× `q8_0rot` at 128K in every arm. Not decided: the knob as the engine default.
+  - pg19-38214 stays about 3× `q8_0rot` at 128K in every arm.
+- **D6, the controller is the engine default (pin `04a141260`, fork PR #8; developer ruling 2026-12-18).** With no
+  selection variable set, SFA16 runs `ctrl` (`0.92,1.79,0.5717,0.9`); `LLAMA_DKV_SEL_CTRL=off` is the old fixed K (128
+  units, ring 512). Gates (RTX 5060 Ti, pg19-22424, 4B F16 weights, record `C:\Strata-exp\paper-runs\d6-ctrl-default\PREREG-D6.md`):
+  the default is byte-identical to the explicit `ctrl` at 16385 and 65537, and `off` to B84 slim sfa16. No new quality
+  row: D5 is the evidence for the setting. **Every SFA16 row above with no selection variable, on `8b8e81079` or
+  earlier, is the fixed K 128 / ring 512 arm**, which on this pin is `LLAMA_DKV_SEL_CTRL=off`. Not measured: 16K, 32K and
+  above 128K.
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972
