@@ -551,9 +551,10 @@ def judge(arm, row, text, pin=None):
             return "REFUSED", dict(fields, sfa16_confirmed=False, refusal="sfa16_not_confirmed:" + why)
         fields["sfa16_confirmed"] = True
         # #239: the default controller's ring did not fit VRAM and the engine ran the fixed K instead
-        fell_back = next((d["ctrl_fallback"] for d in lines if d.get("ctrl_fallback")), None)
-        bad = ("ctrl_fallback:%s" % fell_back if fell_back else None) or knob_mismatch(arm, lines) \
-            or sel_mismatch(arm, full)
+        fell_back = stamp_of(lines, "ctrl_fallback", "")
+        if fell_back:
+            return "REFUSED", dict(fields, refusal="ctrl_fallback:" + fell_back)
+        bad = knob_mismatch(arm, lines) or sel_mismatch(arm, full)
         if bad:
             return "REFUSED", dict(fields, refusal=bad)
         d = [x for x in diag_lines(full) if x.get("active") == "1"][0]
