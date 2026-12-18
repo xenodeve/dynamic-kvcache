@@ -499,6 +499,20 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
     `q4_0`'s 0.28125, and the 2× ring moves 128K `mem_total` past 0.60.
   - Without a cap at 64K, `cov` moves its count ×1.0004 and KL ×0.9993. The hardest book (pg19-38214) gains about 5%
     for twice the count, tested up to 2672 / 3556 units only (no every-unit row; exploratory).
+- **D5, the controller as a knob alone (binary: the pin, fork `8b8e81079`; `LLAMA_DKV_SEL_CTRL` with no other selection
+  knob, so one shared ring of every unit and no length-set ceiling; LANTA A100; the same 12 held-out books, Qwen3.5-4B
+  BF16, clean path; pre-registered, [#227][c227-d5]).** Gates: the same-job `rule2` equals B101 on 24/24, all 72 timing
+  repeats are byte-identical to their first run, and every book is within 0.966–1.015 of D1's capped run.
+  - 64K, KL/`q8_0rot` geo (median): `rule2` 1.013 (1.227), `cov` 0.931 (1.098), `ctrl` **0.861 (0.905)**; mean count
+    1323 / 1318 / 1587; decode over `rule2` 1.12× (`cov`) and 1.31× (`ctrl`).
+  - 128K: `rule2` 1.114 (1.218), `cov` 1.092 (1.161), `ctrl` **0.992 (0.954)**; mean count 2358 / 2194 / 2776; decode
+    1.12× and 1.39×.
+  - Median KL/`q8_0` is 0.56–0.83 in every arm. `mem_total` (steady, computed) is 0.553 / 0.522 for the shared
+    every-unit ring against `rule2`'s 0.602 / 0.562, so both controller arms meet the #114 bar at both lengths and
+    `rule2` misses it at 64K. Steady `vram_frac` is 0.303 / 0.272 (computed; below `q4_0`'s 0.28125 at 128K only).
+  - Registered reading (lowest KL among arms that meet the bar): `ctrl` (`0.92,1.79,0.5717,0.9`) at both lengths. It
+    refines 18–20% more than `rule2` for 11–15% lower KL. `cov` refines fewer units (−0.4% / −7%) at lower KL.
+  - pg19-38214 stays about 3× `q8_0rot` at 128K in every arm. Not decided: the knob as the engine default.
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972
@@ -543,3 +557,4 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
 [c188-b81]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7756613447
 [c227-d1]: https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7824768785
 [c227-d1c]: https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7824810285
+[c227-d5]: https://github.com/xenodeve/dynamic-kvcache/issues/227#issuecomment-7830080588
