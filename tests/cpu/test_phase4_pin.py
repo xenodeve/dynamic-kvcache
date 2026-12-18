@@ -101,18 +101,26 @@ def test_phase4_readme_says_which_check_proves_the_pin():
     assert "`not-pinned`" in text
 
 
-def test_pin_is_the_222_227_engine():
-    # #222 + #227: fork main fast-forwarded to a12c169a1: aee8db5b9 plus the prefill-buffer release on decode (#222 step 1,
-    # LLAMA_DKV_DIAG_HOLD_PREFILL=1 restores the old footprint) and the per-step refine count path with the knob-gated
-    # LLAMA_DKV_SEL_RULE (#227). Per-token output byte-identical to aee8db5b9 on 2 docs x 7 arms (B84 on 3e59a9d46, B84c
-    # on 06f07648d) and on 2 arms after the review fix (B85e on a12c169a1). aee8db5b9 stays rebuildable as history.
-    pin = _pin()
-    assert pin["fork_commit"] == "a12c169a12c80c724640e610f9d55535dad6a3e3"
-    assert pin["patch"] == "phase4-rev4-227.patch"
-    assert pin["tree_after_apply"] == "170d5bf27b2354a751e9fa8126de55c21054722a"
-    assert (PIN_DIR / "phase4-rev4-188b.patch").is_file()
+def test_222_227_pin_stays_as_history():
+    # #222 + #227: a12c169a1 (prefill buffers freed on decode, LLAMA_DKV_SEL_RULE) was the pin until the controller
+    # (#227 D1-D4) moved it on; its patch stays rebuildable.
+    assert (PIN_DIR / "phase4-rev4-227.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
-    assert "## History: Phase 4 rev 4, engine update #188 with diagnostic provenance (aee8db5b9)" in readme
-    assert "aee8db5b905ec4eec87260153f15f086c4ca2a69" in readme
+    assert "## History: Phase 4 rev 4, prefill buffers freed on decode (#222) and the per-step refine count (#227)" in readme
+    assert "a12c169a12c80c724640e610f9d55535dad6a3e3" in readme
     for knob in ("LLAMA_DKV_DIAG_HOLD_PREFILL", "LLAMA_DKV_SEL_RULE", "HIST_CAP"):
+        assert knob in readme, knob
+
+
+def test_pin_is_the_227_controller_engine():
+    # #227 D1-D4: fork main = merge of fork PR #6 (controller, coverage curve) and #7 (ring_copies readout, shared ring,
+    # LLAMA_DKV_SEL_CTRL alone with no length-set ceiling). Default path: sfa16 and sfa16_sel768 per-token byte-identical
+    # to B84 slim on pg19-22424 16385 (the B85e gate), run on a build of the same tree.
+    pin = _pin()
+    assert pin["fork_commit"] == "8b8e8107965d5f61ca075a9a85e393c5a63f6a78"
+    assert pin["patch"] == "phase4-rev4-227d.patch"
+    assert pin["tree_after_apply"] == "b8a45fce461495229dcc120c776f96ee479b2714"
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## Pin: Phase 4 rev 4, realtime refine-count controller (#227 D1-D4)" in readme
+    for knob in ("LLAMA_DKV_SEL_CTRL", "LLAMA_DKV_DIAG_RING_SHARED", "ring_copies", "LLAMA_DKV_DIAG_COV_CURVE"):
         assert knob in readme, knob
