@@ -99,13 +99,17 @@ def test_next_gate_sweeps_dead_gates_but_not_a_live_one(repo):
     try:
         live_pid = live.stdout.readline().strip()
         fake_leak(r, tmp, "tmp.deadpid0001", pid=dead_pid)
-        fake_leak(r, tmp, "tmp.legacyold01", age_s=3 * 3600)  # pre-fix leak, no marker
-        fake_leak(r, tmp, "tmp.legacynew01")  # no marker, young: may be a running pre-fix gate
+        fake_leak(r, tmp, "tmp.unmarked01", age_s=3 * 3600)  # no marker: never the sweep's to judge
         fake_leak(r, tmp, "tmp.livegate001", pid=live_pid)
+        # a dead marker OUTSIDE the mktemp base (a user's own worktree that happens to match the shape)
+        elsewhere = tmp.parent / "work"
+        elsewhere.mkdir()
+        fake_leak(r, elsewhere, "tmp.users0001", pid=dead_pid)
         out = gate(r, env)
         assert '"deny"' not in out.stdout, out.stdout + out.stderr
         wts, dirs = leftovers(r, tmp)
-        assert dirs == ["tmp.legacynew01", "tmp.livegate001"]
-        assert sorted(Path(w.split(" ", 1)[1]).parent.name for w in wts) == dirs
+        assert dirs == ["tmp.livegate001", "tmp.unmarked01"]
+        assert (elsewhere / "tmp.users0001" / "t4-verify").is_dir()
+        assert sorted(Path(w.split(" ", 1)[1]).parent.name for w in wts) == ["tmp.livegate001", "tmp.unmarked01", "tmp.users0001"]
     finally:
         live.kill()

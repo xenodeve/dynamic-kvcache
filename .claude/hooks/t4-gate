@@ -168,25 +168,30 @@ trap _t4_cleanup EXIT
 trap '_t4_cleanup; exit 130' INT
 trap '_t4_cleanup; exit 143' TERM HUP
 
-# Removes trees an EARLIER gate left. Never one whose gate is alive: a marker with a live
-# pid younger than 2 h is kept. A tree with no marker predates this fix and is removed
-# only once it is older than 1 h (no verify outlives the hook's 1200 s timeout).
+# Removes trees an EARLIER gate left -- only trees this gate wrote: a t4-gate.pid marker,
+# at exactly <mktemp base>/tmp.*/t4-verify (no `..`, no newline: paths come from local
+# .git metadata, read NUL-separated). Never a tree whose gate is alive (live pid and
+# marker younger than 2 h; pid reuse can only delay removal). Unmarked trees -- the
+# pre-#237 leaks, or anyone else's -- are never this function's to judge.
+# The traps above are best-effort (bash defers TERM while a foreground command runs, and
+# a Windows kill is uncatchable); this sweep is what makes a killed gate's tree go away.
 _t4_sweep() {
-  local p parent pid now age
+  local rec p parent pid now age base
   now="$(date +%s)"
-  git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
-    case "$p" in */tmp.*/t4-verify) ;; *) continue ;; esac
+  base="$(dirname "$(mktemp -u)")"
+  base="$(cygpath -m "$base" 2>/dev/null || printf '%s' "$base")"
+  while IFS= read -r -d '' rec; do
+    case "$rec" in worktree\ *) p="${rec#worktree }" ;; *) continue ;; esac
+    case "$p" in *..*|*$'\n'*) continue ;; esac
     parent="${p%/t4-verify}"
-    if [ -f "$parent/t4-gate.pid" ]; then
-      pid="$(tr -dc '0-9' < "$parent/t4-gate.pid")"
-      age=$(( now - $(stat -c %Y "$parent/t4-gate.pid" 2>/dev/null || echo "$now") ))
-      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$age" -lt 7200 ]; then continue; fi
-    else
-      age=$(( now - $(stat -c %Y "$parent" 2>/dev/null || echo "$now") ))
-      [ "$age" -ge 3600 ] || continue
-    fi
+    [ "$parent" != "$p" ] && [ "${parent%/*}" = "$base" ] || continue
+    case "${parent##*/}" in tmp.*) ;; *) continue ;; esac
+    [ -f "$parent/t4-gate.pid" ] || continue
+    pid="$(tr -dc '0-9' < "$parent/t4-gate.pid")"
+    age=$(( now - $(stat -c %Y "$parent/t4-gate.pid" 2>/dev/null || echo "$now") ))
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$age" -lt 7200 ]; then continue; fi
     _t4_rm_tree "$p"
-  done
+  done < <(git worktree list --porcelain -z 2>/dev/null)
   git worktree prune >/dev/null 2>&1
 }
 
@@ -211,7 +216,8 @@ run_verify() {
     # A path that does not exist yet: `git worktree add` refuses an existing directory,
     # and `mktemp -d` creates one.
     _t4_sweep
-    wt="$(mktemp -d)/t4-verify"
+    wt="$(mktemp -d)" || { VERIFY_OUTPUT="mktemp -d failed; PR head $head not verified"; return 1; }
+    wt="$wt/t4-verify"
     _T4_WT="$wt"
     printf '%s\n' "$$" > "${wt%/t4-verify}/t4-gate.pid"
     if git worktree add --detach "$wt" "$head" >/dev/null 2>&1; then
