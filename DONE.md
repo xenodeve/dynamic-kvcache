@@ -6,6 +6,24 @@
 
 ---
 
+## Engine re-pinned to de73dd632: K2b sorts once under the controller, decode 83.1 -> 72.3 ms/token at 64K (2026-12-19), #241
+
+**Goal:** cut the default controller's decode cost (#241) without changing a single output byte.
+
+- **Where the cost was (D7d, PC, 64K).** With the refine store in VRAM (`LLAMA_DKV_REFINE=vram`, byte-identical) the
+  controller decodes at 52.6 ms/token against 83.1: the PCIe copies are 30.5 ms/token, 57% of the ctrl - off gap (53.7).
+  The other 23 ms is on-device, and K2b's serial picks were about 12.9 ms of it (traced). `REFINE=vram` is a ceiling
+  row only: it puts the +4-bit tier in VRAM and breaks the SFA16 design point.
+- **Engine (fork PR #10).** Under the controller K2b bitonic-sorts the eligible units once instead of one block-wide
+  argmax per pick; the walk keeps the same float adds and stop rule. Serial picks stay for the coverage curve, NaN or
+  negative aggregates and a failed `ctrl_sort` allocation.
+- **Validated.** PREREG-K2B on `1681a5cea` vs `a3658e7c5`: per-token byte-identical at 16K and 64K, with
+  `SEL_UNITS=768`, and serial vs sorted; decode at 65537 83.14 -> 72.34 ms/token. Pin tests red then green; the patch
+  applied to upstream gives tree `24dcf64c`.
+- **Not covered.** Other lengths and machines; a synthetic tie test; the silent `ctrl_sort` allocation failure. The
+  rest of #241 (PCIe copies of every refined unit each step, K4a) is open; `dkv_k_dequant_history_f16`'s extra time
+  under nsys was a tracing artefact (untraced prefill equal, 112.65 vs 112.71 s).
+
 ## Engine re-pinned to 7594a4469: the default controller falls back to the fixed K when its ring does not fit (2026-12-19), #239
 
 **Goal:** a default context that runs short of VRAM keeps running DKV instead of declining to dense.

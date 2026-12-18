@@ -5,7 +5,36 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, the default controller falls back to the fixed K (#239)
+## Pin: Phase 4 rev 4, K2b sorts once under the controller (#241)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `de73dd632a2f9d53e31420c2a8f21cf29b625754` (merge of fork PR #10 `perf/241-k2b-select`; its tree equals the branch head `9fb3a8307`, a message-only amend of `1681a5cea`, the commit built and gated) |
+| patch | `phase4-rev4-241.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `24dcf64cf2e7217437e299e456f0a2953e3a28a1`, equal to the fork commit's tree (checked 2026-12-19) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `57f5787871fb8c5e2f28febcbdf5b0c5e2fbf2867a0602199e57dcbd111ad074` with git 2.54.0.windows.1 |
+
+**What changed from `7594a4469`: speed only; the output is byte-identical.** With the controller on, K2b
+(`dkv_k_score_merge_select`) used to pick each refined unit by a full block-wide argmax over every unit. It now
+bitonic-sorts the eligible units once, keyed by the aggregate's bits (descending) and then the unit id (ascending), which
+is the order the argmax extracted in, and thread 0 walks that order with the same float adds and stop rule.
+- The serial picks stay for the coverage curve, for an aggregate the key cannot order (NaN, negative) and when the sort
+  keys (`ctrl_sort`, 4 KV heads × next_pow2(units) × 8 B, 256 KiB at 64K) could not be allocated. That allocation
+  failure is silent: no log line and no DKV_STATUS field.
+- `LLAMA_DKV_SEL_CTRL=off` and the fixed-K path do not change.
+
+Evidence (records `C:\Strata-exp\paper-runs\k2b-sort\PREREG-K2B.md`,
+[#241](https://github.com/xenodeve/dynamic-kvcache/issues/241#issuecomment-7851533960)). Gates on `1681a5cea` against
+`a3658e7c5` (the tree of `7594a4469`), PC RTX 5060 Ti, 4B F16 weights, pg19-22424, S = 128, each per-token
+byte-identical:
+- G1: the default at 16385 and at 65537 (two repeats).
+- G2: an explicit `LLAMA_DKV_SEL_CTRL` beside `LLAMA_DKV_DIAG_SEL_UNITS=768`.
+- G3: a coverage-curve run (serial picks) against the default (sorted).
+- Decode at 65537: 83.14 → **72.34** ms/token (medians of two repeats; `LLAMA_DKV_SEL_CTRL=off` measured 29.4 on the same
+  machine in D7d). Not measured: other lengths, other machines.
+
+## History: Phase 4 rev 4, the default controller falls back to the fixed K (#239)
 
 | field | value |
 |---|---|
@@ -255,10 +284,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout 7594a44692e319c96384f64278c2edea0db09715
+git checkout de73dd632a2f9d53e31420c2a8f21cf29b625754
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-239.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-241.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run

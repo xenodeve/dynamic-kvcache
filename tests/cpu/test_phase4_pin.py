@@ -132,14 +132,24 @@ def test_227_controller_default_pin_stays_as_history():
         assert text in readme, text
 
 
-def test_pin_is_the_239_controller_fallback_engine():
-    # #239: fork main = merge of fork PR #9. A default context whose controller ring does not fit VRAM retries with the
-    # fixed K and says so on DKV_STATUS (ctrl_fallback=fixed_k); PREREG-B239 G1-G3 passed on a3658e7c5.
-    pin = _pin()
-    assert pin["fork_commit"] == "7594a44692e319c96384f64278c2edea0db09715"
-    assert pin["patch"] == "phase4-rev4-239.patch"
-    assert pin["tree_after_apply"] == "790b690129c243b5378d3a9fc7db820f9cdb39a2"
+def test_239_controller_fallback_pin_stays_as_history():
+    # #239: 7594a4469 added the default controller's fixed-K fallback; #241 replaced it as the pin. Its patch stays rebuildable.
+    assert (PIN_DIR / "phase4-rev4-239.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
-    assert "## Pin: Phase 4 rev 4, the default controller falls back to the fixed K (#239)" in readme
-    for text in ("ctrl_fallback=fixed_k", "ctrl_alloc", "LLAMA_DKV_TEST_CTRL_INIT_ENOMEM"):
+    assert "## History: Phase 4 rev 4, the default controller falls back to the fixed K (#239)" in readme
+    for text in ("7594a44692e319c96384f64278c2edea0db09715", "ctrl_fallback=fixed_k", "ctrl_alloc",
+                 "LLAMA_DKV_TEST_CTRL_INIT_ENOMEM"):
+        assert text in readme, text
+
+
+def test_pin_is_the_241_k2b_sort_engine():
+    # #241: fork main = merge of fork PR #10. Under the controller K2b sorts the eligible units once instead of one argmax
+    # scan per pick; PREREG-K2B G1-G3 byte-identical on 1681a5cea (same tree), decode 83.14 -> 72.34 ms/token at 64K.
+    pin = _pin()
+    assert pin["fork_commit"] == "de73dd632a2f9d53e31420c2a8f21cf29b625754"
+    assert pin["patch"] == "phase4-rev4-241.patch"
+    assert pin["tree_after_apply"] == "24dcf64cf2e7217437e299e456f0a2953e3a28a1"
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## Pin: Phase 4 rev 4, K2b sorts once under the controller (#241)" in readme
+    for text in ("72.34", "ctrl_sort", "PREREG-K2B"):
         assert text in readme, text
