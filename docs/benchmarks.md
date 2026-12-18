@@ -504,14 +504,18 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   BF16, clean path; pre-registered, [#227][c227-d5]).** Gates: the same-job `rule2` equals B101 on 24/24, all 72 timing
   repeats are byte-identical to their first run, and every book is within 0.966–1.015 of D1's capped run.
   - 64K, KL/`q8_0rot` geo (median): `rule2` 1.013 (1.227), `cov` 0.931 (1.098), `ctrl` **0.861 (0.905)**; mean count
-    1323 / 1318 / 1587; decode over `rule2` 1.12× (`cov`) and 1.31× (`ctrl`).
+    1323 / 1318 / 1587; decode over `rule2` 1.12× (`cov`, per book 0.81–1.28) and 1.31× (`ctrl`, 0.94–1.56).
   - 128K: `rule2` 1.114 (1.218), `cov` 1.092 (1.161), `ctrl` **0.992 (0.954)**; mean count 2358 / 2194 / 2776; decode
-    1.12× and 1.39×.
-  - Median KL/`q8_0` is 0.56–0.83 in every arm. `mem_total` (steady, computed) is 0.553 / 0.522 for the shared
-    every-unit ring against `rule2`'s 0.602 / 0.562, so both controller arms meet the #114 bar at both lengths and
-    `rule2` misses it at 64K. Steady `vram_frac` is 0.303 / 0.272 (computed; below `q4_0`'s 0.28125 at 128K only).
-  - Registered reading (lowest KL among arms that meet the bar): `ctrl` (`0.92,1.79,0.5717,0.9`) at both lengths. It
-    refines 18–20% more than `rule2` for 11–15% lower KL. `cov` refines fewer units (−0.4% / −7%) at lower KL.
+    1.12× (0.81–1.32) and 1.39× (1.07–1.63).
+  - Median KL/`q8_0` is 0.56–0.83 in every arm. Memory (steady, computed): the shared every-unit ring has `mem_total`
+    0.553 / 0.522 and `vram_frac` 0.303 / 0.272. The `rule2` row ran with per-layer rings (0.602 / 0.562). With the
+    same shared ring, `rule2` would be 0.531 / 0.498 and `vram_frac` 0.281 / 0.248 (computed, not run). So the
+    every-unit ring costs +0.022 / +0.023 of dense f16 KV over `rule2` at equal layout; the saving against the
+    per-layer row comes from sharing (D3), which `rule2` can use too. All arms meet the #114 bar at equal layout
+    (computed for `rule2`).
+  - Registered reading (lowest KL among arms that meet the bar, at equal layout too): `ctrl` (`0.92,1.79,0.5717,0.9`) at both lengths. It
+    refines 18–20% more than `rule2` for 11–15% lower KL. `cov` refines fewer units (−0.4% / −7%) at lower geo and median KL, but a
+    worse worst book (1.545 vs 1.406 at 64K, one book over 1.5; 3.072 vs 2.894 at 128K).
   - pg19-38214 stays about 3× `q8_0rot` at 128K in every arm. Not decided: the knob as the engine default.
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
