@@ -492,7 +492,8 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
     parity (0.946 / 0.970).
   - Decode is 1.11–1.31× `rule2`. Against a fixed count of the same size (cross-job timings) the controller arms are
     1.13–1.20× slower; for `cov` at 64K the ring size costs no time (0.999), for `ctrl` 1.035 [0.999, 1.083]. Not the
-    copies: K3 copies the same units per refined unit in every arm (D2, below).
+    copies: K3 copies the same units per refined unit in every arm (D2, `ring_copies` readout, 64K, 3 books;
+    record `C:\Strata-exp\paper-runs\d2-ring\PREREG-D2.md`).
   - Memory (computed): the 2× ring adds 0.082 / 0.073 of dense f16 KV over `rule2` at 64K / 128K; steady-state
     `vram_frac` is 0.434 / 0.384 and `mem_total` 0.684 / 0.634 (`rule2` 0.352 / 0.312 and 0.602 / 0.562), all above
     `q4_0`'s 0.28125, and the 2× ring moves 128K `mem_total` past 0.60.
