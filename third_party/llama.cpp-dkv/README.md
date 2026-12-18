@@ -5,7 +5,38 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, prefill buffers freed on decode (#222) and the per-step refine count (#227)
+## Pin: Phase 4 rev 4, realtime refine-count controller (#227 D1-D4)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `8b8e8107965d5f61ca075a9a85e393c5a63f6a78` (merge of fork PR #7 `diag/227-ring-copies` after fork PR #6 `feat/227-sel-ctrl`; its tree equals the reviewed branch head `d90e6298f`, the commit built and measured) |
+| patch | `phase4-rev4-227d.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `b8a45fce461495229dcc120c776f96ee479b2714`, equal to the fork commit's tree (checked 2026-12-18) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `fb7751193a109ccd40dc8496c20bfdefa127c9d8c91d8919dc3db1d122f8dedb` with git 2.54.0.windows.1 |
+
+**What changed from `a12c169a1`.** The new knobs are off by default. With them unset the per-token output does not change:
+- **#227 D1 (fork PR #6).** `LLAMA_DKV_SEL_CTRL=tau,gamma,m0,alpha` sets the refine count per decode step and per KV head
+  from the attention data: the count that covers `tau` of the step's selection mass, scaled by `(m/m0)^gamma` on an
+  EMA (`alpha`) of the shadow's mass share. `LLAMA_DKV_DIAG_COV_CURVE=1` records the coverage curve the controller was
+  fitted on (diagnostic). The knob is refused beside `LLAMA_DKV_SEL_RULE`.
+- **#227 D2-D4 (fork PR #7).**
+  - `ring_copies` (DKV_DIAG_STATS, paper-eval JSON) counts the refine units K3 copies into the ring.
+  - `LLAMA_DKV_DIAG_RING_SHARED=1` uses one refine ring for all layers; K3 always copies. Ring memory is 1/L.
+  - `LLAMA_DKV_SEL_CTRL` alone (no `LLAMA_DKV_DIAG_SEL_UNITS`) plans a shared ring of every eligible unit. The count is
+    then bounded by the context alone; ring plus slot arrays are 0.033 of dense f16 KV at every length (computed).
+  - Alone, tau must be < 1. Beside `SEL_UNITS` the D1 diagnostic path is unchanged.
+- The default output gains one field: DKV_DIAG_STATS lines and the paper-eval JSON carry `ring_copies`.
+
+Evidence (4B F16 weights; #227 comments; records `C:\Strata-exp\paper-runs\d1-engine\`, `d2-ring\`, `d3-shared-ring\`, `d4-real-knob\`, `pin-8b8e\`):
+- Default path, RTX 5060 Ti, a build of the same tree: sfa16 and sfa16 sel768 per-token byte-identical to B84 slim on
+  pg19-22424 at 16385 (the gate B85e used for `a12c169a1`).
+- Shared ring byte-identical to per-layer rings on the PC (16K) and on LANTA A100 for 3 books × 64K/128K (6/6).
+- `LLAMA_DKV_SEL_CTRL` alone byte-identical to the every-unit diag run on the same 6 (K2).
+- Decode time with no ceiling ×0.978–1.006 against the capped per-layer ring.
+- Held-out quality of the controller: `docs/benchmarks.md` (#227 D1).
+
+## History: Phase 4 rev 4, prefill buffers freed on decode (#222) and the per-step refine count (#227)
 
 | field | value |
 |---|---|
@@ -153,10 +184,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout a12c169a12c80c724640e610f9d55535dad6a3e3
+git checkout 8b8e8107965d5f61ca075a9a85e393c5a63f6a78
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-227.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-227d.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run
