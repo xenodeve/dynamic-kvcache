@@ -142,14 +142,24 @@ def test_239_controller_fallback_pin_stays_as_history():
         assert text in readme, text
 
 
-def test_pin_is_the_241_k2b_sort_engine():
-    # #241: fork main = merge of fork PR #10. Under the controller K2b sorts the eligible units once instead of one argmax
-    # scan per pick; PREREG-K2B G1-G3 byte-identical on 1681a5cea (same tree), decode 83.14 -> 72.34 ms/token at 64K.
-    pin = _pin()
-    assert pin["fork_commit"] == "de73dd632a2f9d53e31420c2a8f21cf29b625754"
-    assert pin["patch"] == "phase4-rev4-241.patch"
-    assert pin["tree_after_apply"] == "24dcf64cf2e7217437e299e456f0a2953e3a28a1"
+def test_241_k2b_sort_pin_stays_as_history():
+    # #241: de73dd632 made K2b sort once under the controller; the refine cache replaced it as the pin. Its patch stays
+    # rebuildable.
+    assert (PIN_DIR / "phase4-rev4-241.patch").is_file()
     readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
-    assert "## Pin: Phase 4 rev 4, K2b sorts once under the controller (#241)" in readme
-    for text in ("72.34", "ctrl_sort", "PREREG-K2B"):
+    assert "## History: Phase 4 rev 4, K2b sorts once under the controller (#241)" in readme
+    for text in ("de73dd632a2f9d53e31420c2a8f21cf29b625754", "72.34", "ctrl_sort", "PREREG-K2B"):
+        assert text in readme, text
+
+
+def test_pin_is_the_241_refine_cache_engine():
+    # #241: fork main = merge of fork PR #12. An opt-in unit-keyed refine cache (LLAMA_DKV_REFINE_CACHE); unset is the
+    # old path. PREREG-C241 C1-C4 passed; re-gated on 6d7964860, whose tree 99323ca9 is also f01b0f059's and this merge's.
+    pin = _pin()
+    assert pin["fork_commit"] == "ba903a7d1159ed9e8d81555f3270d86aad79c244"
+    assert pin["patch"] == "phase4-rev4-241-cache.patch"
+    assert pin["tree_after_apply"] == "99323ca97a3a3551a252b7506ce7f13b1c45a150"
+    readme = (PIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## Pin: Phase 4 rev 4, opt-in refine cache (#241)" in readme
+    for text in ("LLAMA_DKV_REFINE_CACHE", "LLAMA_DKV_TEST_CACHE_ENOMEM", "PREREG-C241", "47.36", "0.660"):
         assert text in readme, text
