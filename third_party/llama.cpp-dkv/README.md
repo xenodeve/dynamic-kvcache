@@ -5,7 +5,44 @@ This directory pins the exact engine source that a result in this repo was measu
 alone can rebuild it. The layout follows mip-research's `third_party/llama.cpp/`. Each engine gets its own fork and
 its own directory here (#180).
 
-## Pin: Phase 4 rev 4, K2b sorts once under the controller (#241)
+## Pin: Phase 4 rev 4, opt-in refine cache (#241)
+
+| field | value |
+|---|---|
+| upstream | `agentionai/llama.cpp` @ `dc255f2a4b6e4211b555b0c05260b2523281f314` |
+| fork | `xenodeve/llama.cpp-dkv` branch `main` @ `ba903a7d1159ed9e8d81555f3270d86aad79c244` (merge of fork PR #12 `feat/241-refine-cache`; its tree equals the branch head `f01b0f059`, a message-only amend of `6d7964860`, the commit built and re-gated) |
+| patch | `phase4-rev4-241-cache.patch` (upstream → fork commit, `git diff --binary --full-index`; sha256 in [`pin.json`](pin.json)) |
+| tree after apply | `99323ca97a3a3551a252b7506ce7f13b1c45a150`, equal to the fork commit's tree (checked 2026-12-19, `git apply --cached` on a read-tree of upstream) |
+| suite tarball | `git archive --format=tar.gz` of the fork commit, sha256 `4a48fb01fc6358412d544e995e6aa5567d052123bd39914d96feb80a751161de` with git 2.54.0.windows.1 |
+
+**What changed from `de73dd632`: an opt-in knob; unset is the old path, byte for byte.**
+`LLAMA_DKV_REFINE_CACHE` (`off`, one share, or one share per DKV layer, plain decimals in (0, 1]) keeps a unit-keyed slot
+pool on the device beside the controller's shared ring, `C_l = ceil(share × units_per_head)` slots per KV head.
+- `dkv_k_cache_assign` runs after K2b and before K3: hits keep their slot, misses take this step's free slots in cyclic
+  order from a hand, overflow goes to the shared ring, a rank K3 skips takes no slot. K3 copies only the misses.
+- `dkv_rollback`, clear and setup reuse bump the epoch, which invalidates every slot.
+- The cache is the last allocation of setup, with its own free-VRAM check (256 MiB headroom). A failure logs
+  `refine cache could not be allocated: off` and runs without it, never a decline. Without the controller's shared ring
+  it logs `refine cache needs the controller's shared ring: off`. `LLAMA_DKV_TEST_CACHE_ENOMEM=1` is test-only fault
+  injection (gate C3).
+- The cache is not in `DKV_STATUS`; only the log line says it is on.
+
+**Why it stays opt-in.** The timing rule of PREREG-C241 passes: the knee arm p75 (the controller profile × 0.75) decodes
+64K at 71.47 → **47.36** ms/token (16K −19.1%, 128K −39.0%). It adds about 0.107 of dense f16 KV in VRAM and in
+`mem_total`; with D5's computed steady state of the default that is `mem_total` 0.660 / 0.630 at 64K / 128K, above
+#114's 0.60 clause (computed, not measured).
+
+Evidence (records `C:\Strata-exp\paper-runs\c241-cache\PREREG-C241.md`,
+[#241](https://github.com/xenodeve/dynamic-kvcache/issues/241#issuecomment-7862570542)). PC RTX 5060 Ti, 4B F16
+weights, PG-19, S = 128:
+- On fork `d1fa63612-dirty.4f626f73` (the kernels unchanged up to the pin): C1 per-token output identical to the cache
+  off at 16K, 64K and 128K for every arm; C2 overflow (share 0.02) identical; C3 ENOMEM logged and ran without; C4
+  test-dkv-policy 8283188 checks, 0 failures; the decode figures above.
+- Re-gated on `6d7964860` (tree `99323ca9`) at 16K (pg19-28988): unset == `off`, C1 p75, C2, C3, and C1 under
+  `LLAMA_DKV_DIAG_PREFILL=exact`; test-dkv-policy 8283194 checks, 0 failures.
+- Not covered: a device-vs-reference slot parity test, a rollback-mid-decode cell with the cache on, other machines.
+
+## History: Phase 4 rev 4, K2b sorts once under the controller (#241)
 
 | field | value |
 |---|---|
@@ -284,10 +321,10 @@ upstream commit as below. The patch file is kept for that reason.
 
 ```sh
 git clone https://github.com/xenodeve/llama.cpp-dkv && cd llama.cpp-dkv
-git checkout de73dd632a2f9d53e31420c2a8f21cf29b625754
+git checkout ba903a7d1159ed9e8d81555f3270d86aad79c244
 # or, from the upstream base and this repo alone:
 git -c core.autocrlf=false checkout dc255f2a4b6e4211b555b0c05260b2523281f314
-git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-241.patch
+git -c core.autocrlf=false apply <this repo>/third_party/llama.cpp-dkv/phase4-rev4-241-cache.patch
 ```
 
 On Windows, check out with `core.autocrlf=false`. The patch is LF, and a CRLF checkout rejects every hunk. To run

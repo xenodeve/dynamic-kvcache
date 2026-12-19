@@ -524,6 +524,27 @@ not the #114 statistic, a median per-question ratio vs E2. The ledger is `C:/Str
   row: D5 is the evidence for the setting. **Every SFA16 row above with no selection variable, on `8b8e81079` or
   earlier, is the fixed K 128 / ring 512 arm**, which on this pin is `LLAMA_DKV_SEL_CTRL=off`. Not measured: 16K, 32K and
   above 128K.
+- **C241, opt-in refine cache (pin `ba903a7d1`, fork PR #12; record `C:\Strata-exp\paper-runs\c241-cache\PREREG-C241.md`,
+  [#241](https://github.com/xenodeve/dynamic-kvcache/issues/241#issuecomment-7862570542)).** `LLAMA_DKV_REFINE_CACHE`
+  keeps a unit-keyed slot pool per layer and KV head on the device; K3 copies only the misses. Output identical to the
+  cache off in every cell (C1); unset is the old path. **Build of the table: fork `d1fa63612-dirty.4f626f73`** (the
+  kernels are unchanged up to the pin; the pin's adapter changes were re-gated at 16K on `6d7964860`, the pin's tree:
+  unset 36.83, p75 29.82 ms/token, hit 0.771, every gate identical). RTX 5060 Ti, 4B F16 weights, one book per cell
+  (16K / 128K pg19-28988, 64K pg19-22424), S = 128; hit from a paired `LLAMA_DKV_DIAG=1` run; dense_frac = cache bytes /
+  f16 KV at the cell's hist_cap. Each cache arm is paired with the off run of its own stage (16K p100 and 128K p100 with
+  `off`, the p75 rows with a fresh `off2`):
+
+  | Cell | Arm | Decode ms/tok | Hit | dense_frac |
+  |---|---|---|---|---|
+  | 16K | off / p100 | 36.24 / 28.29 | 0.885 | 0.1426 |
+  | 16K | off2 / p75 | 36.53 / 29.56 | 0.771 | 0.1072 |
+  | 64K | off / p50 / p75 / p100 | 71.47 / 52.63 / 47.36 / 44.37 | 0.600 / 0.771 / 0.874 | 0.0716 / 0.1071 / 0.1426 |
+  | 128K | off / p100 | 105.07 / 59.39 | 0.907 | 0.1431 |
+  | 128K | off2 / p75 | 106.74 / 65.15 | 0.818 | 0.1075 |
+
+  The knee by the pre-registered rule is p75. **It stays opt-in:** its +0.107 of dense f16 KV on D5's computed steady
+  state gives `mem_total` 0.660 / 0.630 at 64K / 128K, above #114's 0.60 (computed, not measured). Within 0.60 at 64K
+  needs ≤ 0.047 of dense (about ×0.33 of the profile; not measured).
 
 [c188-b76]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7710827410
 [c188-b77]: https://github.com/xenodeve/dynamic-kvcache/issues/188#issuecomment-7744586972

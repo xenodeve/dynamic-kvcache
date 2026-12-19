@@ -6,6 +6,26 @@
 
 ---
 
+## Engine re-pinned to ba903a7d1: opt-in refine cache, 64K decode 71.5 -> 47.4 ms/token, kept opt-in on mem_total (2026-12-19), #241
+
+**Goal:** cut the PCIe copies of the default controller (D7d: 30.5 of 53.7 ms/token at 64K) by keeping reused refine
+units on the device.
+
+- **Engine (fork PR #12).** `LLAMA_DKV_REFINE_CACHE` (`off`, one share, or one share per DKV layer) keeps a unit-keyed slot pool per
+  layer and KV head; `dkv_k_cache_assign` runs between K2b and K3, K3 copies only the misses, overflow uses the shared
+  ring. Unset is byte-for-byte the old path. A failed allocation logs and runs without the cache.
+- **Validated.** PREREG-C241 C1-C4: output identical to the cache off at 16K, 64K and 128K for every arm, overflow
+  identical, ENOMEM logged; knee p75 (64K −33.7%, 16K −19.1%, 128K −39.0%). Re-gated on the final build `6d7964860` at
+  16K (unset == off, C1, C2, C3, C1 under exact prefill). Pin tests red then green; the patch applied to upstream gives
+  tree `99323ca9`.
+- **Reviews.** code-review: the cache was allocated before the exact store and the controller's buffers, which decline
+  on failure → moved last. scrutinize: `dkv_free` synced a stream it had already destroyed and leaked the cache → fixed.
+- **Not adopted as default.** +0.107 of dense f16 KV gives computed `mem_total` 0.660 / 0.630 at 64K / 128K, above
+  #114's 0.60. The first tally divided every cell by the 128K KV (dense_frac too low at 16K / 64K); corrected before
+  posting.
+- **Not covered.** A device-vs-reference slot parity test; a rollback-mid-decode cell with the cache on; the cache in
+  `DKV_STATUS`; other machines.
+
 ## Engine re-pinned to de73dd632: K2b sorts once under the controller, decode 83.1 -> 72.3 ms/token at 64K (2026-12-19), #241
 
 **Goal:** cut the default controller's decode cost (#241) without changing a single output byte.
